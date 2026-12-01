@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Run outputs and data (large; regenerate from configs)
+runs/*
+!runs/.gitkeep
+data/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

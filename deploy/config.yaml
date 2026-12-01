@@ -1,0 +1,104 @@
+# One config for deploy, router, replayer and analysis.
+# Override any key on the command line: --set replay.latency_scale=0.5
+# Every run writes the resolved copy to runs/<run_id>/config.yaml.
+
+profile: dev            # dev = Qwen2.5-0.5B (debugging) | prod = Qwen2.5-7B (timing runs)
+deployment: pd          # pd | colocated | single
+
+models:
+  dev:
+    name: Qwen/Qwen2.5-0.5B-Instruct
+    tokenizer: Qwen/Qwen2.5-0.5B-Instruct   # same tokenizer and chat template as the 7B
+    served_name: qwen
+    max_model_len: 32768
+  prod:
+    name: Qwen/Qwen2.5-7B-Instruct
+    tokenizer: Qwen/Qwen2.5-7B-Instruct
+    served_name: qwen
+    max_model_len: 32768
+
+vllm:
+  # Passed to `vllm serve` on every instance. Must be identical across
+  # policies: the chunk size sets how much a long append interferes with decodes.
+  serve_args:
+    max-num-batched-tokens: 2048        # chunked-prefill budget per step (0.34 default on A40/A100)
+    block-size: 16
+    gpu-memory-utilization: 0.90
+    generation-config: vllm             # ignore the model's sampling defaults (Qwen: T=0.7, rep. penalty 1.05)
+    enable-prompt-tokens-details: true  # per-request cached_tokens in usage
+    enable-per-request-metrics: true    # server-side queue/TTFT in the final chunk
+    # Prefix caching and chunked prefill are on by default in 0.34.
+  extra_args: []                        # e.g. ["--enforce-eager"] to start faster while debugging; never for timing runs
+  # Used only by instances that have a kv_role (the pd deployment).
+  kv_transfer:
+    kv_connector: NixlConnector
+    kv_load_failure_policy: fail        # failed/expired pulls error out instead of recomputing silently
+    kv_connector_extra_config:
+      bidirectional_kv_xfer: true
+      kv_recompute_threshold: 64        # vLLM default: P recomputes instead of pulling < 64 tokens
+      decoder_kv_blocks_ttl: 480        # vLLM default. TODO(team): longest scaled tool wait + margin, once traces exist
+      kv_lease_duration: 30             # vLLM default
+  env:
+    UCX_NET_DEVICES: all
+    VLLM_SERVER_DEV_MODE: "1"           # enables POST /reset_prefix_cache (used by --reuse-servers)
+    # First bring-up: log which transport UCX picks for KV reads (want cuda_ipc, not tcp or the NIC).
+    # UCX_PROTO_INFO: "y"
+    # UCX_TLS: cuda_ipc,cuda_copy,tcp   # pin only if UCX picks the wrong transport
+
+network:
+  host: 127.0.0.1                       # everything runs on one node
+
+deployments:
+  # `gpu` indexes the GPUs Slurm allocated to the job (its CUDA_VISIBLE_DEVICES list).
+  pd:
+    instances:
+      P: {gpu: 0, port: 8100, kv_role: kv_producer, side_channel_port: 5600}
+      D: {gpu: 1, port: 8200, kv_role: kv_consumer, side_channel_port: 5601}
+  colocated:
+    instances:
+      S0: {gpu: 0, port: 8100}
+      S1: {gpu: 1, port: 8200}
+  single:                               # Step 1: replay directly against one plain server
+    instances:
+      S0: {gpu: 0, port: 8100}
+
+router:
+  host: 127.0.0.1
+  port: 8000
+  policy: baseline_disagg               # colocated | baseline_disagg | always_offload
+  # Release D's held blocks when no P pull will follow (design question 11b).
+  # Off until verified on the 0.5B model.
+  release_d_blocks: false
+  release_prompt_token_id: 0
+  upstream_timeout_s: 900
+
+replay:
+  sessions_file: null                   # converted session JSONL (traces/schema.py)
+  target: router                        # router | vllm (straight to the single server)
+  target_url: null                      # default: derived from router / deployment
+  mode: open                            # open (Poisson arrivals) | closed (fixed concurrency)
+  rate: null                            # sessions per second, open loop; set per run
+  concurrency: 4                        # sessions in flight, closed loop
+  num_sessions: 50
+  max_in_flight: null                   # optional cap on concurrent sessions in open loop
+  latency_scale: 1.0                    # Step 7 sweeps 0.25, 0.5, 1, 2, 4
+  latency_model: deploy/latency.yaml
+  seed: 0
+  filler_seed: 0
+  filler_corpus: null                   # text file for text-less outputs; null = random non-special token IDs
+  temperature: 0.0                      # greedy, so token sequences match across policies
+  ignore_eos: true                      # false only for the output-equivalence check (analysis/equivalence.py)
+  log_token_ids: false                  # log generated token IDs per request (needed by the equivalence check)
+  margin_tokens: 512                    # sessions are truncated to max_model_len - margin
+  allow_repeat: false                   # reuse sessions (with a cache salt) if num_sessions > file size
+  request_timeout_s: 900
+  metrics_poll_s: 2.0                   # poll KV usage / queue gauges during the run; null to disable
+
+analysis:
+  slo:
+    resume_ttft_s: null                 # TODO(team): from an unloaded baseline (plan: 2x its p50)
+    tpot_s: null
+
+paths:
+  runs_dir: runs
+  hf_home: null                         # e.g. /scratch/engin1_root/engin1/<uniqname>/hf ; null = Hugging Face default

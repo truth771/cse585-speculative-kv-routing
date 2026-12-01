@@ -1,0 +1,276 @@
+"""Start and stop the vLLM instances of a deployment (pd | colocated | single).
+
+    python -m deploy.launch up --deployment pd --run-dir runs/debug [--foreground]
+    python -m deploy.launch up --deployment pd --dry-run        # print commands only
+    python -m deploy.launch down --run-dir runs/debug
+
+Each instance gets one GPU from the job's allocation (the config's `gpu`
+indexes the job's CUDA_VISIBLE_DEVICES list). The GPUs on Great Lakes are in
+Exclusive Process mode, so nothing else may create a CUDA context on them:
+this module never imports torch and only uses nvidia-smi.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from common.config import deployment_instances, instance_host, instance_url, load_config, resolve_path
+
+
+@dataclass
+class Launched:
+    name: str
+    url: str
+    proc: subprocess.Popen | None
+    log_path: Path
+
+
+def allocated_gpus() -> list[str]:
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd:
+        return [g.strip() for g in cvd.split(",") if g.strip()]
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, check=True).stdout
+        return [str(i) for i, line in enumerate(out.splitlines()) if line.startswith("GPU")]
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return []
+
+
+def vllm_executable() -> list[str]:
+    exe = shutil.which("vllm")
+    return [exe] if exe else [sys.executable, "-m", "vllm.entrypoints.cli.main"]
+
+
+def kv_transfer_config(cfg: dict[str, Any], kv_role: str) -> dict[str, Any]:
+    kt = cfg["vllm"]["kv_transfer"]
+    return {
+        "kv_connector": kt["kv_connector"],
+        "kv_role": kv_role,
+        "kv_load_failure_policy": kt.get("kv_load_failure_policy", "fail"),
+        "kv_connector_extra_config": dict(kt.get("kv_connector_extra_config") or {}),
+    }
+
+
+def serve_command(cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: list[str]) -> tuple[list[str], dict[str, str]]:
+    model = cfg["model"]
+    host = instance_host(cfg, inst)
+    argv = vllm_executable() + [
+        "serve", model["name"],
+        "--host", host,
+        "--port", str(inst["port"]),
+        "--served-model-name", model["served_name"],
+        "--max-model-len", str(model["max_model_len"]),
+    ]
+    for key, value in (cfg["vllm"].get("serve_args") or {}).items():
+        if value is None:
+            continue
+        if value is True:
+            argv.append(f"--{key}")
+        elif value is False:
+            argv.append(f"--no-{key}")
+        else:
+            argv += [f"--{key}", str(value)]
+    argv += [str(a) for a in cfg["vllm"].get("extra_args") or []]
+    if inst.get("kv_role"):
+        argv += ["--kv-transfer-config", json.dumps(kv_transfer_config(cfg, inst["kv_role"]), separators=(",", ":"))]
+
+    env = {k: str(v) for k, v in (cfg["vllm"].get("env") or {}).items()}
+    idx = int(inst["gpu"])
+    if gpus:
+        if idx >= len(gpus):
+            raise ValueError(f"instance {name} wants GPU index {idx} but the job has {len(gpus)} GPU(s): {gpus}")
+        env["CUDA_VISIBLE_DEVICES"] = gpus[idx]
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = str(idx)
+    if inst.get("kv_role"):
+        env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(inst["side_channel_port"])
+        env["VLLM_NIXL_SIDE_CHANNEL_HOST"] = host
+    hf_home = cfg.get("paths", {}).get("hf_home")
+    if hf_home:
+        env["HF_HOME"] = os.path.expandvars(str(hf_home))
+    return argv, env
+
+
+def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
+    deadline = time.time() + timeout_s
+    pending = {l.name: l for l in launched}
+    with httpx.Client(timeout=5.0) as http:
+        while pending:
+            for name, l in list(pending.items()):
+                if l.proc is not None and l.proc.poll() is not None:
+                    tail = l.log_path.read_text(errors="replace")[-4000:] if l.log_path.exists() else ""
+                    raise RuntimeError(f"{name} exited with code {l.proc.returncode} before becoming healthy:\n{tail}")
+                try:
+                    if http.get(f"{l.url}/health").status_code == 200:
+                        print(f"[launch] {name} healthy at {l.url}", flush=True)
+                        del pending[name]
+                except httpx.HTTPError:
+                    pass
+            if pending and time.time() > deadline:
+                raise TimeoutError(f"not healthy after {timeout_s:.0f}s: {sorted(pending)}")
+            if pending:
+                time.sleep(2.0)
+
+
+def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launched]:
+    gpus = allocated_gpus()
+    logs = run_dir / "logs"
+    launched: list[Launched] = []
+    if not dry_run:
+        logs.mkdir(parents=True, exist_ok=True)
+    for name, inst in deployment_instances(cfg).items():
+        argv, env = serve_command(cfg, name, inst, gpus)
+        log_path = logs / f"{name}.log"
+        if dry_run:
+            env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+            print(f"# {name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
+            launched.append(Launched(name, instance_url(cfg, inst), None, log_path))
+            continue
+        f = open(log_path, "ab")
+        proc = subprocess.Popen(argv, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        print(f"[launch] {name}: pid {proc.pid}, GPU {env['CUDA_VISIBLE_DEVICES']}, log {log_path}", flush=True)
+        launched.append(Launched(name, instance_url(cfg, inst), proc, log_path))
+    if not dry_run:
+        _write_pids(run_dir, {l.name: l.proc.pid for l in launched if l.proc})
+    return launched
+
+
+def start_router(config_path: Path, run_dir: Path, run_id: str) -> Launched:
+    cfg = load_config(config_path)
+    log_path = run_dir / "logs" / "router.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    argv = [sys.executable, "-m", "router.server", "--config", str(config_path),
+            "--log", str(run_dir / "router.jsonl"), "--run-id", run_id]
+    f = open(log_path, "ab")
+    proc = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                            cwd=str(Path(__file__).resolve().parent.parent))
+    rt = cfg["router"]
+    url = f"http://{rt.get('host', '127.0.0.1')}:{rt['port']}"
+    print(f"[launch] router: pid {proc.pid}, {url}, log {log_path}", flush=True)
+    pids = _read_pids(run_dir)
+    pids["router"] = proc.pid
+    _write_pids(run_dir, pids)
+    return Launched("router", url, proc, log_path)
+
+
+def stop(launched: list[Launched], grace_s: float = 30.0) -> None:
+    for l in launched:
+        if l.proc is not None and l.proc.poll() is None:
+            _signal_group(l.proc.pid, signal.SIGTERM)
+    deadline = time.time() + grace_s
+    for l in launched:
+        if l.proc is None:
+            continue
+        try:
+            l.proc.wait(timeout=max(0.1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            _signal_group(l.proc.pid, signal.SIGKILL)
+
+
+def down(run_dir: Path, grace_s: float = 30.0) -> None:
+    pids = _read_pids(run_dir)
+    for name, pid in pids.items():
+        _signal_group(pid, signal.SIGTERM)
+        print(f"[launch] SIGTERM {name} (pid {pid})")
+    deadline = time.time() + grace_s
+    while time.time() < deadline and any(_alive(p) for p in pids.values()):
+        time.sleep(0.5)
+    for name, pid in pids.items():
+        if _alive(pid):
+            _signal_group(pid, signal.SIGKILL)
+            print(f"[launch] SIGKILL {name} (pid {pid})")
+    (run_dir / "pids.json").unlink(missing_ok=True)
+
+
+def reset_prefix_caches(cfg: dict[str, Any]) -> None:
+    """Clear each server's prefix cache between runs on reused servers
+    (needs VLLM_SERVER_DEV_MODE=1, set in vllm.env)."""
+    with httpx.Client(timeout=60.0) as http:
+        for name, inst in deployment_instances(cfg).items():
+            r = http.post(f"{instance_url(cfg, inst)}/reset_prefix_cache")
+            if r.status_code != 200:
+                raise RuntimeError(f"reset_prefix_cache on {name} failed: HTTP {r.status_code} {r.text[:200]}")
+
+
+def _signal_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _read_pids(run_dir: Path) -> dict[str, int]:
+    path = run_dir / "pids.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _write_pids(run_dir: Path, pids: dict[str, int]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "pids.json").write_text(json.dumps(pids, indent=2) + "\n")
+
+
+def _quote(arg: str) -> str:
+    return f"'{arg}'" if any(c in arg for c in " {}\"$") else arg
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    u = sub.add_parser("up")
+    u.add_argument("--config", default=None)
+    u.add_argument("--deployment", default=None)
+    u.add_argument("--run-dir", default=None)
+    u.add_argument("--dry-run", action="store_true")
+    u.add_argument("--foreground", action="store_true", help="stay attached; Ctrl-C stops the instances")
+    u.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    d = sub.add_parser("down")
+    d.add_argument("--run-dir", required=True)
+    args = p.parse_args(argv)
+
+    if args.cmd == "down":
+        down(Path(args.run_dir))
+        return 0
+    overrides = list(args.set) + ([f"deployment={args.deployment}"] if args.deployment else [])
+    cfg = load_config(args.config, overrides)
+    run_dir = Path(args.run_dir) if args.run_dir else resolve_path(cfg["paths"]["runs_dir"]) / f"servers-{cfg['deployment']}"  # type: ignore[operator]
+    launched = up(cfg, run_dir, dry_run=args.dry_run)
+    if args.dry_run:
+        return 0
+    try:
+        wait_healthy(launched)
+        print(f"[launch] all healthy; stop with: python -m deploy.launch down --run-dir {run_dir}", flush=True)
+        if args.foreground:
+            while all(l.proc is None or l.proc.poll() is None for l in launched):
+                time.sleep(2.0)
+            print("[launch] an instance exited; stopping the rest", flush=True)
+            stop(launched)
+    except KeyboardInterrupt:
+        stop(launched)
+    except Exception:
+        stop(launched)
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

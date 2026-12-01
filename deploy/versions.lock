@@ -1,0 +1,10 @@
+# Versions for timing runs. uv.lock pins the full dependency tree; this file
+# lists the ones that matter for results. deploy/capture_env.py checks the
+# installed versions against it and records mismatches in each run's env.json.
+# Do not change mid-project.
+python==3.12
+vllm==0.34.0
+nixl==1.5.2
+torch==2.14.0
+transformers==5.22.2
+flashinfer-python==0.7.3

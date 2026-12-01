@@ -1,0 +1,28 @@
+# Tool latency model: used only when a trace has no recorded latency for a call.
+#
+# PLACEHOLDERS: every `null` must be filled in by the team, or generated from
+# traces with recorded latency:
+#     python -m replayer.latency fit SESSIONS.jsonl -o deploy/latency.yaml
+# A run fails while planning (before any request) if it needs an unfilled entry.
+#
+# Distributions and their parameters (seconds):
+#   constant {value_s}   lognormal {median_s, sigma}   exponential {mean_s}
+#   uniform {low_s, high_s}   empirical {values_s: [...]}
+
+default:            # any tool without its own entry
+  dist: lognormal
+  median_s: null
+  sigma: null
+
+tools: {}
+  # Per tool name, e.g.
+  # bash: {dist: lognormal, median_s: null, sigma: null}
+
+kinds:
+  user:             # user or simulated-user turns (tau-bench)
+    dist: lognormal
+    median_s: null
+    sigma: null
+  scaffold:         # messages the agent framework adds itself (format errors): no external wait
+    dist: constant
+    value_s: 0.0

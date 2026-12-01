@@ -1,0 +1,8 @@
+# FOR SMOKE RUNS ON THE FIXTURE SESSIONS ONLY. Arbitrary small constants so a
+# bring-up run finishes quickly; this is not a model of real tool latency.
+# Real runs use deploy/latency.yaml (placeholders until the team fills them).
+default: {dist: constant, value_s: 0.05}
+tools: {}
+kinds:
+  user: {dist: constant, value_s: 0.05}
+  scaffold: {dist: constant, value_s: 0.0}
