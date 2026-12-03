@@ -157,8 +157,11 @@ The same harness runs against real workers in [04_benchmarking.md](04_benchmarki
 
 - **Actual append length `n`.** The resume prompt must extend the session's stored prefix (`prompt[:len(prefix)] == prefix`). Then `n = len(prompt) - len(prefix)`. The request handler also checks `n == agentic.new_tokens`. This one value is what every route compares against the thresholds.
 - **Prefix mismatch.** If the prompt does not extend the stored prefix, the handler logs `prefix_mismatch`. It drops the handle, closes any staging record and routes the request as `P>D`. This keeps correctness when a chat template rewrites history.
-- **P-missing estimate `m`.** The tokens P lacks for the stored prefix, estimated as `len(prefix) - session.p_len`. `p_len` is the prompt length of the last P request that completed for this session. It is an upper bound on P's cache, because P may have evicted blocks. The P call's `cached_tokens` shows the true value after the fact.
-- **Decode batch `b`.** The number of requests the proxy has in flight on D.
+- **P-missing estimates `m_h` and `m_r`.** The tokens P lacks for the stored prefix, split by how they can reach P. `p_len` is the prompt length of the last P request that completed for this session, and `h` is the stored handle's `covered_tokens` (0 without a valid handle).
+  - `m_h = max(0, h - p_len)`: tokens D's handle covers. P can pull them.
+  - `m_r = len(prefix) - max(p_len, h)`: tokens appended during `D`-routed turns. Direct `D` requests return no handle, so no handle covers them, and P must recompute them.
+  - `m = m_h + m_r`. Both are upper bounds, because P may have evicted blocks. The P call's `cached_tokens` shows the true value after the fact.
+- **Decode batch `b`.** The number of D requests that have streamed their first token and not yet finished. These are the sequences in D's decode batch, which is what 01's thresholds are indexed by. The proxy logs this count once per `proxy.load_log_s` in a `load` record, and [04_benchmarking.md](04_benchmarking.md) defines its load points by the same count.
 
 Route kinds. Labels go in `x-agentic-route` and the log.
 
@@ -172,15 +175,15 @@ Route kinds. Labels go in `x-agentic-route` and the log.
 
 Every P/D policy routes the initial request as `P>D`.
 
-**Final route at tool return.** `reactive`, `predictive` and `oracle` share one function, `final_route`, in `proxy/policies/base.py`. It is the only place this rule lives. It uses the two thresholds that [01_math_model.md](01_math_model.md) defines and publishes:
+**Final route at tool return.** `reactive`, `predictive`, `stage_always` and `oracle` share one function, `final_route`, in `proxy/policies/base.py`. It is the only place this rule lives. It uses the two thresholds that [01_math_model.md](01_math_model.md) defines and publishes:
 
 - `L*_0(b)` applies when the turn's prefix is staged on P.
-- `L*(b, m)` applies otherwise, because the missing `m` tokens must move on the critical path.
+- `L*(b, m_h, m_r)` applies otherwise, because the missing tokens must reach P on the critical path: `m_h` by transfer and `m_r` by recompute.
 
 The rule:
 
 1. If the turn's staging record is `READY` or `INFLIGHT` and `n >= L*_0(b)`, route `Pstaged>D`.
-2. Else, if `n < L*(b, m)`, route `D`.
+2. Else, if `n < L*(b, m_h, m_r)`, route `D`.
 3. Else, if the session holds a valid D handle, route `D>P>D`.
 4. Else, route `P>D`.
 
@@ -194,14 +197,16 @@ Prediction changes only which staging record exists. Without a staging record, t
 | `decode_inline` | `P>D` | Log only | `D` |
 | `reactive` | `P>D` | Log only | `final_route` with no staging record |
 | `predictive` | `P>D` | Predict `p_long` and the wait distribution. Stage if the staging condition holds and the checks pass. | `final_route` |
+| `stage_always` | `P>D` | Stage on every tool observation of kind `tool`, if the staging checks pass. No prediction and no staging condition. | `final_route` |
 | `oracle` | `P>D` | Read `oracle.new_tokens` and `oracle.wait_s`. Stage if `new_tokens >= L*_0(b)` and the staging condition holds with `p_long = 1`. | `final_route` |
 | `colocated` | Pick the server with the fewest sessions, then keep it | Log only | Same server |
 
 Notes:
 
 - `decode_inline` never uses D handles. D's held blocks for its sessions expire by `decoder_kv_blocks_ttl`.
-- `reactive`, `predictive` and `oracle` keep only the newest handle. A new handle from D overwrites the stored one.
+- `reactive`, `predictive`, `stage_always` and `oracle` keep only the newest handle. A new handle from D overwrites the stored one.
 - `oracle` is the upper bound for prediction. Its staging condition uses the true wait, so it also bounds the wait estimate.
+- `stage_always` isolates the value of prediction. It gets every staging gain that `predictive` can get and pays the waste of staging on every short output. `predictive` earns its place only by matching `stage_always`'s gain with less waste, which matters when P is loaded or its cache is under pressure ([01_math_model.md](01_math_model.md)).
 - `colocated` runs on the `colocated` deployment: two plain vLLM servers with no KV connector. Its logic is ported unchanged from `router/policies/colocated.py`. It uses the same request handler, executor and log, so its measurements are comparable.
 - Observations of kind `scaffold` or `user` never trigger staging. Their appends still route through `final_route`.
 
@@ -220,7 +225,7 @@ class Policy(ABC):
         """Return whether to stage this turn. Default: StageDecision.no("policy")."""
 ```
 
-`ValidatedRequest` carries `n`, `m`, `b`, the request kind, the handle state and the staging record state. `ToolEvent` carries the validated event. Its `oracle` field is `None` for every policy except `oracle`. `StageDecision` carries the decision, a reason code, the warm-up mode and the predictor outputs used.
+`ValidatedRequest` carries `n`, `m_h`, `m_r`, `b`, the request kind, the handle state and the staging record state. `ToolEvent` carries the validated event. Its `oracle` field is `None` for every policy except `oracle`. `StageDecision` carries the decision, a reason code, the warm-up mode and the predictor outputs used.
 
 ## Predictor
 
@@ -297,11 +302,9 @@ Contract between this plan and [04_benchmarking.md](04_benchmarking.md):
 - **Wait scaling.** Preloaded waits are multiplied by `replay.latency_scale`, because the replayer scales every wait by that factor.
 - **Cold start.** With `predictor.history_file` unset, the predictor starts empty and learns online.
 
-### Argument caps (optional)
+### Tool arguments
 
-An argument-derived cap such as `head -n N`, `tail -n N`, `sed -n 'a,bp'` or `grep -m N` bounds lines, not tokens. Turning it into a token bound needs a tokens-per-line estimate, so it is not a hard bound.
-
-Implement it only after the core predictor works, and only in the offline evaluation first. It enters the proxy only if it raises precision at the threshold without lowering recall on both benchmarks. The rule is then: if `N · tokens_per_line_p95[f] < L*_0(b)`, set `p_long = 0`.
+The proposal names tool arguments as a predictor input. The predictor uses category history only. Argument-derived features, such as the line limit in `head -n N`, are deferred ([00_master_plan.md](00_master_plan.md)).
 
 ### Offline evaluation
 
@@ -340,7 +343,7 @@ Warm-up request body:
 
 Facts the design depends on:
 
-- P already caches every prompt it has processed for the session. Staging matters when P lacks many tokens: after turns routed `D`, or after P evicted blocks. Under `upstream_offload`, P usually lacks only D's generated tokens. Those are often fewer than `kv_recompute_threshold`, so P recomputes them.
+- P already caches every prompt it has processed for the session. Staging matters when P lacks many tokens: after turns routed `D`, or after P evicted blocks. Tokens from `D`-routed turns are `m_r`, which P recomputes in either mode, so staging hides that recompute as well as the pull. Under `upstream_offload`, P usually lacks only D's generated tokens. Those are often fewer than `kv_recompute_threshold`, so P recomputes them.
 - A `pull` warm-up consumes D's handle. After P's read completes, D frees its held blocks. They stay in D's prefix cache until evicted, so a later `D` route still hits.
 - A `pull` warm-up returns P params that no D request reads. P holds those blocks until `kv_lease_duration` (default 30 s) expires. This costs P memory for that time and counts in P's expired-lease counter. The log records it.
 - A `recompute` warm-up leaves D's handle unused. The handle stays valid for a later `D>P>D` until it expires.
@@ -352,7 +355,7 @@ Staging is chosen per turn only if all of these hold:
 3. The session's response for this turn is finalized, so the prefix and handle are known. The manager waits for it for at most `staging.response_wait_s`.
 4. The stored prefix length equals the event's `prefix_len`.
 5. P in-flight requests (real prefills plus warm-ups, counted by the proxy) are below `staging.p_inflight_cap`.
-6. For `pull`: the session holds a valid handle and `m >= kv_recompute_threshold`. Otherwise the manager uses `recompute` if `m > 0`. If `m == 0`, it skips the warm-up, because P already holds the prefix.
+6. For `pull`: the session holds a valid handle and `m_h >= kv_recompute_threshold`. P pulls the covered part and recomputes `m_r`. Otherwise the manager uses `recompute` if `m > 0`. If `m == 0`, it skips the warm-up, because P already holds the prefix.
 
 Each failed check produces a logged reason code.
 
@@ -420,7 +423,7 @@ Case handling:
 |---|---|
 | `pull` | Warm-up pulls D's blocks during the tool wait; resume hits P's local prefix cache (default). |
 | `recompute` | Warm-up recomputes the missing tokens on P during the wait without pulling from D. Logs and results label it `recompute`, never as a transfer. |
-| `off` | `predictive` and `oracle` stage nothing and match `reactive`. |
+| `off` | `predictive`, `stage_always` and `oracle` stage nothing and match `reactive`. |
 
 ## Configuration inputs
 
@@ -428,24 +431,24 @@ All keys live in `deploy/config.yaml`, under `proxy:`, `cost:`, `predictor:` and
 
 | Key | Default | Meaning |
 |---|---|---|
-| `proxy.policy` | `upstream_offload` | One of the six policies |
+| `proxy.policy` | `upstream_offload` | One of the seven policies |
+| `proxy.load_log_s` | 1.0 | Interval of the `load` record that logs `b` and P's in-flight count |
 | `proxy.host`, `proxy.port` | `127.0.0.1`, `8000` | Listen address |
 | `proxy.upstream_timeout_s` | 900 | Per worker request |
 | `proxy.d_handle_ttl_s` | `decoder_kv_blocks_ttl` minus 30 s | Handle validity. 04 sets `decoder_kv_blocks_ttl`. |
-| `cost.thresholds_file` | `analysis/model/thresholds.yaml` | Thresholds, transfer-time function and staging constants from 01 |
-| `cost.objective` | `tpot_slo` | Objective in `thresholds.yaml` used for routing, set by [04_benchmarking.md](04_benchmarking.md) |
+| `cost.thresholds_file` | `analysis/model/thresholds.yaml` | Thresholds, the transfer-time function, the recompute cost and the staging constants from 01 |
+| `cost.objective` | `completion_time` | Objective in `thresholds.yaml` used for routing. [04_benchmarking.md](04_benchmarking.md) uses this default for every run. |
 | `predictor.min_history` | 20 | Continuum's K |
 | `predictor.default_p_long` | 0.0 | Cold-start value |
 | `predictor.history_file` | `null` | `history.jsonl` to preload; `null` for a cold start |
-| `predictor.arg_caps` | `false` | Optional refinement |
 | `staging.mode` | `pull` | `pull`, `recompute` or `off` |
 | `staging.p_inflight_cap` | none (required for staging) | P queue cap |
 | `staging.response_wait_s` | 1.0 | Wait for the turn's response to finalize |
 | `staging.reuse_align_tokens` | none (required for staging) | Expected prefix-hit granularity: the KV block size B recorded by [04_benchmarking.md](04_benchmarking.md) |
 
-`proxy/cost.py` loads the thresholds file. It exposes `final_thresholds(b, m) -> (L*_0, L*)` and `should_stage(inputs) -> (bool, reason)`. `inputs` carries `p_long`, the wait CDF and `m`. `should_stage` implements the staging condition in [01_math_model.md](01_math_model.md). A unit test checks both functions against 01's worked examples.
+`proxy/cost.py` loads the thresholds file. It exposes `final_thresholds(b, m_h, m_r) -> (L*_0, L*)` and `should_stage(inputs) -> (bool, reason)`. `inputs` carries `p_long`, the wait CDF, `m_h` and `m_r`. `should_stage` implements the staging condition in [01_math_model.md](01_math_model.md). A unit test checks both functions against 01's worked examples.
 
-The proxy refuses to start when a policy needs a missing input. `reactive`, `predictive` and `oracle` need the thresholds file. `predictive` and `oracle` also need every `staging.*` key.
+The proxy refuses to start when a policy needs a missing input. `reactive`, `predictive`, `stage_always` and `oracle` need the thresholds file. `predictive`, `stage_always` and `oracle` also need every `staging.*` key.
 
 ## Decision log schema
 
@@ -453,13 +456,14 @@ The proxy refuses to start when a policy needs a missing input. `reactive`, `pre
 
 | `event` | When | Fields |
 |---|---|---|
-| `request` | A completion request finishes or fails | `request_id`, `turn_idx`, `request_kind`, `prompt_len`, `n`, `m`, `route`, `route_reason`, `b`, `l_star_0`, `l_star_m`, `handle_state` (`valid`, `absent`, `expired`, `taken`), `handle_covered_tokens`, `staging_state`, `late_wait_s`, `reuse_expected`, `reuse_cached`, `reuse_miss`, `phases` (instance, role, `kv_in`, `kv_out`, `t_send`, `t_first_chunk`, `t_done`, `prompt_tokens`, `cached_tokens`, `status`, `error`), `t_recv`, `t_done`, `error` |
-| `tool_call` | A tool event is processed | `turn_idx`, `prefix_len`, `n_observations`, `categories`, `category_source`, `history_n`, `p_long`, `wait_q50_s`, `wait_cover_prob`, `predicted_latency_s` (replayer value, logged only), `decision`, `reason`, `mode`, `m`, `truth_new_tokens`, `truth_wait_s` |
+| `request` | A completion request finishes or fails | `request_id`, `turn_idx`, `request_kind`, `prompt_len`, `n`, `m_h`, `m_r`, `route`, `route_reason`, `b`, `l_star_0`, `l_star_m`, `handle_state` (`valid`, `absent`, `expired`, `taken`), `handle_covered_tokens`, `staging_state`, `late_wait_s`, `reuse_expected`, `reuse_cached`, `reuse_miss`, `phases` (instance, role, `kv_in`, `kv_out`, `t_send`, `t_first_chunk`, `t_done`, `prompt_tokens`, `cached_tokens`, `status`, `error`), `t_recv`, `t_done`, `error` |
+| `tool_call` | A tool event is processed | `turn_idx`, `prefix_len`, `n_observations`, `categories`, `category_source`, `history_n`, `p_long`, `wait_q50_s`, `wait_cover_prob`, `predicted_latency_s` (replayer value, logged only), `decision`, `reason`, `mode`, `m_h`, `m_r`, `truth_new_tokens`, `truth_wait_s` |
 | `staging` | A staging record closes | `staging_id`, `turn_idx`, `mode`, `t_decide`, `t_send`, `t_done`, `status`, `final_state`, `http_status`, `error`, `prompt_tokens`, `cached_tokens`, `handle_consumed`, `p_lease_unused`, `wasted_tokens` |
 | `predictor_update` | Histories are updated at resume | `turn_idx`, `categories`, `lengths`, `wait_s` |
 | `predictor_preload` | Startup, once per run | `history_file`, `benchmark`, `source_sha256`, `n_observations`, `n_training_sessions`, `latency_scale` |
 | `history_overlap` | First request of a session that is in the preloaded training set | None beyond the common fields |
 | `session_end` | Session ends | `status`, `known`, `open_staging` |
+| `load` | Every `proxy.load_log_s` | `b`, `p_inflight` (`session_id` is `null`) |
 
 `truth_new_tokens` and `truth_wait_s` are copied from the `oracle` block for every policy, so precision and recall can be computed online. Only the event handler reads them. Non-oracle policies never see them.
 
@@ -483,7 +487,7 @@ Reason codes are enums in `proxy/records.py`. Examples: `short`, `staged`, `hand
 | `proxy/records.py` | Log record types and reason codes |
 | `proxy/policies/__init__.py` | Registry and `make_policy` |
 | `proxy/policies/base.py` | `Policy`, `RoutePlan`, `Phase`, `StageDecision`, `final_route` |
-| `proxy/policies/upstream_offload.py`, `decode_inline.py`, `reactive.py`, `predictive.py`, `oracle.py`, `colocated.py` | One policy each |
+| `proxy/policies/upstream_offload.py`, `decode_inline.py`, `reactive.py`, `predictive.py`, `stage_always.py`, `oracle.py`, `colocated.py` | One policy each |
 | `analysis/predictor_split.py` | Split and history file CLI |
 | `analysis/predictor/<benchmark>/split.json`, `history.jsonl` | Committed outputs of the split tool, one directory per benchmark |
 | `analysis/predictor_eval.py` | Offline evaluation CLI |
@@ -526,9 +530,9 @@ Delete `router/` after step 3 passes. The proxy's entry point is `python -m prox
 | 1 | Add the upstream reference with license and provenance. Verify the upstream behavior list at the pinned tag. Run the reference against the mock workers. | A test runs a two-turn conversation through the reference on the mock and sees P pull D's handle on turn 2. The SHA-256 matches `PROVENANCE`. |
 | 2 | Build `proxy/server.py` and `proxy/executor.py` from upstream with the replayer contract, the log and `upstream_offload` only. | `test_parity.py` passes for streaming and non-streaming. A replayer run on the mock has zero failures. |
 | 3 | Port `decode_inline` and `colocated`; the router's `baseline_disagg` maps to `decode_inline`. Rename config keys and remove the release keys. Switch deploy and analysis. Delete `router/`. | All tests in `tests/test_e2e.py` pass against the proxy with new names. `grep -rE "router\.|release_d_blocks" --include=*.py` finds nothing. Hand the proxy to 04 for the hardware parity run. |
-| 4 | Add `DHandle` ownership, prefix capture, request validation and `reactive`. | Reactive e2e tests pass (see below). Every `request` record carries `n`, `m`, `route_reason` and `handle_state`. |
+| 4 | Add `DHandle` ownership, prefix capture, request validation and `reactive`. | Reactive e2e tests pass (see below). Every `request` record carries `n`, `m_h`, `m_r`, `route_reason` and `handle_state`. |
 | 5 | Add `category.py`, `predictor.py`, `predictor_split.py` and `predictor_eval.py`. Commit the split and history files for both benchmarks. This step can run in parallel with 2 to 4. | Unit tests pass. The evaluation report exists for both benchmarks, with in-domain, both cross-benchmark and cold-start results at `K = 20` and `K = 100`. |
-| 6 | Add `staging.py` and `oracle`. | Every row of the staging case table has a passing mock test. Staged resumes show `reuse_miss = false` on the mock. |
+| 6 | Add `staging.py`, `oracle` and `stage_always`. | Every row of the staging case table has a passing mock test. Staged resumes show `reuse_miss = false` on the mock. |
 | 7 | Add `cost.py` with 01's equations, then `predictive`. | `test_cost.py` matches 01's worked examples. The predictive e2e test passes. Every `tool_call` record has a decision and reason. |
 | 8 | Set `staging.reuse_align_tokens` from 04's recorded block size B. | `proxy/cost.py` and `deploy/config.yaml` match 04's recorded B. |
 
@@ -570,7 +574,8 @@ Unit tests and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hard
   - A wrongly predicted long turn gives `UNUSED` and routes `D`.
   - A missed long turn routes reactively.
   - Replaying a session from the history's training set logs `history_overlap`.
-- **Modes.** `recompute` sends warm-ups without params. `off` makes `predictive` match `reactive` route for route.
+- **Stage always.** Every `tool` observation stages when the checks pass. A short output gives `UNUSED`.
+- **Modes.** `recompute` sends warm-ups without params. `off` makes `predictive` and `stage_always` match `reactive` route for route.
 - **Output equivalence.** `analysis/equivalence.py` reports identical tokens across all P/D policies with greedy decoding.
 
 ## Risks
@@ -578,7 +583,7 @@ Unit tests and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hard
 | Risk | Signal | Response |
 |---|---|---|
 | P does not keep or reuse blocks pulled by a warm-up under load | 04's retention check; `reuse_miss` on staged resumes | `staging.mode` fallback (`recompute` or `off`), as in [Staging mode](#staging-mode) |
-| Direct D requests return no `kv_transfer_params` | Default D behavior ([04_benchmarking.md](04_benchmarking.md)) | Pulls cover up to the last P-routed turn. P computes tokens from intermediate `D` turns, and `m` shows it. |
+| Direct D requests return no `kv_transfer_params` | Default D behavior; 04's direct-D handle probe | Pulls cover up to the last P-routed turn. P recomputes tokens from intermediate `D` turns, and `m_r` shows it. If 04's probe finds a request form that makes D return a handle, `D` routes use it and `m_r` falls to 0. |
 | D holds unused blocks until `decoder_kv_blocks_ttl` and loses KV capacity | D's KV cache usage in 04's metrics | 04 sizes the TTL. The cost applies to every P/D policy alike. |
 | Unused P leases from `pull` warm-ups take P memory until `kv_lease_duration` expires | `p_lease_unused` count; P's expired-lease counter | Lower `staging.p_inflight_cap` |
 | Late warm-ups add queueing on P | `late_wait_s` distribution | The cap; 01's condition with measured transfer time |

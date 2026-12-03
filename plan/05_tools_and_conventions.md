@@ -39,7 +39,7 @@ Keep `HF_HOME`, `UV_CACHE_DIR`, and `VLLM_CACHE_ROOT` on the root filesystem (no
 
 ### Exclusive single-task rule
 
-**Only one task, agent, or session may use `agent-box` at a time.** Trace capture, gates, microbenchmarks, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state, and must never run concurrently.
+**Only one task, agent, or session may use `agent-box` at a time.** Trace capture, gates, microbenchmarks, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state. They must never run concurrently.
 
 1. **Acquire an exclusive lock** before any GPU or Docker command:
 

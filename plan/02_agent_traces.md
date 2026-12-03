@@ -8,7 +8,7 @@ This plan owns:
 
 - the harness, its config overlay, the per-request sampling and thinking settings, and the no-cap and no-summarization rules;
 - capture-only pins: harness, datasets, task images, retrieval index, and capture host software;
-- the `linux-4090` host profile, sandboxes, task selection, sequential execution and instrumentation;
+- the `linux-4090` host profile, sandboxes, task selection, execution, and instrumentation;
 - the converter to `traces/schema.py`, the schema and tokenizer changes the traces need, and the trace acceptance checks;
 - the capture runs, their artifacts and the coverage report.
 
@@ -161,7 +161,7 @@ The run records these effective settings in `vllm/effective.json`:
 - the engine configuration printed at startup: dtype, KV cache size, block size, prefix caching, chunked prefill;
 - the effective sampling described in [Sampling](#sampling).
 
-Qwen3-1.7B is a dense model with 28 layers, 8 KV heads and head dimension 128 in BF16. Its KV cache is 28 × 2 × 8 × 128 × 2 bytes = 112 KiB per token, so one 40,960-token sequence needs about 4.7 GB. The BF16 weights take about 3.4 GB. Both fit easily in the 24 GB GPU at vLLM's default memory utilization. Preflight confirms that vLLM starts with the default length.
+Qwen3-1.7B is a dense model with 28 layers, 8 KV heads and head dimension 128 in BF16. Its KV cache is 28 x 2 x 8 x 128 x 2 bytes = 112 KiB per token, so one 40,960-token sequence needs about 4.7 GB. The BF16 weights take about 3.4 GB. Both fit easily in the 24 GB GPU at vLLM's default memory utilization. Preflight confirms that vLLM starts with the default length.
 
 ## Pins
 
@@ -196,7 +196,8 @@ The profile is `capture/profiles/linux-4090.yaml`. It holds:
 - the host label, `linux-4090`;
 - the vLLM launch command;
 - Docker run arguments for each benchmark;
-- CPU and memory limits for the sandbox and the retrieval service;
+- CPU and memory limits for each sandbox and the retrieval service;
+- the maximum concurrent attempts (`concurrency: 2`);
 - the CPU and memory reserved for vLLM and the orchestrator;
 - the capture root directory;
 - the wall budget for each stage.
@@ -205,7 +206,7 @@ Resource limits:
 
 | Consumer | CPUs | Memory |
 |---|---|---|
-| Task sandbox | 4 | 8 GB |
+| Task sandbox (per attempt, up to 2 concurrent) | 2 | 8 GB |
 | Retrieval service (BrowseComp-Plus only) | 2 | 8 GB |
 | Reserve for vLLM and the orchestrator | 4 | 16 GB |
 
@@ -216,7 +217,7 @@ Host preflight checks, run before any other preflight step:
 1. `uname -m` reports `x86_64`. The SWE-bench task images are x86_64 only.
 2. `docker info` succeeds for the runner's user.
 3. `nvidia-smi` reports the driver version and exactly one RTX 4090, with no other compute process on it.
-4. The host's CPU count and memory are at least the sum of the rows in the table above.
+4. The host's CPU count and memory are at least `concurrency * sandbox + retrieval + reserve` (`10` CPUs and `40 GB` at `concurrency = 2`). On `agent-box` (12 vCPUs, 64 GiB) this leaves 2 vCPUs for Docker and the OS.
 
 ## Sandboxes
 
@@ -251,7 +252,7 @@ BrowseComp-Plus tools:
 |---|---|---|---|
 | Smoke | First 2 tasks | First 2 questions | Check the pipeline end to end. The automatic checks must pass before the pilot starts. |
 | Pilot | Next 10 | Next 20 | Main capture |
-| Expansion | Next blocks of 10, up to 50 tasks after smoke | Next blocks of 10, up to 50 questions after smoke | Only when coverage targets are unmet |
+| Expansion | Next blocks of 10, up to 100 tasks after smoke | Next blocks of 10, up to 100 questions after smoke | Only when coverage targets are unmet |
 
 Smoke sessions stay in the dataset with `meta.stage = "smoke"`. A config or pin change after smoke starts a new run ID, and runs are never mixed.
 
@@ -259,16 +260,17 @@ Smoke sessions stay in the dataset with `meta.stage = "smoke"`. A config or pin 
 
 After the pilot and after each expansion block, `capture/coverage.py` computes these numbers for each benchmark from all converted sessions in the run:
 
-- `multi_turn_sessions`: sessions with at least 3 turns.
-- `long_outputs`: tool observations with `output_len_tokens >= 2048`, counting at most 5 per session, so one looping session cannot meet the target alone.
+- `replayable_sessions`: sessions that plan-only replay keeps with at least 3 turns inside the 40,960-token replay budget.
+- `long_outputs`: tool observations with `output_len_tokens >= 2048` in turns that plan-only replay keeps, counting at most 5 per session, so one looping session cannot meet the target alone. An output that overflows the context ends its session before a resume, so the replay cannot use it, and it does not count.
+- `dropped_long_outputs`: tool observations of at least 2,048 tokens in turns that plan-only replay drops. They are reported, not counted toward the target.
 
-The next block runs if `multi_turn_sessions < 20` or `long_outputs < 30`, and the cap is not reached. Otherwise the benchmark stops. Reaching the cap with a target unmet fails the master plan's "enough long tool outputs" gate. The orchestrator writes `stages.json` with the decision and the numbers. Short-output, failed or `context_exhausted` sessions are never dropped to improve coverage.
+The next block runs if `replayable_sessions < 40` or `long_outputs < 30`, and the cap is not reached. Forty replayable sessions give each half of [03_policies.md](03_policies.md)'s 50/50 split about 20 distinct sessions. Otherwise the benchmark stops. Reaching the cap with a target unmet fails the master plan's "enough long tool outputs" gate. The orchestrator writes `stages.json` with the decision and the numbers. Short-output, failed or `context_exhausted` sessions are never dropped to improve coverage.
 
 The 2,048-token threshold is frozen when the pilot starts. If [01_math_model.md](01_math_model.md) supplies L* before the run ends, the coverage report adds counts at L*, but the rule does not change.
 
 ### Execution
 
-- **Order.** Attempts run one at a time, with one model request in flight. SWE-bench runs before BrowseComp-Plus within each stage.
+- **Order and concurrency.** Within each stage, SWE-bench runs before BrowseComp-Plus, and up to `concurrency` (2) attempts run concurrently inside a single `capture.run` process against the shared vLLM instance (and shared BrowseComp-Plus retrieval service). Ledger writes and finished SWE-bench image pruning are serialized inside `capture.run`.
 - **Warm-up.** Before each stage, the orchestrator sends one warm-up request, excluded from all data.
 - **Prefix cache.** The vLLM prefix cache is not reset between attempts. Capture-side model timings are reference data only. Experiments measure serving in [04_benchmarking.md](04_benchmarking.md).
 - **Transport retries.** mini-SWE-agent's stock retry handles transport errors to vLLM. Every request attempt is logged with its own `request_attempt` number.
@@ -386,7 +388,10 @@ BrowseComp-Plus asks that its data not be published. The repository and the trac
 Instrumentation rules:
 
 - **`InstrumentedTextModel` config** extends the stock config class with `api_base` and the attempt's events path. Both are set by the attempt runner.
-- **`InstrumentedTextModel._query`** sends the same prepared messages and `model_kwargs` directly to vLLM's `/v1/chat/completions` at `api_base` over HTTP SSE (rather than `litellm.completion(stream=True)`, which strips vLLM's custom `prompt_token_ids` and `token_ids` fields). It merges `extra_body` into the top level of the JSON body, adds `stream: true`, `stream_options.include_usage`, and `return_token_ids: true`, reads `prompt_token_ids` from chunk 0, `choices[0]["token_ids"]` per delta (including trailing `<|im_end|>`), and `usage` from the final `choices=[]` chunk, and returns an assembled `litellm.ModelResponse`. Streaming and returning token IDs do not change generation.
+- **`InstrumentedTextModel._query`** sends the same prepared messages and `model_kwargs` directly to vLLM's `/v1/chat/completions` at `api_base` over HTTP SSE. It does not use `litellm.completion(stream=True)`, which strips vLLM's `prompt_token_ids` and `token_ids` fields.
+  - The request merges `extra_body` into the top level of the JSON body and adds `stream: true`, `stream_options.include_usage` and `return_token_ids: true`.
+  - The response gives `prompt_token_ids` in chunk 0, `choices[0]["token_ids"]` in each delta (including the trailing `<|im_end|>`), and `usage` in the final `choices=[]` chunk.
+  - The method returns an assembled `litellm.ModelResponse`. Streaming and returning token IDs do not change generation.
 - **`InstrumentedTextModel.format_observation_messages`** calls the parent and records each delivered observation.
 - **`InstrumentedTextModel.query`** catches a `FormatError` from the parent only to record the format-error message as an `observation` event of kind `format_error`. It then re-raises the same exception.
 - **`InstrumentedDockerEnvironment.execute`** wraps the parent call and records the `tool_exec` event in a `finally` block. The submit command, which raises `Submitted` inside `execute`, is therefore recorded too.
@@ -486,7 +491,7 @@ As a result, the live server's prompt at call k diverges from its prompt at call
 The validator asserts the parts that must match exactly:
 
 1. Initial prompt IDs from `ChatTokenizer.initial_prompt_ids` equal the live `prompt_token_ids` of call 0.
-2. For each call k ≥ 1, the live `prompt_token_ids` of call k end with the replay segment IDs of turn k-1.
+2. For each call k >= 1, the live `prompt_token_ids` of call k end with the replay segment IDs of turn k-1.
 3. Each converted turn's assistant length equals the recorded generated IDs under the end-of-turn rule.
 4. For each call k, the drift's `think_blocks` term equals 4 tokens per kept assistant turn before call k, and its `format_errors` term equals the tokens of the dropped responses with their wrappers.
 
@@ -518,7 +523,7 @@ Per attempt:
 2. Each executed action has a `tool_exec` event with an end time, a return code or exception, and raw output. Each delivered observation in the trajectory has a matching `observation` event.
 3. When token IDs are available, `usage.completion_tokens == len(token_ids)`. `finish_reason` is present.
 4. Every `model_request` carried `temperature` 0.7, `top_p` 0.8, `top_k` 20, `min_p` 0 and `chat_template_kwargs: {"enable_thinking": false}`, and no `max_tokens`.
-5. Times are ordered: `t_send ≤ t_first_token ≤ t_done ≤ t_start ≤ t_end ≤ t_ready ≤` the next `t_send`. Missing endpoints stay null.
+5. Times are ordered: `t_send <= t_first_token <= t_done <= t_start <= t_end <= t_ready <=` the next `t_send`. Missing endpoints stay null.
 6. No truncation: no delivered observation contains `<elided_chars>`, and every `<output>` body equals the raw output exactly.
 7. The `docker inspect` record shows no mounts, no Docker socket, only the configured environment variables, and the configured network.
 8. The ledger has one `end` per `start`, and each completed task has exactly one final attempt.
@@ -551,7 +556,7 @@ These checks establish capture integrity, not task correctness.
 - turns per session and final context length per session, with the count of sessions that pass 32,768 tokens;
 - termination reasons;
 - format-error turns, clamped empty turns, `finish_reason: length` turns, plan-only truncation, and the distribution of each `context_drift` term;
-- the expansion-rule numbers and the decision.
+- the expansion-rule numbers and the decision, including `dropped_long_outputs`.
 
 ## Implementation steps
 
@@ -595,7 +600,7 @@ Modify:
 
 - **The 1.7B model fails the action format.** Three malformed responses in a row end the attempt as `format_errors`, giving short sessions. This is recorded, not fixed. The expansion rule adds tasks. If the cap is reached, the long-output gate fails and goes to the project team.
 - **Loops.** The model may repeat one command until the 250-step limit. Coverage counts at most 5 long outputs per session, and per-session statistics are reported separately, so one loop cannot meet the targets alone.
-- **Context exhaustion.** With no observation truncation, full file reads and full BrowseComp-Plus documents can fill the 40,960-token context within a few turns. Such attempts end as `context_exhausted` and are kept, and their long outputs still count. If they leave the multi-turn target unmet, the expansion rule adds blocks.
+- **Context exhaustion.** With no observation truncation, full file reads and full BrowseComp-Plus documents can fill the 40,960-token context within a few turns. Such attempts end as `context_exhausted` and are kept. The output that overflowed the context never reaches a resume, so it does not count toward `long_outputs` and is reported as a dropped long output. If too few long outputs or replayable sessions remain, the expansion rule adds blocks.
 - **Long context quality.** The model card states a 32,768-token context. Turns past that point are within `max_position_embeddings` but may be lower quality. They are kept, and the coverage report counts the sessions that reach them.
 - **Runaway responses.** With no `max_tokens`, one degenerate response can run to the end of the context. Such a turn ends with `finish_reason: length`, and the next request ends the attempt as `context_exhausted`. Stage wall budgets stop new attempts without cutting any session short. Attempt durations appear in the ledger.
 - **Too few long outputs.** Covered by the expansion rule above. A failure is reported with the coverage report, not hidden by selecting tasks.

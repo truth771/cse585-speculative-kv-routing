@@ -105,3 +105,17 @@ A gate failure stops dependent work until the owner resolves it. A fallback that
 | Staging during the tool wait gains measurably over `reactive` | Predicted in [01](01_math_model.md), measured in [04](04_benchmarking.md) |
 | Captured traces contain enough long tool outputs | [02](02_agent_traces.md) |
 | The P-to-D link bandwidth on RunPod is measured, not assumed | [04](04_benchmarking.md) |
+
+## Priorities
+
+Work proceeds tier by tier. Each tier yields a complete result without the tiers after it.
+
+1. **Core.**
+   - The cost model with spec-sheet projections and A40 calibration ([01](01_math_model.md)).
+   - Traces captured to their coverage targets ([02](02_agent_traces.md)).
+   - The proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md)).
+   - E1 at the b = 16 load point on both workloads ([04](04_benchmarking.md)).
+2. **Full comparison.** `oracle` and `colocated`, the remaining E1 load points, and E5.
+3. **Extensions.**
+   - 4090 calibration, TraceLab overlays, the parametric sensitivity sweep, and the SLO sensitivity analysis.
+   - Argument-derived features for the predictor. The proposal names tool arguments as a predictor input. The current predictor uses tool-category history only, and argument features are deferred.
