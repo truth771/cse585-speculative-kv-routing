@@ -65,12 +65,12 @@ These decisions apply to more than one workstream. Every other decision belongs 
 - **Model:** `Qwen/Qwen3-1.7B`, a dense model, pinned to a Hugging Face revision. It is the only model, used for trace capture, the correctness checks and every experiment.
 - **Thinking:** off on every request (`enable_thinking: false`).
 - **Context:** vLLM's default maximum model length for this model (40,960 tokens, from `max_position_embeddings`), with no rope scaling, for capture and serving alike.
-- **Workloads:** SWE-bench Verified and BrowseComp-Plus. Each uses a deterministic subset, sized to drive the concurrent experiments. Cross-workload tests train on one benchmark and test on the other.
-- **Inference engine:** vLLM, pinned to the latest release at the time pins are resolved. Serving versions and the model revision are pinned in one place, `deploy/versions.lock`. Capture runs the same vLLM version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
+- **Workloads:** SWE-bench Verified and BrowseComp-Plus. Each uses a deterministic subset, sized to drive the concurrent experiments.
+- **Inference engine:** vLLM 0.34.0. Serving versions and the model revision are pinned in one place, `deploy/versions.lock`. Capture runs the same version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
 - **Policy baseline:** vLLM's own multi-turn disaggregation proxy. Every policy is an extension of that proxy ([03_policies.md](03_policies.md)).
 - **Machines:**
-  - **4090 host (`agent-box`):** captures the traces ([02_agent_traces.md](02_agent_traces.md)), runs single-GPU P/D correctness checks, and provides single-instance timing ([04_benchmarking.md](04_benchmarking.md)). Host specs, `ssh` access, and single-task locking live in [05_tools_and_conventions.md](05_tools_and_conventions.md).
-  - **RunPod pod with two A40 GPUs:** all P/D transfer and policy timing ([04_benchmarking.md](04_benchmarking.md)).
+  - **4090 host (`agent-box`):** captures the traces ([02_agent_traces.md](02_agent_traces.md)), and runs the P/D correctness gates and functional policy runs with P and D on one GPU ([04_benchmarking.md](04_benchmarking.md)). Host access and locking live in [05_tools_and_conventions.md](05_tools_and_conventions.md).
+  - **RunPod pod with two A40 GPUs:** every timed measurement: microbenchmarks, the pilot and the experiment ([04_benchmarking.md](04_benchmarking.md)).
 
 ## Workstreams
 
@@ -80,7 +80,7 @@ The math model, traces and policies proceed in parallel. Benchmarking needs the 
 |---|---|---|
 | [01 Math model](01_math_model.md) | Show with a NanoFlow-style cost model that both static policies lose, and where prediction pays | Cost equations, the list of parameters to measure, projected benefits, the offload thresholds and staging condition in `analysis/model/thresholds.yaml` |
 | [02 Agent traces](02_agent_traces.md) | Capture reproducible Qwen3-1.7B agent sessions on both benchmarks with a runnable pipeline | Session trace JSONL in the `traces/schema.py` format, coverage reports |
-| [03 Policies](03_policies.md) | Extend vLLM's proxy with routing policies and a Continuum-style output-length predictor | A proxy that runs one policy per run, selected with `--policy`; decision logs; predictor history files; offline predictor accuracy |
+| [03 Policies](03_policies.md) | Extend vLLM's proxy with routing policies and a Continuum-style output-length predictor | A proxy that runs one policy per run, selected with `--policy`; decision logs; predictor history files; offline predictor accuracy, including cross-workload transfer |
 | [04 Benchmarking](04_benchmarking.md) | Validate correctness and the model, then compare policies on real hardware | Measured cost parameters, gate verdicts, experiment results and figures |
 
 ## Interfaces between workstreams
@@ -108,14 +108,11 @@ A gate failure stops dependent work until the owner resolves it. A fallback that
 
 ## Priorities
 
-Work proceeds tier by tier. Each tier yields a complete result without the tiers after it.
+1. **Core.** These pieces together give a complete result:
+   - the cost model calibrated on the A40 ([01](01_math_model.md));
+   - traces that meet their coverage targets ([02](02_agent_traces.md));
+   - the proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md));
+   - E1 at the b = 16 load point ([04](04_benchmarking.md)).
+2. **Full experiment.** `oracle` and the b = 4 load point.
 
-1. **Core.**
-   - The cost model with spec-sheet projections and A40 calibration ([01](01_math_model.md)).
-   - Traces captured to their coverage targets ([02](02_agent_traces.md)).
-   - The proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md)).
-   - E1 at the b = 16 load point on both workloads ([04](04_benchmarking.md)).
-2. **Full comparison.** `oracle` and `colocated`, the remaining E1 load points, and E5.
-3. **Extensions.**
-   - 4090 calibration, TraceLab overlays, the parametric sensitivity sweep, and the SLO sensitivity analysis.
-   - Argument-derived features for the predictor. The proposal names tool arguments as a predictor input. The current predictor uses tool-category history only, and argument features are deferred.
+Argument-derived predictor features are deferred. The proposal names tool arguments as a predictor input; the predictor uses tool-category history only.
