@@ -1,15 +1,13 @@
 # Policies: extended vLLM proxy, predictor and KV staging
 
-This plan covers the proxy that runs every policy in an experiment. It owns the port of vLLM's multi-turn disaggregation proxy, the policies, the tool-output length predictor with its session split and offline evaluation, KV staging, the proxy log schema and the mock tests. The proxy replaces `router/`.
-
-Global decisions and the interfaces between workstreams are in [00_master_plan.md](00_master_plan.md). This plan consumes the thresholds file from [01_math_model.md](01_math_model.md), session traces from [02_agent_traces.md](02_agent_traces.md), and gate verdicts and server settings from [04_benchmarking.md](04_benchmarking.md).
+This plan builds the proxy that runs every policy. The proxy replaces `router/`. Interfaces with other workstreams are in [00_master_plan.md](00_master_plan.md).
 
 ## Requirements
 
 - P and D run stock vLLM 0.34.0, as pinned in `deploy/versions.lock`.
 - The unmodified upstream proxy is the baseline. The `upstream_offload` policy reproduces its behavior exactly.
 - One policy runs per proxy process, selected with `--policy` at startup.
-- The route at tool return always uses the actual append length. Prediction only decides whether to stage the prefix KV on P during the tool wait. A misprediction costs efficiency, never correctness.
+- The route at tool return always uses the actual append length. Prediction only decides whether to stage the prefix KV on P during the tool wait.
 - The proxy never releases D's held blocks explicitly. D frees them when P reads them or when `decoder_kv_blocks_ttl` expires.
 - The proxy adapts to the replayer contract in `replayer/replay.py`, which stays as it is.
 
@@ -107,15 +105,13 @@ Upstream's non-streaming branch returns `usage: None`, so replay uses the stream
 
 ### Changes the extended proxy makes
 
-| Change | Reason |
-|---|---|
-| Read the session key from `agentic.session_id` and strip `agentic` | Replayer contract |
-| Add `POST /agentic/tool_call` and `POST /agentic/session_end` | Tool events drive staging and session cleanup |
-| Keep D's params in `SessionState.d_handle`, valid for `proxy.d_handle_ttl_s` | Staging needs explicit handle ownership |
-| Add the direct-D path and the staged path | Policies other than `upstream_offload` |
-| Use one P and one D from `deploy/config.yaml` | The experiments use 1P+1D |
-| Write `proxy.jsonl` | Decision log |
-| Return `x-agentic-route` and `x-agentic-request-id` headers | Existing replayer and analysis contract |
+- Read the session key from `agentic.session_id` and strip `agentic`.
+- Add `POST /agentic/tool_call` and `POST /agentic/session_end`.
+- Keep D's params in `SessionState.d_handle`, valid for `proxy.d_handle_ttl_s`.
+- Add the direct-D path and the staged path.
+- Use one P and one D from `deploy/config.yaml`.
+- Write `proxy.jsonl`.
+- Return `x-agentic-route` and `x-agentic-request-id` headers.
 
 ### Parity definition
 
@@ -136,13 +132,13 @@ The same harness runs against real workers in [04_benchmarking.md](04_benchmarki
 
 ### Shared definitions
 
-- **Actual append length `n`.** The resume prompt must extend the session's stored prefix (`prompt[:len(prefix)] == prefix`). Then `n = len(prompt) - len(prefix)`, and the handler checks `n == agentic.new_tokens`. Every route compares this value against the thresholds.
+- **Actual append length `n`.** The resume prompt must extend the session's stored prefix (`prompt[:len(prefix)] == prefix`). Then `n = len(prompt) - len(prefix)`, and the handler checks `n == agentic.new_tokens`.
 - **Prefix mismatch.** If the prompt does not extend the stored prefix, the handler logs `prefix_mismatch`, drops the handle, closes any staging record and routes `P>D`.
 - **Missing prefix `m_h` and `m_r`.** The tokens P lacks for the stored prefix, split by how they reach P. `p_len` is the prompt length of the session's last completed P request. `h` is the stored handle's `covered_tokens`, or 0 without a valid handle.
   - `m_h = max(0, h - p_len)`: tokens D's handle covers. P pulls them.
   - `m_r = len(prefix) - max(p_len, h)`: tokens appended during turns routed `D`. No handle covers them, so P recomputes them.
   - Both are upper bounds, because P may have evicted blocks. The P call's `cached_tokens` shows the true value.
-- **Decode batch `b`.** The number of D requests past their first token and not yet finished. 01's thresholds are indexed by it. The proxy logs it every `proxy.load_log_s` in a `load` record, and [04_benchmarking.md](04_benchmarking.md) defines its load points by it.
+- **Decode batch `b`.** The number of D requests past their first token and not yet finished. 01's thresholds are indexed by it.
 
 ### Route kinds
 
@@ -166,8 +162,6 @@ Every policy routes the initial request as `P>D`.
 3. Else, if the session holds a valid D handle, route `D>P>D`.
 4. Else, route `P>D`.
 
-Without a staging record, the rule is exactly `reactive`'s.
-
 ### Per-policy behavior
 
 | Policy | At tool call | At resume (`resume` or `final`) |
@@ -181,7 +175,6 @@ Without a staging record, the rule is exactly `reactive`'s.
 
 - `decode_inline` never uses D handles.
 - The other policies keep only the newest handle. A new handle from D overwrites the stored one.
-- `stage_always` gets every staging gain `predictive` can get and pays for staging every short output. `predictive` must match its gain with less waste.
 - Observations of kind `scaffold` or `user` never trigger staging. Their appends still route through `final_route`.
 
 ### Policy interface
@@ -202,7 +195,7 @@ class Policy(ABC):
 
 ## Predictor
 
-The predictor follows Continuum (arXiv 2511.02230), which predicts tool-call duration per tool from online history. This project keeps Continuum's category key, history and cold-start rule, applies them to output length, and uses Continuum's duration distribution for the wait. Argument-derived features, such as the line limit in `head -n N`, are deferred.
+The predictor applies Continuum's (arXiv 2511.02230) per-tool online history, category key and cold-start rule to tool output length and tool wait. Argument-derived features are out of scope.
 
 ### Category key
 
@@ -221,11 +214,11 @@ Every rule has a unit test with a real command from captured traces.
 
 ### History and estimate
 
-For each category `f`, the predictor keeps online histories `L[f]` of output lengths in tokens and `W[f]` of tool waits in seconds. It also keeps global histories `L[*]` and `W[*]`. As in Continuum, `F(x, f)` is the empirical CDF: the fraction of history entries at or below `x`.
+For each category `f`, the predictor keeps online histories `L[f]` of output lengths in tokens and `W[f]` of tool waits in seconds. It also keeps global histories `L[*]` and `W[*]`. `F(x, f)` is the empirical CDF: the fraction of history entries at or below `x`.
 
 Selection with `K = predictor.min_history` (default 20):
 
-1. If the total history has `K` or fewer entries, `p_long = predictor.default_p_long` (default 0) with no wait estimate. The policy does not stage, so it behaves like `reactive`.
+1. If the total history has `K` or fewer entries, `p_long = predictor.default_p_long` (default 0) with no wait estimate. The policy does not stage.
 2. Else, if `|L[f]| <= K`, use the global distribution.
 3. Else, use the per-category distribution.
 
@@ -235,12 +228,12 @@ Outputs for one observation:
 - the wait CDF `F_W(f)`, which `should_stage` reads;
 - `source` (`default`, `global` or `category`) and the history size used.
 
-A turn with several tool observations takes the maximum `p_long` and the wait CDF of its longest-predicted category, and only single-observation turns update `W[f]`.
+A turn with several tool observations takes the maximum `p_long` and the wait CDF of its longest-predicted category.
 
 ### Update timing
 
 - **Length.** Updated when the resume arrives, from `agentic.observations[*].output_len_tokens`. Categories come from the turn's stored tool event, matched by position.
-- **Wait.** Updated when the resume arrives, as `t_recv(resume) - t_recv(tool_call event)` on the proxy clock. Every turn updates `W[*]`.
+- **Wait.** Updated when the resume arrives, as `t_recv(resume) - t_recv(tool_call event)` on the proxy clock. Every turn updates `W[*]`. Only single-observation turns update `W[f]`.
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
 ### Split and history files
@@ -255,7 +248,7 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 python -m analysis.predictor_split TRACES.jsonl --benchmark swebench-verified
 ```
 
-`history.jsonl` has one header line with the benchmark, the source SHA-256 and the training session IDs. Each following line is one tool observation in session and turn order: `session_id`, `turn_idx`, `category`, `output_len_tokens` and the unscaled turn wait from `replayer.session.plan_session`. `proxy/predictor.py` defines and loads this format. Both files are small and contain no text, so they are committed.
+`history.jsonl` has one header line with the benchmark, the source SHA-256 and the training session IDs. Each following line is one tool observation in session and turn order: `session_id`, `turn_idx`, `category`, `output_len_tokens` and the unscaled turn wait from `replayer.session.plan_session`. `proxy/predictor.py` defines and loads this format. Both files are committed.
 
 Contract with [04_benchmarking.md](04_benchmarking.md):
 
@@ -266,7 +259,7 @@ Contract with [04_benchmarking.md](04_benchmarking.md):
 
 ### Offline evaluation
 
-`analysis/predictor_eval.py` replays the predictor over trace files in session and turn order, with the proxy's update timing. It is where cross-workload transfer is measured.
+`analysis/predictor_eval.py` replays the predictor over trace files in session and turn order, with the proxy's update timing.
 
 - **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file. `n` is the exact appended segment from `replayer.session.plan_session`.
 - **Decision.** A turn is predicted long if `p_long >= threshold`. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time.
@@ -298,7 +291,7 @@ Warm-up request body:
   - `pull` (default): D's handle with `do_remote_decode=True` and `do_remote_prefill=False`. P pulls `m_h` from D and recomputes `m_r`.
   - `recompute`: none. P recomputes the whole missing prefix. Results are labeled `recompute`.
 
-Staging hides both the pull of `m_h` and the recompute of `m_r`. A `pull` warm-up consumes D's handle. Its returned P params go unread, so P holds those blocks until `kv_lease_duration` (default 30 s) expires; the log records this as `p_lease_unused`.
+A `pull` warm-up consumes D's handle. Its returned P params go unread, so P holds those blocks until `kv_lease_duration` (default 30 s) expires. The log records this as `p_lease_unused`.
 
 Staging runs for a turn only if all of these hold:
 
@@ -359,7 +352,7 @@ stateDiagram-v2
 
 ## Configuration
 
-All keys live in `deploy/config.yaml` under `proxy:`, `cost:`, `predictor:` and `staging:`. Cost values are not copied into the config; [01_math_model.md](01_math_model.md) owns them in the thresholds file.
+All keys live in `deploy/config.yaml` under `proxy:`, `cost:`, `predictor:` and `staging:`. Cost values stay in [01_math_model.md](01_math_model.md)'s thresholds file, not in the config.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -397,7 +390,7 @@ The proxy refuses to start when a policy lacks an input. `reactive`, `predictive
 
 The event handler copies `truth_new_tokens` and `truth_wait_s` from the `oracle` block for every policy, so online precision and recall can be computed. Non-oracle policies never see them.
 
-Reason codes are enums in `proxy/records.py`, for example `short`, `staged`, `handle_valid`, `no_handle`, `prefix_mismatch`, `cold_start`, `below_threshold`, `wait_too_short`, `p_inflight_cap`, `response_not_ready`, `stale_event` and `m_zero`.
+Reason codes are enums in `proxy/records.py`. They include `short`, `staged`, `handle_valid`, `no_handle`, `prefix_mismatch`, `cold_start`, `below_threshold`, `wait_too_short`, `p_inflight_cap`, `response_not_ready`, `stale_event` and `m_zero`.
 
 ## Files
 
@@ -487,4 +480,3 @@ Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware v
 | P does not reuse blocks pulled by a warm-up under load | 04's retention check; `reuse_miss` on staged resumes | Set `staging.mode: recompute` |
 | Unused P leases from `pull` warm-ups take P memory | `p_lease_unused`; P's expired-lease counter | Lower `staging.p_inflight_cap` |
 | Late warm-ups queue behind P prefills | `late_wait_s` distribution | Lower `staging.p_inflight_cap` |
-| Too little history per category | Offline coverage and base rate | The global fallback covers it; 02 owns trace coverage |

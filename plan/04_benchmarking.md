@@ -1,14 +1,6 @@
 # Benchmarking plan
 
-This plan covers the benchmark environments, server settings, hardware gates, microbenchmarks, the replay experiment, metrics and report figures. Global decisions and the interfaces between workstreams are in [00_master_plan.md](00_master_plan.md).
-
-Other plans own these topics:
-
-- Cost equations, the parameter list, L* and the staging condition: [01_math_model.md](01_math_model.md).
-- Trace capture, session JSONL and the live-versus-replay drift report: [02_agent_traces.md](02_agent_traces.md).
-- The proxy, the policies, the predictor, the staging mechanism, the 50/50 session split and the history files: [03_policies.md](03_policies.md).
-
-All six policies run on the P/D deployment: `upstream_offload`, `decode_inline`, `reactive`, `stage_always`, `predictive` and `oracle`.
+This plan covers the benchmark environments, server settings, hardware gates, microbenchmarks, the replay experiment, metrics and report figures. Artifact ownership across plans is in [00_master_plan.md](00_master_plan.md).
 
 ## Components and ownership
 
@@ -39,14 +31,12 @@ flowchart LR
     RUNS --> AN[analysis/]
 ```
 
-| Component | Owner | Responsibility and owned state |
-|---|---|---|
-| Environment layer (`deploy/`) | 04 | Launches, health-checks and stops the workers, the proxy and the replayer. Owns server settings, pins, overlays and provenance. |
-| Replayer (`replayer/`) | 04 | Turns session JSONL into timed token-ID requests and tool events. Owns arrivals, seeds, session reuse and client timestamps. |
-| Bench harness (`bench/`) | 04 | Gates, gate sessions, microbenchmarks, the link probe and the experiment runner. Owns the state reset between runs. |
-| Analysis (`analysis/`) | 04 | Per-run metrics, paired comparisons, the SLO figure, the model comparison and report figures. |
-| Proxy and policies | 03 | Routing, staging and prediction, selected with `--policy`. Writes the decision log. |
-| Cost model (`analysis/model/`) | 01 | Fits parameters from `runs/micro/`, writes `analysis/model/thresholds.yaml`, makes the predictions compared here. |
+| Component | Responsibility and owned state |
+|---|---|
+| Environment layer (`deploy/`) | Launches, health-checks and stops the workers, the proxy and the replayer. Owns server settings, pins, overlays and provenance. |
+| Replayer (`replayer/`) | Turns session JSONL into timed token-ID requests and tool events. Owns arrivals, seeds, session reuse and client timestamps. |
+| Bench harness (`bench/`) | Gates, gate sessions, microbenchmarks, the link probe and the experiment runner. Owns the state reset between runs. |
+| Analysis (`analysis/`) | Per-run metrics, paired comparisons, the SLO figure, the model comparison and report figures. |
 
 ## Environments
 
@@ -68,7 +58,7 @@ Both machines run the same `deploy/` code as host processes in the `uv` environm
 | `deploy/env/4090.yaml` | P and D both on GPU 0, utilization 0.45 each | S0 on GPU 0, utilization 0.90 |
 | `deploy/env/runpod.yaml` | P on GPU 0, D on GPU 1, utilization 0.90 | S0 on GPU 0, utilization 0.90 |
 
-The `single` deployment is the plain server for G1a and the reference outputs. An instance entry may carry a `serve_args` map that overrides `vllm.serve_args`, which sets per-instance utilization.
+The `single` deployment is the plain server for G1a and the reference outputs. An instance entry may carry a `serve_args` map that overrides `vllm.serve_args`. Overlays use it to set per-instance utilization.
 
 ### 4090 host (`agent-box`)
 
@@ -92,7 +82,7 @@ Start P first and wait for `/health` to return 200 before starting D, so D's sta
 1. Start P and D in order on GPU 0 with `UCX_PROTO_INFO=y`.
 2. Send one 4k-token P-to-D request and one D-to-P pull, as in G1b and G1c.
 3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred_sum`, zero `vllm:nixl_num_failed_transfers_total`, and output equal to the plain-server reference.
-4. Record the UCX transport. Any transport passes, because the 4090 checks correctness only.
+4. Record the UCX transport. Any transport passes.
 
 On failure, retry once with `UCX_TLS=cuda_ipc,cuda_copy,tcp`. If that fails, the G1 checks and functional runs move to RunPod. The verdict goes to `results/gates/nixl_same_gpu.json`.
 
@@ -125,7 +115,7 @@ Pod and template:
 - 2x A40 on Secure Cloud, with a 100 GB network volume in the same data center, mounted at `/workspace`. Container disk 50 GB.
 - A host driver that supports the CUDA build of the pinned torch wheel.
 - A RunPod PyTorch base image pinned by digest. It provides only the OS, SSH and Python. Serving packages come from `uv.lock`.
-- Environment variables: `HF_HOME=/workspace/hf`, `UV_CACHE_DIR=/workspace/uv-cache`, `VLLM_CACHE_ROOT=/workspace/vllm-cache` (keeps the compile cache, so restarts are fast) and `BENCH_IMAGE` (the image digest, recorded in `env.json`).
+- Environment variables: `HF_HOME=/workspace/hf`, `UV_CACHE_DIR=/workspace/uv-cache`, `VLLM_CACHE_ROOT=/workspace/vllm-cache` (keeps the compile cache across restarts) and `BENCH_IMAGE` (the image digest, recorded in `env.json`).
 - SSH over TCP only. Every service listens on 127.0.0.1.
 
 `deploy/runpod/bootstrap.sh` sets up the pod idempotently:
@@ -151,8 +141,9 @@ Persistence:
 
 Pod time:
 
-- Pod work runs in three sessions, each ending with termination: bring-up, gates and microbenchmarks; the pilot; E1. Everything else, including `deploy.run --dry-run --env runpod` for every planned run, happens on the 4090 host first.
-- The matrix runner runs unattended in `tmux`. It skips runs that already have a complete `analysis/summary.json` and stops the pod with `runpodctl stop pod $RUNPOD_POD_ID` when its queue is empty.
+- Pod work runs in three sessions, each ending with termination: bring-up, gates and microbenchmarks; the pilot; E1.
+- Everything else runs on the 4090 host first, including `deploy.run --dry-run --env runpod` for every planned run.
+- The matrix runner runs unattended in `tmux`. It skips runs that already have a complete `analysis/summary.json`. It stops the pod with `runpodctl stop pod $RUNPOD_POD_ID` when its queue is empty.
 
 ### Changes to existing `deploy/` code
 
@@ -169,18 +160,18 @@ Pod time:
 
 ## Server settings
 
-Every server gets the same settings for every policy. The only per-instance difference is the utilization set by the overlay. vLLM defaults apply to everything not listed.
+Every server gets the same settings under every policy. Only the utilization differs per instance, set by the overlay. vLLM defaults apply to everything not listed.
 
-| Setting | Value | Reason |
+| Setting | Value | Note |
 |---|---|---|
 | `--generation-config vllm` | Set | Sampling comes only from the request, so greedy decoding stays deterministic for output equivalence. |
-| `--max-num-batched-tokens` | 2048 | Sets the chunked-prefill chunk size and so the interference magnitude. An explicit value removes vLLM's device-dependent default. |
-| `--enable-prefix-caching` | Set | The design depends on prefix reuse across turns. |
+| `--max-num-batched-tokens` | 2048 | Sets the chunked-prefill chunk size. An explicit value removes vLLM's device-dependent default. |
+| `--enable-prefix-caching` | Set | |
 | `--no-enable-extensible-kv-cache` | Set | Fixes KV capacity to the utilization, lets two instances share the 4090, and avoids CUDA VMM constraints on intra-node NIXL transfers. |
-| `--gpu-memory-utilization` | 0.90 on the A40s and the 4090 `single` server; 0.45 per instance for the 4090 `pd` pair | Fixed KV capacity. On the A40, 0.90 holds about 8 full-context sequences. |
+| `--gpu-memory-utilization` | 0.90 on the A40s and the 4090 `single` server; 0.45 per instance for the 4090 `pd` pair | |
 | Block size B | vLLM default (64), not overridden | `capture_env` records B, which sets plan 03's `staging.reuse_align_tokens`. |
-| Maximum model length | vLLM default, not set | 40,960 tokens. The bring-up check confirms it. |
-| `--kv-transfer-config` (P/D) | NixlConnector, `kv_producer` / `kv_consumer`, `kv_load_failure_policy: fail`, `kv_connector_extra_config.bidirectional_kv_xfer: true` | Required for P/D and for D-to-P pulls. `fail` makes failed or expired pulls visible instead of silently recomputing. |
+| Maximum model length | vLLM default (40,960 tokens), not set | The bring-up check confirms it. |
+| `--kv-transfer-config` (P/D) | NixlConnector, `kv_producer` / `kv_consumer`, `kv_load_failure_policy: fail`, `kv_connector_extra_config.bidirectional_kv_xfer: true` | Bidirectional mode enables D-to-P pulls. `fail` makes failed or expired pulls visible instead of silently recomputing. |
 | `decoder_kv_blocks_ttl` | Longest recorded tool wait in the trace subset, plus 60 s | See [D's held blocks](#ds-held-blocks). |
 | `--enable-prompt-tokens-details` | Set | Per-request `cached_tokens`. |
 | `--enable-per-request-metrics` | Set | Server-side queue and timing fields in the final chunk. |
@@ -199,13 +190,13 @@ In bidirectional mode, D keeps a finished request's blocks so P can pull them la
 
 `deploy/versions.lock` pins the serving stack and the model revision. `uv.lock` holds the full tree. Trace capture uses the same vLLM version.
 
-| Package | Pin | Basis |
+| Package | Pin | Note |
 |---|---|---|
-| vLLM | 0.34.0 | Latest release (tag `v0.34.0`, 16 November 2026) |
+| vLLM | 0.34.0 | Tag `v0.34.0` |
 | torch | 2.14.0 | Required by vLLM 0.34.0 |
 | transformers | 5.22.2 | vLLM 0.34.0 requires `>=5.16.1,<5.23.0` |
 | flashinfer-python | 0.7.3 | Required by vLLM 0.34.0 |
-| NIXL | 1.5.2 | Latest; vLLM does not pin it. Use the `nixl-cu12` or `nixl-cu13` variant that matches torch's CUDA build. |
+| NIXL | 1.5.2 | vLLM does not pin it. Use the `nixl-cu12` or `nixl-cu13` variant that matches torch's CUDA build. |
 | Python | 3.12 | |
 | `Qwen/Qwen3-1.7B` | Hugging Face commit SHA | |
 
@@ -229,11 +220,19 @@ On RunPod, bring-up also runs G1b and G1c, because the cross-GPU transport diffe
 
 ### Per-run provenance
 
-Each run directory holds `run_meta.json` (run ID, experiment, argv, git commit, sessions and history files with SHA-256), the resolved `config.yaml`, `env.json` (package versions, hardware facts and effective vLLM settings), `logs/` and `metrics/` (Prometheus snapshots, `poll.jsonl`, `gpu.csv`). A run with any `versions.lock` mismatch is excluded from analysis.
+Each run directory holds:
+
+- `run_meta.json`: run ID, experiment, argv, git commit, and sessions and history files with SHA-256;
+- the resolved `config.yaml`;
+- `env.json`: package versions, hardware facts and effective vLLM settings;
+- `logs/`;
+- `metrics/`: Prometheus snapshots, `poll.jsonl` and `gpu.csv`.
+
+A run with any `versions.lock` mismatch is excluded from analysis.
 
 ## Hardware gates
 
-G3, enough long tool outputs, belongs to [02_agent_traces.md](02_agent_traces.md).
+G3 belongs to [02_agent_traces.md](02_agent_traces.md).
 
 | Gate | Machine | Blocks |
 |---|---|---|
@@ -241,9 +240,15 @@ G3, enough long tool outputs, belongs to [02_agent_traces.md](02_agent_traces.md
 | G1: standard P/D | 4090; G1b, G1c and loaded staged reuse also on RunPod | All P/D timing |
 | G2: interference | RunPod | E1 |
 | G4: link | RunPod | Transfer microbenchmarks and calibration |
-| G5: staging gain | RunPod | How E1's `predictive` result is framed |
+| G5: staging gain | RunPod | Nothing. E1 runs either way. |
 
-`bench/gate_sessions.py` writes schema-valid, text-less sessions with 4k and 16k prefixes, appends of 64 tokens, one block plus 32 tokens and 8k tokens, and 10 s tool waits. Gates drive vLLM over HTTP, except G1e and G1f, which go through plan 03's proxy. `python -m bench.gates NAME --env ENV` writes `results/gates/NAME.json` with every measured value and the verdict.
+`bench/gate_sessions.py` writes schema-valid, text-less sessions with:
+
+- 4k and 16k prefixes;
+- appends of 64 tokens, one block plus 32 tokens, and 8k tokens;
+- 10 s tool waits.
+
+Gates drive vLLM over HTTP, except G1e and G1f, which go through plan 03's proxy. `python -m bench.gates NAME --env ENV` writes `results/gates/NAME.json` with every measured value and the verdict.
 
 ### G1: standard P/D
 
@@ -261,12 +266,12 @@ Run the checks in order at concurrency 1. Take Prometheus counter deltas around 
 
 G1g's candidate forms:
 
-- A plain request. vLLM 0.34.0 returns `kv_transfer_params: None`, which is why `m_r` exists.
+- A plain request. vLLM 0.34.0 returns `kv_transfer_params: None`.
 - A request with `do_remote_decode: true`, `do_remote_prefill: false` and null remote fields, like upstream's placeholder params.
 
 `results/gates/g1.json` records each form's response and pull result. The verdict goes to [03_policies.md](03_policies.md).
 
-Staged reuse under A40 concurrency is checked by the loaded [retention microbenchmark](#microbenchmarks). It holds when P's local-hit count is at least the prefix minus B at W = 1 s and 10 s. Misses at W = 60 s are measured retention for plan 01.
+The loaded [retention microbenchmark](#microbenchmarks) checks staged reuse under A40 concurrency. It passes when P's local-hit count is at least the prefix minus B at W = 1 s and 10 s. Misses at W = 60 s are measured retention for plan 01.
 
 **G1 failure.** Stop dependent timing work and report the failing check with its values. With the project team's sign-off:
 
@@ -275,7 +280,10 @@ Staged reuse under A40 concurrency is checked by the loaded [retention microbenc
 
 ### G2: measurable interference
 
-Run the interference microbenchmark on the A40 at b = 16 and A = 8k and 16k, 5 repeats each. Pass when the victim mean inter-token gap during the append's prefill is at least 1.2x the no-append gap, and the difference exceeds 3 standard deviations of the repeat noise.
+Run the interference microbenchmark on the A40 at b = 16 and A = 8k and 16k, 5 repeats each. Pass when:
+
+- the victim mean inter-token gap during the append's prefill is at least 1.2x the no-append gap; and
+- the difference exceeds 3 standard deviations of the repeat noise.
 
 On failure, report the inflation curve to plan 01 and the project team before E1.
 
@@ -284,24 +292,26 @@ On failure, report the inflation curve to plan 01 and the project team before E1
 1. `bench/link_probe.py` measures GPU 0 to GPU 1 copy bandwidth and latency from 64 KB to 1 GB with torch device-to-device copies, and checks peer access. It runs before vLLM starts.
 2. The transfer microbenchmark measures what NIXL achieves through vLLM in both directions.
 
-G4 passes when both measurements exist, the UCX transport is identified, and the coefficient of variation over 10 repeats is under 10%. There is no bandwidth threshold. If UCX picks `tcp` while peer access is available, rerun with `UCX_TLS=cuda_ipc,cuda_copy,tcp` and record both.
+G4 passes when both measurements exist, the UCX transport is identified, and the coefficient of variation over 10 repeats is under 10%. There is no bandwidth threshold.
+
+If UCX picks `tcp` while peer access is available, rerun with `UCX_TLS=cuda_ipc,cuda_copy,tcp` and record both.
 
 ### G5: staging gain
 
-The `resume` microbenchmark compares the staged route with `reactive`'s pull on return, with b = 16 victims on D and a wait longer than the staging time. G5 passes when the staged route's median resume TTFT beats the reactive route's by more than 3 standard deviations of the repeat noise, at one or more append lengths above L*. `m_h` and `m_r` results are reported separately.
+The `resume` microbenchmark compares the staged route with `reactive`'s pull on return. It uses b = 16 victims on D and a wait longer than the staging time.
 
-If G5 fails, E1 still runs. The report presents the A40 result as one measured point on plan 01's regime map, not as a headline gain.
+G5 passes when the staged route's median resume TTFT beats the reactive route's by more than 3 standard deviations of the repeat noise, at one or more append lengths above L*. `m_h` and `m_r` results are reported separately.
 
 ## Microbenchmarks
 
-All microbenchmarks run on the A40s. [01_math_model.md](01_math_model.md) owns the parameter list; this set covers it.
+All microbenchmarks run on the A40s. They cover the parameter list in [01_math_model.md](01_math_model.md).
 
 Common rules:
 
 - k means 1,024 tokens. Prompt plus generated tokens stay within 40,960, so the largest prompt is 39k.
 - Prefix and context lengths are multiples of B. One extra point per sweep is non-aligned, to measure the partial-block recompute.
 - Inputs are random non-special token IDs with a distinct `cache_salt` per repeat.
-- Each point runs 5 times; transfer points run 10 times.
+- Each point runs 5 times. Transfer points run 10 times.
 - Batch points must fit D's KV capacity: b x (c + generated tokens) <= K_D.
 - Output goes to `runs/micro/a40/<name>/` as CSV, with the standard provenance files.
 
@@ -316,20 +326,20 @@ Common rules:
 | Retention | `bench.micro resume --retention` | Stage a 16k prefix on P, wait W, then resume on P. Record P's local-hit count and P's `kv_cache_usage_perc` during the wait. | W in {1, 10, 60} s; unloaded and with b = 16 victims on D |
 | P queueing | `bench.micro queue` | Send a Poisson stream of prefill-only requests to P, with L from the traces' long-append distribution (log-uniform 1k to 16k before traces exist). Record queue time from per-request metrics. | Utilization 0.2 to 0.9 in steps of 0.1 |
 
-Plan 01's `calibrate.py` reads `runs/micro/a40/` and fits every parameter. This plan also hands plan 01 B, the KV capacity and the bytes per token from G1 and G4.
+Plan 01's `calibrate.py` reads `runs/micro/a40/` and fits every parameter. This plan also hands plan 01 B, the KV capacity, and the bytes per token from G1 and G4.
 
 ## Replay
 
 - **Append-only.** Each turn's prompt is the previous prompt plus the previous output plus the new segment. [02_agent_traces.md](02_agent_traces.md) reports the drift from live contexts.
 - **Context limit.** The replayer truncates sessions to 40,960 tokens minus `replay.margin_tokens` and reports every truncated or dropped session.
-- **Session reuse.** When a run needs more sessions than the evaluation half holds, the replayer reuses sessions with a distinct `cache_salt` (`replay.allow_repeat`). The report states the distinct sessions per run.
+- **Session reuse.** When a run needs more sessions than the evaluation half holds, the replayer reuses sessions with a distinct `cache_salt` (`replay.allow_repeat`). Each run records its count of distinct sessions.
 - **Tool waits.** Recorded waits replay at scale 1 (`replay.latency_scale: 1`).
 
 ## Experiment E1
 
 | Dimension | Values |
 |---|---|
-| Policies | `upstream_offload`, `decode_inline`, `reactive`, `stage_always`, `predictive`, `oracle` |
+| Policies | `upstream_offload`, `decode_inline`, `reactive`, `stage_always`, `predictive`, `oracle`, all on the P/D deployment |
 | Workloads | `swe` and `bcp`. Each run replays the evaluation half from plan 03's split. |
 | Load points | Two Poisson arrival rates per workload. See [Load points](#load-points). |
 | Seeds | {0, 1, 2}. The seed sets session order, arrivals and request seeds. |
@@ -337,14 +347,16 @@ Plan 01's `calibrate.py` reads `runs/micro/a40/` and fits every parameter. This 
 6 policies x 2 workloads x 2 load points x 3 seeds = 72 runs.
 
 - `predictive` preloads plan 03's history file from the training half of the same workload. Other policies run without a history file.
-- Arrival times depend only on the seed and the rate. All policies in a (workload, load point, seed) cell replay the same sessions at the same times, which the [paired comparison](#paired-comparison) relies on.
+- Arrival times depend only on the seed and the rate. All policies in a (workload, load point, seed) cell replay the same sessions at the same times. The [paired comparison](#paired-comparison) relies on this.
 - The runner varies the policy order across seeds, so slow drift does not bias one policy.
 
 ### Load points
 
-A load point is an arrival rate per workload, shared by every policy. The pilot sets the rates at which `upstream_offload`'s mean D decode batch is b = 4 and b = 16. The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), between the first and last session arrival. Points are labeled by rate, and every run reports its measured mean b.
+A load point is an arrival rate per workload, shared by every policy. The pilot sets the rates at which `upstream_offload`'s mean D decode batch is b = 4 and b = 16.
 
-Every run also checks D's capacity: peak `kv_cache_usage_perc` stays below 1.0 and D's log shows no preemptions. A run that fails the check is flagged in every figure and table.
+The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), between the first and last session arrival. Points are labeled by rate, and every run reports its measured mean b.
+
+Every run checks D's capacity: peak `kv_cache_usage_perc` stays below 1.0 and D's log shows no preemptions. A run that fails the check is flagged in every figure and table.
 
 ### Pilot
 
@@ -364,7 +376,14 @@ Exit:
 
 ## Metrics
 
-`analysis/metrics.py` computes per-run metrics from the replayer's `requests.jsonl` and `sessions.jsonl`, the proxy's decision log, Prometheus snapshots and polls, and `gpu.csv`. `analysis/compare.py` computes the paired comparisons and the SLO figure.
+`analysis/metrics.py` computes per-run metrics from:
+
+- the replayer's `requests.jsonl` and `sessions.jsonl`;
+- the proxy's decision log;
+- Prometheus snapshots and polls;
+- `gpu.csv`.
+
+`analysis/compare.py` computes the paired comparisons and SLO attainment.
 
 | Metric | Definition |
 |---|---|
@@ -381,23 +400,27 @@ Exit:
 
 Each policy run is compared with a reference run of the same workload, load point and seed.
 
-| Reference | Question |
+| Reference | Compared policies |
 |---|---|
-| `upstream_offload` | Does length-aware routing help? |
-| `reactive` | Does staging during the tool wait help? (`stage_always`, `predictive`, `oracle`) |
-| `stage_always` | Does prediction help beyond staging on every call? (`predictive`) |
+| `upstream_offload` | Every other policy |
+| `reactive` | `stage_always`, `predictive`, `oracle` |
+| `stage_always` | `predictive` |
 
 Pairing:
 
 - **Per resume** (resume TTFT): the difference and log ratio for each resume, keyed by (session copy, turn).
 - **Per session** (completion time, TPOT): the difference and log ratio for each session.
-- **Per run** (victim gaps, bytes, wasted staging): one value per seed, reported with min and max.
+- **Per run** (victim gaps, bytes, wasted staging): one value per seed, with min and max.
 
-For per-resume and per-session metrics, `compare.py` reports the median, p90 and p99 of the paired differences and the geometric mean ratio. Each has a 95% interval from a cluster bootstrap that resamples source sessions, so all copies and turns of a session move together. The three seeds are pooled. Statistics that a reference does not produce, such as wasted staging under `reactive`, are reported as absolute values.
+For per-resume and per-session metrics, `compare.py` reports the median, p90 and p99 of the paired differences and the geometric mean ratio.
+
+- Each statistic has a 95% interval from a cluster bootstrap that resamples source sessions, so all copies and turns of a session move together.
+- The three seeds are pooled.
+- Statistics that a reference does not produce, such as wasted staging under `reactive`, are reported as absolute values.
 
 ### SLO attainment
 
-One secondary figure. For each (workload, load point, seed), the SLOs are k x the `upstream_offload` run's p50 resume TTFT per append bucket and k x its p50 TPOT, for k in {1.5, 2, 3}. Attainment is the fraction of resumes that meet both.
+For each (workload, load point, seed), the SLOs are k x the `upstream_offload` run's p50 resume TTFT per append bucket and k x its p50 TPOT, for k in {1.5, 2, 3}. Attainment is the fraction of resumes that meet both.
 
 ## Comparison with the cost model
 
@@ -410,19 +433,19 @@ One secondary figure. For each (workload, load point, seed), the SLOs are k x th
 
 ## Report figures
 
+`python -m analysis.report EXPERIMENT` regenerates every figure from the run directories.
+
 | Figure | Content | Source |
 |---|---|---|
-| F1 | Win region over tool wait x append length: plan 01's prediction shaded, measured gains overlaid | E1, model comparison |
+| F1 | Win region over tool wait x append length: plan 01's prediction and measured gains | E1, model comparison |
 | F2 | Decode iteration time vs b; victim inflation vs A | Microbenchmarks, G2 |
 | F3 | KV transfer time vs tokens in both directions, with link-probe bandwidth | Microbenchmarks, G4 |
 | F4 | Resume TTFT by route vs append length, for `m_h` and `m_r` | `resume` microbenchmark, G5 |
-| F5 | Paired ratios of the primary metrics against each reference, per policy and load point, per workload | E1 |
+| F5 | Paired ratios with cluster-bootstrap intervals, per reference, policy, load point and workload | E1 |
 | F6 | Resume-TTFT CDF per policy at b = 16, per workload | E1 |
 | F7 | Predictor precision, recall and wasted staging per workload | E1 |
 | F8 | Predicted vs measured resume TTFT | Model comparison |
 | F9 | SLO attainment vs load point per policy at each k | E1 |
-
-F5 shows the cluster-bootstrap intervals. Other policy figures show min and max over seeds. `python -m analysis.report EXPERIMENT` regenerates every figure from the run directories.
 
 ## Run automation
 
@@ -434,7 +457,9 @@ python -m bench.matrix run smoke|pilot|E1 --env 4090|runpod                 # re
 python -m analysis.report E1
 ```
 
-`bench/experiments.yaml` defines each experiment as its dimensions, sessions and history files, and fixed `--set` overrides. `bench.matrix` expands it into runs, calls `deploy.run` once per run, and writes under `runs/<experiment>/<run_id>/`. `smoke` runs every policy on fixtures, against the mock workers or on the 4090 host.
+`bench/experiments.yaml` defines each experiment as its dimensions, sessions and history files, and fixed `--set` overrides. `bench.matrix` expands it into runs, calls `deploy.run` once per run, and writes under `runs/<experiment>/<run_id>/`.
+
+`smoke` runs every policy on fixtures, against the mock workers or on the 4090 host.
 
 ### State reset between runs
 
@@ -488,11 +513,6 @@ Every run starts from the same state:
 
 | Risk | Early signal | Response |
 |---|---|---|
-| NIXL fails between two instances on one GPU | Same-GPU probe | Run G1 and functional runs on RunPod. |
-| D-to-P pulls or staged reuse fail on the A40s | G1c, G1d, loaded retention | [G1 failure](#g1-standard-pd) options, with sign-off. |
-| Held blocks crowd D's KV cache at b = 16 | D's peak KV usage, preemptions | Flag the run. Report held-block usage per policy as a cost of bidirectional P/D. |
-| Interference too small on a 1.7B model | G2 | Report to plan 01 and the project team. |
-| KV transfer so cheap that staging gains little | G5 | This is a result. F1 and F4 show the smaller win region. |
 | No GPU peer access, so UCX stages through the host | Link probe, `UCX_PROTO_INFO` | Use the measured link, or try another pod before E1. |
 | 2x A40 unavailable | Pod creation fails | Create the network volume early in a data center with A40 stock. |
 | Proxy or replayer CPU saturation distorts timing | Event-loop lag, CPU load in polls | Pin the proxy and replayer to separate cores with `taskset` and record it in `run_meta.json`. |

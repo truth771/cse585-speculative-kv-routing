@@ -1,10 +1,82 @@
 # Tools and conventions
 
-This document covers project conventions, the `uv` Python runtime, and access rules for the 4090 host (`agent-box`). Architecture and workstream ownership live in [00_master_plan.md](00_master_plan.md).
+This document covers project conventions, the `uv` Python runtime, and access rules for the 4090 host (`agent-box`).
 
 ## Code and documentation conventions
 
-[`AGENTS.md`](../AGENTS.md) is the single source for code design, boundary contracts, docstrings, comments, and Markdown writing standards. Tests live under `tests/`, separate from production modules.
+[`AGENTS.md`](../AGENTS.md) sets the principles for design, contracts, comments and writing. This section fixes the concrete Python style that applies them.
+
+### Formatting and linting
+
+- `ruff format` formats and `ruff check` lints. `ruff` is in the `dev` dependency group. The configuration lives in `pyproject.toml` under `[tool.ruff]`:
+  - `line-length = 120`;
+  - `target-version = "py312"`;
+  - lint rules `E`, `F`, `I`, `UP`, `B` and `D`;
+  - `[tool.ruff.lint.pydocstyle] convention = "google"`.
+- Tests are exempt from the `D` rules.
+- Every module starts with `from __future__ import annotations`.
+- Every public function, method and dataclass field has a type hint. Use built-in generics and unions: `list[int]`, `dict[str, Any]`, `X | None`.
+- Names carry their unit as a suffix: `_s`, `_ms`, `_tokens`, `_bytes`. Examples are `wait_s` and `prefix_tokens`.
+
+### Docstrings
+
+Docstrings use the Google style. Code inside a docstring uses double backticks, as in ``` ``kv_transfer_params`` ```.
+
+**Module docstring.** Every module has one.
+
+- The first line states what the module owns, in one sentence.
+- The following paragraphs state its contract, its invariants and how it interacts with other components.
+- A module with a `__main__` entry point ends with its command line, as in ``` ``python -m proxy.server --policy reactive`` ```.
+
+**Function and method docstrings.** Every public function and method has one. A private function (`_name`) has one only when its logic is not obvious.
+
+- The summary line is one imperative sentence that ends with a period.
+- An optional description follows a blank line.
+- Sections follow in this order, and empty sections are omitted:
+  - `Args:`
+  - `Returns:` or `Yields:`
+  - `Raises:`
+  - `Example:`
+- `Args` describes meaning, units and valid ranges. It does not repeat the type hint.
+- A function at a boundary states what it validates and what its result guarantees.
+
+**Class docstrings.** They state what an instance represents and its invariants. Dataclasses and configuration classes list public fields under `Attributes:`.
+
+```python
+def final_thresholds(b: float, m_h: int, m_r: int) -> tuple[int, int]:
+    """Return the offload thresholds for one resume.
+
+    Implements the thresholds in ``plan/01_math_model.md`` from the loaded
+    thresholds file. ``b`` is interpolated linearly on the file's grid and
+    clamped at its ends.
+
+    Args:
+        b: D requests past their first token at the routing decision.
+        m_h: Missing tokens that D's handle covers, which P pulls.
+        m_r: Missing tokens without a handle, which P recomputes.
+
+    Returns:
+        ``(L*_0, L*)`` in tokens: the threshold for a staged prefix and the
+        threshold when ``m_h`` and ``m_r`` are on the critical path.
+
+    Raises:
+        ValueError: If ``m_h`` or ``m_r`` is negative.
+    """
+```
+
+### Comments
+
+- A comment explains a reason, a constraint or non-obvious logic. It never restates the code.
+- Write comments as full sentences on their own line above the code they describe. Inline comments are limited to short qualifiers, such as units.
+- Code that implements an equation or rule from a plan names it, as in `# 01_math_model.md section 7.1: L*(b, m_h, m_r).`
+- Do not commit commented-out code.
+- A `TODO` names the follow-up it needs: `# TODO(owner): ...`.
+
+### Tests
+
+- Tests live under `tests/`, separate from production modules, in files named `test_<module>.py`.
+- Each test function, `test_<behavior>`, checks one behavior.
+- Tests that need downloads or hardware carry a pytest marker, such as `tokenizer`.
 
 ## Python runtime (`uv`)
 
@@ -24,29 +96,29 @@ Use `--frozen` on GPU hosts so installed packages stay locked to `uv.lock`.
 
 `agent-box` is an unprivileged Linux `x86_64` Incus container with one RTX 4090 (`24,564 MiB`, Compute Mode `Default`), 12 vCPUs, 64 GiB RAM, and a `250 GiB` idmapped Btrfs root filesystem.
 
-- **Compiler headers:** `gcc` and `python3.12-dev` (`Python.h`) are required for Triton's `CudaUtils` JIT compilation when `vllm serve` starts (`nvcc` and `ninja` are not required; vLLM falls back cleanly when FlashInfer JIT kernels are absent).
-- **Docker (for trace capture):** Trace capture ([02_agent_traces.md](02_agent_traces.md)) requires Docker Engine inside the container (`security.nesting=true` configured on the Incus container).
+- **Compiler headers:** `gcc` and `python3.12-dev` (`Python.h`). Triton compiles its `CudaUtils` module when `vllm serve` starts. `nvcc` and `ninja` are not required.
+- **Docker:** trace capture ([02_agent_traces.md](02_agent_traces.md)) needs Docker Engine inside the container, with `security.nesting=true` set on the Incus container.
 
 ### Connection and paths
 
-Run non-interactive commands over SSH and transfer files with `scp` or `rsync`:
+Run commands over SSH, and transfer files with `scp` or `rsync`:
 
 ```bash
 ssh -o BatchMode=yes root@agent-box '<command>'
 ```
 
-Keep `HF_HOME`, `UV_CACHE_DIR`, and `VLLM_CACHE_ROOT` on the root filesystem (not in `/tmp` or tmpfs) so model snapshots and `torch.compile` caches persist across runs.
+Keep `HF_HOME`, `UV_CACHE_DIR`, and `VLLM_CACHE_ROOT` on the root filesystem, not in `/tmp`, so model snapshots and compile caches persist.
 
 ### Exclusive single-task rule
 
-**Only one task, agent, or session may use `agent-box` at a time.** Trace capture, gates, microbenchmarks, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state. They must never run concurrently.
+**Only one task, agent, or session may use `agent-box` at a time.** Trace capture, gates, functional runs, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state. They must never run concurrently.
 
-1. **Acquire an exclusive lock** before any GPU or Docker command:
+1. **Acquire the lock** before any GPU or Docker command:
 
    ```bash
    ssh -o BatchMode=yes root@agent-box 'flock -n /var/lock/agent-box.lock -c "<command>"'
    ```
 
-2. **Confirm the host is idle** before launching servers: `nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv` must show no compute processes, and `docker ps -q` must be empty when Docker is installed.
-3. **Clean up on exit:** Terminate spawned `vllm`, proxy, and container processes in `try/finally` or `trap EXIT` blocks and confirm `nvidia-smi` is clear before releasing the lock.
-4. **Do not interrupt active work:** If the lock is held or unexpected GPU/Docker processes exist, stop and report rather than killing another task's processes.
+2. **Confirm the host is idle** before launching servers. `nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv` must show no compute processes, and `docker ps -q` must be empty.
+3. **Clean up on exit.** Terminate spawned `vllm`, proxy, and container processes in `try/finally` or `trap EXIT` blocks. Confirm `nvidia-smi` is clear before releasing the lock.
+4. **Do not interrupt active work.** If the lock is held or unexpected GPU or Docker processes exist, stop and report. Never kill another task's processes.

@@ -1,6 +1,6 @@
 # Master plan: tool-output-aware routing for disaggregated agent serving
 
-This is the top-level direction for the project. It states the problem, the global decisions, and how the four workstreams fit together. Each workstream's details live in its own plan; this file links to them and does not repeat them.
+This plan states the problem, the global decisions, and how the workstreams fit together. Each workstream's details live in its own plan.
 
 | Plan | Workstream |
 |---|---|
@@ -10,20 +10,17 @@ This is the top-level direction for the project. It states the problem, the glob
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
 | [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
 
-The proposal is [proposal/proposal.md](proposal/proposal.md). These plans are authoritative for the design, interfaces, and execution of the project.
+The proposal is [proposal/proposal.md](proposal/proposal.md).
 
 ## Problem and thesis
 
-**Static policies.** An agent session alternates model turns with tool calls, and each tool result is appended to the context before the next turn. Tool results range from a few tokens to tens of thousands. vLLM's disaggregated multi-turn proxy sends every new turn to the prefill instance (P), then moves the KV cache to the decode instance (D). A short append then pays a P round trip and a KV transfer that buy nothing. The opposite static policy keeps every resume on D, where a long append runs as a prefill and stalls the decodes that share D.
+An agent session alternates model turns with tool calls, and each tool result is appended to the context. Tool results range from a few tokens to tens of thousands.
 
-**Reactive routing.** Routing on the actual output length, once the tool returns, chooses the right instance. A long append then still waits for P to receive the session's missing prefix KV, so the transfer sits on the critical path.
-
-**Prediction.** The project predicts each tool call's output length while the tool runs. A predicted-long call has its prefix KV staged on P during the wait, and its resume is offloaded. A predicted-short call stays on D. The route at tool return still uses the actual length, so a misprediction costs efficiency, never correctness:
-
-- A missed long output falls back to reactive routing.
-- A false long prediction wastes transfer bandwidth and P cache space.
-
-[01_math_model.md](01_math_model.md) shows when and by how much this matters.
+- **Static policies lose.**
+  - vLLM's multi-turn disaggregation proxy prefills every new turn on the prefill instance (P), then moves the KV cache to the decode instance (D). A short append pays a P round trip and a KV transfer for nothing.
+  - Keeping every resume on D makes a long append prefill on D, which stalls the other decodes there.
+- **Reactive routing still waits.** Routing on the actual length at tool return picks the right instance. A long append then waits while P catches up on the session's prefix.
+- **Prediction hides the wait.** The proxy predicts each tool call's output length while the tool runs, and brings P's prefix up to date during the wait for calls predicted long. The route at tool return still uses the actual length, so a misprediction costs efficiency, never correctness.
 
 ## System overview
 
@@ -51,41 +48,36 @@ flowchart LR
 
     J --> RP
     J --> M["Cost model (01)"]
-    TL[(TraceLab data)] --> M
-    M -->|L* and staging condition| PO
+    M -->|thresholds and staging condition| PO
     L -->|measured parameters| M
 ```
 
-Tools run only during capture. Experiments replay recorded token lengths and tool waits, so no tool runs on the serving machines.
+Tools run only during capture. Experiments replay recorded token lengths and tool waits.
 
 ## Global decisions
 
-These decisions apply to more than one workstream. Every other decision belongs to the plan that owns it.
-
-- **Model:** `Qwen/Qwen3-1.7B`, a dense model, pinned to a Hugging Face revision. It is the only model, used for trace capture, the correctness checks and every experiment.
+- **Model:** `Qwen/Qwen3-1.7B`, pinned to a Hugging Face revision. It is the only model, used for capture, gates and every experiment.
 - **Thinking:** off on every request (`enable_thinking: false`).
-- **Context:** vLLM's default maximum model length for this model (40,960 tokens, from `max_position_embeddings`), with no rope scaling, for capture and serving alike.
-- **Workloads:** SWE-bench Verified and BrowseComp-Plus. Each uses a deterministic subset, sized to drive the concurrent experiments.
-- **Inference engine:** vLLM 0.34.0. Serving versions and the model revision are pinned in one place, `deploy/versions.lock`. Capture runs the same version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
-- **Policy baseline:** vLLM's own multi-turn disaggregation proxy. Every policy is an extension of that proxy ([03_policies.md](03_policies.md)).
+- **Context:** vLLM's default maximum model length, 40,960 tokens, with no rope scaling.
+- **Workloads:** SWE-bench Verified and BrowseComp-Plus, each a deterministic subset.
+- **Inference engine:** vLLM 0.34.0. Serving versions and the model revision are pinned in `deploy/versions.lock`. Capture uses the same version.
+- **Policy baseline:** vLLM's multi-turn disaggregation proxy. Every policy extends it ([03_policies.md](03_policies.md)).
 - **Machines:**
-  - **4090 host (`agent-box`):** captures the traces ([02_agent_traces.md](02_agent_traces.md)), and runs the P/D correctness gates and functional policy runs with P and D on one GPU ([04_benchmarking.md](04_benchmarking.md)). Host access and locking live in [05_tools_and_conventions.md](05_tools_and_conventions.md).
-  - **RunPod pod with two A40 GPUs:** every timed measurement: microbenchmarks, the pilot and the experiment ([04_benchmarking.md](04_benchmarking.md)).
+  - **4090 host (`agent-box`):** trace capture, P/D correctness gates and functional policy runs, with P and D on one GPU. Access and locking: [05_tools_and_conventions.md](05_tools_and_conventions.md).
+  - **RunPod pod with two A40 GPUs:** every timed measurement.
 
-## Workstreams
+## Workstreams and interfaces
 
 The math model, traces and policies proceed in parallel. Benchmarking needs the policies and the traces.
 
-| Plan | Goal | Produces for other workstreams |
-|---|---|---|
-| [01 Math model](01_math_model.md) | Show with a NanoFlow-style cost model that both static policies lose, and where prediction pays | Cost equations, the list of parameters to measure, projected benefits, the offload thresholds and staging condition in `analysis/model/thresholds.yaml` |
-| [02 Agent traces](02_agent_traces.md) | Capture reproducible Qwen3-1.7B agent sessions on both benchmarks with a runnable pipeline | Session trace JSONL in the `traces/schema.py` format, coverage reports |
-| [03 Policies](03_policies.md) | Extend vLLM's proxy with routing policies and a Continuum-style output-length predictor | A proxy that runs one policy per run, selected with `--policy`; decision logs; predictor history files; offline predictor accuracy, including cross-workload transfer |
-| [04 Benchmarking](04_benchmarking.md) | Validate correctness and the model, then compare policies on real hardware | Measured cost parameters, gate verdicts, experiment results and figures |
+| Plan | Goal |
+|---|---|
+| [01](01_math_model.md) | Show with a NanoFlow-style cost model that both static policies lose, and where prediction pays |
+| [02](02_agent_traces.md) | Capture reproducible agent sessions on both benchmarks |
+| [03](03_policies.md) | Extend vLLM's proxy with routing policies and a Continuum-style output-length predictor |
+| [04](04_benchmarking.md) | Validate correctness and the model on hardware, then compare policies |
 
-## Interfaces between workstreams
-
-Each artifact has one owner. The owner's plan, or the code it points to, defines the format. Consumers link to that definition instead of restating it.
+Each artifact has one owner, whose plan or code defines its format.
 
 | Artifact | Owner | Consumers |
 |---|---|---|
@@ -96,23 +88,22 @@ Each artifact has one owner. The owner's plan, or the code it points to, defines
 
 ## Gates
 
-A gate failure stops dependent work until the owner resolves it. A fallback that changes a global decision needs sign-off from the project team.
+A gate failure stops dependent work. A fallback that changes a global decision needs sign-off from the project team.
 
 | Gate | Owner |
 |---|---|
-| The pinned vLLM moves KV between P and D over the RunPod A40 link in both directions, keeps prefix caching across turns, and preserves early-staged reuse under A40 concurrency | [04](04_benchmarking.md), with the policy-side mechanism in [03](03_policies.md) |
-| Decode interference from long appends is measurable on the A40s | Predicted in [01](01_math_model.md), measured in [04](04_benchmarking.md) |
-| Staging during the tool wait gains measurably over `reactive` | Predicted in [01](01_math_model.md), measured in [04](04_benchmarking.md) |
-| Captured traces contain enough long tool outputs | [02](02_agent_traces.md) |
-| The P-to-D link bandwidth on RunPod is measured, not assumed | [04](04_benchmarking.md) |
+| P/D transfer in both directions, prefix caching across turns, and early-staged reuse under load on the A40s | [04](04_benchmarking.md) |
+| Decode interference from long appends is measurable on the A40s | [04](04_benchmarking.md), predicted in [01](01_math_model.md) |
+| Staging during the tool wait beats `reactive` measurably | [04](04_benchmarking.md), predicted in [01](01_math_model.md) |
+| Captured traces contain enough replayable long tool outputs | [02](02_agent_traces.md) |
 
 ## Priorities
 
-1. **Core.** These pieces together give a complete result:
+1. **Core.** Together these give a complete result:
    - the cost model calibrated on the A40 ([01](01_math_model.md));
    - traces that meet their coverage targets ([02](02_agent_traces.md));
    - the proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md));
    - E1 at the b = 16 load point ([04](04_benchmarking.md)).
 2. **Full experiment.** `oracle` and the b = 4 load point.
 
-Argument-derived predictor features are deferred. The proposal names tool arguments as a predictor input; the predictor uses tool-category history only.
+Argument-derived predictor features are deferred. The predictor uses tool-category history only.
