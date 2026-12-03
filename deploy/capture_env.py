@@ -44,13 +44,19 @@ def read_lock(path: Path = LOCK) -> dict[str, str]:
 
 
 def read_model_pin(path: Path = LOCK) -> tuple[str, str]:
-    """Return the pinned model as ``(repo_id, revision)``.
+    """Return the model pinned in the versions lock.
 
     The lock holds one line ``model: <repo_id>@<revision>``. ``read_lock``
     ignores it because it has no ``==``.
 
+    Args:
+        path: The versions lock file.
+
+    Returns:
+        ``(repo_id, revision)``, such as ``("Qwen/Qwen3-1.7B", "70d244cc...")``.
+
     Raises:
-        ValueError: If the lock has no model line, or the line has no revision.
+        ValueError: If the lock has no model line, or the line lacks a repo or a revision.
     """
     for line in path.read_text().splitlines():
         line = line.split("#", 1)[0].strip()

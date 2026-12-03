@@ -101,10 +101,15 @@ def test_model_overrides_win_over_profile(tmp_path):
     assert load_config(saved)["model"]["max_model_len"] == 4096
 
 
-def test_model_pin_is_read_and_not_treated_as_a_package(tmp_path):
+def test_model_pin_is_read_with_trailing_comment(tmp_path):
     lock = tmp_path / "versions.lock"
     lock.write_text("vllm==0.34.0\nmodel: Qwen/Qwen3-1.7B@abc123  # pinned\n")
     assert read_model_pin(lock) == ("Qwen/Qwen3-1.7B", "abc123")
+
+
+def test_model_pin_is_not_read_as_a_package(tmp_path):
+    lock = tmp_path / "versions.lock"
+    lock.write_text("vllm==0.34.0\nmodel: Qwen/Qwen3-1.7B@abc123\n")
     assert read_lock(lock) == {"vllm": "0.34.0"}
 
 
@@ -117,4 +122,5 @@ def test_model_pin_without_revision_is_an_error(tmp_path):
 
 def test_repo_lock_pins_the_model():
     repo_id, revision = read_model_pin()
-    assert repo_id == "Qwen/Qwen3-1.7B" and len(revision) == 40
+    assert repo_id == "Qwen/Qwen3-1.7B"
+    assert len(revision) == 40
