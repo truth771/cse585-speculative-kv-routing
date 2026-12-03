@@ -10,7 +10,7 @@ This is the top-level direction for the project. It states the problem, the glob
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
 | [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
 
-The proposal is [proposal/proposal.md](proposal/proposal.md). The files in [`handoffs/`](../handoffs/) are background material; these plans are authoritative.
+The proposal is [proposal/proposal.md](proposal/proposal.md). These plans are authoritative for the design, interfaces, and execution of the project.
 
 ## Problem and thesis
 
@@ -66,7 +66,7 @@ These decisions apply to more than one workstream. Every other decision belongs 
 - **Thinking:** off on every request (`enable_thinking: false`).
 - **Context:** vLLM's default maximum model length for this model (40,960 tokens, from `max_position_embeddings`), with no rope scaling, for capture and serving alike.
 - **Workloads:** SWE-bench Verified and BrowseComp-Plus. Each uses a deterministic subset, sized to drive the concurrent experiments. Cross-workload tests train on one benchmark and test on the other.
-- **Inference engine:** vLLM, pinned to the latest release at the time pins are resolved. Serving versions and the model revision are pinned in one place, [`deploy/versions.lock`](../deploy/versions.lock). Capture runs the same vLLM version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
+- **Inference engine:** vLLM, pinned to the latest release at the time pins are resolved. Serving versions and the model revision are pinned in one place, `deploy/versions.lock`. Capture runs the same vLLM version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
 - **Policy baseline:** vLLM's own multi-turn disaggregation proxy. Every policy is an extension of that proxy ([03_policies.md](03_policies.md)).
 - **Machines:**
   - **4090 host (`agent-box`):** captures the traces ([02_agent_traces.md](02_agent_traces.md)), runs single-GPU P/D correctness checks, and provides single-instance timing ([04_benchmarking.md](04_benchmarking.md)). Host specs, `ssh` access, and single-task locking live in [05_tools_and_conventions.md](05_tools_and_conventions.md).
@@ -79,7 +79,7 @@ The math model, traces and policies proceed in parallel. Benchmarking needs the 
 | Plan | Goal | Produces for other workstreams |
 |---|---|---|
 | [01 Math model](01_math_model.md) | Show with a NanoFlow-style cost model that both static policies lose, and where prediction pays | Cost equations, the list of parameters to measure, projected benefits, the offload thresholds and staging condition in `analysis/model/thresholds.yaml` |
-| [02 Agent traces](02_agent_traces.md) | Capture reproducible Qwen3-1.7B agent sessions on both benchmarks with a runnable pipeline | Session trace JSONL in the [`traces/schema.py`](../traces/schema.py) format, coverage reports |
+| [02 Agent traces](02_agent_traces.md) | Capture reproducible Qwen3-1.7B agent sessions on both benchmarks with a runnable pipeline | Session trace JSONL in the `traces/schema.py` format, coverage reports |
 | [03 Policies](03_policies.md) | Extend vLLM's proxy with routing policies and a Continuum-style output-length predictor | A proxy that runs one policy per run, selected with `--policy`; decision logs; predictor history files; offline predictor accuracy |
 | [04 Benchmarking](04_benchmarking.md) | Validate correctness and the model, then compare policies on real hardware | Measured cost parameters, gate verdicts, experiment results and figures |
 

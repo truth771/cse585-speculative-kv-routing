@@ -17,16 +17,14 @@ Global decisions and the interfaces between workstreams are in [00_master_plan.m
 - session traces from [02_agent_traces.md](02_agent_traces.md);
 - hardware gates, measured parameters, server settings and the experiment matrix from [04_benchmarking.md](04_benchmarking.md).
 
-[handoffs/upstream_proxy_integration.md](../handoffs/upstream_proxy_integration.md) is background for the port. Where it differs from this plan, this plan wins.
-
 ## Requirements
 
-- P and D run stock vLLM at the version pinned in [`deploy/versions.lock`](../deploy/versions.lock). A worker change is allowed only if stock vLLM cannot support a required mechanism. Such a change must be raised as an open question first.
+- P and D run stock vLLM at the version pinned in `deploy/versions.lock`. A worker change is allowed only if stock vLLM cannot support a required mechanism. Such a change must be raised as an open question first.
 - The unmodified upstream proxy is the baseline. The `upstream_offload` policy must reproduce its behavior exactly.
 - One policy runs per proxy process. It is selected with `--policy` at startup.
 - The route at tool return always uses the actual append length. Prediction only decides whether to pre-stage the prefix KV on P during the tool wait. A misprediction costs efficiency, never correctness.
 - The proxy never releases D's held blocks explicitly. D frees them when P reads them or when `decoder_kv_blocks_ttl` expires.
-- The replayer contract in [`replayer/replay.py`](../replayer/replay.py) stays as it is. The proxy adapts to it.
+- The replayer contract in `replayer/replay.py` stays as it is. The proxy adapts to it.
 - Tools never run on serving machines. The proxy sees only recorded lengths and replayed waits.
 
 ## Components and ownership
@@ -204,7 +202,7 @@ Notes:
 - `decode_inline` never uses D handles. D's held blocks for its sessions expire by `decoder_kv_blocks_ttl`.
 - `reactive`, `predictive` and `oracle` keep only the newest handle. A new handle from D overwrites the stored one.
 - `oracle` is the upper bound for prediction. Its staging condition uses the true wait, so it also bounds the wait estimate.
-- `colocated` runs on the `colocated` deployment: two plain vLLM servers with no KV connector. Its logic is ported unchanged from [`router/policies/colocated.py`](../router/policies/colocated.py). It uses the same request handler, executor and log, so its measurements are comparable.
+- `colocated` runs on the `colocated` deployment: two plain vLLM servers with no KV connector. Its logic is ported unchanged from `router/policies/colocated.py`. It uses the same request handler, executor and log, so its measurements are comparable.
 - Observations of kind `scaffold` or `user` never trigger staging. Their appends still route through `final_route`.
 
 ### Policy interface
@@ -368,7 +366,7 @@ A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), `t_issued`
 - **Consumed by a failed request.** A handle taken by a request that then fails is treated as consumed. Its state on D is unknown.
 - **Overwritten or abandoned.** When D returns a new handle, it overwrites the stored one. At session end, the stored handle is dropped. In both cases D's held blocks expire by `decoder_kv_blocks_ttl`.
 
-`kv_load_failure_policy: fail` is set in [`deploy/config.yaml`](../deploy/config.yaml). A pull with an expired or consumed handle fails loudly; it does not recompute silently. The proxy never sends a handle it knows is invalid.
+`kv_load_failure_policy: fail` is set in `deploy/config.yaml`. A pull with an expired or consumed handle fails loudly; it does not recompute silently. The proxy never sends a handle it knows is invalid.
 
 ### State machine
 
@@ -426,7 +424,7 @@ Case handling:
 
 ## Configuration inputs
 
-All keys live in [`deploy/config.yaml`](../deploy/config.yaml), under `proxy:`, `cost:`, `predictor:` and `staging:`. Cost values are not copied into the config. The proxy reads them from `analysis/model/thresholds.yaml`, which [01_math_model.md](01_math_model.md) publishes. That file is authoritative for their names and equations.
+All keys live in `deploy/config.yaml`, under `proxy:`, `cost:`, `predictor:` and `staging:`. Cost values are not copied into the config. The proxy reads them from `analysis/model/thresholds.yaml`, which [01_math_model.md](01_math_model.md) publishes. That file is authoritative for their names and equations.
 
 | Key | Default | Meaning |
 |---|---|---|

@@ -8,12 +8,12 @@ This document covers project conventions, the `uv` Python runtime, and access ru
 
 ## Python runtime (`uv`)
 
-`uv` manages all Python environments from [`pyproject.toml`](../pyproject.toml), [`uv.lock`](../uv.lock), and [`.python-version`](../.python-version) (Python 3.12). Because `package = false`, modules run from the repository root with `uv run python -m <module>`.
+`uv` manages all Python environments from `pyproject.toml`, `uv.lock`, and `.python-version` (Python 3.12). Because `package = false`, modules run from the repository root with `uv run python -m <module>`.
 
 | Use case | Command | Packages |
 |---|---|---|
 | Local development and unit/mock tests | `uv sync` then `uv run pytest` | Default `dev` group (no `torch` or GPU wheels) |
-| Serving and benchmarking (`agent-box`, RunPod) | `uv sync --group serve --frozen` | Serving stack and model revision pinned in [`deploy/versions.lock`](../deploy/versions.lock) |
+| Serving and benchmarking (`agent-box`, RunPod) | `uv sync --group serve --frozen` | Serving stack and model revision pinned in `deploy/versions.lock` |
 | Trace capture (`agent-box`) | `uv sync --group serve --group capture --frozen` | Serving stack plus `mini-swe-agent==2.4.6` and `datasets` |
 
 Use `--frozen` on GPU hosts so installed packages stay locked to `uv.lock`.
@@ -24,7 +24,7 @@ Use `--frozen` on GPU hosts so installed packages stay locked to `uv.lock`.
 
 `agent-box` is an unprivileged Linux `x86_64` Incus container with one RTX 4090 (`24,564 MiB`, Compute Mode `Default`), 12 vCPUs, 64 GiB RAM, and a `250 GiB` idmapped Btrfs root filesystem.
 
-- **Compiler headers:** `gcc` and `python3.12-dev` (`Python.h`) are required for Triton's `CudaUtils` JIT compilation when `vllm serve` starts.
+- **Compiler headers:** `gcc` and `python3.12-dev` (`Python.h`) are required for Triton's `CudaUtils` JIT compilation when `vllm serve` starts (`nvcc` and `ninja` are not required; vLLM falls back cleanly when FlashInfer JIT kernels are absent).
 - **Docker (for trace capture):** Trace capture ([02_agent_traces.md](02_agent_traces.md)) requires Docker Engine inside the container (`security.nesting=true` configured on the Incus container).
 
 ### Connection and paths

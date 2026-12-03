@@ -82,10 +82,10 @@ One resume is the request that follows a tool return. Its cost depends on hardwa
 | $\sigma$ | Fixed recurrent state per sequence. It is 0 for dense models and appears only in the hybrid comparison row. | Derived |
 | $a$ | Attention FLOPs per query–key pair: $4 N_{kv} H_q d_h$ | Derived |
 | **Serving** | | |
-| $C$ | Chunked-prefill token budget per iteration (`max-num-batched-tokens`, 2048) | [`deploy/config.yaml`](../deploy/config.yaml) |
+| $C$ | Chunked-prefill token budget per iteration (`max-num-batched-tokens`, 2048) | `deploy/config.yaml` |
 | $X_{max}$ | Replay context: vLLM's default max model length, 40,960 tokens | [00_master_plan.md](00_master_plan.md) |
 | $\beta$ | KV block size in tokens | Pinned vLLM startup log (04) |
-| $\theta_r$ | `kv_recompute_threshold`: below this many missing tokens P recomputes rather than pulls (64) | [`deploy/config.yaml`](../deploy/config.yaml) |
+| $\theta_r$ | `kv_recompute_threshold`: below this many missing tokens P recomputes rather than pulls (64) | `deploy/config.yaml` |
 | $K_P, K_D$ | KV capacity of P and of D in tokens | Startup log (04) |
 | $T_{rt}$ | Extra proxy and HTTP time of the two-hop offload path | Measured (04) |
 | $Q_P$ | Queueing delay at P | Model (§2.6) or replay logs |
@@ -109,7 +109,7 @@ One resume is the request that follows a tool return. Its cost depends on hardwa
 
 ### 1.2 Experiment point: Qwen3-1.7B on an A40
 
-The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with P and D joined by PCIe Gen4. The values below come from the model's [`config.json`](https://huggingface.co/Qwen/Qwen3-1.7B/blob/main/config.json). `constants.py` rereads them at the revision pinned in [`deploy/versions.lock`](../deploy/versions.lock).
+The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with P and D joined by PCIe Gen4. The values below come from the model's `config.json`, which `constants.py` rereads at the revision pinned in `deploy/versions.lock`.
 
 - The model is dense, with 28 layers. Every layer holds KV, so $N_{kv} = 28$.
 - Attention has 16 query heads, 8 KV heads and `head_dim` 128. Weights are BF16, so $s = 2$.
@@ -161,8 +161,8 @@ The RTX 4090 row gives single-instance quantities only. Its P and D share one GP
 
 Sources:
 
-- A40: 696 GB/s, 149.7 dense BF16 TFLOPS, PCIe Gen4 64 GB/s bidirectional, from the [NVIDIA A40 datasheet](https://images.nvidia.com/content/Solutions/data-center/a40/nvidia-a40-datasheet.pdf).
-- RTX 4090: 1,008 GB/s and 165.2 dense BF16 TFLOPS with FP32 accumulate, from the [NVIDIA Ada GPU architecture whitepaper](https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf).
+- A40: 696 GB/s, 149.7 dense BF16 TFLOPS, PCIe Gen4 64 GB/s bidirectional (NVIDIA A40 datasheet).
+- RTX 4090: 1,008 GB/s and 165.2 dense BF16 TFLOPS with FP32 accumulate (NVIDIA Ada GPU architecture whitepaper).
 - A100 (312 TFLOPS, 2.0 TB/s) and H100 (989 TFLOPS, 3.35 TB/s) follow NanoFlow Table 1.
 - Model shapes come from each model's Hugging Face `config.json`. `constants.py` keeps the source links.
 
@@ -565,7 +565,7 @@ At the A40 point with theoretical PCIe Gen4 bandwidth, $T_x(M) \le \tau_x + 147$
 - Every session is truncated to 40,960 tokens the way the replayer truncates. The replayer keeps turns while the context plus the final generation fits, and drops the first turn that would overflow and every turn after it. TraceLab's median prefix is about 126k tokens, so most TraceLab sessions keep only their early turns. The truncated share is reported.
 - When no replay logs exist, the decode batch $b$ comes from TraceLab §7.4's duty-cycle relation. With $N$ concurrent sessions, $b \approx N\, T_{gen}/(T_{gen} + \bar W)$. D's capacity bounds the load: the victims' context plus the held blocks of sessions waiting on tools must fit in $K_D \approx 350\text{k}$ tokens.
 
-**Project traces second.** Plan 02's session JSONL ([`traces/schema.py`](../traces/schema.py)) supplies the exact values:
+**Project traces second.** Plan 02's session JSONL (`traces/schema.py`) supplies the exact values:
 
 | Quantity | Field |
 |---|---|

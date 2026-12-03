@@ -1,6 +1,6 @@
 # 02 Agent traces
 
-This plan covers the trace capture pipeline and the capture runs. The pipeline runs `Qwen/Qwen3-1.7B` as a mini-SWE-agent agent on SWE-bench Verified and BrowseComp-Plus. It records every model call and tool execution and converts the sessions to the [`traces/schema.py`](../traces/schema.py) format. Global decisions (model, thinking, context, workloads, engine, machines) live in [00_master_plan.md](00_master_plan.md). Replay and experiments belong to [04_benchmarking.md](04_benchmarking.md). Predictor features, tool categorization and the predictor's session split belong to [03_policies.md](03_policies.md).
+This plan covers the trace capture pipeline and the capture runs. The pipeline runs `Qwen/Qwen3-1.7B` as a mini-SWE-agent agent on SWE-bench Verified and BrowseComp-Plus. It records every model call and tool execution and converts the sessions to the `traces/schema.py` format. Global decisions (model, thinking, context, workloads, engine, machines) live in [00_master_plan.md](00_master_plan.md). Replay and experiments belong to [04_benchmarking.md](04_benchmarking.md). Predictor features, tool categorization and the predictor's session split belong to [03_policies.md](03_policies.md).
 
 ## Scope
 
@@ -14,7 +14,7 @@ This plan owns:
 
 It does not own:
 
-- serving version pins, including vLLM: [`deploy/versions.lock`](../deploy/versions.lock), owned by [04_benchmarking.md](04_benchmarking.md) per [00_master_plan.md](00_master_plan.md);
+- serving version pins, including vLLM: `deploy/versions.lock`, owned by [04_benchmarking.md](04_benchmarking.md) per [00_master_plan.md](00_master_plan.md);
 - replay against servers, experiments, hardware gates, and which sessions each experiment replays ([04_benchmarking.md](04_benchmarking.md));
 - tool-name normalization, predictor features and categories, and the held-out session split ([03_policies.md](03_policies.md));
 - cost equations and L* ([01_math_model.md](01_math_model.md)).
@@ -60,9 +60,9 @@ flowchart TB
 | Instrumentation | `capture/instrumented.py` | `InstrumentedTextModel` and `InstrumentedDockerEnvironment`, thin subclasses that record events and change no behavior; the event writer | mini-SWE-agent, vLLM, sandbox |
 | Attempt runner | `capture/attempt.py` | One attempt: merged config, model, environment, stock `DefaultAgent`, termination, `result.json` | Orchestrator, ledger |
 | Ledger | `capture/ledger.py` | The append-only attempt ledger, attempt IDs, the run lock and resume | Orchestrator |
-| Converter | `traces/convert_minisweagent.py` | Raw attempt to `Session`, per the conversion contract below | Base class [`traces/convert_base.py`](../traces/convert_base.py) |
-| Validator | `capture/validate.py` | Integrity checks, the token continuity check, and the plan-only check | Converter output, [`replayer/session.py`](../replayer/session.py) |
-| Coverage | `capture/coverage.py` | Coverage report and the numbers behind the expansion rule | Builds on [`traces/stats.py`](../traces/stats.py) |
+| Converter | `traces/convert_minisweagent.py` | Raw attempt to `Session`, per the conversion contract below | Base class `traces/convert_base.py` |
+| Validator | `capture/validate.py` | Integrity checks, the token continuity check, and the plan-only check | Converter output, `replayer/session.py` |
+| Coverage | `capture/coverage.py` | Coverage report and the numbers behind the expansion rule | Builds on `traces/stats.py` |
 | Capture configs | `capture/configs/` | mini-SWE-agent overlays and the BrowseComp-Plus task template | Attempt runner |
 
 Upstream code keeps its responsibilities. mini-SWE-agent owns the agent loop, prompts, action parsing and observation formatting. The BrowseComp-Plus searcher owns retrieval and the `search` and `get_document` result format.
@@ -169,7 +169,7 @@ All capture-only pins are recorded in `capture/pins.yaml`. `python -m capture.pi
 
 | Pin | Value or source | How it is resolved |
 |---|---|---|
-| Model and tokenizer | `Qwen/Qwen3-1.7B`. `main` resolves to `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`. | Global pin in [`deploy/versions.lock`](../deploy/versions.lock), per [00_master_plan.md](00_master_plan.md). `capture/pins.yaml` copies it. `huggingface_hub` snapshot at the revision. |
+| Model and tokenizer | `Qwen/Qwen3-1.7B`. `main` resolves to `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`. | Global pin in `deploy/versions.lock`, per [00_master_plan.md](00_master_plan.md). `capture/pins.yaml` copies it. `huggingface_hub` snapshot at the revision. |
 | Chat template | SHA-256 `a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8` (the `chat_template` string in `tokenizer_config.json` at the revision above) | Hash of `tokenizer.chat_template` as loaded by the pinned transformers. `capture.pins resolve` recomputes it, and it must equal this value. |
 | vLLM | `deploy/versions.lock` | Owned by [04_benchmarking.md](04_benchmarking.md). Recorded, not pinned here. |
 | mini-SWE-agent | `2.4.6` (tag commit `a83fcae82d2a08f0ee0c688f9d137b3566c097f8`) | `capture` dependency group in `pyproject.toml`, locked in `uv.lock`. |
@@ -494,7 +494,7 @@ The `residual` term is reported per session and does not fail validation.
 
 ### Qwen3 continuity tests
 
-New tests extend [`tests/test_tokens_plan.py`](../tests/test_tokens_plan.py). They are marked `tokenizer` and use `Qwen/Qwen3-1.7B` at the pinned revision. The existing Qwen2.5 tests stay as regression tests.
+New tests extend `tests/test_tokens_plan.py`. They are marked `tokenizer` and use `Qwen/Qwen3-1.7B` at the pinned revision. The existing Qwen2.5 tests stay as regression tests.
 
 | Test | Property |
 |---|---|
