@@ -112,7 +112,7 @@ Policies never send HTTP requests and have no response hook. Session bookkeeping
 
 ### Upstream behavior to preserve
 
-These points describe the upstream file and define `upstream_offload`. Verify each at the pinned tag in step 1. If one differs, the pinned file wins and this list is updated to match it.
+These points are the exact behavior of `disagg_proxy_multiturn.py` at tag `v0.34.0` (`sha256: d6c1459bd706e9d68c7bd36e53e3b5b11345413db31c8b4d2d5c27532d469c34`) and define `upstream_offload`:
 
 - **Session key.** `conversation_id` is a top-level body field. The proxy pops it before forwarding. Without it, the turn runs without cache reuse.
 - **Handle cache.** A per-conversation cache stores D's `kv_transfer_params`. A `get` removes the entry, so each handle is used at most once. Entries older than 450 s are dropped. That bound sits below the 480 s NIXL abort timeout.
@@ -122,7 +122,7 @@ These points describe the upstream file and define `upstream_offload`. Verify ea
 - **Endpoints.** `POST /v1/completions`, `POST /v1/chat/completions` and `GET /health`.
 - **Instances.** P and D are each chosen round-robin from their configured lists.
 
-The P call keeps `return_token_ids`, as upstream does.
+The P call keeps `return_token_ids`, as upstream does. Upstream's non-streaming branch returns `usage: None`, so replay and capture use the streaming path.
 
 ### Changes the extended proxy makes
 
@@ -364,7 +364,7 @@ A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), `t_issued`
 
 - **Single owner.** `SessionState.take_handle()` returns the handle and clears it. Only the executor (for `D>P>D`) and the staging manager (for `pull`) call it.
 - **Validity.** A handle is valid if `now - t_issued < proxy.d_handle_ttl_s`. The default is `decoder_kv_blocks_ttl` minus 30 s, which 04 sets. The margin covers request latency between the proxy and D. The proxy does not compare against `remote_blocks_expiry_time`, because that value is on D's monotonic clock.
-- **Partial coverage.** A handle may cover fewer tokens than the prefix after turns routed `D`. P pulls the covered part and computes the rest.
+- **Partial coverage.** Direct `D` requests return no transfer handle ([04_benchmarking.md](04_benchmarking.md)), so only `P>D`, `D>P>D`, and `Pstaged>D` responses issue a `DHandle`. After inline turns routed `D`, the stored handle covers only up to the last P-initiated turn; P pulls that covered part and computes the tokens appended during intermediate `D` turns.
 - **Consumed by a failed request.** A handle taken by a request that then fails is treated as consumed. Its state on D is unknown.
 - **Overwritten or abandoned.** When D returns a new handle, it overwrites the stored one. At session end, the stored handle is dropped. In both cases D's held blocks expire by `decoder_kv_blocks_ttl`.
 
@@ -404,7 +404,7 @@ Case handling:
 | Warm-up late | The real request waits for the warm-up. The warm-up is doing the transfer the reactive path would do anyway. The log records `late_wait_s`. |
 | Warm-up failed | Long resume: the executor routes `P>D`, and P computes what it lacks. A `pull` handle is consumed. Short resume: `D`. |
 | Warm-up unused (short output) | Route `D`. The staged blocks on P stay evictable. The log records the wasted tokens and the warm-up's P time. |
-| Cancellation | A warm-up not yet sent is dropped. A sent warm-up is never aborted (see [Open questions](#open-questions)). |
+| Cancellation | A warm-up not yet sent is dropped. A sent warm-up is never aborted: neither HTTP cancellation nor `POST /abort_requests` stops an in-flight NIXL read (it still finishes in the background and consumes D's handle). |
 | Stale or consumed handle | Not sent. The manager falls back to `recompute` if `m > 0`. |
 | Event arrives after its resume | Ignored and logged as `stale_event`. |
 | Event before the turn's response is finalized | The manager waits up to `staging.response_wait_s`, then skips with `response_not_ready`. |
@@ -412,19 +412,17 @@ Case handling:
 | Session ends | Records close as `ABANDONED`. In-flight warm-ups finish in the background. |
 | Proxy shutdown | `aclose` awaits all background tasks before closing clients. |
 
-**Reuse check.** On every `Pstaged>D` request, the executor compares P's `usage.prompt_tokens_details.cached_tokens` with the expected hit: `align_down(len(prefix), staging.reuse_align_tokens)`. vLLM caches only full KV blocks, so the expected hit rounds down to the block size. A shortfall is logged as `reuse_miss` with both values. Per-request `cached_tokens` counts local prefix hits only, and the staged request loads nothing remotely, so the value is unambiguous. 04 also checks P's `vllm:prefix_cache_hits_total` deltas.
+**Reuse check.** On every `Pstaged>D` request, the executor compares P's `usage.prompt_tokens_details.cached_tokens` with the expected hit: `align_down(len(prefix), staging.reuse_align_tokens)`. vLLM caches only full KV blocks, so the expected hit rounds down to the block size. A shortfall is logged as `reuse_miss` with both values. Per-request `cached_tokens` counts local prefix hits only, and the staged request loads nothing remotely, so the value is unambiguous. Plan 04 also checks P's prefix-hit metrics.
 
-### Staging mode and the reuse gate
+### Staging mode
 
-Plan 04's gate on early-staged prefix reuse checks whether P keeps the blocks that a warm-up pulls from D and reuses them as local prefix-cache hits on the next request. The policy code reacts to the outcome only through `staging.mode`:
+`staging.mode` defaults to `pull`, where P retains and reuses blocks pulled during a warm-up as local prefix-cache hits. Two alternative modes exist for fallback or ablation:
 
-| Gate outcome | `staging.mode` | Effect |
-|---|---|---|
-| P keeps the blocks pulled by a warm-up, and the resume hits them in P's prefix cache | `pull` | Full mechanism |
-| The pull succeeds, but the resume does not hit the pulled blocks | `recompute` | The warm-up computes the missing tokens on P during the wait. Logs and results label it `recompute`, never as a transfer. |
-| The resume does not hit even the blocks P computed itself in a warm-up | `off` | `predictive` and `oracle` stage nothing and equal `reactive`. The report states that staging is unsupported on this stack. |
-
-No worker change is planned for any outcome. If the team wants one, it goes to Open questions first.
+| `staging.mode` | Behavior |
+|---|---|
+| `pull` | Warm-up pulls D's blocks during the tool wait; resume hits P's local prefix cache (default). |
+| `recompute` | Warm-up recomputes the missing tokens on P during the wait without pulling from D. Logs and results label it `recompute`, never as a transfer. |
+| `off` | `predictive` and `oracle` stage nothing and match `reactive`. |
 
 ## Configuration inputs
 
@@ -437,7 +435,7 @@ All keys live in [`deploy/config.yaml`](../deploy/config.yaml), under `proxy:`, 
 | `proxy.upstream_timeout_s` | 900 | Per worker request |
 | `proxy.d_handle_ttl_s` | `decoder_kv_blocks_ttl` minus 30 s | Handle validity. 04 sets `decoder_kv_blocks_ttl`. |
 | `cost.thresholds_file` | `analysis/model/thresholds.yaml` | Thresholds, transfer-time function and staging constants from 01 |
-| `cost.objective` | none (required if the file has more than one) | Which objective's thresholds to use. 04 sets it. |
+| `cost.objective` | `tpot_slo` | Objective in `thresholds.yaml` used for routing, set by [04_benchmarking.md](04_benchmarking.md) |
 | `predictor.min_history` | 20 | Continuum's K |
 | `predictor.default_p_long` | 0.0 | Cold-start value |
 | `predictor.history_file` | `null` | `history.jsonl` to preload; `null` for a cold start |
@@ -445,7 +443,7 @@ All keys live in [`deploy/config.yaml`](../deploy/config.yaml), under `proxy:`, 
 | `staging.mode` | `pull` | `pull`, `recompute` or `off` |
 | `staging.p_inflight_cap` | none (required for staging) | P queue cap |
 | `staging.response_wait_s` | 1.0 | Wait for the turn's response to finalize |
-| `staging.reuse_align_tokens` | none (required for staging) | Expected prefix-hit granularity: the effective KV block size that 04 records from the pinned vLLM's startup log |
+| `staging.reuse_align_tokens` | none (required for staging) | Expected prefix-hit granularity: the KV block size B recorded by [04_benchmarking.md](04_benchmarking.md) |
 
 `proxy/cost.py` loads the thresholds file. It exposes `final_thresholds(b, m) -> (L*_0, L*)` and `should_stage(inputs) -> (bool, reason)`. `inputs` carries `p_long`, the wait CDF and `m`. `should_stage` implements the staging condition in [01_math_model.md](01_math_model.md). A unit test checks both functions against 01's worked examples.
 
@@ -534,7 +532,7 @@ Delete `router/` after step 3 passes. The proxy's entry point is `python -m prox
 | 5 | Add `category.py`, `predictor.py`, `predictor_split.py` and `predictor_eval.py`. Commit the split and history files for both benchmarks. This step can run in parallel with 2 to 4. | Unit tests pass. The evaluation report exists for both benchmarks, with in-domain, both cross-benchmark and cold-start results at `K = 20` and `K = 100`. |
 | 6 | Add `staging.py` and `oracle`. | Every row of the staging case table has a passing mock test. Staged resumes show `reuse_miss = false` on the mock. |
 | 7 | Add `cost.py` with 01's equations, then `predictive`. | `test_cost.py` matches 01's worked examples. The predictive e2e test passes. Every `tool_call` record has a decision and reason. |
-| 8 | Set `staging.mode` and `staging.reuse_align_tokens` from 04's results. | 04 reports the reuse gate outcome and the effective block size. The config matches them. |
+| 8 | Set `staging.reuse_align_tokens` from 04's recorded block size B. | `proxy/cost.py` and `deploy/config.yaml` match 04's recorded B. |
 
 ## Test plan
 
@@ -545,7 +543,7 @@ Unit tests and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hard
 - **`MockFabric`.** One object shared by the P and D mocks. It tracks D handles by `remote_request_id`. A P pull of an unknown, consumed or expired handle returns HTTP 500, which models `kv_load_failure_policy: fail`. A successful pull marks the handle consumed.
 - **Fault injection.** Fail, or delay by a set time, the next P request that matches a predicate. Delays create late warm-ups.
 - **Handle TTL.** A short configurable TTL that models `decoder_kv_blocks_ttl`.
-- **Direct-D handle switch.** `direct_returns_handle` controls whether D returns params for a request without `kv_transfer_params`. Both settings are tested until the real behavior is known.
+- **Direct-D handle switch.** `direct_returns_handle` (default `false`) controls whether D returns params for a request without `kv_transfer_params`. Tests cover the default `false` behavior and also validate the `true` path.
 - **Prefix-hit alignment.** `cache_align_tokens` rounds cache hits down to a block size.
 
 ### Unit tests
@@ -581,8 +579,8 @@ Unit tests and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hard
 
 | Risk | Signal | Response |
 |---|---|---|
-| P does not keep or reuse blocks pulled by a warm-up | 04's reuse gate; `reuse_miss` on staged resumes | `staging.mode` fallback, as in [Staging mode and the reuse gate](#staging-mode-and-the-reuse-gate) |
-| D returns no handle for direct requests | Mock switch; 04's check | Pulls cover only up to the last P-routed turn. P computes the rest, and `m` shows it. |
+| P does not keep or reuse blocks pulled by a warm-up under load | 04's retention check; `reuse_miss` on staged resumes | `staging.mode` fallback (`recompute` or `off`), as in [Staging mode](#staging-mode) |
+| Direct D requests return no `kv_transfer_params` | Default D behavior ([04_benchmarking.md](04_benchmarking.md)) | Pulls cover up to the last P-routed turn. P computes tokens from intermediate `D` turns, and `m` shows it. |
 | D holds unused blocks until `decoder_kv_blocks_ttl` and loses KV capacity | D's KV cache usage in 04's metrics | 04 sizes the TTL. The cost applies to every P/D policy alike. |
 | Unused P leases from `pull` warm-ups take P memory until `kv_lease_duration` expires | `p_lease_unused` count; P's expired-lease counter | Lower `staging.p_inflight_cap` |
 | Late warm-ups add queueing on P | `late_wait_s` distribution | The cap; 01's condition with measured transfer time |
@@ -591,7 +589,3 @@ Unit tests and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hard
 | Training sessions replayed in an in-domain run | `history_overlap` count | Fix the run's session list to the `eval` half and rerun |
 | Tool event arrives after the resume for very short waits | `stale_event` count | Expected and harmless; such waits cannot hide a transfer |
 
-## Open questions
-
-1. **Handles for direct D requests.** It is unverified whether D with `bidirectional_kv_xfer` on the pinned vLLM returns `kv_transfer_params` for a request sent without them, or for a request with minimal params. The NIXL connector documentation does not say. This decides whether the session's newest D state is pullable after a `D` turn. A 04 check or a read of the pinned NIXL connector source must settle it. The tests cover both cases meanwhile.
-2. **Aborting a sent warm-up.** The proposal says a short output cancels the transfer. This plan never aborts a sent warm-up, because abort behavior during a NIXL read is unverified and could leave D's blocks held. If 04 shows that an abort mid-read leaves both workers consistent, cancellation of in-flight warm-ups can be added.

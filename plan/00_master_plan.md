@@ -8,6 +8,7 @@ This is the top-level direction for the project. It states the problem, the glob
 | [02_agent_traces.md](02_agent_traces.md) | Agent traces |
 | [03_policies.md](03_policies.md) | Routing policies |
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
+| [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
 
 The proposal is [proposal/proposal.md](proposal/proposal.md). The files in [`handoffs/`](../handoffs/) are background material; these plans are authoritative.
 
@@ -68,7 +69,7 @@ These decisions apply to more than one workstream. Every other decision belongs 
 - **Inference engine:** vLLM, pinned to the latest release at the time pins are resolved. Serving versions and the model revision are pinned in one place, [`deploy/versions.lock`](../deploy/versions.lock). Capture runs the same vLLM version. Capture-only pins belong to [02_agent_traces.md](02_agent_traces.md).
 - **Policy baseline:** vLLM's own multi-turn disaggregation proxy. Every policy is an extension of that proxy ([03_policies.md](03_policies.md)).
 - **Machines:**
-  - **4090 host:** a Linux machine with one RTX 4090 (24 GB) and Docker. It captures the traces ([02_agent_traces.md](02_agent_traces.md)). For benchmarking it runs P and D on its single GPU for correctness checks, and single-instance timing as a second hardware point ([04_benchmarking.md](04_benchmarking.md)).
+  - **4090 host (`agent-box`):** captures the traces ([02_agent_traces.md](02_agent_traces.md)), runs single-GPU P/D correctness checks, and provides single-instance timing ([04_benchmarking.md](04_benchmarking.md)). Host specs, `ssh` access, and single-task locking live in [05_tools_and_conventions.md](05_tools_and_conventions.md).
   - **RunPod pod with two A40 GPUs:** all P/D transfer and policy timing ([04_benchmarking.md](04_benchmarking.md)).
 
 ## Workstreams
@@ -99,7 +100,7 @@ A gate failure stops dependent work until the owner resolves it. A fallback that
 
 | Gate | Owner |
 |---|---|
-| The pinned vLLM moves KV between P and D in both directions, keeps prefix caching across turns, and lets P reuse a prefix staged early during a tool wait | [04](04_benchmarking.md), with the policy-side mechanism in [03](03_policies.md) |
+| The pinned vLLM moves KV between P and D over the RunPod A40 link in both directions, keeps prefix caching across turns, and preserves early-staged reuse under A40 concurrency | [04](04_benchmarking.md), with the policy-side mechanism in [03](03_policies.md) |
 | Decode interference from long appends is measurable on the A40s | Predicted in [01](01_math_model.md), measured in [04](04_benchmarking.md) |
 | Staging during the tool wait gains measurably over `reactive` | Predicted in [01](01_math_model.md), measured in [04](04_benchmarking.md) |
 | Captured traces contain enough long tool outputs | [02](02_agent_traces.md) |

@@ -189,7 +189,7 @@ The run also records versions it does not pin: Docker Engine, NVIDIA driver, GPU
 
 ## Capture host
 
-Capture runs on one host profile, `linux-4090`: a Linux x86_64 machine with one RTX 4090 (24 GB), an NVIDIA driver and a Docker daemon. RunPod pods cannot run Docker, so RunPod is not a capture host.
+Capture runs on one host profile, `linux-4090`, on `agent-box` ([05_tools_and_conventions.md](05_tools_and_conventions.md)). RunPod pods cannot run Docker, so RunPod is not a capture host.
 
 The profile is `capture/profiles/linux-4090.yaml`. It holds:
 
@@ -319,19 +319,19 @@ Preflight checks:
 1. The host checks in [Capture host](#capture-host) pass.
 2. `capture.pins verify` passes. The model snapshot and chat-template hash match.
 3. vLLM starts with defaults, and `/v1/models` reports the model and `max_model_len` 40,960.
-4. One streamed request with `return_token_ids` returns usage, prompt token IDs and generated token IDs. Its prompt token IDs end with the thinking-off generation prompt.
-5. Same-seed parity: the same prompt sent through stock `LitellmTextbasedModel` and through `InstrumentedTextModel` gives identical content. This also shows that litellm forwards `extra_body` unchanged.
+4. One streamed `/v1/chat/completions` request via `InstrumentedTextModel._query` returns usage, `prompt_token_ids`, and `token_ids`. Its `prompt_token_ids` end with the thinking-off generation prompt (`<|im_start|>assistant\n<think>\n\n</think>\n\n`).
+5. Same-seed parity: the same prompt sent through stock `LitellmTextbasedModel` and through `InstrumentedTextModel` gives identical content.
 6. A throwaway SWE-bench sandbox and BrowseComp-Plus sandbox pass the isolation inspection. `search` and `get_document` in the sandbox return output identical to calling the upstream tool functions directly.
 
 ## Host setup
 
-1. Provide an NVIDIA driver compatible with the torch in `deploy/versions.lock`, Docker Engine, `uv`, and about 300 GB of free disk for task images, the index and raw data. The runner's user may use Docker. Sandboxes never receive the socket.
-2. Clone the repository and run `uv sync --group serve --group capture`.
-3. Set `HF_HOME` and `CAPTURE_ROOT` on the data disk, and set `capture_root` in `capture/profiles/linux-4090.yaml` to match.
+1. Connect to `agent-box` under the single-task lock and prerequisites in [05_tools_and_conventions.md](05_tools_and_conventions.md). Sandboxes never receive the Docker socket.
+2. Clone the repository and run `uv sync --group serve --group capture --frozen`.
+3. Set `HF_HOME` and `CAPTURE_ROOT` on the root filesystem, and set `capture_root` in `capture/profiles/linux-4090.yaml` to match.
 4. Run `uv run python -m capture.pins fetch`. It downloads the model, tokenizer and template at their revisions, the two datasets, the BM25 index and the snippet tokenizer, and checks every hash.
 5. Run `uv run python -m capture.sandbox build`. It creates the `cse585-bcp` network, builds the retrieval and sandbox images, and records their image IDs.
 6. Run `uv run python -m capture.pins verify --profile capture/profiles/linux-4090.yaml`.
-7. Run the entry command.
+7. Run the entry command. Prune finished SWE-bench task images after each task or block so Docker stays within `agent-box`'s disk capacity.
 
 ## Artifacts
 
@@ -386,7 +386,7 @@ BrowseComp-Plus asks that its data not be published. The repository and the trac
 Instrumentation rules:
 
 - **`InstrumentedTextModel` config** extends the stock config class with `api_base` and the attempt's events path. Both are set by the attempt runner.
-- **`InstrumentedTextModel._query`** sends the same prepared messages and `model_kwargs` to vLLM's `/v1/chat/completions` at `api_base`. It merges `extra_body` into the top level of the JSON body, as the OpenAI client does. It adds three fields: `stream: true`, `stream_options.include_usage`, and `return_token_ids: true`. It timestamps the request, first chunk and final chunk. It returns a `litellm.ModelResponse` assembled from the stream, so parsing, cost handling and trajectory saving stay stock. Streaming and returning token IDs do not change generation.
+- **`InstrumentedTextModel._query`** sends the same prepared messages and `model_kwargs` directly to vLLM's `/v1/chat/completions` at `api_base` over HTTP SSE (rather than `litellm.completion(stream=True)`, which strips vLLM's custom `prompt_token_ids` and `token_ids` fields). It merges `extra_body` into the top level of the JSON body, adds `stream: true`, `stream_options.include_usage`, and `return_token_ids: true`, reads `prompt_token_ids` from chunk 0, `choices[0]["token_ids"]` per delta (including trailing `<|im_end|>`), and `usage` from the final `choices=[]` chunk, and returns an assembled `litellm.ModelResponse`. Streaming and returning token IDs do not change generation.
 - **`InstrumentedTextModel.format_observation_messages`** calls the parent and records each delivered observation.
 - **`InstrumentedTextModel.query`** catches a `FormatError` from the parent only to record the format-error message as an `observation` event of kind `format_error`. It then re-raises the same exception.
 - **`InstrumentedDockerEnvironment.execute`** wraps the parent call and records the `tool_exec` event in a `finally` block. The submit command, which raises `Submitted` inside `execute`, is therefore recorded too.
@@ -600,10 +600,9 @@ Modify:
 - **Runaway responses.** With no `max_tokens`, one degenerate response can run to the end of the context. Such a turn ends with `finish_reason: length`, and the next request ends the attempt as `context_exhausted`. Stage wall budgets stop new attempts without cutting any session short. Attempt durations appear in the ledger.
 - **Too few long outputs.** Covered by the expansion rule above. A failure is reported with the coverage report, not hidden by selecting tasks.
 - **Fast tools.** Sandboxed commands and local BM25 may return in well under a second, leaving little staging slack. Latencies are recorded as measured and never padded.
-- **Disk and pulls.** SWE-bench images take several GB each. Images are pulled before each block, and pull failures are `infra_failed`.
+- **Disk and pulls.** SWE-bench images take several GB each. Images are pulled per block and pruned after finished tasks or blocks; pull failures are `infra_failed`.
 
 ## Open questions
 
 1. **Format-error turns.** mini-SWE-agent never puts a malformed response in later context. The schema cannot mark a generation as discarded, so the converter keeps it and reports the drift. A `Turn.context_kept` field would need replayer support in [04_benchmarking.md](04_benchmarking.md).
 2. **Re-tokenization residual.** It is unverified how often vLLM's generated IDs differ from the re-tokenized assistant text. Smoke measures the `residual` drift term. If it is common, [04_benchmarking.md](04_benchmarking.md) decides whether replay should account for it.
-3. **litellm `extra_body` forwarding.** It is unverified that litellm's `hosted_vllm` provider forwards `extra_body` unchanged in the locked version. The parity check in preflight settles it. If it fails, the stock model needs the vLLM-only fields passed another way before parity can hold.

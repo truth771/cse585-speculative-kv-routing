@@ -72,7 +72,7 @@ flowchart LR
 | 4090 host: Linux, one RTX 4090 (24 GB, compute capability 8.9), Docker available | Correctness gates with P and D on one GPU. Functional runs of every policy. Single-instance microbenchmarks: decode, interference and prefill. | Gate verdicts. Microbenchmark CSVs labeled `rtx4090`, a second hardware point for plan 01. No P/D transfer timing and no policy timing. |
 | RunPod pod with 2x A40 (48 GB each, compute capability 8.6) | Bring-up transfer checks, the link probe, G2, G5, every microbenchmark, the pilot and the experiment matrix. | All P/D transfer timing, all policy results, and microbenchmark CSVs labeled `a40`. |
 
-Both machines run the same `deploy/` code. Every component runs as a host process in a `uv` environment. Neither machine runs serving components in containers. Benchmark runs and trace capture ([02_agent_traces.md](02_agent_traces.md)) never share the 4090 at the same time.
+Both machines run the same `deploy/` code as host processes in the `uv` environment defined in [05_tools_and_conventions.md](05_tools_and_conventions.md). On `agent-box`, all benchmark runs obey its single-task lock.
 
 ### Environment overlays
 
@@ -87,11 +87,11 @@ Per-instance utilization needs one launcher change. An instance entry may carry 
 
 The 4090 `single` deployment uses 0.90 because it shares the GPU with nothing. At 0.45 the KV capacity would cut most of the decode grid.
 
-### 4090 host
+### 4090 host (`agent-box`)
 
 ```mermaid
 flowchart LR
-    subgraph host["4090 host"]
+    subgraph host["4090 host (agent-box)"]
         subgraph gpu["RTX 4090 (GPU 0)"]
             P["vLLM P :8100<br/>kv_producer, 0.45"]
             D["vLLM D :8200<br/>kv_consumer, 0.45"]
@@ -101,33 +101,33 @@ flowchart LR
         PX --> D
         G -->|raw requests| P
         G -->|raw requests| D
-        P <-->|"NIXL over UCX (probe)"| D
+        P <-->|"NIXL over UCX (tcp/eth0)"| D
     end
 ```
 
 Setup:
 
-1. Install the NVIDIA driver required by the CUDA build of the pinned torch wheel. Record the driver and CUDA versions.
-2. Clone the repo, then run `uv sync --group serve --frozen`.
+1. Prepare `agent-box` per [05_tools_and_conventions.md](05_tools_and_conventions.md) and record the driver and CUDA versions.
+2. Clone the repo and sync the `serve` group (`uv sync --group serve --frozen`).
 3. Download `Qwen/Qwen3-1.7B` at the revision in `deploy/versions.lock`.
-4. Run `python -m deploy.capture_env runs/env-4090`, then the bring-up check.
+4. Run `uv run python -m deploy.capture_env runs/env-4090`, then the bring-up check.
 
-**Memory budget per instance at 0.45.** Each instance gets 0.45 of the 4090's 24 GB, at least 10.8 GB:
+**Memory budget per instance at 0.45.** Each instance gets 0.45 of the 4090's 24 GiB (`10.57 GiB` effective target at `23.49 GiB` addressable):
 
-- weights: about 3.4 GB in BF16;
-- KV for one 40,960-token sequence: 40,960 x 112 KiB, about 4.7 GB;
-- CUDA context, activations for 2,048 batched tokens and CUDA graphs: the rest, about 2.7 GB of headroom.
+- weights and non-torch baseline: `3.52 GiB`;
+- peak activations and CUDA graphs: `1.07 GiB` (`0.88 GiB` activation + `0.19 GiB` CUDAGraph);
+- available KV cache: `6.17 GiB` (`57,792` tokens, `1.41x` max concurrency for `40,960` tokens).
 
-vLLM refuses to start when the KV cache cannot hold one sequence of the maximum model length, so startup itself checks the fit. The bring-up check also records the logged KV capacity in tokens and requires it to be at least 40,960. Start P first and wait until it is healthy before starting D, so each instance profiles memory with the other already resident.
+Start P first and wait until `/health` returns 200 before starting D, so D's startup profiler sees P's resident allocation (`~12.15 GiB` free on D startup).
 
-**Same-GPU NIXL probe.** NIXL between two vLLM instances on one GPU is unverified. UCX `cuda_ipc` should work between two processes on the same device, but the NixlConnector documentation shows only P and D on separate GPUs. `python -m bench.gates nixl_same_gpu --env 4090` checks it before any other P/D gate:
+**Same-GPU NIXL gate.** Two `vllm==0.34.0` instances on GPU 0 transfer KV in both directions via NIXL over UCX (`tcp/eth0` under default `UCX_NET_DEVICES=all`). `uv run python -m bench.gates nixl_same_gpu --env 4090` validates this before any other P/D gate:
 
-1. Start P and D on GPU 0 with `UCX_PROTO_INFO=y`.
+1. Start P and D sequentially on GPU 0 with `UCX_PROTO_INFO=y`.
 2. Send one 4k-token P-to-D request and one D-to-P pull, as in G1b and G1c.
-3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred`, zero `vllm:nixl_num_failed_transfers`, and output equal to the plain-server reference.
+3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred_sum`, zero `vllm:nixl_num_failed_transfers_total`, and output equal to the plain-server reference.
 4. Record the UCX transport. Any transport passes, because the 4090 gives only correctness.
 
-If the probe fails, retry once with `UCX_TLS=cuda_ipc,cuda_copy,tcp`. If it still fails, the fallback applies: every P/D correctness gate and the functional policy runs move to the first RunPod session. The 4090 host then runs only the single-instance microbenchmarks and plain-server checks (G1a, `colocated` functional runs). The verdict goes to `results/gates/nixl_same_gpu.json`.
+If a host fails the default probe, retry once with `UCX_TLS=cuda_ipc,cuda_copy,tcp` and once with `UCX_TLS=cuda_copy,sm,tcp,self`. If both retries fail, move the P/D correctness gates and functional policy runs to RunPod, leaving only single-instance microbenchmarks and plain-server checks on the 4090. The verdict goes to `results/gates/nixl_same_gpu.json`.
 
 ### RunPod pod with 2x A40
 
@@ -216,9 +216,9 @@ Every server in an environment gets the same settings for every policy, includin
 | `--generation-config vllm` | Set | Sampling comes only from the request. The model's `generation_config.json` sampling defaults would otherwise fill fields the replayer omits. Output equivalence depends on deterministic greedy decoding. No timing effect. |
 | `--max-num-batched-tokens` | 2048, set explicitly | It sets the chunked-prefill chunk size and so the interference magnitude. vLLM's default depends on the device's memory class, so an explicit value keeps the 4090 and the A40 equal. |
 | `--enable-prefix-caching` | Set explicitly | The design depends on prefix reuse across turns. The startup log confirms the effective state. |
-| Extensible KV cache | Disabled on every server | vLLM 0.34.0 enables it by default and sizes the KV cache from memory free after warmup, with utilization 1.0. Disabling it makes KV capacity a fixed fraction, equal for P, D and `colocated`, and lets two instances share the 4090. The 0.34.0 release notes name `--no-enable-extensible-kv-cache`; the CLI reference lists `--disable-extensible-kv-cache`. Verify at the pinned release with `vllm serve --help` and use the spelling it accepts. |
-| `--gpu-memory-utilization` | 0.90 on A40 servers and the 4090 `single` server; 0.45 per instance for the 4090 `pd` and `colocated` pairs | Fixed KV capacity. Without the extensible cache, vLLM's default is 0.92, so the explicit value removes a dependence on defaults. On the A40, 0.90 holds about 8 full-context sequences of KV; the startup log gives the exact capacity. |
-| Block size | vLLM default, not overridden | The 0.34.0 default is 64 tokens. Prefix hits are whole blocks. `capture_env` records the effective size B from the startup log, and plan 03 reads it for `staging.reuse_align_tokens`. |
+| `--no-enable-extensible-kv-cache` | Set explicitly (`enable-extensible-kv-cache: false`) | Disabling the extensible KV cache fixes KV capacity to `--gpu-memory-utilization` across P, D, `colocated`, and `single`, lets two instances share the 4090, and avoids CUDA VMM/IMEX constraints on intra-node NIXL transfers. |
+| `--gpu-memory-utilization` | 0.90 on A40 servers and the 4090 `single` server; 0.45 per instance for the 4090 `pd` and `colocated` pairs | Fixed KV capacity. Without the extensible cache, vLLM's default is 0.92, so the explicit value removes a dependence on defaults. On the A40, 0.90 holds about 8 full-context sequences of KV; on the 4090 at 0.45, each instance holds 57,792 tokens (`1.41x` max concurrency). |
+| Block size | vLLM default (`64` tokens), not overridden | Prefix hits are whole blocks. `capture_env` records B = 64 from the startup log, matching `staging.reuse_align_tokens` in plan 03. |
 | Maximum model length | vLLM default, not set | 40,960 tokens from `max_position_embeddings`, with no rope scaling. The bring-up check confirms the server reports 40,960 in `/v1/models`. |
 | `--kv-transfer-config` on P/D instances | NixlConnector, `kv_producer` / `kv_consumer`, `kv_load_failure_policy: fail`, `kv_connector_extra_config.bidirectional_kv_xfer: true` | Required for P/D and for D-to-P pulls. `fail` makes expired or failed pulls visible instead of silently recomputing. `fail` is also vLLM's default; it is set explicitly so the run config shows it. |
 | `kv_recompute_threshold`, `kv_lease_duration` | vLLM defaults | No reason to change. The resolved values are recorded in the run config. |
@@ -235,7 +235,7 @@ In bidirectional mode, D keeps a finished request's blocks so P can pull them la
 
 - The TTL must cover the longest tool wait, or a pull after that wait fails under `kv_load_failure_policy: fail`. All runs replay waits at scale 1, so one value fits every run. Plan 03 derives its handle validity from this value.
 - The TTL ties up D memory under every policy. Each session can hold up to its full context on D until the TTL expires, even after the session ends.
-- D's held-block memory is reported per run from metrics. `vllm:kv_cache_usage_perc` on D, sampled by the replayer's poll, gives the total. `vllm:nixl_num_kv_expired_reqs` counts expiries. Verify at the pinned release whether a gauge for held blocks exists; if not, the report estimates them from the proxy's outstanding handles times the measured bytes per token.
+- D's held-block memory is reported per run from metrics. `vllm:kv_cache_usage_perc` on D, sampled by the replayer's poll, gives total usage, and `vllm:nixl_num_kv_expired_reqs_total` counts expiries. `vllm==0.34.0` does not expose a direct gauge for held blocks, so the report estimates held-block bytes from the proxy's outstanding handles times the measured bytes per token.
 
 ## Pins and provenance
 
@@ -264,10 +264,10 @@ Run on each machine before any gate. It passes when all of these hold:
 5. The torch wheel's CUDA build runs on the machine's driver.
 6. transformers 5.22.2 loads the Qwen3 tokenizer and chat template on the client side.
 7. These metrics exist with these names:
-   - `vllm:prefix_cache_hits` and `vllm:prefix_cache_queries`;
+   - `vllm:prefix_cache_hits_total` and `vllm:prefix_cache_queries_total`;
    - `vllm:kv_cache_usage_perc`, `vllm:num_requests_running`, `vllm:num_requests_waiting`;
-   - `vllm:nixl_bytes_transferred`, `vllm:nixl_xfer_time_seconds`, `vllm:nixl_num_failed_transfers`, `vllm:nixl_num_kv_expired_reqs`;
-   - `vllm:prompt_tokens_by_source` with local-compute, local-cache-hit and external-transfer labels. Not found in the 0.34.0 metrics documentation; verify at the pinned release. If it is missing, the gates use per-request `cached_tokens` plus the NIXL counters.
+   - `vllm:nixl_bytes_transferred_sum`, `vllm:nixl_xfer_time_seconds_sum`, `vllm:nixl_num_failed_transfers_total`, `vllm:nixl_num_kv_expired_reqs_total`;
+   - `vllm:prompt_tokens_by_source_total` with `source` labels `local_compute`, `local_cache_hit`, and `external_kv_transfer` (and `vllm:prompt_tokens_cached_by_source_total` with `device` and `p2p`).
 8. `POST /reset_prefix_cache` succeeds with `VLLM_SERVER_DEV_MODE=1`.
 9. `capture_env` reports no version mismatches.
 
@@ -319,7 +319,7 @@ Let B be the effective block size from the startup log. Run the checks in order,
 | G1e Output equivalence across policies | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`. Run every policy through plan 03's proxy, and `colocated` twice (cold and warm cache) to measure the numerical noise floor. | `python -m analysis.equivalence REF OTHERS...` reports zero divergences within the first 8 tokens of any turn. Late divergences are no more frequent than in the colocated-versus-colocated pair. |
 | G1f Functional runs | Each policy replays fixtures, then a small trace sample, through plan 03's proxy. | Zero failed requests. Every decision log record validates against plan 03's schema. `Pstaged>D` resumes show no `reuse_miss`. |
 
-G1 also records, without a pass criterion, whether D returns `kv_transfer_params` for a request sent to D without them. Plan 03 needs this fact.
+Requests sent directly to D without `kv_transfer_params` return `kv_transfer_params: None` at `vllm==0.34.0`. Plan 03 treats `direct_returns_handle = false` accordingly.
 
 G1a to G1d use raw requests and run as soon as the machine is up. G1e and G1f need plan 03's proxy with all policies.
 
@@ -401,7 +401,7 @@ Fitting is not done here. Plan 01's `calibrate.py` reads `runs/micro/` and fits 
 | Workloads | SWE-bench Verified (`swe`) and BrowseComp-Plus (`bcp`). Every run replays the evaluation half of the workload from plan 03's 50/50 split. |
 | Open-loop load | Poisson session arrivals at {0.25, 0.5, 0.75, 1.0} x λ_sat. λ_sat is the rate at which `upstream_offload` SLO attainment falls below 90%, measured per workload in the pilot. |
 | Seeds | {0, 1, 2}. The seed sets session order, arrivals and request seeds. |
-| Threshold objective | One `cost.objective` for every `reactive`, `predictive` and `oracle` run, chosen from the objectives in plan 01's thresholds file (see Open questions). |
+| Threshold objective | `cost.objective: tpot_slo` (TPOT SLO attainment) for every `reactive`, `predictive`, and `oracle` run |
 
 Within each cell, the runner runs policies in a different order per seed (a Latin square), so slow drift does not bias any one policy.
 
@@ -563,9 +563,8 @@ Reset-only replaces restarts only if it is faster, reaches zero KV usage for eve
 
 | Risk | Early signal | Response |
 |---|---|---|
-| NIXL does not work between two instances on one GPU | Same-GPU NIXL probe | Fallback: P/D correctness gates run on RunPod |
-| D-to-P pulls or early-staged reuse fail at vLLM 0.34.0 | G1c, G1d | [G1 failure options](#g1-failure-options), with sign-off |
-| The 4090 at 0.45 per instance cannot hold one full-context sequence | Startup refuses, or logged KV capacity below 40,960 | Lower the CUDA graph capture sizes on both 4090 instances and record it, or move the correctness gates to RunPod |
+| NIXL transfer fails between two instances on one GPU | `nixl_same_gpu` gate | Fallback: P/D correctness gates run on RunPod |
+| D-to-P pulls or early-staged reuse fail on RunPod A40 | G1c, G1d, retention sweep | [G1 failure options](#g1-failure-options), with sign-off |
 | Held blocks on D, kept for the longest wait plus 60 s, crowd D's KV cache at high load | D's `kv_cache_usage_perc` near 1, preemptions in D's log | This is part of the measured cost of bidirectional P/D. Report it per policy. Keep one TTL for all runs. |
 | Interference too small to matter on a 1.7B model | G2 | Report to plan 01 and the project team; options in G2 |
 | KV transfer so cheap that staging gains little | G5, transfer microbenchmark | This is a result. F1 and F4 show where the win region shrinks. |
@@ -577,9 +576,4 @@ Reset-only replaces restarts only if it is faster, reaches zero KV usage for eve
 
 ## Open questions
 
-1. **Extensible KV cache flag.** The 0.34.0 release notes name `--no-enable-extensible-kv-cache`, while the CLI reference lists `--disable-extensible-kv-cache`. The bring-up check settles which spelling the pinned release accepts.
-2. **Same-GPU NIXL.** Whether NIXL transfers work between P and D on the single 4090. The probe settles it; the fallback moves the P/D gates to RunPod.
-3. **Restart or reset between runs.** The pilot's test decides. Reset-only may be slow, because held blocks on D expire only after `decoder_kv_blocks_ttl`.
-4. **`vllm:prompt_tokens_by_source`.** It is absent from the 0.34.0 metrics documentation. If the pinned release lacks it, the gates rely on `cached_tokens` and the NIXL counters, which cannot separate a local hit from an external load inside one request as directly.
-5. **Held-block gauge.** Whether the pinned release exposes D's held blocks directly. Without it, D's held-block memory is estimated from the proxy's outstanding handles.
-6. **Threshold objective.** Plan 01's thresholds file holds thresholds for total completion time (λ = 1) and for TPOT SLO attainment. This plan sets `cost.objective` for all experiments. E1 reports SLO attainment and goodput, which favors the SLO objective, but the choice is not yet made.
+1. **Restart or reset between runs.** The pilot's test decides whether `/reset_prefix_cache` plus waiting for `kv_cache_usage_perc == 0` replaces worker restarts between runs. Reset-only may be slow, because held blocks on D expire only after `decoder_kv_blocks_ttl`.

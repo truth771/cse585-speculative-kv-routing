@@ -126,7 +126,7 @@ The model is dense, so $\sigma = 0$.
 
 **Attention outweighs dense compute at long context.** At a 16k-token prefix, a prefill token costs $a \cdot 16{,}384 = 3.76$ GFLOPs of attention, against $2P_m = 3.44$ GFLOPs of dense compute. So $L_{free}$ (§2.1) and every prefill time include the attention term.
 
-**Block size.** β is the block size that the pinned vLLM reports in its startup log. For a dense model it is vLLM's default. The model reads β from plan 04's record and assumes no value.
+**Block size.** β is the effective KV block size that the pinned vLLM reports in its startup log. The model reads β from plan 04's record and assumes no value.
 
 **KV capacity.** An A40 has 48 GB. At `gpu-memory-utilization` 0.90 and after 3.44 GB of weights, about 40 GB remains, so $K_P = K_D \approx 350\text{k}$ tokens before activation overhead. That is about 8 sessions at the full 40,960-token context, or about 21 sessions at 16k. The startup log gives the exact value.
 
@@ -467,7 +467,7 @@ Three consequences follow:
 
 - $L^*_0$ tracks $L_{free}$ once victims are present, because each prefill token above $L_{free}$ delays all $b$ victims.
 - With no victims and equal GPUs, $L^*_0$ is unbounded.
-- The value of $L^*$ depends strongly on λ. `thresholds.yaml` gives both thresholds under both the λ = 1 objective and the SLO objective.
+- The value of $L^*$ depends strongly on λ. `thresholds.yaml` exports thresholds for both `tpot_slo` and `completion_time` ($\lambda = 1$); [04_benchmarking.md](04_benchmarking.md) selects the experiment objective.
 
 **Worked values.** With the §3.3 assumptions, the exact equations give:
 
@@ -619,8 +619,7 @@ Every script lives in `analysis/model/` and runs as `python -m analysis.model.<n
 ## Open questions
 
 1. **Link bandwidth and $\tau_x$.** The projections assume 32 GB/s and $\tau_x = 0$. The RunPod pod's measured bandwidth depends on whether UCX uses GPU peer access or stages through host memory. This sets $T_x$ and so the size of the staging gain.
-2. **Retention of staged blocks.** Whether P still reuses an early-staged prefix after the wait is plan 04's gate. If it fails, staging gains nothing at any precision.
-3. **The weight λ.** $L^*$ depends strongly on $\lambda b$. `thresholds.yaml` provides thresholds for total completion time (λ = 1) and for TPOT SLO attainment. [04_benchmarking.md](04_benchmarking.md) chooses which one the experiments use through `cost.objective`.
-4. **The size of $\epsilon_x$.** It sets most of $c_w$ at $b = 16$, and so decides whether a learned predictor beats staging always (§7.3).
-5. **Context dependence of the thresholds.** $L^*_0$ at $b = 16$ is about 1,120 tokens at 16k context and about 610 at 4k. Plan 03's interface takes only $b$ and $m$, so `thresholds.yaml` evaluates at the median context. If the measured spread matters, plan 03 needs a context argument.
-6. **Character-to-token ratio.** $r_{ct}$ needs plan 02's Qwen3 traces. Until they exist, TraceLab results are provisional.
+2. **Staged-block retention under wait and concurrency.** Early-staged `pull` reuse holds at the 4090 correctness check. Whether P retains staged blocks across waits $W \in \{1, 10, 60\}$ s under RunPod A40 load is measured in plan 04's retention microbenchmark.
+3. **The size of $\epsilon_x$.** It sets most of $c_w$ at $b = 16$, and so decides whether a learned predictor beats staging always (§7.3).
+4. **Context dependence of the thresholds.** $L^*_0$ at $b = 16$ is about 1,120 tokens at 16k context and about 610 at 4k. Plan 03's interface takes only $b$ and $m$, so `thresholds.yaml` evaluates at the median context. If the measured spread on the A40s matters, plan 03 needs a context argument.
+5. **Character-to-token ratio.** $r_{ct}$ needs plan 02's Qwen3 traces. Until they exist, TraceLab results are provisional.
