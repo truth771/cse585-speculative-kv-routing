@@ -198,7 +198,7 @@ In bidirectional mode, D keeps a finished request's blocks so P can pull them la
 | flashinfer-python | 0.7.3 | Required by vLLM 0.34.0 |
 | NIXL | 1.5.2 | vLLM does not pin it. Use the `nixl-cu12` or `nixl-cu13` variant that matches torch's CUDA build. |
 | Python | 3.12 | |
-| `Qwen/Qwen3-1.7B` | Hugging Face commit SHA | |
+| `Qwen/Qwen3-1.7B` | `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` | The line `model: Qwen/Qwen3-1.7B@<revision>`, read by `deploy.capture_env.read_model_pin()` |
 
 ### Bring-up check
 

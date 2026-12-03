@@ -43,6 +43,25 @@ def read_lock(path: Path = LOCK) -> dict[str, str]:
     return pins
 
 
+def read_model_pin(path: Path = LOCK) -> tuple[str, str]:
+    """Return the pinned model as ``(repo_id, revision)``.
+
+    The lock holds one line ``model: <repo_id>@<revision>``. ``read_lock``
+    ignores it because it has no ``==``.
+
+    Raises:
+        ValueError: If the lock has no model line, or the line has no revision.
+    """
+    for line in path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("model:"):
+            repo_id, sep, revision = line.removeprefix("model:").strip().partition("@")
+            if not sep or not repo_id or not revision:
+                raise ValueError(f"malformed model pin in {path}: {line!r}")
+            return repo_id, revision
+    raise ValueError(f"no model pin in {path}")
+
+
 def installed(name: str) -> str | None:
     if name == "python":
         return f"{sys.version_info.major}.{sys.version_info.minor}"

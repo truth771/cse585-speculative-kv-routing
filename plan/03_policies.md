@@ -9,7 +9,7 @@ This plan builds the proxy that runs every policy. The proxy replaces `router/`.
 - One policy runs per proxy process, selected with `--policy` at startup.
 - The route at tool return always uses the actual append length. Prediction only decides whether to stage the prefix KV on P during the tool wait.
 - The proxy never releases D's held blocks explicitly. D frees them when P reads them or when `decoder_kv_blocks_ttl` expires.
-- The proxy adapts to the replayer contract in `replayer/replay.py`, which stays as it is.
+- The proxy adapts to the replayer's request and event contract in `replayer/replay.py`. The replayer changes only by the `router` to `proxy` rename.
 
 ## Components and ownership
 
@@ -416,6 +416,7 @@ Reason codes are enums in `proxy/records.py`. They include `short`, `staged`, `h
 | `deploy/config.yaml` | Rename `router:` to `proxy:`. Drop `release_d_blocks` and `release_prompt_token_id`. Add `cost:`, `predictor:` and `staging:`. Set `replay.target: proxy`. |
 | `deploy/launch.py`, `deploy/run.py` | Start `python -m proxy.server`, log to `proxy.jsonl`, take the registry from `proxy.policies` |
 | `common/config.py` | Rename `router_url` to `proxy_url` |
+| `replayer/replay.py` | Rename the `router` target to `proxy` and use `proxy_url` |
 | `analysis/metrics.py`, `analysis/plots.py`, `analysis/equivalence.py` | Read `proxy.jsonl` and `cfg["proxy"]` |
 | `README.md` | Entry point, policy names, layout table |
 

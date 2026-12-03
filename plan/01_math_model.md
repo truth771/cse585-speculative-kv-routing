@@ -398,17 +398,40 @@ The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` so
 | 4 | about 540 | about 690 | about 2,690 |
 | 16 | about 1,120 | about 1,150 | about 1,560 |
 
-**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml` from the calibrated A40 parameters. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. It holds:
+**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. Step 2 in section 10 writes it from spec parameters, and step 6 rewrites it from the calibrated A40 parameters.
 
-- `objective: completion_time` ($\lambda = 1$); the proxy rejects a file with any other objective;
-- a grid of $b$ values with $L^*_0(b)$ and $\text{slope}(b)$ at each, plus the $L^*$ value above which the linear form fails;
-- the transfer function: $\tau_x$, $B_x$, $\kappa$ and $\theta_r$, with $T_x(m) = \tau_x + \kappa m / B_x$;
-- the recompute cost: $t_{rc,0}$, $t_{rc,1}$ and $X_{eval}$, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$;
-- the waste ratios $c_{w,x}(b)$ and $c_{w,rc}(b)$ at each $b$ (section 7.2).
+`thresholds.py` solves the exact equations above, so the file holds $L^*$ as a table over $b$ and $T_{miss}$. The proxy never applies the linear form. The format, with the spec-parameter values of the worked tables:
 
-$X_{eval}$ is the median context at resumes in the project traces. $L^*_0$, the slope and $T^P_{rc}$ are all evaluated there.
+```yaml
+objective: completion_time      # lambda = 1. The proxy rejects any other value.
+params: spec                    # spec, or a40 after calibration.
+model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+x_eval_tokens: 16384            # Median context at resumes in the project traces.
+transfer:
+  tau_x_s: 0.0
+  b_x_bytes_per_s: 3.2e10
+  kappa_bytes_per_token: 114688
+  theta_r_tokens: 64
+recompute:
+  t_rc0_s_per_token: 2.45e-5
+  t_rc1_s_per_token_per_context_token: 1.53e-9
+t_miss_grid_s: [0.0, 0.029, 0.252]
+by_b:
+  - b: 4
+    l_star_tokens: [540, 690, 2690]
+    c_w_x: 0.20
+    c_w_rc: 0.31
+  - b: 16
+    l_star_tokens: [1120, 1150, 1560]
+    c_w_x: 0.76
+    c_w_rc: 0.31
+```
 
-The proxy computes $T_{miss}(m_h, m_r)$ as in section 2.3, then $L^*(b, m_h, m_r) = L^*_0(b) + T_{miss}(m_h, m_r)/\text{slope}(b)$. It interpolates linearly in $b$ and clamps at the grid ends.
+- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$.
+- The published grid runs from 0 to the $T_{miss}$ of recomputing 40,960 tokens, so the proxy never extrapolates. The example shows only the worked points.
+- $c_{w,rc}$ is evaluated at $ho_P = 0.2$ (section 7.2).
+
+The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$. It then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, clamping $b$ at the grid ends.
 
 ### 7.2 Staging condition
 
