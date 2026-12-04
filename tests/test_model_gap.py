@@ -83,6 +83,7 @@ def test_continuation_counts_only_wait_after_modeled_response_completion(predict
     window = _window((4096, 96, 1), (4096, 32, 0.100))
     first, second = window.resumes
     window = replace(window, resumes=(first, replace(second, prefix_ready_offset_s=0.098)))
+
     r = cost.Resume(4096, 8192, 4, spec.X_EVAL_TOKENS)
     end = cost.Resume(0, second.prefix_tokens, 4, spec.X_EVAL_TOKENS)
     completion_s = first.wait_s + cost.offload_cost(p, r).resume_s + (first.output_tokens - 1) * cost.decode_s(p, end)
@@ -145,6 +146,7 @@ def test_oracle_does_not_launch_if_unaligned_tail_erases_inline_savings() -> Non
     tail = p.block_tokens - 1
     r = cost.Resume(4096, 8192 + tail, 4, spec.X_EVAL_TOKENS)
     window = _window((r.append_tokens, 32, 1), prefix_tokens=r.prefix_tokens)
+
     ready_s = cost.offload_cost(p, r).total_s
     tail_s = cost.offload_cost(p, r, prefill_tail_tokens=tail).total_s - ready_s
     ideal_savings = cost.inline_cost(p, r).total_s - ready_s
@@ -165,8 +167,10 @@ def test_oracle_skips_recompute_when_wait_cannot_beat_an_available_pull(wait_s: 
     window = _window((4096, 8000, 1), (4096, 32, wait_s))
     first, second = window.resumes
     window = replace(window, resumes=(first, replace(second, prefix_ready_offset_s=ready_s)))
+
     oracle = gap.replay(p, (window,), 4, "oracle", force_recompute=True).iloc[1]
     reactive = gap.replay(p, (window,), 4, "reactive", force_recompute=True).iloc[1]
+
     assert oracle["long"]
     assert not oracle["staged"]
     assert oracle["cost_s"] == pytest.approx(reactive["cost_s"])
@@ -191,6 +195,7 @@ def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
     p = replace(spec.spec_parameters(), transfer_slowdown=0.03)
     output_tokens = 96
     window = _window((4096, output_tokens, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S + 1))
+
     row = gap.replay(p, (window,), 4, "reactive").iloc[1]
     turn = window.resumes[1]
     launch_work = cost.prefix_work(p, turn.prefix_tokens, output_tokens, 0)
@@ -200,6 +205,7 @@ def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
         prefix_transfer_s=launch_work.transfer_s,
     )
     transfer_weight = 4 * spec.SPEC_WASTE_SLOWDOWN + spec.SPEC_LINK_UTILIZATION
+
     assert row["handle_tokens"] == 0
     assert row["recompute_tokens"] == output_tokens
     assert row["counterfactual_gain_s"] == pytest.approx(row["cost_s"] - staged.total_s)
@@ -255,6 +261,7 @@ def test_interleaved_stage_evicts_older_prefix(policy: str) -> None:
     first = _window((4096, 32, 3))
     other = _window((4096, 32, 1), start_s=1)
     rows = gap.replay(p, (first, other), 4, policy).set_index("window")
+
     assert rows.loc[0, "staged"]
     assert not rows.loc[0, "staged_used"]
     assert rows.loc[0, "recompute_tokens"] == 8192
@@ -665,6 +672,7 @@ def test_cli_report_generation_failure_does_not_publish_partial_reports(
     out.mkdir()
     previous = out / "resumes_tracelab.csv"
     previous.write_text("previous")
+
     trace = tmp_path / "trace.jsonl"
     trace.write_text("{}\n")
     monkeypatch.setattr(gap, "read_tracelab", lambda *_: TraceLab((), (), (_window((4096, 32, 1)),)))
@@ -693,7 +701,12 @@ def test_cli_report_generation_failure_does_not_publish_partial_reports(
     ],
 )
 def test_cli_diagnoses_unusable_trace_input(
-    name: str, contents: bytes | None, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    name: str,
+    contents: bytes | None,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     trace = tmp_path / name
     if contents is not None:
@@ -741,8 +754,15 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
         sys,
         "argv",
         [
-            "gap", "--tracelab", str(trace), "--output-dir", str(out),
-            "--stage-mode", "recompute", "--prediction-s", "0.5",
+            "gap",
+            "--tracelab",
+            str(trace),
+            "--output-dir",
+            str(out),
+            "--stage-mode",
+            "recompute",
+            "--prediction-s",
+            "0.5",
         ],
     )
 

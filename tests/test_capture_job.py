@@ -95,9 +95,11 @@ def capture_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
     write_json(profile, {"capture_root": str(tmp_path), "host_label": "test-host"})
     monkeypatch.setenv("CAPTURE_ROOT", str(tmp_path))
     monkeypatch.setenv("CAPTURE_TEST_LOCK", str(tmp_path / "host.lock"))
+
     command = [sys.executable, "-c", _FIXTURE, "--profile", str(profile)]
     run_dir = tmp_path / "test-host" / "test"
     yield command, run_dir
+
     if snapshot(run_dir, 30)["active"]:
         subprocess.run([*command, "--stop", "test", "--force"], check=False)
         _wait_for(lambda: not snapshot(run_dir, 30)["active"])
@@ -125,10 +127,12 @@ def test_disconnect_then_hard_stop_and_resume(capture_job: tuple[list[str], Path
 
     before = events.stat().st_size
     _wait_for(lambda: events.stat().st_size > before)
+
     state = snapshot(run_dir, 30)
     assert state["active"] and state["status"] == "running"
     assert state["closed_attempts"] == {"submitted": 1}
     assert state["open_attempts"] == ["test/open/a0"]
+
     duplicate = subprocess.run([*command, "--detach", "--resume", "test"], capture_output=True, timeout=5)
     assert duplicate.returncode != 0 and b"lock already held" in duplicate.stderr
     original = (run_dir / "attempts/test/done/a0/result.json").read_bytes()
@@ -141,10 +145,12 @@ def test_disconnect_then_hard_stop_and_resume(capture_job: tuple[list[str], Path
 
     subprocess.run([*command, "--resume", "test", "--detach"], check=True, timeout=5)
     subprocess.run([*command, "--watch", "test", "--interval", "1"], check=True, timeout=10)
+
     state = snapshot(run_dir, 30)
     assert state["status"] == "complete" and not state["active"]
     assert state["until"] == "smoke"
     assert state["closed_attempts"] == {"submitted": 2, "interrupted": 1}
+
     assert (run_dir / "attempts/test/open/a1/result.json").is_file()
     assert (run_dir / "attempts/test/done/a0/result.json").read_bytes() == original
     if model_env.exists():
@@ -155,8 +161,10 @@ def test_graceful_stop_is_reported(capture_job: tuple[list[str], Path]) -> None:
     command, run_dir = capture_job
     subprocess.run([*command, "--run-id", "test", "--detach"], check=True, timeout=5)
     _wait_for(lambda: (run_dir / "model.pid").is_file())
+
     subprocess.run([*command, "--stop", "test"], check=True, timeout=5)
     _wait_for(lambda: not snapshot(run_dir, 30)["active"])
+
     state = snapshot(run_dir, 30)
     assert state["status"] == "interrupted"
     assert state["closed_attempts"] == {"submitted": 1}

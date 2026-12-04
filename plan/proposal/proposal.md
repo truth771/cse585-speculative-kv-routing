@@ -8,7 +8,9 @@
 
 ## Motivation
 
-Agentic sessions interleave LLM turns with tool calls, appending each tool result to the context. Tool results are bimodal: a validation check returns a few tokens that fit in a decode step, while a search or file read returns thousands that resemble a full prefill. Long tool outputs can create the same resource conflicts as co-located prefill and decode, creating an opportunity to route long appends more effectively. When a tool returns, its output length is immediately known, so a natural approach is to wait for the result and then route by its size, keeping short appends on the decode instance that holds the session prefix and offloading long ones to a prefill instance.
+Agentic sessions interleave LLM turns with tool calls, appending each tool result to the context. Tool results are bimodal. A validation check returns a few tokens that fit in a decode step. A search or file read can return thousands that resemble a full prefill. Long tool outputs can create the same resource conflicts as co-located prefill and decode.
+
+A natural approach is to wait for the tool result and route by its observed length. The decode instance already holds the session prefix and can handle short appends inline. A prefill instance handles long appends.
 
 This reactive approach never mispredicts, but routing cannot begin until the result exists, so for a long append the prefix-KV transfer lands on the critical path. Workload studies of production coding agents show why this case matters, finding that tool outputs are diverse and heavy-tailed in length [4]. There is an opportunity for a better routing system.
 

@@ -1,5 +1,10 @@
+"""Verify completion length checks during replay."""
+
+from __future__ import annotations
+
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -7,10 +12,13 @@ import pytest
 from common.util import read_jsonl
 from replayer.replay import Replayer, ReplayOptions
 from replayer.session import SessionPlan, TurnPlan
+from tests.conftest import ConfigFactory
 
 
 @pytest.mark.parametrize("ignore_eos", [True, False])
-def test_short_output_fails_only_fixed_length_replay(cfg_factory, tmp_path, ignore_eos):
+def test_short_output_fails_only_fixed_length_replay(
+    cfg_factory: ConfigFactory, tmp_path: Path, ignore_eos: bool
+) -> None:
     cfg = cfg_factory("pd", {}, ignore_eos=ignore_eos)
     opts = ReplayOptions.from_config(cfg, "test")
     turn = TurnPlan(0, 2, [3], [], [], 0.0)

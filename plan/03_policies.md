@@ -156,7 +156,7 @@ Keep restricted captures in the private storage described by the capture guide.
 
 - **Actual append length `n`.** The resume prompt must extend the session's stored prefix (`prompt[:len(prefix)] == prefix`). Then `n = len(prompt) - len(prefix)`, and the handler checks `n == agentic.new_tokens`.
 - **Prefix mismatch.** If the prompt does not extend the stored prefix, the handler logs `prefix_mismatch`, drops the handle, closes any staging record and routes `P>D`.
-- **Missing prefix `m_h` and `m_r`.** The tokens P lacks for the stored prefix, split by how they reach P. `p_len` is the prompt length of the session's last completed P request. `h` is the stored handle's `covered_tokens`, or 0 without a valid handle.
+- **Missing prefix `m_h` and `m_r`.** Split the tokens P lacks by how they reach P. Let `p_len` be the prompt length of the session's last completed P request. Let `h` be the stored handle's `covered_tokens`, or 0 without a valid handle.
   - `m_h = max(0, h - p_len)`: tokens D's handle covers. P pulls them.
   - `m_r = len(prefix) - max(p_len, h)`: tokens appended during turns routed `D`. No handle covers them, so P recomputes them.
   - Both are estimates. P may have evicted blocks since its last request. The worker's `cached_tokens` reports observed hits.
@@ -228,7 +228,7 @@ Unit tests cover each category rule with synthetic observations.
 
 ### History and estimate
 
-For each category `f`, the predictor keeps online histories `L[f]` of append lengths `n` in tokens and `W[f]` of tool waits in seconds. `n` includes the chat template tokens around the tool output, so the history holds the same quantity routing compares with `L*_0`. It also keeps global histories `L[*]` and `W[*]`. `F(x, f)` is the empirical CDF: the fraction of history entries at or below `x`.
+For each category `f`, the predictor keeps online histories `L[f]` of append lengths `n` in tokens and `W[f]` of tool waits in seconds. The append length includes the chat template tokens around the tool output. Routing compares that same length with `L*_0`. The predictor also keeps global histories `L[*]` and `W[*]`. The empirical CDF `F(x, f)` is the fraction of history entries at or below `x`.
 
 Selection with `K = predictor.min_history`:
 
@@ -248,7 +248,7 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 
 - **Length.** Updated when a matching resume arrives, with its validated `n`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
 - **Wait.** Use `t_recv(resume) - t_recv(tool_call event)` on the proxy clock.
-- **Histories.** Each matched turn updates `W[*]`, and each matched tool turn updates `L[*]`. A turn whose only observation is a tool also updates that tool's `L[f]` and `W[f]`. A turn with several observations updates only the global histories, because its `n` and wait cannot be attributed to one tool. mini-SWE-agent turns have one observation ([02_agent_traces.md](02_agent_traces.md)), so in both captured workloads every tool turn updates its category.
+- **Histories.** Each matched turn updates `W[*]`. Each matched tool turn also updates `L[*]`. If the turn contains one observation and it is a tool, the turn also updates that tool's `L[f]` and `W[f]`. With several observations, the turn updates only the global histories because its append length and wait cannot be attributed to one tool. Each mini-SWE-agent turn has one observation, so every tool turn in both captured workloads updates its category. [Agent traces](02_agent_traces.md)
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
 ### Train/eval split

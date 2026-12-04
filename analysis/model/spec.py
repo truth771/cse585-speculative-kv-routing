@@ -60,9 +60,11 @@ def _model_shape(config: dict[str, object]) -> tuple[Model, int]:
     hidden = _positive_dimension(config, "hidden_size")
     intermediate = _positive_dimension(config, "intermediate_size")
     layers = _positive_dimension(config, "num_hidden_layers")
+
     head_dim = _positive_dimension(config, "head_dim")
     heads = _positive_dimension(config, "num_attention_heads")
     kv_heads = _positive_dimension(config, "num_key_value_heads")
+
     vocab_size = _positive_dimension(config, "vocab_size")
     context_limit_tokens = _positive_dimension(config, "max_position_embeddings")
 

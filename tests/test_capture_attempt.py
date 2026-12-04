@@ -82,9 +82,11 @@ def test_browsecomp_failed_command_checks_retrieval_without_hiding_its_output(
     monkeypatch.setattr(attempt, "docker", lambda *_: "running")
     monkeypatch.setattr(attempt, "assert_isolated", lambda *_: None)
     monkeypatch.setattr(attempt, "DefaultAgent", Agent)
+
     monkeypatch.setattr(instrumented, "docker", lambda *_, **_options: "")
     monkeypatch.setattr(instrumented.InstrumentedDockerEnvironment, "_start_container", fake_start)
     monkeypatch.setattr(DockerEnvironment, "execute", fake_exec)
+
     stopped = Event()
     config = attempt.merged_config(BCP, load_pins())
     profile = {"networks": {BCP: "cse585-bcp"}, "sandbox_cpus": 2, "sandbox_gib": 8}

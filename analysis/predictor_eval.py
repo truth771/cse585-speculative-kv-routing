@@ -439,8 +439,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--thresholds", type=Path, default=config.resolve_path(_CONFIG["cost"]["thresholds_file"]))
     parser.add_argument("--split-root", type=Path, default=predictor_split.DEFAULT_SPLIT_ROOT)
     parser.add_argument("--runs-root", type=Path, default=Path("runs/predictor_eval"))
+
     parser.add_argument("--pull-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(8192, 0))
     parser.add_argument("--recompute-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(0, 8192))
+
     parser.add_argument("--min-history", type=int, default=_DEFAULT_MIN_HISTORY)
     parser.add_argument("--default-p-long", type=float, default=_DEFAULT_P_LONG)
     parser.add_argument("--latency-scale", type=float, default=_DEFAULT_LATENCY_SCALE)

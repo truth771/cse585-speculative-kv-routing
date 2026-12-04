@@ -24,7 +24,7 @@ def tok(tokenizer_available: bool) -> ChatTokenizer:
 
 
 @pytest.fixture(scope="module")
-def sessions():
+def sessions() -> dict[str, Session]:
     return {s.session_id: s for s in load_sessions(FIXTURES)}
 
 
@@ -40,12 +40,14 @@ def _render_append_only_reference(tok, messages, tools):
     return before + "".join(header + preamble + turn.removeprefix(preamble) for turn in assistant_turns)
 
 
-def test_incremental_ids_preserve_generation_prompts(tok, sessions):
+def test_incremental_ids_preserve_generation_prompts(tok: ChatTokenizer, sessions: dict[str, Session]) -> None:
     s = sessions["fixture:swe-like"]
     ids = tok.initial_prompt_ids(s)
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
     for turn in s.turns:
-        ids += tok.encode(turn.assistant_text)  # stands in for the generated tokens
+        # Use the recorded assistant text in place of generated tokens.
+        assert turn.assistant_text is not None
+        ids += tok.encode(turn.assistant_text)
         seg = tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
         ids += seg
         messages.append({"role": "assistant", "content": turn.assistant_text})
@@ -53,7 +55,9 @@ def test_incremental_ids_preserve_generation_prompts(tok, sessions):
     assert ids == tok.encode(_render_append_only_reference(tok, messages, s.tools))
 
 
-def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
+def test_parallel_and_user_observations_render_like_the_template(
+    tok: ChatTokenizer, sessions: dict[str, Session]
+) -> None:
     s = sessions["fixture:parallel"]
     ids = tok.initial_prompt_ids(s)
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
@@ -67,15 +71,19 @@ def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
     assert ids == tok.encode(_render_append_only_reference(tok, messages, s.tools))
 
 
-def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessions):
+def test_textless_session_uses_recorded_lengths_and_no_special_tokens(
+    tok: ChatTokenizer, sessions: dict[str, Session]
+) -> None:
     s = sessions["fixture:textless"]
     initial = tok.initial_prompt_ids(s)
     assert len(initial) == s.initial_len_tokens
+
     specials = tok.special_ids()
     seg = tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1))
     pieces = tok.segment_pieces(s.turns[1].observations)
     wrapper = sum(len(tok.encode(p)) for p in pieces)
     assert len(seg) == 2000 + wrapper
+
     filler = [t for t in seg if t not in specials]
     assert len(filler) == len(seg) - sum(1 for t in seg if t in specials)
     # Filler itself never contains special tokens: only the wrapper's do.
@@ -85,12 +93,12 @@ def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessi
     assert tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1)) == seg
 
 
-def test_count_assistant_tokens_excludes_end_of_turn(tok):
+def test_count_assistant_tokens_excludes_end_of_turn(tok: ChatTokenizer) -> None:
     body = tok.count_assistant_tokens("Hello there.")
     assert body == len(tok.encode("Hello there."))
 
 
-def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
+def test_plan_truncates_to_budget_and_drops_impossible(tok: ChatTokenizer, sessions: dict[str, Session]) -> None:
     s = sessions["fixture:swe-like"]
     full = plan_session(s, tok, max_model_len=40960, margin=512)
     assert not full.truncated and len(full.turns) == len(s.turns)
@@ -98,6 +106,7 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
         full.total_tokens
         == len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns) + full.final_max_tokens
     )
+
     # Budget that fits the first two turns only.
     two = len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns[:2]) + full.final_max_tokens
     cut = plan_session(s, tok, max_model_len=two + 100, margin=100)
@@ -181,10 +190,12 @@ def test_qwen3_format_error_drift(qwen3_tokenizer: ChatTokenizer, qwen3_session:
     malformed = "No action."
     output = "Format error"
     observation = Observation(kind="scaffold", output_text=output, output_len_tokens=2)
+
     segment = tok.observation_segment_ids([observation], ("s",))
     replayed_ids = _qwen3_render(tok, messages) + tok.encode(malformed) + segment
     live = _qwen3_render(tok, [*messages, {"role": "user", "content": output}])
     wrapper = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n" + malformed + "<|im_end|>\n")
+
     assert len(replayed_ids) - len(live) == len(wrapper)
     assert live[-len(segment) :] == segment
 

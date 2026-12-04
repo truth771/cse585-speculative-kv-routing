@@ -33,9 +33,8 @@ vllm:
   env:
     UCX_NET_DEVICES: all
     VLLM_SERVER_DEV_MODE: "1"           # enables POST /reset_prefix_cache (used by --reuse-servers)
-    # First bring-up: log which transport UCX picks for KV reads (want cuda_ipc, not tcp or the NIC).
-    # UCX_PROTO_INFO: "y"
-    # UCX_TLS: cuda_ipc,cuda_copy,tcp   # pin only if UCX picks the wrong transport
+    # Set UCX_PROTO_INFO to "y" during bring-up to log the KV transport.
+    # The expected transport is cuda_ipc. Set UCX_TLS to cuda_ipc,cuda_copy,tcp only if needed.
 
 network:
   host: 127.0.0.1                       # everything runs on one node
@@ -55,7 +54,7 @@ proxy:
   port: 8000
   policy: upstream_offload             # upstream_offload | decode_inline | reactive | predictive | stage_always | oracle
   upstream_timeout_s: 900
-  # d_handle_ttl_s: 450                  # if unset, uses decoder_kv_blocks_ttl minus 30 s
+  # When d_handle_ttl_s is unset, it defaults to decoder_kv_blocks_ttl minus 30 seconds.
   load_log_s: 1.0
 
 cost:

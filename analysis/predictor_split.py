@@ -168,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark", choices=category.BENCHMARKS, required=True)
     parser.add_argument("--output-dir", type=Path, help="Defaults to analysis/predictor/<benchmark>.")
     parser.add_argument("--eval-jsonl", type=Path, help="Write held-out sessions in source order for the replayer.")
+
     _predictor_traces.add_replay_options(parser)
     args = parser.parse_args(argv)
     output_dir = args.output_dir or DEFAULT_SPLIT_ROOT / args.benchmark

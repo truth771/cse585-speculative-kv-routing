@@ -80,16 +80,19 @@ def snapshot(run_dir: Path, stall_after: float) -> dict[str, Any]:
         job = _read(path)
         if active == _locked(run_dir / _JOB_LOCK):
             break
+
     capture = _read(run_dir / "status.json")
     archive = _read(run_dir / "archive_status.json")
     ledger = run_dir / "ledger.jsonl"
     last_progress = max(_mtime(path), _mtime(ledger))
+
     opened = {}
     outcomes: Counter[str] = Counter()
     with suppress(FileNotFoundError), ledger.open("rb") as stream:
         for line in stream:
+            # A writer may finish a partial line. Recovery truncates an incomplete tail.
             if not line.endswith(b"\n"):
-                break  # A writer may still be appending, or recovery has not truncated the tail.
+                break
             row = json.loads(line)
             key = (row["benchmark"], row["task_id"], row["attempt_id"])
             if row["event"] == "start":
@@ -104,7 +107,8 @@ def snapshot(run_dir: Path, stall_after: float) -> dict[str, Any]:
     idle_s = max(0, int(time.time() - last_progress)) if last_progress else None
     state = job.get("status", capture.get("status", "not_started"))
     if not active and state in {"running", "launching"}:
-        state = "interrupted" if job else "unknown"  # Legacy runners did not hold job.lock.
+        # Legacy runners did not hold the job lock, so their status may be stale.
+        state = "interrupted" if job else "unknown"
     return job | {
         "run_id": run_dir.name,
         "status": state,
@@ -182,6 +186,7 @@ def _profile_directory(path: Path) -> Path:
     host = profile.get("host_label")
     if not isinstance(host, str) or not _COMPONENT.fullmatch(host):
         raise JobError("host_label must be a safe path component")
+
     root = profile.get("capture_root")
     if not isinstance(root, str) or not Path(root).is_absolute():
         raise JobError("capture_root must be an absolute path")
@@ -233,16 +238,19 @@ def cli(run: RunCapture, host_lock: Path = HOST_LOCK) -> None:
     ids = parser.add_mutually_exclusive_group()
     for option in ("run-id", "resume", "status", "watch", "stop"):
         ids.add_argument(f"--{option}", metavar="ID")
+
     parser.add_argument("--detach", action="store_true", help="run in a new session and log to the run directory")
     parser.add_argument("--force", action="store_true", help="with --stop, abandon graceful shutdown")
     parser.add_argument("--until", choices=STAGES)
     parser.add_argument("--supplement-from", metavar="ID", help="take unused tasks from a completed capture")
     parser.add_argument("--benchmark", choices=BENCHMARKS, help="benchmark for supplemental capture")
     parser.add_argument("--task-count", type=int, help="number of new tasks for supplemental capture")
+
     parser.add_argument("--interval", type=int, default=60, help="seconds between watch snapshots")
     parser.add_argument("--stall-after", type=int, default=1800, help="seconds without progress to flag a stall")
     parser.add_argument("--_worker-locks", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
+
     if min(args.interval, args.stall_after) < 1:
         parser.error("--interval and --stall-after must be positive")
     if args.force and not args.stop:
@@ -309,10 +317,12 @@ def cli(run: RunCapture, host_lock: Path = HOST_LOCK) -> None:
                     raise JobError("cannot change the endpoint of a supplemental run; resume without --until")
                 if args.until and old_until in STAGES and STAGES.index(args.until) < STAGES.index(old_until):
                     raise JobError(f"cannot resume to an earlier stage ({args.until}); use {old_until} or later")
+
                 job = Job(path, {})
                 until = SUPPLEMENT if request else args.until or old_until or "expansion"
                 settings = {"supplement": asdict(request)} if request else {}
                 job.update(status="launching", phase="startup", until=until, **settings)
+
                 if args.detach:
                     fds = (host.fileno(), lock.fileno())
                     try:

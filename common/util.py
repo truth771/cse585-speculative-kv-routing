@@ -15,8 +15,11 @@ from common.config import REPO_ROOT
 
 
 def now() -> float:
-    """Wall-clock seconds. Router and replayer run on one node, so their
-    timestamps are directly comparable."""
+    """Return wall-clock seconds for timestamps shared on the same host.
+
+    The proxy and replayer run on one node, so their timestamps are directly
+    comparable.
+    """
     return time.time()
 
 
@@ -30,6 +33,7 @@ def stable_hash(*parts: Any) -> int:
 
 
 def sha256_file(path: str | Path) -> str:
+    """Return the hexadecimal SHA-256 digest of a file read in chunks."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -38,6 +42,7 @@ def sha256_file(path: str | Path) -> str:
 
 
 def git_commit() -> str | None:
+    """Return the commit with a dirty-tree suffix, or None if Git is unavailable."""
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
@@ -64,6 +69,7 @@ def read_jsonl(path: str | Path) -> Generator[dict[str, Any], None, None]:
 
 
 def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
+    """Replace the JSONL file and return the number of rows written."""
     n = 0
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
@@ -76,7 +82,8 @@ def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
 class JsonlWriter:
     """Append-only JSONL log, safe to call from asyncio tasks and threads."""
 
-    def __init__(self, path: str | Path | None):
+    def __init__(self, path: str | Path | None) -> None:
+        """Open a line-buffered append log, or disable writing when path is None."""
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._f = None
@@ -85,6 +92,7 @@ class JsonlWriter:
             self._f = open(self.path, "a", buffering=1)
 
     def write(self, row: dict[str, Any]) -> None:
+        """Append a serialized row under the writer's thread lock."""
         if self._f is None:
             return
         line = json.dumps(row, separators=(",", ":"), default=str)
@@ -92,6 +100,7 @@ class JsonlWriter:
             self._f.write(line + "\n")
 
     def close(self) -> None:
+        """Close the log and make subsequent writes no-ops."""
         if self._f is not None:
             with self._lock:
                 self._f.close()

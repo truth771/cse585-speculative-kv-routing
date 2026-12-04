@@ -400,11 +400,13 @@ class _Service:
 
         log.b = inputs.b
         log.l_star_0 = decision.l_star_0
+
         log.category_source = decision.source
         log.history_n = decision.history_n
         log.p_long = decision.p_long
         log.wait_q50_s = decision.wait_q50_s
         log.wait_cover_prob = decision.wait_cover_prob
+
         log.mode = decision.mode
 
         denied = stage.admission_reason(log.m_h, log.m_r) if decision.stage else None
@@ -848,6 +850,7 @@ def main() -> None:
     parser.add_argument("--run-id", default="local")
     parser.add_argument("--set", dest="overrides", action="append", default=[])
     args = parser.parse_args()
+
     overrides = args.overrides + ([f"proxy.policy={args.policy}"] if args.policy else [])
     cfg = load_config(args.config, overrides)
     settings = cfg.get("proxy", {})

@@ -39,6 +39,15 @@ from common.config import (
 
 @dataclass
 class Launched:
+    """Track a worker or proxy and its local process and log.
+
+    Attributes:
+        name: Instance name used in the process registry.
+        url: HTTP base URL used for readiness checks.
+        proc: Child process, or None when no process was started.
+        log_path: Path to the instance's combined output.
+    """
+
     name: str
     url: str
     proc: subprocess.Popen | None
@@ -46,6 +55,7 @@ class Launched:
 
 
 def allocated_gpus() -> list[str]:
+    """List the GPUs visible to the launcher without creating a CUDA context."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cvd:
         return [g.strip() for g in cvd.split(",") if g.strip()]
@@ -57,11 +67,13 @@ def allocated_gpus() -> list[str]:
 
 
 def vllm_executable() -> list[str]:
+    """Return the vLLM CLI command prefix for the current environment."""
     exe = shutil.which("vllm")
     return [exe] if exe else [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 
 
 def kv_transfer_config(cfg: dict[str, Any], kv_role: str) -> dict[str, Any]:
+    """Build the transfer configuration for one worker role."""
     kt = cfg["vllm"]["kv_transfer"]
     return {
         "kv_connector": kt["kv_connector"],
@@ -85,12 +97,18 @@ def serve_command(
 
     host = instance_host(cfg, inst)
     argv = vllm_executable() + [
-        "serve", model["name"],
-        "--revision", model["revision"],
-        "--tokenizer-revision", model["revision"],
-        "--host", host,
-        "--port", str(inst["port"]),
-        "--served-model-name", model["served_name"],
+        "serve",
+        model["name"],
+        "--revision",
+        model["revision"],
+        "--tokenizer-revision",
+        model["revision"],
+        "--host",
+        host,
+        "--port",
+        str(inst["port"]),
+        "--served-model-name",
+        model["served_name"],
     ]
     for key, value in serve_args.items():
         if value is None:
@@ -115,6 +133,7 @@ def serve_command(
         env["CUDA_VISIBLE_DEVICES"] = gpus[idx]
     else:
         env["CUDA_VISIBLE_DEVICES"] = str(idx)
+
     if inst.get("kv_role"):
         env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(inst["side_channel_port"])
         env["VLLM_NIXL_SIDE_CHANNEL_HOST"] = host
@@ -125,17 +144,20 @@ def serve_command(
 
 
 def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
+    """Wait for every instance to become healthy or report its failure."""
     deadline = time.time() + timeout_s
-    pending = {l.name: l for l in launched}
+    pending = {instance.name: instance for instance in launched}
     with httpx.Client(timeout=5.0) as http:
         while pending:
-            for name, l in list(pending.items()):
-                if l.proc is not None and l.proc.poll() is not None:
-                    tail = l.log_path.read_text(errors="replace")[-4000:] if l.log_path.exists() else ""
-                    raise RuntimeError(f"{name} exited with code {l.proc.returncode} before becoming healthy:\n{tail}")
+            for name, instance in list(pending.items()):
+                if instance.proc is not None and instance.proc.poll() is not None:
+                    tail = instance.log_path.read_text(errors="replace")[-4000:] if instance.log_path.exists() else ""
+                    raise RuntimeError(
+                        f"{name} exited with code {instance.proc.returncode} before becoming healthy:\n{tail}"
+                    )
                 try:
-                    if http.get(f"{l.url}/health").status_code == 200:
-                        print(f"[launch] {name} healthy at {l.url}", flush=True)
+                    if http.get(f"{instance.url}/health").status_code == 200:
+                        print(f"[launch] {name} healthy at {instance.url}", flush=True)
                         del pending[name]
                 except httpx.HTTPError:
                     pass
@@ -226,20 +248,22 @@ def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
 
 
 def stop(launched: list[Launched], grace_s: float = 30.0) -> None:
-    for l in launched:
-        if l.proc is not None and l.proc.poll() is None:
-            _signal_group(l.proc.pid, signal.SIGTERM)
+    """Stop child process groups with a shared grace period before escalation."""
+    for instance in launched:
+        if instance.proc is not None and instance.proc.poll() is None:
+            _signal_group(instance.proc.pid, signal.SIGTERM)
     deadline = time.time() + grace_s
-    for l in launched:
-        if l.proc is None:
+    for instance in launched:
+        if instance.proc is None:
             continue
         try:
-            l.proc.wait(timeout=max(0.1, deadline - time.time()))
+            instance.proc.wait(timeout=max(0.1, deadline - time.time()))
         except subprocess.TimeoutExpired:
-            _signal_group(l.proc.pid, signal.SIGKILL)
+            _signal_group(instance.proc.pid, signal.SIGKILL)
 
 
 def down(run_dir: Path, grace_s: float = 30.0) -> None:
+    """Stop process groups recorded in the run directory and clear its registry."""
     pids = _read_pids(run_dir)
     for name, pid in pids.items():
         _signal_group(pid, signal.SIGTERM)
@@ -255,8 +279,10 @@ def down(run_dir: Path, grace_s: float = 30.0) -> None:
 
 
 def reset_prefix_caches(cfg: dict[str, Any]) -> None:
-    """Clear each server's prefix cache between runs on reused servers
-    (needs VLLM_SERVER_DEV_MODE=1, set in vllm.env)."""
+    """Clear each reused worker's prefix cache before the next replay.
+
+    The endpoint requires server development mode from the vLLM environment.
+    """
     with httpx.Client(timeout=60.0) as http:
         for name, inst in deployment_instances(cfg).items():
             r = http.post(f"{instance_url(cfg, inst)}/reset_prefix_cache")
@@ -304,12 +330,14 @@ def _write_pids(run_dir: Path, pids: dict[str, int]) -> None:
 
 
 def _quote(arg: str) -> str:
-    return f"'{arg}'" if any(c in arg for c in " {}\"$") else arg
+    return f"'{arg}'" if any(c in arg for c in ' {}"$') else arg
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the deployment launcher command."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
+
     u = sub.add_parser("up")
     u.add_argument("--config", default=None)
     u.add_argument("--deployment", default=None)
@@ -317,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     u.add_argument("--dry-run", action="store_true")
     u.add_argument("--foreground", action="store_true", help="stay attached; Ctrl-C stops the instances")
     u.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+
     d = sub.add_parser("down")
     d.add_argument("--run-dir", required=True)
     args = p.parse_args(argv)
@@ -324,9 +353,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "down":
         down(Path(args.run_dir))
         return 0
+
     overrides = list(args.set) + ([f"deployment={args.deployment}"] if args.deployment else [])
     cfg = load_config(args.config, overrides)
-    run_dir = Path(args.run_dir) if args.run_dir else resolve_path(cfg["paths"]["runs_dir"]) / f"servers-{cfg['deployment']}"  # type: ignore[operator]
+    run_dir = (
+        Path(args.run_dir) if args.run_dir else resolve_path(cfg["paths"]["runs_dir"]) / f"servers-{cfg['deployment']}"
+    )  # type: ignore[operator]
+
     launched = up(cfg, run_dir, dry_run=args.dry_run)
     if args.dry_run:
         return 0
@@ -334,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         wait_healthy(launched)
         print(f"[launch] all healthy; stop with: python -m deploy.launch down --run-dir {run_dir}", flush=True)
         if args.foreground:
-            while all(l.proc is None or l.proc.poll() is None for l in launched):
+            while all(instance.proc is None or instance.proc.poll() is None for instance in launched):
                 time.sleep(2.0)
             print("[launch] an instance exited; stopping the rest", flush=True)
             stop(launched)

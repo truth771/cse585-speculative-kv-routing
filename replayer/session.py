@@ -16,33 +16,63 @@ from traces.schema import Session, Turn
 
 @dataclass
 class TurnPlan:
+    """Describe one generation and the observation segment that follows it.
+
+    Attributes:
+        turn_idx: Zero-based position in the trace.
+        max_tokens: Assistant generation budget, in tokens.
+        segment_ids: Token IDs appended after the generated tokens.
+        observations: Per-observation metadata for resume requests.
+        tool_calls: Tool-call metadata for the event sent before the wait.
+        wait_s: Recorded tool wait in seconds, before applying replay scaling.
+    """
+
     turn_idx: int
-    max_tokens: int  # assistant tokens generated for this turn
-    segment_ids: list[int]  # appended after the generated tokens
-    observations: list[dict[str, Any]]  # per-observation summary for resume requests
-    tool_calls: list[dict[str, Any]]  # name/args for the tool-call event
-    wait_s: float  # unscaled; the replayer multiplies by latency_scale
+    max_tokens: int
+    segment_ids: list[int]
+    observations: list[dict[str, Any]]
+    tool_calls: list[dict[str, Any]]
+    wait_s: float
 
     @property
     def trace_output_len(self) -> int:
+        """Return the recorded observation length in tokens."""
         return sum(o["output_len_tokens"] for o in self.observations)
 
 
 @dataclass
 class SessionPlan:
-    replay_id: str  # unique per replayed copy
-    session_id: str  # id in the trace file
+    """Describe one replay copy and the turns that fit its token budget.
+
+    Attributes:
+        replay_id: Unique ID for this replay copy.
+        session_id: Session ID from the trace file.
+        source: Trace workload and capture source.
+        initial_ids: Prompt token IDs for the first request.
+        turns: Planned turns in trace order.
+        final_max_tokens: Generation budget after the last observation.
+        n_turns_trace: Original number of turns.
+        truncated: Whether the context budget omitted any turns.
+        total_tokens: Planned context length after the final generation.
+        cache_salt: Cache namespace for repeated copies, if needed.
+        meta: Metadata copied from the trace.
+    """
+
+    replay_id: str
+    session_id: str
     source: str
     initial_ids: list[int]
     turns: list[TurnPlan]
     final_max_tokens: int
+
     n_turns_trace: int
     truncated: bool
-    total_tokens: int  # exact context length at the end of the session
+    total_tokens: int
     cache_salt: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
+        """Return the plan metadata included in the session log."""
         return {
             "replay_id": self.replay_id,
             "session_id": self.session_id,
@@ -56,7 +86,7 @@ class SessionPlan:
 
 
 class DroppedSession(Exception):
-    pass
+    """Indicate that a session cannot fit even with all turns omitted."""
 
 
 def _recorded_wait(session_id: str, turn: Turn) -> float:
@@ -116,10 +146,7 @@ def plan_session(
                     {"kind": o.kind, "name": o.name, "output_len_tokens": o.output_len_tokens}
                     for o in turn.observations
                 ],
-                tool_calls=[
-                    {"name": o.name, "kind": o.kind, "args": o.args}
-                    for o in turn.observations
-                ],
+                tool_calls=[{"name": o.name, "kind": o.kind, "args": o.args} for o in turn.observations],
                 wait_s=_recorded_wait(session.session_id, turn),
             )
         )

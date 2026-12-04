@@ -108,6 +108,7 @@ class DecodeCapture:
     token_ids: list[int] = field(default_factory=list)
     params: dict[str, Any] | None = None
     t_issued: float | None = None
+
     text_parts: list[str] = field(default_factory=list)
     finish_reason: str | None = None
     response_id: str | None = None
@@ -234,6 +235,7 @@ class Executor:
         self.d_host = httpx.URL(d_url).host
         self.p_name = p_name
         self.d_name = d_name
+
         self.p_inflight = 0
         self.b = 0
         self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)

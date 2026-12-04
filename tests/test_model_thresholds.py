@@ -193,6 +193,7 @@ def test_cli_worked_report_values(worked_reports: Path) -> None:
         (16, 0, 8192, 1559),
     ]
     assert {row["calculation_scope"] for row in rows} == {"Exact model exposure and crossing; not proxy routing"}
+
     assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.029360128, 0.3545493960593187] * 2)
     assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
     assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
@@ -235,10 +236,12 @@ def test_cli_comparison_points_are_labeled_as_extrapolations(worked_reports: Pat
 def test_cli_append_bucket_totals_include_raw_appends_outside_plot(worked_reports: Path) -> None:
     with (worked_reports / "tracelab_append_buckets.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
+
     assert sum(int(row["steps"]) for row in rows) == 3
     assert sum(int(row["append_tokens"]) for row in rows) == 50_128
     assert sum(float(row["step_share"]) for row in rows) == pytest.approx(1)
     assert sum(float(row["token_share"]) for row in rows) == pytest.approx(1)
+
     assert rows[-1]["append_tokens_bucket"] == "outside plotted buckets"
     assert rows[-1]["steps"] == "2"
     assert rows[-1]["append_tokens"] == "50000"
@@ -248,9 +251,11 @@ def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, mon
     p, revision = spec.load_spec()
     table = routing_table.build_routing_table(p, revision)
     rows = {row["b"]: row for row in table["by_b"]}
+
     first, last = spec.LOADS[0], spec.LOADS[-1]
     rows[first]["l_star_tokens"][0] = 1234
     rows[last]["l_star_tokens"] = [math.inf] * len(rows[last]["l_star_tokens"])
+
     reports = {name: tmp_path / name for name in ("constants", "thresholds", "decode", "staging", "grid")}
     monkeypatch.setattr(thresholds, "exact_thresholds", lambda *_: pytest.fail("reference crossing already solved"))
 
@@ -374,6 +379,7 @@ def test_cli_rejects_two_reports_aliasing_each_other_before_writing(
 ) -> None:
     source = tmp_path / "trace.jsonl"
     source.write_bytes(TRACE)
+
     out = tmp_path / "reports"
     out.mkdir()
     existing_report = out / "projected_decode.csv"
@@ -406,10 +412,12 @@ def test_cli_rejects_report_hard_link_to_snapshot(tmp_path: Path, monkeypatch: p
     config = spec.MODEL_SNAPSHOT.read_bytes()
     snapshot.write_bytes(config)
     monkeypatch.setattr(spec, "MODEL_SNAPSHOT", snapshot)
+
     out = tmp_path / "reports"
     out.mkdir()
     alias = out / "T-M4_grid.yaml"
     alias.hardlink_to(snapshot)
+
     source = tmp_path / "trace.jsonl"
     source.write_bytes(TRACE)
     destination = tmp_path / "thresholds.yaml"
@@ -424,6 +432,7 @@ def test_cli_rejects_report_hard_link_to_snapshot(tmp_path: Path, monkeypatch: p
 def test_cli_render_failure_preserves_previous_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = tmp_path / "trace.jsonl"
     source.write_bytes(TRACE)
+
     out = tmp_path / "reports"
     out.mkdir()
     previous_reports = {
@@ -432,8 +441,10 @@ def test_cli_render_failure_preserves_previous_outputs(tmp_path: Path, monkeypat
     }
     for path, content in previous_reports.items():
         path.write_bytes(content)
+
     destination = tmp_path / "thresholds.yaml"
     destination.write_bytes(b"old routing table")
+
     _set_cli(monkeypatch, source, destination, out)
     write_projections = thresholds._write_projections
 

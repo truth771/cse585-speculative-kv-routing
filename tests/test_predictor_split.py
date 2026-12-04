@@ -50,11 +50,18 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
     settings = helpers.synthetic_settings(monkeypatch, max_model_len=64)
 
     tool = schema.Observation(
-        name="shell", args={"command": "cd /work && /bin/cat a"}, output_len_tokens=6,
-        latency_s=2, latency_source="recorded",
+        name="shell",
+        args={"command": "cd /work && /bin/cat a"},
+        output_len_tokens=6,
+        latency_s=2,
+        latency_source="recorded",
     )
     non_tool = schema.Observation(
-        kind="scaffold", name="format_error", output_len_tokens=8, latency_s=2, latency_source="recorded",
+        kind="scaffold",
+        name="format_error",
+        output_len_tokens=8,
+        latency_s=2,
+        latency_source="recorded",
     )
     train = helpers.synthetic_session(
         benchmark,
@@ -149,8 +156,10 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
         )
         for session_id in held_out_ids[:2]
     ]
+
     traces, output, filtered = tmp_path / "source.jsonl", tmp_path / "split", tmp_path / "held-out" / "eval.jsonl"
     schema.write_sessions(traces, [first, train, second])
+
     args = [
         str(traces),
         "--benchmark",
@@ -247,6 +256,7 @@ def test_rejects_output_aliases_of_inputs(
     schema.write_sessions(traces, [helpers.synthetic_session(benchmark, True, [])])
     corpus.write_text("filler", encoding="utf-8")
     settings = replace(settings, filler_corpus=corpus)
+
     protected = {"source": traces, "corpus": corpus}
     original = {path: path.read_bytes() for path in protected.values()}
     output.mkdir()

@@ -279,6 +279,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         positives = pred["predictor_target"].sum()
         pi = caught / stages if stages else None
         rho = caught / positives if positives else None
+
         if pi is not None and rho is not None:
             ax.scatter([pi], [rho], label="Executed stages", color="red", clip_on=False)
         if ax.get_legend_handles_labels()[0]:

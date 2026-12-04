@@ -458,6 +458,7 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
     draining = asyncio.Event()
     release = asyncio.Event()
     warmup_ids: list[str] = []
+
     write = server.DecisionLog.write
     close_log = server.DecisionLog.close
     drain = server.StagingManager.aclose

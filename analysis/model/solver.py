@@ -34,10 +34,9 @@ def exact_thresholds(
             refresh time and any victim delay due to its transfer.
 
     Returns:
-        For each exposure, the smallest positive append length in tokens at
-        which offload is no more expensive than inline for all remaining appends
-        that leave room for the first output token, or ``None`` if there is no
-        such crossing.
+        For each exposure, return the smallest positive append length in tokens
+        at or above which offload costs no more than inline. Only consider
+        appends with room for the first output token. Use ``None`` if no crossing exists.
 
     Raises:
         ValueError: If an exposure, context or decode count is outside its

@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -43,21 +44,24 @@ class Observation(_Strict):
     # Tool name for kind="tool"; free-form label (or None) otherwise.
     name: str | None = None
     call_id: str | None = None
+
     # Parsed arguments used to categorize tool calls, plus the raw string.
     args: dict[str, Any] | None = None
     args_raw: str | None = None
     # Size of the call's input, for traces that strip arguments (TraceLab).
     input_chars: int | None = Field(default=None, ge=0)
+
     output_text: str | None = None
     output_chars: int | None = Field(default=None, ge=0)
     # Tokens of the output text alone, without the chat-template wrapper.
     output_len_tokens: int = Field(ge=0)
+
     latency_s: float | None = Field(default=None, ge=0)
     latency_source: LatencySource = "missing"
     is_error: bool | None = None
 
     @model_validator(mode="after")
-    def _check(self) -> "Observation":
+    def _check(self) -> Observation:
         if self.kind == "tool" and not self.name:
             raise ValueError("tool observations need a name")
         if self.latency_s is None and self.latency_source == "recorded":
@@ -68,6 +72,8 @@ class Observation(_Strict):
 
 
 class Turn(_Strict):
+    """Pair one assistant generation with the observations before its resume."""
+
     turn_idx: int = Field(ge=0)
     # Tokens of the assistant message (content + rendered tool calls), without
     # the end-of-turn token. The replayer sends max_tokens = this value.
@@ -89,6 +95,7 @@ class Session(_Strict):
     session_id: str
     source: str
     tokenizer: str
+
     chat_template_kwargs: dict[str, Any] | None = Field(
         default=None,
         description="Capture-time template variables, such as enable_thinking. Null uses template defaults.",
@@ -99,12 +106,13 @@ class Session(_Strict):
     tools: list[dict[str, Any]] | None = None
     # Tokens of the rendered initial prompt. Required when the text is missing.
     initial_len_tokens: int | None = Field(default=None, ge=1)
+
     turns: list[Turn]
     final_len_tokens: int = Field(ge=1, description="Final generation tokens excluding the end-of-turn token.")
     meta: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _check(self) -> "Session":
+    def _check(self) -> Session:
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"schema_version {self.schema_version} != {SCHEMA_VERSION}")
 
@@ -148,11 +156,11 @@ class Session(_Strict):
 
     @property
     def has_text(self) -> bool:
+        """Indicate whether the session includes text for its initial prompt."""
         return self.system_prompt is not None or self.initial_user is not None
 
     def trace_tokens(self) -> int:
-        """Approximate total context length from recorded lengths only (no
-        chat-template overhead). The replayer computes the exact value."""
+        """Estimate context tokens from recorded lengths, excluding template overhead."""
         total = self.initial_len_tokens or 0
         for turn in self.turns:
             total += turn.assistant_len_tokens + sum(o.output_len_tokens for o in turn.observations)
@@ -160,10 +168,12 @@ class Session(_Strict):
 
 
 def load_sessions(path: str | Path) -> list[Session]:
+    """Read and validate all sessions in a JSONL trace file."""
     return list(iter_sessions(path))
 
 
 def iter_sessions(path: str | Path) -> Iterator[Session]:
+    """Yield validated sessions with row numbers in validation errors."""
     for i, row in enumerate(read_jsonl(path)):
         try:
             yield Session.model_validate(row)
@@ -172,6 +182,7 @@ def iter_sessions(path: str | Path) -> Iterator[Session]:
 
 
 def write_sessions(path: str | Path, sessions: Iterable[Session]) -> int:
+    """Write sessions as JSONL and return the number written."""
     return write_jsonl(path, (s.model_dump(mode="json", exclude_none=False) for s in sessions))
 
 
@@ -189,6 +200,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the trace-schema check command."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="validate a session JSONL file")

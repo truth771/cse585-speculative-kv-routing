@@ -20,7 +20,10 @@ _INLINE_MARKUP = re.compile(r"`+[^`]+\`+|\$[^$]+\$|https?://\S+|\]\([^)]*\)")
 
 _TODO = re.compile(r"\b(?:TODO|FIXME)\b", re.IGNORECASE)
 _OWNED_TODO = re.compile(r"(?:TODO|FIXME)\([\w.-]+\):\s*\S")
-_DIRECTIVE = re.compile(r"(?:[!]|(?:type|noqa|ruff|fmt|isort|pylint|pragma|pyright|ty|coding|syntax)\b\s*[:=])")
+_DIRECTIVE = re.compile(
+    r"(?:[!]|(?:type|noqa|ruff|fmt|isort|pylint|pragma|pyright|ty|coding|syntax|"
+    r"SPDX-License-Identifier|SPDX-FileCopyrightText)\b\s*[:=])"
+)
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,}|\$\$)")
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")

@@ -102,6 +102,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     points = {(r["b"], r["mode"], r["configuration"]): r for r in report["results"]}
     assert len(points) == 2 * 2 * 3
     assert {b for b, _, _ in points} == {4, 16}  # b=0 never offloads.
+
     cross = points[4, "pull", "cross_workload"]
     assert cross["by_benchmark"][SWE]["preload_benchmark"] == BROWSE
     assert cross["by_benchmark"][BROWSE]["preload_benchmark"] == SWE
@@ -109,6 +110,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert cross["p_threshold"] == pytest.approx(0.2)
     assert cross["overall"]["n_turns"] == 6
     assert cross["overall"]["n_long"] == 3
+
     assert points[16, "pull", "in_domain"]["p_threshold"] == pytest.approx(3 / 7)
 
     swe_cross = cross["by_benchmark"][SWE]["overall"]
@@ -118,6 +120,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert swe_cross["recall"] == 1
     assert swe_cross["coverage"] == 1
     assert swe_cross["wait_cover_rate_true_long"] == 1
+
     curve = swe_cross["precision_recall_curve"]
     assert (curve[0]["threshold"], curve[0]["n_predicted_long"]) == (1.0, 0)
 
@@ -138,8 +141,10 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
 
     with (output / "per_category.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
+
     assert len(rows) == 2 * len(points)
     assert {(row["benchmark"], row["category"]) for row in rows} == {(SWE, "grep"), (BROWSE, "search")}
+
     swe_cross_row = next(
         row
         for row in rows
@@ -182,9 +187,11 @@ def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: E
 
     results = [r for r in report["results"] if r["b"] == 4 and r["configuration"] == "in_domain"]
     pull, recompute = results
+    # The prefix falls below the transfer minimum, so the pull uses recompute cost.
     assert (pull["mode"], pull["effective_mode"]) == ("pull", "recompute")
-    assert pull["t_stage_s"] == 0.32  # Below the minimum transfer, so use recompute cost.
+    assert pull["t_stage_s"] == 0.32
     assert pull["p_threshold"] == pytest.approx(1 / 3)
+
     assert (recompute["mode"], recompute["effective_mode"]) == ("recompute", "recompute")
     assert recompute["t_stage_s"] == 1.0
     assert recompute["t_miss_s"] == 0.1
@@ -225,6 +232,7 @@ def test_rejects_split_with_wrong_source_hash(eval_inputs: EvalInputs, tmp_path:
     split = json.loads(path.read_text(encoding="utf-8"))
     split["source_sha256"] = "0" * 64
     path.write_text(json.dumps(split), encoding="utf-8")
+
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="split does not match"):
         predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)

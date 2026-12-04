@@ -206,7 +206,7 @@ Under `upstream_offload`, $M_h$ is about the last assistant output and $M_r$ is 
 
 $$T^P_{rc}(m) \approx m\,\left(t_{rc,0} + t_{rc,1}\left(X - \frac{m}{2}\right)\right)$$
 
-The fit equals the exact cost when $m$ is a whole number of compute-bound prefill chunks, because the attention term sums exactly over any split of the suffix. Otherwise it underestimates. It charges a partial final chunk only its share of one iteration's overhead, and a suffix below about 160 tokens runs memory-bound, where the exact cost is near one full iteration (about 11 ms at the experiment point). The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$: 24.5 us and 1.53 ns per token of prefix at the experiment point.
+The fit equals the exact cost when $m$ is a whole number of compute-bound prefill chunks, because the attention term sums exactly over any split of the suffix. Otherwise it underestimates. It charges a partial final chunk only its share of one iteration's overhead. A suffix below about 160 tokens is memory-bound. Its exact cost is close to one full iteration, about 11 ms at the experiment point. The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$, corresponding to 24.5 us and 1.53 ns per token of prefix at the experiment point.
 
 At a fixed ending context, increasing the recomputed suffix can shift chunk
 boundaries and slightly lower the roofline estimate. The replay keeps that

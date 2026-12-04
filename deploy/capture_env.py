@@ -1,8 +1,7 @@
-"""Record the software and hardware a run used: package versions (checked
-against deploy/versions.lock), driver, GPUs and the GPU topology.
+"""Record package versions, GPU properties, and topology for a run.
 
-Uses package metadata for versions and nvidia-smi for hardware, without
-importing torch or vLLM or creating a CUDA context.
+Compare package metadata against the deployment lock. Query hardware with
+``nvidia-smi`` so recording does not create a CUDA context.
 
     python -m deploy.capture_env RUN_DIR
 """
@@ -34,6 +33,7 @@ def _run(cmd: list[str]) -> str | None:
 
 
 def read_lock(path: Path = LOCK) -> dict[str, str]:
+    """Read the package pins from the deployment lock."""
     pins = {}
     for line in path.read_text().splitlines():
         line = line.split("#", 1)[0].strip()
@@ -44,6 +44,7 @@ def read_lock(path: Path = LOCK) -> dict[str, str]:
 
 
 def installed(name: str) -> str | None:
+    """Return the installed version or None for an unavailable package."""
     if name == "python":
         return f"{sys.version_info.major}.{sys.version_info.minor}"
     try:
@@ -53,16 +54,25 @@ def installed(name: str) -> str | None:
 
 
 def capture(run_dir: Path | None = None) -> dict[str, Any]:
+    """Collect run provenance and optionally save it with the GPU topology."""
     pins = read_lock()
     packages = {name: installed(name) for name in pins}
     mismatches = {n: {"pinned": v, "installed": packages[n]} for n, v in pins.items() if packages[n] != v}
-    smi = _run(["nvidia-smi", "--query-gpu=index,name,uuid,pci.bus_id,memory.total,driver_version,compute_mode",
-                "--format=csv,noheader"])
+
+    smi = _run(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,uuid,pci.bus_id,memory.total,driver_version,compute_mode",
+            "--format=csv,noheader",
+        ]
+    )
     gpus = []
     for line in (smi or "").strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) == 7:
-            gpus.append(dict(zip(["index", "name", "uuid", "bus_id", "memory", "driver", "compute_mode"], parts)))
+            keys = ["index", "name", "uuid", "bus_id", "memory", "driver", "compute_mode"]
+            gpus.append(dict(zip(keys, parts, strict=True)))
+
     info: dict[str, Any] = {
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
@@ -84,6 +94,7 @@ def capture(run_dir: Path | None = None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Print run provenance and warn about any package pin mismatches."""
     args = argv if argv is not None else sys.argv[1:]
     run_dir = Path(args[0]) if args else None
     info = capture(run_dir)

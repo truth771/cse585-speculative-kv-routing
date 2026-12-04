@@ -229,6 +229,7 @@ def main() -> None:
         for name in ("swebench", "browsecomp", "index"):
             pins[name]["revision"] = api.dataset_info(pins[name]["repo"]).sha
         pins["snippet_tokenizer"]["revision"] = api.model_info(pins["snippet_tokenizer"]["repo"]).sha
+
         inputs = _fetch(input_root(), pins)
         pins.pop("model")
         pins.pop("vllm_version")

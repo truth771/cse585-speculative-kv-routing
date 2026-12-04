@@ -4,7 +4,7 @@ import copy
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
 TOKENIZER, TOKENIZER_REVISION = read_model_pin()
+ConfigFactory = Callable[..., dict[str, Any]]
+
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -29,10 +31,12 @@ class ServerThread:
     def __init__(self, app: Any, port: int):
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
-        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on"))
+        self.server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on")
+        )
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
-    def __enter__(self) -> "ServerThread":
+    def __enter__(self) -> ServerThread:
         self.thread.start()
         deadline = time.time() + 10
         while not self.server.started:
@@ -80,10 +84,16 @@ def make_cfg(
     cfg["proxy"]["port"] = proxy_port or free_port()
     if policy:
         cfg["proxy"]["policy"] = policy
+
+    # Scale the recorded waits to keep replay tests fast.
     settings = dict(
-        sessions_file=str(FIXTURES), target=target, mode="closed", concurrency=3, num_sessions=None,
+        sessions_file=str(FIXTURES),
+        target=target,
+        mode="closed",
+        concurrency=3,
+        num_sessions=None,
         metrics_poll_s=0.2,
-        latency_scale=0.05,  # fixtures have a recorded 2.4 s wait; keep tests fast
+        latency_scale=0.05,
     )
     settings.update(replay)
     cfg["replay"].update(settings)
@@ -93,7 +103,7 @@ def make_cfg(
 
 
 @pytest.fixture
-def cfg_factory(tmp_path: Path):
+def cfg_factory(tmp_path: Path) -> ConfigFactory:
     def factory(*args: Any, **kwargs: Any) -> dict[str, Any]:
         return make_cfg(tmp_path, *args, **kwargs)
 

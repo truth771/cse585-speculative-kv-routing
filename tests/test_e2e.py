@@ -59,6 +59,7 @@ def run_with_proxy(
         "P": MockState("P", "producer", fabric=fabric, cache_enabled=p_cache_enabled),
         "D": MockState("D", "consumer", fabric=fabric, side_port=5601),
     }
+
     ports = {name: free_port() for name in states}
     proxy_port = free_port()
     cfg = cfg_factory("pd", ports, policy=policy, proxy_port=proxy_port, **cfg_kw)
@@ -101,10 +102,12 @@ def test_direct_replay_builds_exact_prefixes(cfg_factory: ConfigFactory, run_dir
     assert (df["output_len"] == df["expected_output_len"]).all()
     resume = df[df["request_kind"].isin(["resume", "final"])]
     assert (resume["prefix_hit_ratio"] > 0.9).all()
+
     # latency_scale applies to the recorded 0.15 s wait of the swe fixture's first tool call.
     first = resume[(resume["trace_session_id"] == "fixture:swe-like") & (resume["turn_idx"] == 1)].iloc[0]
     assert first["tool_latency_s"] == pytest.approx(0.075)
     assert first["t_tool_return"] - first["t_tool_call"] >= 0.07
+
     plan = (run_dir / "plan_report.json").read_text()
     assert '"n_planned": 3' in plan
     assert (run_dir / "metrics" / "S0_before.prom").exists() and (run_dir / "metrics" / "S0_after.prom").exists()
@@ -112,13 +115,16 @@ def test_direct_replay_builds_exact_prefixes(cfg_factory: ConfigFactory, run_dir
 
 def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, st = run_with_proxy(cfg_factory, run_dir, "decode_inline")
-    assert summary["n_failed"] == 0  # The mock rejects requests with unstripped agentic metadata.
+    # The mock rejects any request that still carries agentic metadata.
+    assert summary["n_failed"] == 0
+
     p, d = st["P"], st["D"]
     reqs = _by_session(_events(run_dir, "request"))
     assert len(reqs) == N_SESSIONS
     for rows in reqs.values():
         assert rows[0]["route"] == "P>D"
         assert all(r["route"] == "D" for r in rows[1:])
+
     # P computed only the initial prompts, with no blocks to pull.
     assert len(p.requests) == N_SESSIONS
     assert all(r["kv_in"]["do_remote_decode"] and r["kv_in"]["remote_block_ids"] is None for r in p.requests)
@@ -143,6 +149,7 @@ def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
 def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, st = run_with_proxy(cfg_factory, run_dir, "upstream_offload")
     assert summary["n_failed"] == 0
+
     p, d = st["P"], st["D"]
     reqs = _by_session(_events(run_dir, "request"))
     prefill_by_id = {r["request_id"]: r for r in p.requests}
@@ -155,9 +162,11 @@ def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> Non
             prefill = prefill_by_id[current["request_id"]]
             assert prefill["kv_in"] == {**decode_by_id[previous_id]["kv_out"], "remote_host": "127.0.0.1"}
             assert previous_id not in d.held
+
     assert len(p.requests) == N_REQUESTS
     with_d = [r for r in p.requests if r["kv_in"].get("remote_block_ids")]
-    assert len(with_d) == N_REQUESTS - N_SESSIONS  # every resume/final carries D's blocks
+    # Every resume and final request carries D's blocks.
+    assert len(with_d) == N_REQUESTS - N_SESSIONS
 
     # P's own prefix cache still holds the previous prompt, so it lacks only the
     # tokens D generated since; below kv_recompute_threshold it skips the pull.
@@ -193,13 +202,16 @@ def test_tool_call_events_reach_the_proxy(cfg_factory: ConfigFactory, run_dir: P
 def test_analysis_on_a_run(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, _ = run_with_proxy(cfg_factory, run_dir, "upstream_offload")
     assert summary["n_failed"] == 0
+
     s = summarize_run(run_dir)
     assert s["n_requests"] == N_REQUESTS and s["n_errors"] == 0
     assert s["resume_ttft_s"]["n"] == N_REQUESTS - N_SESSIONS
     assert s["sessions"]["n_ok"] == N_SESSIONS
     assert s["policy"] == "upstream_offload"
+
     assert s["proxy_events"]["request"] == N_REQUESTS
     assert s["prometheus_deltas"]["D"]["vllm:prefix_cache_queries_total"] > 0
+
     made = plot_run(run_dir)
     assert {p.name for p in made} == {"new_tokens_vs_trace.png", "resume_ttft_cdf.png", "tpot_cdf.png"}
     assert (run_dir / "metrics" / "poll.jsonl").exists()

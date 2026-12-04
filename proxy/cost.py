@@ -121,6 +121,7 @@ class CostModel:
 
     batch_sizes: tuple[int, ...]
     theta_r_tokens: int
+
     _tau_x_s: float
     _t_x_s_per_token: float
     _x_eval_tokens: int
@@ -157,6 +158,7 @@ class CostModel:
             recompute = data["recompute"]
             if not isinstance(transfer, dict) or not isinstance(recompute, dict):
                 raise ValueError("transfer and recompute must be mappings")
+
             grid_values = data["t_miss_grid_s"]
             batch_rows = data["by_b"]
             if not isinstance(grid_values, list):

@@ -51,16 +51,19 @@ class ReplayOptions:
     tokenizer: str
     max_model_len: int
     margin_tokens: int
+
     mode: str
     rate: float
     concurrency: int
     num_sessions: int | None
     max_in_flight: int | None
+
     latency_scale: float
     seed: int
     filler_seed: int
     filler_corpus: Path | None
     temperature: float
+
     allow_repeat: bool
     ignore_eos: bool
     log_token_ids: bool

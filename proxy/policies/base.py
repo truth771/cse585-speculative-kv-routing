@@ -69,6 +69,7 @@ class ValidatedRequest:
     m_h: int = 0
     m_r: int = 0
     b: int = 0
+
     handle_state: HandleState = HandleState.ABSENT
     staging_state: StageState | None = None
     prefix_mismatch: bool = False
@@ -129,6 +130,7 @@ class StageDecision:
     stage: bool
     reason: Reason
     mode: str | None = None
+
     source: str | None = None
     history_n: int | None = None
     p_long: float | None = None

@@ -1,21 +1,16 @@
 """Replay converted agent sessions against a vLLM server or the proxy.
 
-Per session: send the initial prompt as token IDs, stream the generation,
-append the generated token IDs, sleep the tool wait (x latency_scale), append
-the observation segment, and repeat; then a final generation.
+Replay builds each prompt by appending generated tokens and the observation
+segment after the recorded tool wait. The last request generates the final
+answer. Open-loop arrivals follow a Poisson process. Closed-loop arrivals
+use a fixed concurrency.
 
-Arrival modes: open loop (Poisson session arrivals at ``rate``) and closed
-loop (``concurrency`` sessions in flight).
+The run directory contains ``requests.jsonl`` and ``sessions.jsonl`` for timing
+and outcomes. ``plan_report.json`` summarizes truncation and drops.
+``metrics/*.prom`` contains worker snapshots.
 
-Outputs in the run directory:
-    requests.jsonl      one row per request (timestamps, lengths, route, errors)
-    sessions.jsonl      one row per session (plan summary, status, timing)
-    plan_report.json    how many sessions were planned, truncated or dropped
-    metrics/*.prom      Prometheus snapshots of each server before and after
-
-Usage:
-    python -m replayer.replay --sessions FILE --run-dir runs/x [--set key=value ...]
-    python -m replayer.replay --sessions FILE --plan-only     # no servers needed
+Run ``python -m replayer.replay --sessions FILE --run-dir runs/x``.
+Use ``--plan-only`` to check the trace without contacting workers.
 """
 
 from __future__ import annotations
@@ -41,20 +36,32 @@ from replayer.session import SessionPlan, TurnPlan
 log = logging.getLogger("replayer")
 
 
-# ---- HTTP client --------------------------------------------------------------------
-
-
 class RequestFailed(Exception):
-    pass
+    """Indicate that the HTTP response or completion stream failed."""
 
 
 @dataclass
 class GenResult:
+    """Hold a completion and the timings observed by the client.
+
+    Attributes:
+        token_ids: Generated tokens in stream order.
+        t_send: Client timestamp at request dispatch.
+        t_first_token: Client timestamp for the first generated token, if any.
+        t_last_token: Client timestamp for the last generated token, if any.
+        token_times: Absolute client timestamps, one per generated token.
+        finish_reason: Last finish reason reported by the server.
+        routed_to: Route header reported by the proxy, if available.
+        usage: Usage object reported by the server, if available.
+        server_metrics: Per-request timing reported by the server, if available.
+    """
+
     token_ids: list[int]
     t_send: float
     t_first_token: float | None
     t_last_token: float | None
-    token_times: list[float]  # absolute, one per generated token
+    token_times: list[float]
+
     finish_reason: str | None
     routed_to: str | None
     usage: dict[str, Any] | None
@@ -62,7 +69,10 @@ class GenResult:
 
 
 class CompletionClient:
-    def __init__(self, opts: ReplayOptions):
+    """Own the HTTP connection pool for completions and proxy events."""
+
+    def __init__(self, opts: ReplayOptions) -> None:
+        """Configure the HTTP pool for the resolved replay target."""
         self.opts = opts
         self.http = httpx.AsyncClient(
             base_url=opts.target_url,
@@ -71,10 +81,17 @@ class CompletionClient:
         )
 
     async def close(self) -> None:
+        """Close the HTTP pool after the replay is finished."""
         await self.http.aclose()
 
-    async def generate(self, prompt: list[int], max_tokens: int, meta: dict[str, Any], seed: int,
-                       cache_salt: str | None) -> GenResult:
+    async def generate(
+        self, prompt: list[int], max_tokens: int, meta: dict[str, Any], seed: int, cache_salt: str | None
+    ) -> GenResult:
+        """Stream a token-ID completion and record client timing.
+
+        Raises:
+            RequestFailed: If the server rejects the request or reports a stream error.
+        """
         payload: dict[str, Any] = {
             "model": self.opts.served_model,
             "prompt": prompt,
@@ -90,11 +107,13 @@ class CompletionClient:
             payload["cache_salt"] = cache_salt
         if self.opts.target == "proxy":
             payload["agentic"] = meta
+
         token_ids: list[int] = []
         token_times: list[float] = []
         finish_reason = None
         usage = None
         server_metrics = None
+
         t_send = now()
         async with self.http.stream("POST", "/v1/completions", json=payload) as resp:
             routed_to = resp.headers.get(ROUTE_HEADER)
@@ -107,10 +126,12 @@ class CompletionClient:
                 data = line[6:]
                 if data == "[DONE]":
                     break
+
                 t = now()
                 chunk = json.loads(data)
                 if "error" in chunk and "choices" not in chunk:
                     raise RequestFailed(f"stream error: {chunk['error']}")
+
                 for choice in chunk.get("choices") or []:
                     ids = choice.get("token_ids") or []
                     if ids:
@@ -122,6 +143,7 @@ class CompletionClient:
                     usage = chunk["usage"]
                 if chunk.get("metrics"):
                     server_metrics = chunk["metrics"]
+
         return GenResult(
             token_ids=token_ids,
             t_send=t_send,
@@ -135,6 +157,7 @@ class CompletionClient:
         )
 
     async def post_event(self, path: str, body: dict[str, Any]) -> None:
+        """Send a proxy event and log any delivery failure."""
         if self.opts.target != "proxy":
             return
         try:
@@ -145,11 +168,11 @@ class CompletionClient:
             log.warning("event %s failed: %s", path, e)
 
 
-# ---- per-session loop --------------------------------------------------------------
-
-
 class Replayer:
-    def __init__(self, opts: ReplayOptions, run_dir: Path):
+    """Schedule replay plans and own the request and session logs."""
+
+    def __init__(self, opts: ReplayOptions, run_dir: Path) -> None:
+        """Open the run logs and create a client for the replay target."""
         self.opts = opts
         self.run_dir = run_dir
         self.req_log = JsonlWriter(run_dir / "requests.jsonl")
@@ -163,6 +186,7 @@ class Replayer:
         task.add_done_callback(self._bg.discard)
 
     async def close(self) -> None:
+        """Wait for pending events and release the client and logs."""
         if self._bg:
             await asyncio.gather(*self._bg, return_exceptions=True)
         await self.client.close()
@@ -180,16 +204,19 @@ class Replayer:
         }
 
     async def run_session(self, plan: SessionPlan, t_arrival: float) -> dict[str, Any]:
+        """Replay one session in order and return its logged outcome."""
         opts = self.opts
         t_start = now()
         tokens = list(plan.initial_ids)
+
         status, error = "ok", None
         n_req = 0
-        prev: TurnPlan | None = None  # turn whose observations precede this request
+        # Keep the preceding turn so the next request can attribute its wait and observations.
+        prev: TurnPlan | None = None
         t_tool_call = t_tool_return = None
         scaled_wait = None
 
-        # Request k generates turn k's assistant message; the last request is the final generation.
+        # The final request has no following observations.
         steps: list[tuple[str, int, int]] = []
         for i, turn in enumerate(plan.turns):
             steps.append(("initial" if i == 0 else "resume", i, turn.max_tokens))
@@ -207,6 +234,7 @@ class Replayer:
                 "new_tokens": new_tokens,
                 "observations": obs,
             }
+
             seed = stable_hash(opts.seed, plan.replay_id, turn_idx) % (2**31)
             row = self._row(
                 plan,
@@ -230,6 +258,7 @@ class Replayer:
                 self.req_log.write(row)
                 status, error = "failed", row["error"]
                 break
+
             details = (res.usage or {}).get("prompt_tokens_details") or {}
             length_error = None
             if opts.ignore_eos and len(res.token_ids) != max_tokens:
@@ -262,6 +291,7 @@ class Replayer:
             turn = plan.turns[turn_idx]
             t_tool_call = res.t_last_token or now()
             scaled_wait = turn.wait_s * opts.latency_scale
+
             self._spawn(
                 self.client.post_event(
                     "/agentic/tool_call",
@@ -278,6 +308,7 @@ class Replayer:
                 )
             )
             await asyncio.sleep(scaled_wait)
+
             t_tool_return = now()
             tokens.extend(turn.segment_ids)
             prev = turn
@@ -301,6 +332,7 @@ class Replayer:
         return out
 
     async def run(self, plans: list[SessionPlan]) -> dict[str, Any]:
+        """Run the configured arrival schedule and return aggregate results."""
         t0 = now()
         if self.opts.mode == "open":
             results = await self._open_loop(plans)
@@ -337,7 +369,7 @@ class Replayer:
             async with sem:
                 return await self.run_session(plan, t_arrival)
 
-        return list(await asyncio.gather(*(one(p, float(o)) for p, o in zip(plans, offsets))))
+        return list(await asyncio.gather(*(one(p, float(o)) for p, o in zip(plans, offsets, strict=True))))
 
     async def _closed_loop(self, plans: list[SessionPlan]) -> list[dict[str, Any]]:
         queue: asyncio.Queue[SessionPlan] = asyncio.Queue()
@@ -357,10 +389,8 @@ class Replayer:
         return results
 
 
-# ---- metrics snapshots ----------------------------------------------------------
-
-
 async def snapshot_metrics(servers: dict[str, str], out_dir: Path, tag: str) -> None:
+    """Save each worker metrics response under the given tag."""
     out_dir.mkdir(parents=True, exist_ok=True)
     async with httpx.AsyncClient(timeout=30.0) as http:
         for name, url in servers.items():
@@ -372,16 +402,20 @@ async def snapshot_metrics(servers: dict[str, str], out_dir: Path, tag: str) -> 
                 log.warning("metrics snapshot %s (%s) failed: %s", name, url, e)
 
 
-# ---- entry points -------------------------------------------------------------------
-
-
 async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: float, stop: asyncio.Event) -> None:
-    """Sample a few gauges during the run (KV usage, queue depth, preemptions)
-    so held blocks or cache pressure show up over time, not just at the end."""
+    """Sample cache and queue gauges until the replay stops.
+
+    Periodic samples show where pressure builds during a run.
+    """
     from analysis.metrics import prom_parse
 
-    keep = ("vllm:kv_cache_usage_perc", "vllm:num_requests_running", "vllm:num_requests_waiting",
-            "vllm:num_preemptions_total", "vllm:num_preemptions")
+    keep = (
+        "vllm:kv_cache_usage_perc",
+        "vllm:num_requests_running",
+        "vllm:num_requests_waiting",
+        "vllm:num_preemptions_total",
+        "vllm:num_preemptions",
+    )
     writer = JsonlWriter(out_path)
     async with httpx.AsyncClient(timeout=5.0) as http:
         while not stop.is_set():
@@ -394,7 +428,7 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
                     pass
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval_s)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
     writer.close()
 
@@ -411,13 +445,23 @@ async def replay(
     opts = ReplayOptions.from_config(cfg, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     plans, report = planned if planned is not None else build_plans(opts)
+
     (run_dir / "plan_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    log.info("planned %d sessions (%d truncated, %d dropped)", report["n_planned"], report["n_truncated"], report["n_dropped"])
+    log.info(
+        "planned %d sessions (%d truncated, %d dropped)",
+        report["n_planned"],
+        report["n_truncated"],
+        report["n_dropped"],
+    )
     await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "before")
+
     poll_s = get_dotted(cfg, "replay.metrics_poll_s")
     stop = asyncio.Event()
-    poller = (asyncio.create_task(poll_metrics(opts.metrics_servers, run_dir / "metrics" / "poll.jsonl", float(poll_s), stop))
-              if poll_s and opts.metrics_servers else None)
+    poller = (
+        asyncio.create_task(poll_metrics(opts.metrics_servers, run_dir / "metrics" / "poll.jsonl", float(poll_s), stop))
+        if poll_s and opts.metrics_servers
+        else None
+    )
     rep = Replayer(opts, run_dir)
     try:
         summary = await rep.run(plans)
@@ -428,12 +472,14 @@ async def replay(
             await poller
     if final_snapshot:
         await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
+
     summary["plan"] = {k: report[k] for k in ("n_planned", "n_truncated", "n_dropped")}
     (run_dir / "replay_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the replay CLI and report whether any session failed."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None, help="config file (default deploy/config.yaml)")
     p.add_argument("--sessions", help="session JSONL file (sets replay.sessions_file)")
@@ -441,7 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run-id", default=None)
     p.add_argument("--plan-only", action="store_true", help="plan and report truncation; send nothing")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="config override")
+
     args = p.parse_args(argv)
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -450,11 +498,13 @@ def main(argv: list[str] | None = None) -> int:
         overrides.append(f"replay.sessions_file={args.sessions}")
     cfg = load_config(args.config, overrides)
     run_id = args.run_id or f"replay-{int(now())}"
+
     if args.plan_only:
         opts = ReplayOptions.from_config(cfg, run_id)
         _, report = build_plans(opts)
         print(json.dumps(report, indent=2))
         return 0
+
     run_dir = Path(args.run_dir) if args.run_dir else resolve_path(get_dotted(cfg, "paths.runs_dir", "runs")) / run_id  # type: ignore[operator]
     summary = asyncio.run(replay(cfg, run_dir, run_id))
     print(json.dumps(summary, indent=2))

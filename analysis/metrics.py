@@ -1,12 +1,13 @@
-"""Derived metrics from a run directory (the replayer and proxy logs).
+"""Summarize the replayer and proxy logs in a run directory.
 
-    resume TTFT   t_first_token - t_tool_return    (resume and final requests)
-    TPOT          (t_last_token - t_first_token) / (output_len - 1)
-    session JCT   t_end - t_start (and t_end - t_arrival, incl. admission delay)
-    throughput    output tokens/s and sessions/s over the replay window
-    SLO attainment against configurable resume-TTFT and TPOT targets
-    prefix hit    cached_tokens / (prompt_len - new_tokens) on resume requests
-    Prometheus    per-server counter deltas between the before/after snapshots
+Resume TTFT measures tool return to first token for resume and final
+requests. TPOT divides first-to-last token time by the number of token gaps.
+Session completion time is measured from both start and arrival to account
+for admission delay.
+
+Throughput uses the replay window. Prefix hit ratio divides cached tokens by
+prefix length on resume requests. The summary also reports SLO attainment
+and per-server Prometheus deltas between snapshots.
 
 Usage:
     python -m analysis.metrics RUN_DIR                    # writes RUN_DIR/analysis/summary.json
@@ -35,10 +36,8 @@ from common.util import read_jsonl
 RESUME_KINDS = ("resume", "final")
 
 
-# ---- loading -------------------------------------------------------------------
-
-
 def load_requests(run_dir: Path) -> pd.DataFrame:
+    """Load request rows and add derived metrics when there are any rows."""
     path = Path(run_dir) / "requests.jsonl"
     rows = list(read_jsonl(path)) if path.exists() else []
     df = pd.DataFrame(rows)
@@ -46,6 +45,7 @@ def load_requests(run_dir: Path) -> pd.DataFrame:
 
 
 def load_sessions(run_dir: Path) -> pd.DataFrame:
+    """Load session rows, or return an empty frame when the log is absent."""
     path = Path(run_dir) / "sessions.jsonl"
     return pd.DataFrame(list(read_jsonl(path))) if path.exists() else pd.DataFrame()
 
@@ -71,6 +71,7 @@ def load_proxy_events(run_dir: Path) -> Iterator[dict[str, Any]]:
 
 
 def run_config(run_dir: Path) -> dict[str, Any]:
+    """Load the saved run configuration, defaulting to an empty mapping."""
     path = Path(run_dir) / "config.yaml"
     if not path.exists():
         return {}
@@ -87,28 +88,37 @@ def run_policy(cfg: dict[str, Any]) -> str | None:
 
 
 def add_request_metrics(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of request rows with latency, cache and success metrics."""
     df = df.copy()
-    for col in ("t_send", "t_first_token", "t_last_token", "t_tool_return", "output_len", "cached_tokens",
-                "prompt_len", "new_tokens"):
+    for col in (
+        "t_send",
+        "t_first_token",
+        "t_last_token",
+        "t_tool_return",
+        "output_len",
+        "cached_tokens",
+        "prompt_len",
+        "new_tokens",
+    ):
         if col not in df:
             df[col] = np.nan
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
     df["ttft_s"] = df["t_first_token"] - df["t_send"]
     is_resume = df["request_kind"].isin(RESUME_KINDS)
     df["resume_ttft_s"] = np.where(is_resume, df["t_first_token"] - df["t_tool_return"], np.nan)
     n = df["output_len"]
     df["tpot_s"] = np.where(n > 1, (df["t_last_token"] - df["t_first_token"]) / (n - 1), np.nan)
     df["e2e_s"] = df["t_last_token"] - df["t_send"]
+
     base = df["prompt_len"] - df["new_tokens"]
     df["prefix_hit_ratio"] = np.where(is_resume & (base > 0), df["cached_tokens"] / base, np.nan)
     df["ok"] = df["error"].isna() if "error" in df else True
     return df
 
 
-# ---- summaries -----------------------------------------------------------------
-
-
 def quantiles(values: pd.Series | np.ndarray) -> dict[str, float | int | None]:
+    """Summarize numeric values with their count, mean, quantiles and maximum."""
     v = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy()
     if len(v) == 0:
         return {"n": 0, "mean": None, "p50": None, "p90": None, "p99": None, "max": None}
@@ -123,6 +133,7 @@ def quantiles(values: pd.Series | np.ndarray) -> dict[str, float | int | None]:
 
 
 def slo_attainment(df: pd.DataFrame, slo: dict[str, float | None]) -> dict[str, Any]:
+    """Report the share of successful requests meeting the configured targets."""
     out: dict[str, Any] = {"targets": slo}
     resume = df[df["request_kind"].isin(RESUME_KINDS) & df["ok"]]
     if slo.get("resume_ttft_s") is not None and len(resume):
@@ -138,12 +149,14 @@ def slo_attainment(df: pd.DataFrame, slo: dict[str, float | None]) -> dict[str, 
 
 
 def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> dict[str, Any]:
+    """Combine a run's request, session, proxy and server metrics."""
     run_dir = Path(run_dir)
     req = load_requests(run_dir)
     sess = load_sessions(run_dir)
     cfg = run_config(run_dir)
     if slo is None:
         slo = (cfg.get("analysis") or {}).get("slo") or {}
+
     out: dict[str, Any] = {
         "run_dir": str(run_dir),
         "policy": run_policy(cfg),
@@ -158,6 +171,7 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
     if req.empty:
         out["error"] = "no requests logged"
         return out
+
     ok = req[req["ok"]]
     errors = req.loc[~req["ok"], "error"].astype(str).str.split(":").str[0].value_counts().to_dict()
     resume = ok[ok["request_kind"].isin(RESUME_KINDS)]
@@ -177,6 +191,7 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
         throughput_output_tok_s=float(ok["output_len"].sum() / window) if window and window > 0 else None,
         slo=slo_attainment(req, slo),
     )
+
     if not sess.empty:
         done = sess[sess["status"] == "ok"]
         out["sessions"] = {
@@ -190,8 +205,6 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
     out["prometheus_deltas"] = prom_deltas(run_dir)
     return out
 
-
-# ---- Prometheus ------------------------------------------------------------------
 
 _PROM_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
 
@@ -216,6 +229,7 @@ def prom_parse(text: str) -> dict[str, float]:
 
 
 def prom_deltas(run_dir: Path) -> dict[str, dict[str, float]]:
+    """Return changed vLLM metrics for servers with both snapshots."""
     mdir = Path(run_dir) / "metrics"
     out: dict[str, dict[str, float]] = {}
     for before in sorted(mdir.glob("*_before.prom")):
@@ -227,8 +241,6 @@ def prom_deltas(run_dir: Path) -> dict[str, dict[str, float]]:
         out[server] = {k: a[k] - b.get(k, 0.0) for k in sorted(a) if k.startswith("vllm:") and a[k] != b.get(k, 0.0)}
     return out
 
-
-# ---- comparing runs ------------------------------------------------------------------
 
 COMPARE_KEYS = [
     ("resume_ttft_s", "p50"),
@@ -242,6 +254,7 @@ COMPARE_KEYS = [
 
 
 def compare_runs(summaries: list[dict[str, Any]]) -> pd.DataFrame:
+    """Compare selected run metrics and add their coefficients of variation."""
     rows = []
     for s in summaries:
         row: dict[str, Any] = {"run": Path(s["run_dir"]).name, "policy": s.get("policy")}
@@ -267,9 +280,11 @@ def slo_from_baseline(baseline_dir: Path, multiplier: float) -> dict[str, float 
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Write run summaries and optionally print their comparison."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run_dirs", nargs="+")
     p.add_argument("--compare", action="store_true", help="print a side-by-side table with CV across runs")
+
     p.add_argument("--slo-resume-ttft", type=float, default=None)
     p.add_argument("--slo-tpot", type=float, default=None)
     p.add_argument("--slo-from-baseline", default=None, help="unloaded run dir to derive SLO targets from")

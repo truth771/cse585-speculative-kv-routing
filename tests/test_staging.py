@@ -77,9 +77,11 @@ async def _pair(
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["proxy"]["d_handle_ttl_s"] = ttl
     cfg["staging"].update({"mode": mode, **settings})
+
     fabric = MockFabric(direct_returns_handle=direct_handle)
     p = MockState("P", "producer", fabric=fabric)
     d = MockState("D", "consumer", fabric=fabric)
+
     p_transport = httpx.ASGITransport(app=mock_app(p))
     d_transport = httpx.ASGITransport(app=mock_app(d))
 
@@ -436,9 +438,11 @@ async def test_direct_d_handle_supersedes_older_coverage(cfg_factory: ConfigFact
     async with _pair(cfg_factory, tmp_path, policy="reactive", direct_handle=True) as (client, _, p, d, path):
         prefix = await _initial(client)
         assert await _resume(client, prefix, 1) == "D"
+
         short_prompt = prefix + [6000]
         extended = short_prompt + gen_tokens(short_prompt, 96) + [6001] * 24
         response = await client.post("/v1/completions", json=_body(extended, 2, 24))
+
         assert response.headers["x-agentic-route"] == "D>P>D"
         assert p.requests[-1]["kv_in"]["remote_request_id"] == d.requests[-2]["request_id"]
         assert _records(path, "request")[-1]["m_r"] == 1
@@ -459,6 +463,7 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     path = tmp_path / "staging.jsonl"
     log = DecisionLog(path, "test", "stage_always")
     manager = StagingManager(executor, log, StagingConfig("pull", 1), 1, 64)
+
     turn = Turn(0)
     session = SessionState("s", "qwen", None, turn, prefix=list(range(128)))
     try:
@@ -469,6 +474,7 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     finally:
         log.close()
         await executor.aclose()
+
     [stage] = _records(path, "staging")
     assert stage["final_state"] == "ABANDONED" and stage["status"] == "not_dispatched"
     assert stage["t_send"] is None and not stage["handle_consumed"]

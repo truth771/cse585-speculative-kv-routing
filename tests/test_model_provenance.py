@@ -1,11 +1,17 @@
+"""Verify the model report manifest records its inputs and outputs."""
+
+from __future__ import annotations
+
 import json
 from pathlib import Path
+
+import pytest
 
 from analysis.model import provenance
 from common.util import sha256_file
 
 
-def test_manifest_identifies_the_input_and_hashes_each_report(tmp_path: Path, monkeypatch) -> None:
+def test_manifest_identifies_the_input_and_hashes_each_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     trace = tmp_path / "trace.jsonl"
     trace.write_text("{}\n")
     report = tmp_path / "resumes.csv"

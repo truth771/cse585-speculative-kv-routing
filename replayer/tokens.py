@@ -1,4 +1,4 @@
-"""Token-ID construction with the serving model's chat template.
+r"""Token-ID construction with the serving model's chat template.
 
 The replayer works in token IDs end to end. A session's context grows only by
 appending, so every request's prompt is an exact token prefix of the next one
@@ -12,14 +12,15 @@ The wrapper text is discovered by rendering the tokenizer's own chat template
 with placeholder strings, so nothing here is specific to one model family.
 For Qwen2.5 a tool result segment is:
 
-    <|im_end|>\\n<|im_start|>user\\n<tool_response>\\n{output}\\n</tool_response><|im_end|>\\n<|im_start|>assistant\\n
+    <|im_end|>\n<|im_start|>user\n<tool_response>\n{output}\n</tool_response><|im_end|>\n<|im_start|>assistant\n
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -35,7 +36,6 @@ def _obs_ph(i: int) -> str:
     return f"<<<__OBS_{i}__>>>"
 
 
-# Observation kind -> chat role used to render it.
 ROLE_FOR_KIND = {"tool": "tool", "user": "user", "scaffold": "user"}
 
 
@@ -49,7 +49,10 @@ class FillerSource:
     either is fine for systems measurements.
     """
 
-    def __init__(self, hf_tokenizer: Any, corpus_path: str | Path | None, seed: int, max_corpus_tokens: int = 2_000_000):
+    def __init__(
+        self, hf_tokenizer: Any, corpus_path: str | Path | None, seed: int, max_corpus_tokens: int = 2_000_000
+    ) -> None:
+        """Load a corpus if supplied and build the pool of regular token IDs."""
         self.seed = seed
         self._corpus: np.ndarray | None = None
         if corpus_path:
@@ -58,6 +61,7 @@ class FillerSource:
             if len(ids) < 1024:
                 raise ValueError(f"filler corpus {corpus_path} is too small ({len(ids)} tokens)")
             self._corpus = np.asarray(ids, dtype=np.int64)
+
         special = set(hf_tokenizer.all_special_ids)
         special |= set(getattr(hf_tokenizer, "added_tokens_decoder", {}).keys())
         base_vocab = int(hf_tokenizer.vocab_size)
@@ -65,6 +69,7 @@ class FillerSource:
         self._allowed = allowed
 
     def ids(self, n: int, key: Sequence[Any]) -> list[int]:
+        """Return deterministic filler IDs for the given segment key."""
         if n <= 0:
             return []
         rng = np.random.default_rng([self.seed, stable_hash(*key)])
@@ -116,15 +121,16 @@ class ChatTokenizer:
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)
         self._segment_pieces = lru_cache(maxsize=256)(self._segment_pieces_uncached)
 
-    # ---- basic encoding -------------------------------------------------
-
     def encode(self, text: str) -> list[int]:
+        """Encode text without adding template or control tokens."""
         return list(self.hf.encode(text, add_special_tokens=False))
 
     def count_text_tokens(self, text: str) -> int:
+        """Count token IDs produced by encoding the supplied text."""
         return len(self.encode(text))
 
     def special_ids(self) -> set[int]:
+        """Return the special and added IDs excluded from filler."""
         out = set(self.hf.all_special_ids)
         out |= set(getattr(self.hf, "added_tokens_decoder", {}).keys())
         return out
@@ -140,17 +146,16 @@ class ChatTokenizer:
             **self.chat_template_kwargs,
         )
 
-    # ---- initial prompt ---------------------------------------------------
-
     def initial_prompt_ids(self, session: Session) -> list[int]:
-        """Rendered system + tools + user, ending with the assistant header."""
+        """Return the rendered prompt through the first assistant header."""
         if session.has_text:
             messages = []
             if session.system_prompt is not None:
                 messages.append({"role": "system", "content": session.system_prompt})
             messages.append({"role": "user", "content": session.initial_user or ""})
             return self.encode(self._render(messages, session.tools, add_generation_prompt=True))
-        # Text-less session: template skeleton with filler in the user slot.
+
+        # Put filler only in the user slot so the prompt keeps its template structure.
         text = self._render(
             [{"role": "system", "content": _SYSTEM_PH}, {"role": "user", "content": _USER_PH}],
             session.tools,
@@ -158,17 +163,18 @@ class ChatTokenizer:
         )
         before_sys, rest = _split_once(text, _SYSTEM_PH)
         between, after_user = _split_once(rest, _USER_PH)
+
         skeleton = self.encode(before_sys) + self.encode(between)
         tail = self.encode(after_user)
         target = int(session.initial_len_tokens or 0)
         n_fill = max(1, target - len(skeleton) - len(tail))
         return skeleton + self.filler.ids(n_fill, (session.session_id, "initial")) + tail
 
-    # ---- observation segments --------------------------------------------
-
     def _segment_pieces_uncached(self, roles: tuple[str, ...]) -> tuple[str, ...]:
-        """Literal template text around each observation, starting right
-        after the assistant message content. Returns len(roles)+1 pieces."""
+        """Extract the template text between generated content and observations.
+
+        The final piece follows the last observation.
+        """
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": "S"},
             {"role": "user", "content": "U"},
@@ -177,6 +183,7 @@ class ChatTokenizer:
         messages += [{"role": role, "content": _obs_ph(i)} for i, role in enumerate(roles)]
         text = self._render(messages, None, add_generation_prompt=True)
         _, seg = _split_once(text, _ASSISTANT_PH)
+
         pieces = []
         for i in range(len(roles)):
             head, seg = _split_once(seg, _obs_ph(i))
@@ -212,17 +219,17 @@ class ChatTokenizer:
             ids += content + self.encode(piece)
         return ids
 
-    # ---- helpers for converters ---------------------------------------------
-
     def count_assistant_tokens(self, content: str | None, tool_calls: list[dict[str, Any]] | None = None) -> int:
-        """Tokens of an assistant message (content + rendered tool calls),
-        excluding the end-of-turn marker. ``tool_calls`` use the OpenAI
-        format with ``arguments`` as a dict."""
+        """Count the assistant message and tool calls before the end marker.
+
+        Tool calls use OpenAI function objects with dictionary arguments.
+        """
         base = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
         prefix = self._render(base, None, add_generation_prompt=True)
         msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
         if tool_calls:
             msg["tool_calls"] = tool_calls
+
         full = self._render(base + [msg], None, add_generation_prompt=False)
         if not full.startswith(prefix):
             raise ValueError("chat template is not prefix-stable; cannot isolate the assistant message")

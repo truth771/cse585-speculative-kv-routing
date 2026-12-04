@@ -54,6 +54,7 @@ def test_workload_ecdfs_jump_at_observations(tmp_path: Path, saved_figures: dict
         assert line.get_drawstyle() == "steps-post"
         assert line.get_xdata() == pytest.approx(x)
         assert line.get_ydata() == pytest.approx(y)
+
     assert threshold.get_xdata() == pytest.approx([17, 17])
     assert threshold.get_label() == f"$L^*_0$, b={low}"
     assert refresh_low.get_xdata() == pytest.approx([0.65, 0.65])
@@ -116,7 +117,8 @@ def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
     assert len(sampled_gains) == len(spec.LOADS)
     reversed_break_even = benefit_s < 0 and negative_effect_s > 0
     for ax, gain in zip(fig.axes[: len(spec.LOADS)], sampled_gains, strict=True):
-        assert gain.mask[100, 24]  # 2 true positives cannot have 6 false positives.
+        # Two true positives cannot have six false positives in this sample.
+        assert gain.mask[100, 24]
         assert gain[25, 24] == pytest.approx((benefit_s + 3 * negative_effect_s) / 2)
         assert gain[100, 49] == pytest.approx(2 * (benefit_s + negative_effect_s))
         assert gain[100, 99] == pytest.approx(2 * benefit_s)
@@ -124,7 +126,8 @@ def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
             (line,) = ax.lines
             assert line.get_label() == "Break-even 0.33 (gain below)"
             assert line.get_xdata() == pytest.approx([1 / 3, 1 / 3])
-            assert line.get_ydata() == pytest.approx([0.0, 0.5])  # Higher recall is infeasible at this precision.
+            # Higher recall is infeasible at this precision.
+            assert line.get_ydata() == pytest.approx([0.0, 0.5])
         else:
             assert not ax.lines
     assert all(ax.get_ylabel() == "Projected net gain (s)" for ax in fig.axes[len(spec.LOADS) :])

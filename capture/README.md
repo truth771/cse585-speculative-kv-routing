@@ -47,7 +47,11 @@ python -m capture.job --profile "$PROFILE" --resume "$RUN_ID" --detach
 
 `--detach` puts the runner in its own session with no terminal input. SSH or the supervisor can disconnect without stopping it. The launcher passes the held host and job locks to the runner, so neither another launch nor a resume can overlap it. Omit `--detach` for a foreground run. `--until smoke` or `--until pilot` sets a planned endpoint. Resume keeps that endpoint unless `--until` advances it.
 
-`--status` and `--watch` report lock ownership (`active`), phase, closed-attempt outcome counts, open attempts, and separate capture and archive results. A live job with no recent phase change, ledger entry, or open-attempt event is flagged `stalled`. Set the threshold above normal silent periods for the workload; a stall does not prove a failure or stop the runner. `--watch` prints JSON snapshots and exits 0 on completion, 1 on failure or interruption, or 2 on a stall. Disconnecting or stopping the watcher has no effect on the job.
+`--status` and `--watch` report lock ownership (`active`) and the current phase. They list open attempts, count closed-attempt outcomes, and report capture and archive results separately.
+
+A live job is flagged `stalled` when it produces no phase change, ledger entry, or open-attempt event within the threshold. Set the threshold above normal silent periods for the workload.
+
+`--watch` prints JSON snapshots and exits 0 on completion, 1 on failure or interruption, or 2 on a stall. A stall ends the watch and leaves the runner active. Disconnecting or stopping the watcher also leaves the job active.
 
 Run capture tests with `uv run --locked --group capture pytest tests/test_capture*.py`. On Linux, `tests/test_capture_job.py` tests supervisor disconnect, both stop modes, resume and stall/error reporting without a GPU, Docker, or a model server.
 

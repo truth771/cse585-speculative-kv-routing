@@ -215,9 +215,7 @@ class StagingManager:
 
         if fields.t_send is not None and fields.final_state in (StageState.UNUSED, StageState.ABANDONED):
             fields.wasted_compute_tokens = (
-                max(0, warmup.prefix_len_tokens - fields.cached_tokens)
-                if fields.cached_tokens is not None
-                else None
+                max(0, warmup.prefix_len_tokens - fields.cached_tokens) if fields.cached_tokens is not None else None
             )
             # Worker usage combines local hits and external transfers.
             if fields.mode == "pull":

@@ -333,8 +333,9 @@ def validate(
     """
     candidate_path = run_dir / "converted" / f"{benchmark}.jsonl"
     accepted_path = run_dir / "accepted" / candidate_path.name
-    errors: list[dict[str, Any]] = []
     budget = _MAX_MODEL_LEN - _MARGIN_TOKENS
+
+    errors: list[dict[str, Any]] = []
     candidate_sha256 = None
     candidates: list[Session] = []
     candidate_valid = False

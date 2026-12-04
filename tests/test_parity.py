@@ -206,6 +206,7 @@ def test_upstream_offload_parity(
             for fabric in (reference_fabric, proxy_fabric):
                 p_index = 2 * missing_export_turn
                 prefill, decode = fabric.requests[p_index : p_index + 2]
+
                 assert prefill["kv_out"] is None
                 assert prefill["kv_in"]["do_remote_decode"] is True
                 assert prefill["kv_in"]["do_remote_prefill"] is False

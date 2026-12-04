@@ -24,13 +24,16 @@ class Reason(StrEnum):
     HANDLE_VALID = "handle_valid"
     NO_HANDLE = "no_handle"
     PREFIX_MISMATCH = "prefix_mismatch"
+
     COLD_START = "cold_start"
     BELOW_THRESHOLD = "below_threshold"
     WAIT_TOO_SHORT = "wait_too_short"
     P_INFLIGHT_CAP = "p_inflight_cap"
+
     RESPONSE_NOT_READY = "response_not_ready"
     STALE_EVENT = "stale_event"
     UNKNOWN_SESSION = "unknown_session"
+
     M_ZERO = "m_zero"
     POLICY = "policy"
     NON_TOOL = "non_tool"
@@ -54,6 +57,7 @@ class StageState(StrEnum):
     INFLIGHT = "INFLIGHT"
     READY = "READY"
     FAILED = "FAILED"
+
     USED = "USED"
     UNUSED = "UNUSED"
     FALLBACK = "FALLBACK"
@@ -82,9 +86,11 @@ class WorkerPhase:
     role: str
     kv_in: dict[str, Any] | None = None
     kv_out: dict[str, Any] | None = None
+
     t_send: float | None = None
     t_first_chunk: float | None = None
     t_done: float | None = None
+
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
     status: int | None = None
@@ -128,6 +134,7 @@ class RequestRecord:
     n: int | None
     m_h: int = 0
     m_r: int = 0
+
     route: str = "P>D"
     route_reason: str = Reason.INITIAL
     b: int = 0
@@ -135,11 +142,13 @@ class RequestRecord:
     l_star_m: float | None = None
     handle_state: HandleState = HandleState.ABSENT
     handle_covered_tokens: int = 0
+
     staging_state: StageState | None = None
     late_wait_s: float = 0.0
     reuse_expected: int | None = None
     reuse_cached: int | None = None
     reuse_miss: bool = False
+
     phases: list[WorkerPhase] = field(default_factory=list)
     t_recv: float = 0.0
     t_done: float | None = None
@@ -176,16 +185,19 @@ class ToolCallRecord:
     prefix_len: int
     n_observations: int
     categories: list[str | None]
+
     category_source: str | None = None
     history_n: int | None = None
     p_long: float | None = None
     wait_q50_s: float | None = None
     wait_cover_prob: float | None = None
+
     decision: bool = False
     reason: str = Reason.POLICY
     mode: str | None = None
     b: int | None = None
     l_star_0: float | None = None
+
     m_h: int = 0
     m_r: int = 0
     truth_new_tokens: int | None = None
@@ -223,12 +235,14 @@ class StagingLog:
     t_decide: float
     t_send: float | None = None
     t_done: float | None = None
+
     status: str | None = None
     final_state: StageState | None = None
     http_status: int | None = None
     error: str | None = None
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
+
     handle_consumed: bool = False
     p_lease_unused: bool = False
     wasted_compute_tokens: int | None = 0

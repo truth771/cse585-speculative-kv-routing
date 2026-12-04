@@ -20,18 +20,14 @@ class SyntheticTokenizer:
 
         return [1] * (session.initial_len_tokens or 10)
 
-    def observation_segment_ids(
-        self, observations: list[schema.Observation], _key: object
-    ) -> list[int]:
+    def observation_segment_ids(self, observations: list[schema.Observation], _key: object) -> list[int]:
         """Return synthetic IDs with five overhead tokens and the recorded lengths."""
 
         lengths = [observation.output_len_tokens for observation in observations]
         return [1] * (sum(lengths) + 5)
 
 
-def synthetic_settings(
-    monkeypatch: pytest.MonkeyPatch, max_model_len: int = 1024
-) -> _predictor_traces.ReplaySettings:
+def synthetic_settings(monkeypatch: pytest.MonkeyPatch, max_model_len: int = 1024) -> _predictor_traces.ReplaySettings:
     """Use a download-free tokenizer and a fixed context budget."""
 
     monkeypatch.setattr(tokens, "ChatTokenizer", SyntheticTokenizer)

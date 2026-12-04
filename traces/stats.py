@@ -1,11 +1,10 @@
-"""Summary statistics for a session JSONL file (any source).
+"""Summarize the recorded lengths and outcomes in a session JSONL file.
 
-    python -m traces.stats FILE [--max-model-len 40960]
+Report session counts, token length quantiles, observation lengths, and
+latency coverage. For exact replay lengths and truncation, use
+``python -m replayer.replay --plan-only``.
 
-Prints session/turn counts, token-length quantiles (recorded lengths, no
-chat-template overhead), tool-call counts, observation output lengths and
-latency coverage. Use `python -m replayer.replay --plan-only` for exact
-replayed lengths and truncation.
+Run ``python -m traces.stats FILE [--max-model-len 40960]``.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from typing import Any
 
 import numpy as np
 
@@ -24,16 +24,23 @@ def _q(values: list[float]) -> dict[str, float] | None:
     if not values:
         return None
     a = np.asarray(values, dtype=float)
-    return {"n": int(len(a)), "p50": float(np.percentile(a, 50)), "p90": float(np.percentile(a, 90)),
-            "p99": float(np.percentile(a, 99)), "max": float(a.max())}
+    return {
+        "n": int(len(a)),
+        "p50": float(np.percentile(a, 50)),
+        "p90": float(np.percentile(a, 90)),
+        "p99": float(np.percentile(a, 99)),
+        "max": float(a.max()),
+    }
 
 
-def stats(path: str, max_model_len: int | None = None) -> dict:
+def stats(path: str, max_model_len: int | None = None) -> dict[str, Any]:
+    """Summarize recorded trace fields without constructing replay prompts."""
     n_sessions = 0
     sources: Counter[str] = Counter()
     tools: Counter[str] = Counter()
     kinds: Counter[str] = Counter()
     latency_sources: Counter[str] = Counter()
+
     turns, totals, outputs, assistants, latencies = [], [], [], [], []
     over = 0
     for s in iter_sessions(path):
@@ -71,6 +78,7 @@ def stats(path: str, max_model_len: int | None = None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Print the trace summary as JSON."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("path")
     p.add_argument("--max-model-len", type=int, default=None)

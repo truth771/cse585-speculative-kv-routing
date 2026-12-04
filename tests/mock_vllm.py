@@ -1,24 +1,25 @@
-"""Mock vLLM server for laptop tests and smoke runs (no GPU).
+"""Simulate the vLLM endpoints used by the proxy and replayer in local tests.
 
-Imitates what the replayer and proxy rely on in vLLM 0.34's /v1/completions:
-token-ID prompts, streaming with ``return_token_ids`` (prompt IDs echoed in the
-first chunk), deterministic output lengths, ``include_usage`` with
-``prompt_tokens_details.cached_tokens`` from a block-level prefix cache, and
-the NixlConnector kv_transfer_params handshake:
+The mock accepts token-ID prompts at ``/v1/completions``. With ``return_token_ids``,
+the first chunk echoes the prompt IDs. Output lengths are deterministic.
+When usage is requested, ``prompt_tokens_details.cached_tokens`` reports hits
+from a block-level prefix cache.
 
-    role=producer (P): a request with do_remote_decode returns P's params
-        (do_remote_prefill=True, remote_block_ids, ...). If the request also
-        carries D's remote_block_ids, P "pulls" the tokens it lacks locally
-        (recorded), unless the count is below kv_recompute_threshold.
-    role=consumer (D): a request with do_remote_prefill pulls from P
-        (recorded); in bidirectional mode the final stream chunk carries D's
-        params (do_remote_decode=True, optional remote_num_tokens, expiry).
-    role=plain: no connector.
+A producer returns its own ``kv_transfer_params`` on a request with
+``do_remote_decode``. Its response includes ``do_remote_prefill`` and block IDs.
+If the request carries the consumer's block IDs, the producer records a pull
+for tokens missing locally when the count meets ``kv_recompute_threshold``.
 
-It rejects the top-level "agentic" field (HTTP 400). Shared MockFabric
-instances enforce D-handle lifetime and single use by request ID; they do
-not validate transferred block contents or P handles. Generated IDs depend
-on prompt length, not token values, so tests must check prompts separately.
+A consumer records a pull from the producer on a request with
+``do_remote_prefill``. In bidirectional mode, the final chunk carries the
+consumer's connector parameters, including ``do_remote_decode``, expiry, and
+optional ``remote_num_tokens``. Plain servers have no connector.
+
+The mock rejects the top-level ``agentic`` field with HTTP 400. A shared
+``MockFabric`` enforces the consumer handle lifetime and single use by request ID.
+The mock does not validate transferred block contents or producer handles.
+Tests must compare prompts separately from generated IDs, which depend only
+on prompt length.
 
     python -m tests.mock_vllm --port 8100 --role producer --name P
 """
@@ -93,6 +94,7 @@ class MockFabric:
     direct_returns_handle: bool = False
     cache_align_tokens: int = BLOCK
     clock: Callable[[], float] = time.monotonic
+
     requests: list[dict[str, Any]] = field(default_factory=list)
     _handles: dict[str, tuple[float, dict[str, int]]] = field(default_factory=dict, init=False)
     _prefill_faults: list[_PrefillFault] = field(default_factory=list, init=False)
@@ -198,11 +200,13 @@ class MockState:
     recompute_threshold: int = 64
     engine_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     side_port: int = 5600
+
     requests: list[dict[str, Any]] = field(default_factory=list)
     block_hashes: set[bytes] = field(default_factory=set)
     prefix_queries: int = 0
     prefix_hits: int = 0
     held: dict[str, int] = field(default_factory=dict)
+
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
     omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None

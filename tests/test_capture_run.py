@@ -45,11 +45,13 @@ def test_host_cleanup_when_capture_stages_fail(
     monkeypatch.setattr(run, "docker", docker)
     monkeypatch.setattr(run, "_compute_processes", lambda: "")
     monkeypatch.setattr(run, "reap_owned_processes", lambda _: None)
+
     monkeypatch.setattr(run, "_server", lambda *_: nullcontext(("http://127.0.0.1:8000/v1", lambda: None)))
     monkeypatch.setattr(run, "retrieval", lambda *_: nullcontext("retrieval"))
     monkeypatch.setattr(run, "_probe_model", lambda *_, **_options: None)
     monkeypatch.setattr(run, "_probe_sandbox", lambda *_: None)
     monkeypatch.setattr(run, "ensure_retrieval", lambda *_: None)
+
     monkeypatch.setattr(run, "swe_image_is_local", lambda _: False)
     monkeypatch.setattr(run, "prune_swe_image", lambda image: docker("image", "rm", image))
     monkeypatch.setattr(run, "_stages", fail_stage)
@@ -98,15 +100,18 @@ def test_resume_before_manifest_rebuilds_setup(
     profile = {"capture_root": str(tmp_path), "host_label": "test"}
     recovered = []
     captured = []
+
     monkeypatch.setattr(run, "_load_profile", lambda _: profile)
     monkeypatch.setattr(run, "_recover_services", recovered.append)
     monkeypatch.setattr(run, "_host_preflight", lambda _: {})
+
     monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17, "salt": "test"}, "paths": {}})
     monkeypatch.setattr(run, "image_ids", lambda _: {BCP: "bcp-image"})
     monkeypatch.setattr(run, "load_prompts", lambda *_: {SWE: {"swe-task": "prompt"}, BCP: {"bcp-task": "prompt"}})
     monkeypatch.setattr(run, "swe_image", lambda _: "swe-image")
     monkeypatch.setattr(run, "merged_config", lambda *_: {})
     monkeypatch.setattr(run, "build_manifest", lambda *_: {"identity": "test"})
+
     monkeypatch.setattr(
         run, "write_run_metadata", lambda directory, manifest, *_: write_json(directory / "manifest.json", manifest)
     )
@@ -368,16 +373,19 @@ def test_supplemental_resume_keeps_selection_without_reopening_source(
     monkeypatch.setattr(run, "_load_profile", lambda _: {"capture_root": str(tmp_path), "host_label": "host"})
     monkeypatch.setattr(run, "_recover_services", lambda _: None)
     monkeypatch.setattr(run, "_host_preflight", lambda _: {})
+
     monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17}, "paths": {}, "sha256": {}})
     monkeypatch.setattr(run, "load_prompts", lambda *_: {SWE: {task.task_id: "prompt" for task in tasks}})
     monkeypatch.setattr(run, "supplemental_tasks", select)
     monkeypatch.setattr(run, "swe_image", image_for)
     monkeypatch.setattr(run, "merged_config", lambda *_: {})
+
     monkeypatch.setattr(
         run, "write_run_metadata", lambda path, manifest, *_: write_json(path / "manifest.json", manifest)
     )
     monkeypatch.setattr(run, "_capture_on_host", capture)
     monkeypatch.setattr(run, "finish", lambda *_: None)
+
     profile = tmp_path / "profile.yaml"
     write_json(profile, {})
 
@@ -388,6 +396,7 @@ def test_supplemental_resume_keeps_selection_without_reopening_source(
     assert image_requests == ["new1"]
     expected = [replace(task, image="image:new1") if task.task_id == "new1" else task for task in tasks]
     assert captures == [{SWE: expected}, {SWE: expected}]
+
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["supplement"] == {
         "source_run_id": "baseline",

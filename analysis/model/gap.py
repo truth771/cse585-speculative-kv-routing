@@ -185,6 +185,7 @@ class _Row(TypedDict):
     victim_s: float
     cost_s: float
     bound_s: float
+
     misroute_s: float
     exposed_s: float
     wasted_s: float
@@ -244,11 +245,13 @@ class _Replay:
         self.policy = policy
         self.prediction_s = prediction_s
         self.force_recompute = force_recompute
+
         self.cache = _PrefixCache(p)
         self.handles: dict[int, _Handle] = {}
         self.pending: list[tuple[int, _Event, int, int, Callable[[int], None]]] = []
         self.order = count()
         self.rows: list[_Row] = []
+
         self.waste_weights = spec.staging_waste_coefficients(b)
         self.history: dict[str, _History] = {}
         self.threshold_tokens = threshold_tokens
@@ -290,6 +293,7 @@ class _Replay:
             trace.prefix_tokens // self.p.block_tokens * self.p.block_tokens,
             launch_elapsed_s,
         )
+
         # A window starts at first emission; subsequent calls start at modeled
         # response completion, so the observed time to prefix readiness has elapsed.
         elapsed_ticks = _event_ticks(ready_s) if index else 0
@@ -704,6 +708,7 @@ def main() -> None:
     parser.add_argument("--prediction-s", type=float, default=0.0)
     parser.add_argument("--stage-mode", choices=("pull", "recompute"), default="pull")
     args = parser.parse_args()
+
     if not cost.is_nonnegative_seconds(args.prediction_s):
         parser.error("--prediction-s must be finite and nonnegative")
     outputs = gap_reports.report_paths(args.output_dir)

@@ -89,6 +89,7 @@ class RoutingTable(TypedDict):
     x_eval_tokens: int
     transfer: _TransferRow
     recompute: _RecomputeRow
+
     t_miss_grid_s: list[float]
     by_b: list[LoadRow]
 
@@ -168,6 +169,19 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
     }
 
 
+def _space_grid_values(text: str, item_prefix: str) -> str:
+    # Group the exposure and threshold grids at the same offsets.
+    lines = []
+    values = 0
+    for line in text.splitlines(keepends=True):
+        if line.startswith(item_prefix):
+            if values and values % 24 == 0:
+                lines.append("\n")
+            values += 1
+        lines.append(line)
+    return "".join(lines)
+
+
 def table_yaml(table: RoutingTable) -> str:
     """Serialize a routing table with the published section order and spacing.
 
@@ -177,12 +191,20 @@ def table_yaml(table: RoutingTable) -> str:
     Returns:
         YAML text with a trailing newline.
     """
-    sections = {"transfer", "recompute", "t_miss_grid_s", "by_b"}
+    sections = []
+    for key, value in table.items():
+        if key == "by_b" and table["by_b"]:
+            rows = (yaml.safe_dump([row], sort_keys=False) for row in table["by_b"])
+            text = "by_b:\n" + "\n".join(_space_grid_values(row, "  - ") for row in rows)
+        else:
+            text = yaml.safe_dump({key: value}, sort_keys=False)
+            if key == "t_miss_grid_s":
+                text = _space_grid_values(text, "- ")
 
-    return "".join(
-        ("\n" if key in sections else "") + yaml.safe_dump({key: value}, sort_keys=False)
-        for key, value in table.items()
-    )
+        if key in {"transfer", "recompute", "t_miss_grid_s", "by_b"}:
+            sections.append("\n")
+        sections.append(text)
+    return "".join(sections)
 
 
 def publish_table(destination: Path, table: RoutingTable) -> None:

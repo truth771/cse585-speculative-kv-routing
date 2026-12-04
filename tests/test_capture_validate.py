@@ -39,11 +39,13 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
     tok = CaptureTokenizer()
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
     monkeypatch.setattr(converter, "tok", tok, raising=False)
+
     converter.run_dir = tmp_path
     converter.benchmark = BENCHMARK
     converter.source = f"{BENCHMARK}/mini-swe-agent/{HOST}"
     converter.tokenizer_name = "synthetic"
     converter.revision = "revision"
+
     converter.eot_ids = {99}
     converter.think_tokens = 4
     converter.malformed_wrapper_tokens = 9
@@ -59,6 +61,7 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
             "seed": 17,
         },
     }
+
     monkeypatch.setattr(validator, "assert_isolated", lambda *_: None)
     monkeypatch.setattr(planning, "ChatTokenizer", lambda *_, **__: tok)
     write_json(
@@ -164,6 +167,7 @@ def _record_attempt(
     messages.append({"role": "exit", "content": exit_status, "extra": exit_extra})
     result = {"termination": termination, **exit_extra}
     events.append({"event": "attempt_end", **result})
+
     write_jsonl(path / "events.jsonl", (row | {"event_version": 1} for row in events))
     (path / "traj.json").write_text(json.dumps({"messages": messages}))
     (path / "result.json").write_text(json.dumps(result))
@@ -196,11 +200,13 @@ def test_accepted_file_and_coverage_share_the_same_plans(
     assert [s.session_id for s in load_sessions(candidate)] == list(ids.values())
     assert [s.session_id for s in load_sessions(accepted)] == [ids["accepted"], ids["context"]]
     assert acceptance["accepted_session_ids"] == [ids["accepted"], ids["context"]]
+
     assert acceptance["candidate_sha256"] == sha256_file(candidate)
     assert acceptance["accepted_sha256"] == sha256_file(accepted)
     assert acceptance == json.loads((tmp_path / "validation" / f"{BENCHMARK}.json").read_text())
     assert acceptance["budget_tokens"] == acceptance["replay"]["budget_tokens"] == 40960
     assert acceptance["replay"]["margin_tokens"] == 0
+
     assert acceptance["errors"] == [
         {
             "session_id": ids["dropped"],
@@ -241,11 +247,13 @@ def test_full_render_allows_literal_elision_marker_but_rejects_an_extra_wrapper(
 
     source = merged_config(BENCHMARK, load_pins())["model"]["observation_template"]
     template = Template(source, undefined=StrictUndefined)
+
     output = {"output": "literal <elided_chars> marker\n", "returncode": -1, "exception_info": "timed out"}
     content = template.render(output=output)
     extra = {"raw_output": output["output"], "returncode": -1, "exception_info": "timed out"}
     tool = extra | {"timed_out": True}
     message = {"role": "user", "content": content, "extra": extra | {"exception_type": "TimeoutExpired"}}
+
     validator._tool_observation(0, message, {"content": content}, tool, template)
 
     malformed = "<output>truncated</output>\n" + content

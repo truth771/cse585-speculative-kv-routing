@@ -30,9 +30,7 @@ class FixtureTokenizer:
         assert session.initial_len_tokens is not None
         return list(range(session.initial_len_tokens))
 
-    def observation_segment_ids(
-        self, observations: list[Observation], seed: tuple[str, int]
-    ) -> list[int]:
+    def observation_segment_ids(self, observations: list[Observation], seed: tuple[str, int]) -> list[int]:
         lengths = [observation.output_len_tokens for observation in observations]
         return [6000 + seed[1]] * sum(lengths)
 
@@ -61,6 +59,7 @@ def _assert_worker_traffic(
     prefill_by_id = {rec["request_id"]: rec for rec in p.requests}
     sent_stages = [row for row in records if row["event"] == "staging" and row["t_send"] is not None]
     stage_by_turn = {stage["turn_idx"]: stage for stage in sent_stages}
+
     assert len(prefill_by_id) == len(p.requests)
     assert len(stage_by_turn) == len(sent_stages)
     assert len(d.requests) == len(decode_outputs) == len(max_tokens)
@@ -206,11 +205,13 @@ def test_real_replayer_routes_and_equivalent_outputs(
         if policy == "predictive":
             events = [row["event"] for row in records]
             assert events.count("predictor_preload") == 1
+
             updates = [row for row in records if row["event"] == "predictor_update"]
             n_by_turn = {row["turn_idx"]: row["n"] for row in requests}
             assert len(updates) == 3
             # Each update records the routed append of the resume after its tool call.
             assert [row["append_tokens"] for row in updates] == [n_by_turn[row["turn_idx"] + 1] for row in updates]
+
             tool = [row for row in records if row["event"] == "tool_call"]
             assert [row["decision"] for row in tool] == [True, False, True]
             stages = [row for row in records if row["event"] == "staging"]

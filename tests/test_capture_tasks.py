@@ -102,6 +102,7 @@ def source_run(tmp_path: Path) -> tuple[Path, dict[str, Any], list[str]]:
     tasks = source / "tasks" / f"{SWE}.json"
     write_json(tasks, serialize([Task(task_id, None) for task_id in ids]))
     write_json(source / "status.json", {"status": "complete"})
+
     inputs = {"pins": {"seed": 17}, "sha256": {"fixture": "digest"}}
     write_json(
         source / "manifest.json",

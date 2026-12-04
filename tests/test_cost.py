@@ -161,6 +161,7 @@ def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) 
     expected_threshold = 537
     staged, unstaged = cost.final_thresholds(4, m_h, 0)
     assert staged == expected_threshold < unstaged
+
     stage_s, _ = cost.staging_cost(4, m_h, 0)
     truth = OracleTruth(expected_threshold, stage_s / 2)
     event = ToolEvent(categories=("cat",), b=4, m_h=m_h, m_r=0, mode="pull", oracle=truth)

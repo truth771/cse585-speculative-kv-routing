@@ -89,10 +89,12 @@ class SessionState:
     cache_salt: str | None
     turn: Turn
     source: str = ""
+
     prefix: list[int] = field(default_factory=list)
     p_len: int = 0
     cache_epoch: int = 0
     d_handle: DHandle | None = None
+
     resuming_warmup: Warmup | None = None
     ended: bool = False
 

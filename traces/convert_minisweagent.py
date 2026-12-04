@@ -151,6 +151,7 @@ class MiniSweAgentConverter:
         self.manifest = json.loads((run_dir / "manifest.json").read_text())
         self.benchmark = benchmark
         self.source = f"{benchmark}/mini-swe-agent/{self.manifest['host_label']}"
+
         pin = self.manifest["pins"]["model"]
         self.revision = pin["revision"]
         self.tokenizer_name = pin["repo"]
@@ -159,6 +160,7 @@ class MiniSweAgentConverter:
             revision=self.revision,
             chat_template_kwargs=self.manifest["chat_template_kwargs"],
         )
+
         self.eot_ids = {self.tok.hf.eos_token_id, *self.tok.encode("<|im_end|>")}
         self.think_tokens = self.tok.count_text_tokens("<think>\n\n</think>\n\n")
         self.malformed_wrapper_tokens = self.tok.count_text_tokens(

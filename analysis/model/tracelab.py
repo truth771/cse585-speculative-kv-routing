@@ -119,6 +119,7 @@ class _Round:
     output_tokens: int | None
     tool_results: int | None
     user_messages: int | None
+
     calls: tuple[_ToolTiming, ...]
     tool_result_ids: tuple[str | None, ...]
     last_assistant_output_us: int | None

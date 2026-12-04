@@ -43,12 +43,14 @@ def read_model_pin(path: Path = VERSIONS_LOCK) -> tuple[str, str]:
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
+    """Read a YAML configuration, using an empty mapping for an empty file."""
     with open(path) as f:
         data = yaml.safe_load(f)
     return data or {}
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy with nested mappings merged and other values replaced."""
     out = copy.deepcopy(base)
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
@@ -59,6 +61,7 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 
 def set_dotted(cfg: dict[str, Any], dotted: str, value: Any) -> None:
+    """Set a dotted configuration key, replacing non-mapping parents as needed."""
     keys = dotted.split(".")
     node = cfg
     for key in keys[:-1]:
@@ -69,6 +72,7 @@ def set_dotted(cfg: dict[str, Any], dotted: str, value: Any) -> None:
 
 
 def get_dotted(cfg: dict[str, Any], dotted: str, default: Any = None) -> Any:
+    """Look up a dotted configuration key or return its fallback value."""
     node: Any = cfg
     for key in dotted.split("."):
         if not isinstance(node, dict) or key not in node:
@@ -116,10 +120,12 @@ def deployment_instances(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def instance_host(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
+    """Resolve a worker-specific host, falling back to the deployment host."""
     return inst.get("host") or cfg.get("network", {}).get("host", "127.0.0.1")
 
 
 def instance_url(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
+    """Build the worker's HTTP base URL from its resolved host and port."""
     return f"http://{instance_host(cfg, inst)}:{inst['port']}"
 
 

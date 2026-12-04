@@ -26,9 +26,7 @@ class SyntheticTokenizer:
         assert session.initial_len_tokens is not None
         return [1] * session.initial_len_tokens
 
-    def observation_segment_ids(
-        self, observations: Sequence[Observation], _key: Sequence[object]
-    ) -> list[int]:
+    def observation_segment_ids(self, observations: Sequence[Observation], _key: Sequence[object]) -> list[int]:
         [observation] = observations
         length = observation.output_len_tokens
         return [1] * (length + 5)
@@ -38,12 +36,15 @@ class SyntheticTokenizer:
 def converter(monkeypatch: pytest.MonkeyPatch) -> MiniSweAgentConverter:
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
     monkeypatch.setattr(converter, "tok", SyntheticTokenizer(), raising=False)
+
     converter.source = "swebench-verified/mini-swe-agent/linux-4090"
     converter.tokenizer_name = "Qwen/Qwen3-1.7B"
     converter.revision = "revision"
+
     converter.eot_ids = {99}
     converter.think_tokens = 4
     converter.malformed_wrapper_tokens = 9
+
     converter.manifest = {
         "sampling": {"seed": 17},
         "pins": {"chat_template_sha256": "hash", "vllm_version": "0.34.0", "harness": "2.4.6", "seed": 17},

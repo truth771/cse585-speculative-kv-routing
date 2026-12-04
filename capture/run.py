@@ -116,6 +116,7 @@ def _host_preflight(profile: dict[str, Any]) -> dict[str, Any]:
     gpus = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).splitlines()
     if platform.machine() != "x86_64" or len(gpus) != 1 or "RTX 4090" not in gpus[0]:
         raise RuntimeError(f"capture requires an x86_64 host with one RTX 4090, found {platform.machine()}, {gpus}")
+
     n = profile["concurrency"]
     required_cpus = n * profile["sandbox_cpus"] + profile["retrieval_cpus"] + profile["reserve_cpus"]
     required_gib = n * profile["sandbox_gib"] + profile["retrieval_gib"] + profile["reserve_gib"]

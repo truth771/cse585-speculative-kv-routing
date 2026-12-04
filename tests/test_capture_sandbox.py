@@ -21,6 +21,7 @@ def test_build_receipts_follow_image_inputs(tmp_path: Path, monkeypatch: pytest.
     sandbox_files = tmp_path / "build"
     shutil.copytree(sandbox.SANDBOX_FILES, sandbox_files)
     monkeypatch.setattr(sandbox, "SANDBOX_FILES", sandbox_files)
+
     code = tmp_path / "upstream"
     (code / "searcher").mkdir(parents=True)
     tokenizer = tmp_path / "tokenizer-revision"

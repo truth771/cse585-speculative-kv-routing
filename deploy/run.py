@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
     p.add_argument("--target", choices=["proxy", "vllm"], default=None)
+
     p.add_argument("--sessions", default=None)
     p.add_argument("--run-id", default=None)
     p.add_argument("--reuse-servers", action="store_true")
@@ -53,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     args = p.parse_args(argv)
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -131,8 +133,7 @@ def main(argv: list[str] | None = None) -> int:
             if proxy_proc.proc is None or proxy_proc.proc.returncode not in (0, -signal.SIGTERM):
                 raise RuntimeError(f"proxy did not exit gracefully; see {proxy_proc.log_path}")
             if not any(
-                row["event"] == "proxy_drained" and row.get("run_id") == run_id
-                for row in load_proxy_events(run_dir)
+                row["event"] == "proxy_drained" and row.get("run_id") == run_id for row in load_proxy_events(run_dir)
             ):
                 raise RuntimeError(f"proxy did not confirm drain for {run_id}; see {proxy_proc.log_path}")
             asyncio.run(snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after"))

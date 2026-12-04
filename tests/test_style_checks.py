@@ -63,6 +63,12 @@ def test_python_writing_uses_tokens_and_checks_comment_rules() -> None:
     ]
 
 
+def test_spdx_directives_are_not_prose_comments() -> None:
+    source = "# SPDX-License-Identifier: Apache-2.0\n# SPDX-FileCopyrightText: Copyright contributors\n"
+
+    assert list(check_writing.python_writing(source, ast.parse(source))) == []
+
+
 def test_docstring_reports_section_order_at_the_source_line() -> None:
     source = (
         "def example(value):\n"
