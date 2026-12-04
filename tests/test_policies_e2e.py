@@ -14,6 +14,7 @@ from analysis.equivalence import compare
 from common.config import REPO_ROOT, instance_host
 from common.util import read_jsonl
 from proxy.server import create_app
+from replayer import planning
 from replayer import replay as replay_module
 from replayer.session import SessionPlan
 from tests.conftest import ServerThread, free_port
@@ -119,12 +120,17 @@ def test_real_replayer_routes_and_equivalent_outputs(
     cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def tokenizer(
-        name: str, filler_corpus: Path | None, filler_seed: int, *, revision: str | None = None
+        name: str,
+        filler_corpus: Path | None,
+        filler_seed: int,
+        *,
+        revision: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> FixtureTokenizer:
         assert name == "synthetic" and revision is None
         return FixtureTokenizer()
 
-    monkeypatch.setattr(replay_module, "ChatTokenizer", tokenizer)
+    monkeypatch.setattr(planning, "ChatTokenizer", tokenizer)
     source = REPO_ROOT / "tests/fixtures/staging_sessions.jsonl"
 
     expectations = {

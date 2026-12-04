@@ -1,0 +1,19 @@
+agent:
+  cost_limit: 0
+
+model:
+  model_class: capture.instrumented.InstrumentedTextModel
+  cost_tracking: ignore_errors
+  # Keep the stock short-output format without eliding long tool results.
+  observation_template: |
+    {% if output.exception_info -%}
+    <exception>{{output.exception_info}}</exception>
+    {% endif -%}
+    <returncode>{{output.returncode}}</returncode>
+    <output>
+    {{ output.output -}}
+    </output>
+
+environment:
+  environment_class: capture.instrumented.InstrumentedDockerEnvironment
+  container_timeout: 24h

@@ -1,0 +1,20 @@
+host_label: linux-4090
+capture_root: /root/cse585-traces/runs
+vllm_port: 8000
+
+concurrency: 2
+sandbox_cpus: 2
+sandbox_gib: 8
+retrieval_cpus: 2
+retrieval_gib: 8
+reserve_cpus: 4
+reserve_gib: 16
+
+stage_budget_s:
+  smoke: 7200
+  pilot: 43200
+  expansion: 86400
+
+networks:
+  swebench-verified: bridge
+  browsecomp-plus: cse585-bcp

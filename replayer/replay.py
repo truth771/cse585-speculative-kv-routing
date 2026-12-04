@@ -25,191 +25,20 @@ import asyncio
 import json
 import logging
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import numpy as np
 
-from common.config import (
-    ROUTE_HEADER,
-    deployment_instances,
-    get_dotted,
-    instance_url,
-    load_config,
-    proxy_url,
-    resolve_path,
-)
-from common.util import JsonlWriter, now, sha256_file, stable_hash
-from replayer.latency import LatencyModel
-from replayer.session import DroppedSession, SessionPlan, TurnPlan, plan_session
-from replayer.tokens import ChatTokenizer
-from traces.schema import load_sessions
+from common.config import ROUTE_HEADER, get_dotted, load_config, resolve_path
+from common.util import JsonlWriter, now, stable_hash
+from replayer.options import ReplayOptions
+from replayer.planning import build_plans
+from replayer.session import SessionPlan, TurnPlan
 
 log = logging.getLogger("replayer")
-
-
-# ---- options ------------------------------------------------------------------
-
-
-@dataclass
-class ReplayOptions:
-    sessions_file: Path
-    target: str  # "proxy" | "vllm"
-    target_url: str
-    served_model: str
-    tokenizer: str
-    max_model_len: int
-    margin_tokens: int
-    mode: str  # "open" | "closed"
-    rate: float
-    concurrency: int
-    num_sessions: int | None
-    max_in_flight: int | None
-    latency_scale: float
-    seed: int
-    filler_seed: int
-    filler_corpus: Path | None
-    temperature: float
-    allow_repeat: bool
-    ignore_eos: bool
-    log_token_ids: bool
-    request_timeout_s: float
-    latency_model: Path
-    policy_label: str
-    run_id: str
-    metrics_servers: dict[str, str] = field(default_factory=dict)
-    tokenizer_revision: str | None = None
-
-    @classmethod
-    def from_config(cls, cfg: dict[str, Any], run_id: str) -> "ReplayOptions":
-        r = cfg["replay"]
-        target = r.get("target", "proxy")
-        target_url = r.get("target_url") or default_target_url(cfg, target)
-        sessions_file = resolve_path(r.get("sessions_file"))
-        if sessions_file is None:
-            raise ValueError("replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...)")
-        model = cfg["model"]
-        tokenizer = model.get("tokenizer") or model["name"]
-        return cls(
-            sessions_file=sessions_file,
-            target=target,
-            target_url=target_url.rstrip("/"),
-            served_model=model["served_name"],
-            tokenizer=tokenizer,
-            max_model_len=int(model["max_model_len"]),
-            margin_tokens=int(r.get("margin_tokens", 512)),
-            mode=r.get("mode", "open"),
-            rate=float(r.get("rate") or 0.0),
-            concurrency=int(r.get("concurrency") or 1),
-            num_sessions=r.get("num_sessions"),
-            max_in_flight=r.get("max_in_flight"),
-            latency_scale=float(r.get("latency_scale", 1.0)),
-            seed=int(r.get("seed", 0)),
-            filler_seed=int(r.get("filler_seed", 0)),
-            filler_corpus=resolve_path(r.get("filler_corpus")),
-            temperature=float(r.get("temperature", 0.0)),
-            allow_repeat=bool(r.get("allow_repeat", False)),
-            ignore_eos=bool(r.get("ignore_eos", True)),
-            log_token_ids=bool(r.get("log_token_ids", False)),
-            request_timeout_s=float(r.get("request_timeout_s", 900)),
-            latency_model=resolve_path(r.get("latency_model", "deploy/latency.yaml")),  # type: ignore[arg-type]
-            policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
-            run_id=run_id,
-            metrics_servers=metrics_servers(cfg),
-            tokenizer_revision=model.get("revision") if tokenizer == model["name"] else None,
-        )
-
-
-def metrics_servers(cfg: dict[str, Any]) -> dict[str, str]:
-    try:
-        return {name: instance_url(cfg, inst) for name, inst in deployment_instances(cfg).items()}
-    except KeyError:
-        return {}
-
-
-def default_target_url(cfg: dict[str, Any], target: str) -> str:
-    if target == "proxy":
-        return proxy_url(cfg)
-    if target == "vllm":
-        insts = deployment_instances(cfg)
-        if len(insts) != 1:
-            raise ValueError("replay.target=vllm needs a single-instance deployment (or set replay.target_url)")
-        return instance_url(cfg, next(iter(insts.values())))
-    raise ValueError(f"unknown replay.target {target!r}")
-
-
-# ---- planning -------------------------------------------------------------------
-
-
-def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]:
-    sessions = load_sessions(opts.sessions_file)
-    if not sessions:
-        raise ValueError(f"{opts.sessions_file} has no sessions")
-    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed, revision=opts.tokenizer_revision)
-    latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
-    mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
-    if mismatched:
-        log.warning("sessions were tokenized with %s, serving tokenizer is %s; lengths are used as given",
-                    mismatched, opts.tokenizer)
-
-    rng = np.random.default_rng([opts.seed, stable_hash("session-order")])
-    order = rng.permutation(len(sessions)).tolist()
-    want = opts.num_sessions or len(sessions)
-    if want > len(sessions) and not opts.allow_repeat:
-        raise ValueError(f"num_sessions={want} > {len(sessions)} sessions in file; set replay.allow_repeat=true to reuse")
-
-    plans: list[SessionPlan] = []
-    dropped: dict[str, str] = {}
-    copy_idx = 0
-    pos = 0
-    # Walk the shuffled order (cycling if repeats are allowed) until we have
-    # `want` plans or run out of distinct sessions.
-    while len(plans) < want:
-        if pos == len(order):
-            if not opts.allow_repeat or not plans:
-                break
-            copy_idx += 1
-            pos = 0
-        s = sessions[order[pos]]
-        pos += 1
-        replay_id = s.session_id if copy_idx == 0 else f"{s.session_id}#{copy_idx}"
-        # Repeated copies get a cache salt so they cannot hit each other's
-        # prefix cache (identical token sequences would otherwise share KV).
-        salt = None if copy_idx == 0 else f"copy{copy_idx}-{stable_hash(replay_id)}"
-        try:
-            plans.append(plan_session(s, tok, latency, opts.max_model_len, opts.margin_tokens, replay_id, salt))
-        except DroppedSession as e:
-            dropped[replay_id] = str(e)
-
-    n_trunc = sum(p.truncated for p in plans)
-    report = {
-        "sessions_file": str(opts.sessions_file),
-        "sessions_file_sha256": sha256_file(opts.sessions_file),
-        "tokenizer": opts.tokenizer,
-        "tokenizer_revision": opts.tokenizer_revision,
-        "n_in_file": len(sessions),
-        "n_planned": len(plans),
-        "n_dropped": len(dropped),
-        "dropped": dropped,
-        "n_truncated": n_trunc,
-        "turns_trace": sum(p.n_turns_trace for p in plans),
-        "turns_planned": sum(len(p.turns) for p in plans),
-        "max_model_len": opts.max_model_len,
-        "margin_tokens": opts.margin_tokens,
-        "total_tokens_p50": float(np.median([p.total_tokens for p in plans])) if plans else None,
-        "total_tokens_max": max((p.total_tokens for p in plans), default=None),
-        "wait_sources": _count(t.wait_source for p in plans for t in p.turns),
-    }
-    return plans, report
-
-
-def _count(items) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for x in items:
-        out[x] = out.get(x, 0) + 1
-    return out
 
 
 # ---- HTTP client --------------------------------------------------------------------

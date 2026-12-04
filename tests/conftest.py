@@ -4,14 +4,18 @@ import copy
 import socket
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import uvicorn
 import yaml
 
 from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, read_model_pin, resolve
+
+if TYPE_CHECKING:
+    from replayer.tokens import ChatTokenizer
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
 TOKENIZER, TOKENIZER_REVISION = read_model_pin()
@@ -119,3 +123,13 @@ def run_dir(tmp_path: Path) -> Iterator[Path]:
     d = tmp_path / "run"
     d.mkdir()
     yield d
+
+
+@pytest.fixture(scope="module")
+def qwen3_tokenizer() -> ChatTokenizer:
+    """Load the real capture tokenizer; a missing pin or snapshot fails the tests."""
+    from deploy.capture_env import read_model_pin
+    from replayer.tokens import ChatTokenizer
+
+    model, revision = read_model_pin()
+    return ChatTokenizer(model, revision=revision, chat_template_kwargs={"enable_thinking": False})

@@ -8,9 +8,11 @@ appending, so every request's prompt is an exact token prefix of the next one
     after each turn: + generated IDs (from vLLM) + observation segment
     observation segment = end-of-turn + wrapped observations + assistant header
 
-The wrapper text comes from the tokenizer's chat template with thinking
-disabled. Keep each generation prompt in the token history: rerendering a
-completed conversation can remove earlier generation-only template tokens.
+The wrapper text is discovered by rendering the tokenizer's own chat template
+with placeholder strings, so nothing here is specific to one model family.
+For Qwen2.5 a tool result segment is:
+
+    <|im_end|>\\n<|im_start|>user\\n<tool_response>\\n{output}\\n</tool_response><|im_end|>\\n<|im_start|>assistant\\n
 """
 
 from __future__ import annotations
@@ -76,7 +78,12 @@ class FillerSource:
 
 
 class ChatTokenizer:
-    """Render append-only prompts with the serving model's tokenizer."""
+    """Render prompts and incremental segments with one tokenizer and template configuration.
+
+    All renders use the same template variables, including those used to
+    discover observation wrappers. Keep the options fixed after construction:
+    cached wrappers are keyed only by their rendered roles.
+    """
 
     def __init__(
         self,
@@ -85,15 +92,27 @@ class ChatTokenizer:
         filler_seed: int = 0,
         *,
         revision: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        """Load the tokenizer from a repository revision or a local path."""
+        """Load a tokenizer and set the variables used for every template render.
+
+        Args:
+            name_or_path: Model repository or local tokenizer directory.
+            filler_corpus: Corpus path for synthetic text, or None to sample tokenizer vocabulary IDs.
+            filler_seed: Seed for deterministic filler selection.
+            revision: Tokenizer repository revision, or None for the default revision.
+            chat_template_kwargs: Render variables from the trace, or None for template defaults.
+        """
         from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
+        if tokenizer is None or not getattr(tokenizer, "chat_template", None):
+            raise ValueError(f"tokenizer {name_or_path} has no chat template")
 
         self.name = name_or_path
         self.revision = revision
-        self.hf = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
-        if not getattr(self.hf, "chat_template", None):
-            raise ValueError(f"tokenizer {name_or_path} has no chat template")
+        self.hf = tokenizer
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)
         self._segment_pieces = lru_cache(maxsize=256)(self._segment_pieces_uncached)
 
@@ -114,7 +133,11 @@ class ChatTokenizer:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
     ) -> str:
         return self.hf.apply_chat_template(
-            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
+            messages,
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **self.chat_template_kwargs,
         )
 
     # ---- initial prompt ---------------------------------------------------
@@ -162,7 +185,12 @@ class ChatTokenizer:
         return tuple(pieces)
 
     def segment_pieces(self, observations: Sequence[Observation]) -> tuple[str, ...]:
-        roles = tuple(ROLE_FOR_KIND[o.kind] for o in observations)
+        """Return wrappers for the roles seen by the model during capture.
+
+        For example, mini-SWE-agent delivers command results as user messages;
+        using the tool role would add tags the model did not see.
+        """
+        roles = tuple(o.role or ROLE_FOR_KIND[o.kind] for o in observations)
         return self._segment_pieces(roles)
 
     def observation_segment_ids(self, observations: Sequence[Observation], key: Sequence[Any]) -> tuple[list[int], list[int]]:

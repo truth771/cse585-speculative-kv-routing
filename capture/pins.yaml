@@ -1,0 +1,42 @@
+# Capture-specific pins. The model revision and vLLM version come from
+# deploy/versions.lock.
+chat_template_sha256: a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8
+harness: "2.4.6"
+harness_commit: a83fcae82d2a08f0ee0c688f9d137b3566c097f8
+salt: cse585-v1
+seed: 17
+swebench:
+  repo: princeton-nlp/SWE-bench_Verified
+  revision: c104f840cc67f8b6eec6f759ebc8b2693d585d4a
+browsecomp:
+  repo: Tevatron/browsecomp-plus
+  revision: 144cff8e35b5eaef7e526346aa60774a9deb941f
+index:
+  repo: Tevatron/browsecomp-plus-indexes
+  revision: b3f37f70c33829eb09d04784a54277a31871fd63
+snippet_tokenizer:
+  repo: Qwen/Qwen3-0.6B
+  revision: c1899de289a04d12100db370d81485cdf75e47ca
+browsecomp_code:
+  repo: https://github.com/texttron/BrowseComp-Plus.git
+  revision: 046949032b0328319cc9a02663a759ec601d9402
+
+# Expected bytes for the generated query file and every mounted BM25 index file.
+input_sha256:
+  queries: 0374946363a5c59f4d3707fa9c31b9e5152269c0f024668a71687dda4e48a85e
+  index:
+    bm25/_3.fdm: fc9944ba7f16c140c2e8d99ac64d252eb78f58aac4ac309b48f80a18c81e3ee7
+    bm25/_3.fdt: 756db803e706c6f372c5b9ff7ae90a7ebbc511812026d4ea92117b6fa0aaba7b
+    bm25/_3.fdx: e71b113388397f896f38388968207b1842aed36f14ad8d457f5fd6d27a1e5474
+    bm25/_3.fnm: 22e9099dbfccf427cd9d19c96f33d0073b9a9a1edea905cb3d8b3a00bf1eae99
+    bm25/_3.nvd: ecc4f5218929dc41da8b1d6ae1a24eafa58f78c5fe139e7d1ea1d694fb88311a
+    bm25/_3.nvm: 6b3932f8da1886e06e059e2c7f06bc793bc258cb7d1e0cff63d6a773494c2a43
+    bm25/_3.si: 7c8ab5a2b8002983d91785a762771d7231b7209b0153b83b94ccc66efb7dd417
+    bm25/_3_Lucene90_0.dvd: 40c91ac892c45d0d35ca47118f1b5c0173c2c1cbf856a0727e566198c3a29317
+    bm25/_3_Lucene90_0.dvm: a42c3f7b8a782a3daec2f92c0063fdb460f15938fd875e9ca8f84f279498d7be
+    bm25/_3_Lucene99_0.doc: e2fef3a4511048a8217e82e958b95e532f5993d30c8d75e8d859d949229bbecf
+    bm25/_3_Lucene99_0.tim: 01311e1096e3917dada8da2af01b6072b3899400a79b5fd47f61a5b47a9934ba
+    bm25/_3_Lucene99_0.tip: ce663e3f8e341eac97596413bcda8ab63fd1a698206019eb29e8538031c47fa3
+    bm25/_3_Lucene99_0.tmd: fedef29c806a393397c5bdbd17818225a44d359cb89c5cebb428f68370231457
+    bm25/segments_3: e0a7e730510505f90596fc6438061b947dd5e786fc4b5fc2c722442c2b493a65
+    bm25/write.lock: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

@@ -33,9 +33,13 @@ class _Strict(BaseModel):
 
 
 class Observation(_Strict):
-    """One thing appended to the context after an assistant turn."""
+    """One item appended after an assistant turn."""
 
     kind: ObservationKind = "tool"
+    role: Literal["tool", "user"] | None = Field(
+        default=None,
+        description="Role used by the chat template, independent of kind. Null uses the role inferred from kind.",
+    )
     # Tool name for kind="tool"; free-form label (or None) otherwise.
     name: str | None = None
     call_id: str | None = None
@@ -79,10 +83,16 @@ class Turn(_Strict):
 
 
 class Session(_Strict):
+    """Represent a replayable conversation with a final generation."""
+
     schema_version: int = SCHEMA_VERSION
     session_id: str
     source: str
     tokenizer: str
+    chat_template_kwargs: dict[str, Any] | None = Field(
+        default=None,
+        description="Capture-time template variables, such as enable_thinking. Null uses template defaults.",
+    )
     system_prompt: str | None = None
     initial_user: str | None = None
     # Tool schemas in OpenAI function format, rendered into the system prompt.
@@ -90,18 +100,50 @@ class Session(_Strict):
     # Tokens of the rendered initial prompt. Required when the text is missing.
     initial_len_tokens: int | None = Field(default=None, ge=1)
     turns: list[Turn]
-    final_len_tokens: int = Field(ge=1)
+    final_len_tokens: int = Field(ge=1, description="Final generation tokens excluding the end-of-turn token.")
     meta: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check(self) -> "Session":
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"schema_version {self.schema_version} != {SCHEMA_VERSION}")
+
+        if self.chat_template_kwargs is not None:
+            reserved = {
+                "conversation",
+                "tools",
+                "documents",
+                "chat_template",
+                "add_generation_prompt",
+                "continue_final_message",
+                "tokenize",
+                "padding",
+                "truncation",
+                "max_length",
+                "return_tensors",
+                "return_dict",
+                "return_assistant_tokens_mask",
+                "tokenizer_kwargs",
+            }
+            if invalid := reserved.intersection(self.chat_template_kwargs):
+                raise ValueError(f"chat_template_kwargs cannot override replay options: {sorted(invalid)}")
+
+            if "enable_thinking" in self.chat_template_kwargs and not isinstance(
+                self.chat_template_kwargs["enable_thinking"], bool
+            ):
+                raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
+
+        # Older traces have no revision pin; a pin identifies the revision of self.tokenizer.
+        revision = self.meta.get("tokenizer_revision")
+        if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+            raise ValueError("meta.tokenizer_revision must be a nonempty string")
+
         if self.system_prompt is None and self.initial_user is None and self.initial_len_tokens is None:
             raise ValueError("text-less sessions need initial_len_tokens")
         for i, turn in enumerate(self.turns):
             if turn.turn_idx != i:
                 raise ValueError(f"turn {i} has turn_idx {turn.turn_idx}; turns must be numbered 0..n-1")
+
         return self
 
     @property
