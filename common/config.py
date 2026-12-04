@@ -121,3 +121,11 @@ def resolve_path(p: str | Path | None) -> Path | None:
         return None
     path = Path(p).expanduser()
     return path if path.is_absolute() else REPO_ROOT / path
+
+
+def require_path(p: str | Path | None, *, key: str) -> Path:
+    """Resolve a required config path, naming the missing key on error."""
+    path = resolve_path(p)
+    if path is None:
+        raise ValueError(f"{key} must be set")
+    return path

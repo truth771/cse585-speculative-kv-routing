@@ -123,7 +123,7 @@ def test_replay_defaults_match_shipped_config() -> None:
     assert _predictor_traces.ReplaySettings() == _predictor_traces.ReplaySettings(
         max_model_len=settings["model"]["max_model_len"],
         margin_tokens=replay["margin_tokens"],
-        latency_model=config.resolve_path(replay["latency_model"]),
+        latency_model=config.require_path(replay["latency_model"], key="replay.latency_model"),
         seed=replay["seed"],
         filler_seed=replay["filler_seed"],
         filler_corpus=config.resolve_path(replay["filler_corpus"]),
@@ -204,7 +204,7 @@ def test_replay_forwards_tokenizer_options_when_supported(monkeypatch: pytest.Mo
     monkeypatch.setattr(tokens, "ChatTokenizer", FutureTokenizer)
     session = helpers.synthetic_session(benchmark, True, [])
     session.meta["tokenizer_revision"] = "pinned"
-    future = FutureSession(**{**session.model_dump(), "chat_template_kwargs": {"enable_thinking": False}})
+    future = FutureSession.model_validate({**session.model_dump(), "chat_template_kwargs": {"enable_thinking": False}})
 
     provenance = _predictor_traces.planner_provenance([future], settings)
     list(_predictor_traces.replay_turns([future], settings))

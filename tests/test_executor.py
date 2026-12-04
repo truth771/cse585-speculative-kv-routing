@@ -92,6 +92,7 @@ def test_prefill_preserves_block_layout_without_coverage(blocks: list[int] | lis
         try:
             response, phase = await executor.prefill({"prompt": [1]}, None, "completion", require_export=True)
             assert response == body
+            assert phase.kv_out is not None
             assert phase.kv_out["remote_num_tokens"] is None
         finally:
             await executor.aclose()
@@ -107,6 +108,21 @@ def test_prefill_requires_export_only_for_a_decode_handoff() -> None:
             await executor.prefill({"prompt": [1]}, None, "warmup")
             with pytest.raises(WorkerError, match="did not export KV"):
                 await executor.prefill({"prompt": [1]}, None, "completion", require_export=True)
+        finally:
+            await executor.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("params", [False, [1]])
+def test_decode_rejects_non_object_transfer_params_before_dispatch(params: object) -> None:
+    async def run() -> None:
+        transport = httpx.MockTransport(lambda _: pytest.fail("invalid transfer parameters must not reach D"))
+        executor = Executor("http://p", "http://d", 1, transport)
+        try:
+            phase = WorkerPhase("D", "decode")
+            with pytest.raises(ValueError, match="kv_transfer_params must be a JSON object"):
+                await executor.open_decode({"kv_transfer_params": params}, "test", phase)
         finally:
             await executor.aclose()
 

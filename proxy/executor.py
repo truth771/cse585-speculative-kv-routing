@@ -15,7 +15,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
@@ -131,13 +131,13 @@ def _headers(request_id: str) -> dict[str, str]:
     return headers
 
 
-def _object(value: Any, name: str) -> dict[str, Any]:
+def _object(value: object, name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a JSON object")
     return value
 
 
-def _optional_object(value: Any, name: str) -> dict[str, Any] | None:
+def _optional_object(value: object, name: str) -> dict[str, Any] | None:
     return None if value is None else _object(value, name)
 
 
@@ -199,7 +199,9 @@ def nonstream_body(
     """Build the JSON response, adding generated IDs only when requested by the caller."""
     text = "".join(capture.text_parts)
     is_chat = "messages" in body
-    content = {"message": {"role": "assistant", "content": text}} if is_chat else {"text": text, "logprobs": None}
+    content: dict[str, dict[str, str] | str | list[int] | None] = (
+        {"message": {"role": "assistant", "content": text}} if is_chat else {"text": text, "logprobs": None}
+    )
     if include_token_ids:
         content["token_ids"] = capture.token_ids
     return {
@@ -315,10 +317,12 @@ class Executor:
             An open response with a successful HTTP status.
 
         Raises:
+            ValueError: If supplied KV transfer parameters are not an object or none.
             WorkerError: If the request fails or the worker returns an error status.
         """
+        params = _optional_object(body.get("kv_transfer_params"), "kv_transfer_params")
         payload = {**body, "stream": True}
-        phase.kv_in = summarize_kv(payload.get("kv_transfer_params"))
+        phase.kv_in = summarize_kv(params)
         request = self._client.build_request("POST", self._d_url + endpoint, json=payload, headers=_headers(request_id))
 
         phase.t_send = now()
@@ -346,7 +350,7 @@ class Executor:
         *,
         require_token_ids: bool = False,
         on_complete: Callable[[], None] | None = None,
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         """Relay vLLM's single-data-line SSE events and close the response.
 
         Args:

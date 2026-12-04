@@ -306,6 +306,21 @@ class ProxyDrained:
     """Confirm that proxy shutdown drained warm-ups and closed worker I/O."""
 
 
+_Record = (
+    RequestRecord | ToolCallRecord | StagingLog | PredictorUpdate | PredictorPreload | Load | SessionEnd | ProxyDrained
+)
+_EVENTS: dict[type[_Record], str] = {
+    RequestRecord: "request",
+    ToolCallRecord: "tool_call",
+    StagingLog: "staging",
+    PredictorUpdate: "predictor_update",
+    PredictorPreload: "predictor_preload",
+    Load: "load",
+    SessionEnd: "session_end",
+    ProxyDrained: "proxy_drained",
+}
+
+
 class DecisionLog:
     """Write typed records with common run and session metadata."""
 
@@ -315,41 +330,20 @@ class DecisionLog:
         self._run_id = run_id
         self._policy = policy
 
-    def write(
-        self,
-        record: RequestRecord
-        | ToolCallRecord
-        | StagingLog
-        | PredictorUpdate
-        | PredictorPreload
-        | Load
-        | SessionEnd
-        | ProxyDrained,
-        session_id: str | None = None,
-    ) -> None:
+    def write(self, record: _Record, session_id: str | None = None) -> None:
         """Append one JSON object; represent an infinite threshold as null.
 
         Args:
             record: Payload matching an event in the proxy schema.
             session_id: Session ID, omitted for run-level events.
         """
-        events = {
-            RequestRecord: "request",
-            ToolCallRecord: "tool_call",
-            StagingLog: "staging",
-            PredictorUpdate: "predictor_update",
-            PredictorPreload: "predictor_preload",
-            Load: "load",
-            SessionEnd: "session_end",
-            ProxyDrained: "proxy_drained",
-        }
         fields = asdict(record)
         for key in ("l_star_0", "l_star_m"):
             if (value := fields.get(key)) is not None and isinf(value):
                 fields[key] = None
         self._writer.write(
             {
-                "event": events[type(record)],
+                "event": _EVENTS[type(record)],
                 "t": now(),
                 "run_id": self._run_id,
                 "policy": self._policy,

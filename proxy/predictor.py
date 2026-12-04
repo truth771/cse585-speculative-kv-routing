@@ -15,7 +15,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, TypeGuard
 
 from common.util import read_jsonl
 
@@ -93,13 +93,14 @@ class _TrainingTurn:
     tools: list[tuple[str, int]] = field(default_factory=list)
 
 
-def _is_count(value: Any) -> bool:
+def _is_count(value: object) -> TypeGuard[int]:
     return type(value) is int and value >= 0
 
 
-def _validate_wait(wait_s: Any) -> None:
-    if type(wait_s) not in (int, float) or not math.isfinite(wait_s) or wait_s < 0:
+def _validate_wait(wait_s: object) -> float:
+    if (type(wait_s) is not int and type(wait_s) is not float) or not math.isfinite(wait_s) or wait_s < 0:
         raise ValueError("wait_s must be finite and nonnegative")
+    return wait_s
 
 
 class Predictor:
@@ -243,10 +244,10 @@ class Predictor:
         n_observations = 0
         for row in rows:
             key = turn_key(row)
-            category, length_tokens, wait_s = (row.get(k) for k in ("category", "output_len_tokens", "wait_s"))
+            category, length_tokens = row.get("category"), row.get("output_len_tokens")
+            wait_s = _validate_wait(row.get("wait_s"))
             observation_count = row.get("observation_count")
 
-            _validate_wait(wait_s)
             if not isinstance(category, str) or not category or not _is_count(length_tokens):
                 raise ValueError(f"{path}: invalid category or length for training turn {key}")
             if observation_count is not None and (not _is_count(observation_count) or observation_count == 0):
@@ -266,8 +267,7 @@ class Predictor:
             key = turn_key(row)
             if key in turns:
                 raise ValueError(f"{path}: duplicate training turn {key}")
-            wait_s = row.get("wait_s")
-            _validate_wait(wait_s)
+            wait_s = _validate_wait(row.get("wait_s"))
             turns[key] = _TrainingTurn(wait_s, None)
 
         for key, turn in turns.items():

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -71,7 +71,7 @@ async def _pair(
     direct_handle: bool = False,
     observe_terminal: Callable[[Path], None] | None = None,
     **settings: Any,
-) -> AsyncIterator[tuple[httpx.AsyncClient, MockFabric, MockState, MockState, Path]]:
+) -> AsyncGenerator[tuple[httpx.AsyncClient, MockFabric, MockState, MockState, Path], None]:
     p_port, d_port = 8100, 8200
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy=policy)
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")

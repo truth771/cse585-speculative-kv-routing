@@ -32,7 +32,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -108,7 +108,7 @@ class MockFabric:
             self._prefill_faults.append(_PrefillFault(predicate, status_code=status_code))
 
     @contextmanager
-    def gate_next_prefill(self, predicate: Callable[[dict[str, Any]], bool]) -> Iterator[PrefillGate]:
+    def gate_next_prefill(self, predicate: Callable[[dict[str, Any]], bool]) -> Generator[PrefillGate, None, None]:
         """Pause the next matching P request until released or the context exits."""
         gate = PrefillGate()
         fault = _PrefillFault(predicate, gate=gate)

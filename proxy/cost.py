@@ -79,9 +79,10 @@ def _number(value: Any, key: str, *, allow_inf: bool = False) -> float:
 
 def _count(value: Any, key: str) -> int:
     n = _number(value, key)
-    if not n.is_integer():
+    count = int(n)
+    if count != n:
         raise ValueError(f"{key} must be an integer")
-    return int(n)
+    return count
 
 
 def _ordered(values: tuple[int, ...] | tuple[float, ...], key: str) -> None:

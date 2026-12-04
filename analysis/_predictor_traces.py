@@ -38,7 +38,7 @@ class ReplaySettings:
 
     max_model_len: int = _CONFIG["model"]["max_model_len"]
     margin_tokens: int = _REPLAY_CONFIG["margin_tokens"]
-    latency_model: Path = config.resolve_path(_REPLAY_CONFIG["latency_model"])
+    latency_model: Path = config.require_path(_REPLAY_CONFIG["latency_model"], key="replay.latency_model")
     seed: int = _REPLAY_CONFIG["seed"]
     filler_corpus: Path | None = config.resolve_path(_REPLAY_CONFIG["filler_corpus"])
     filler_seed: int = _REPLAY_CONFIG["filler_seed"]

@@ -436,9 +436,13 @@ class _Service:
             body = await _json_object(request)
             meta = _Completion.model_validate(body.pop("agentic")) if "agentic" in body else None
             body.pop("conversation_id", None)
-            prompt = body.get("prompt")
             if meta is not None:
-                self._validate_prompt(meta, body, request.url.path)
+                prompt_ids = self._validate_prompt(meta, body, request.url.path)
+                n = meta.new_tokens
+            else:
+                prompt_ids = None
+                raw_prompt = body.get("prompt")
+                n = len(raw_prompt) if isinstance(raw_prompt, list) else 0
         except ValueError as exc:
             return _bad_request(exc)
 
@@ -460,24 +464,21 @@ class _Service:
                 return JSONResponse({"error": "session already advanced or ended"}, status_code=409)
 
         kind = meta.request_kind if meta else "initial"
-        n = meta.new_tokens if meta else (len(prompt) if isinstance(prompt, list) else 0)
         mismatch = False
-        if meta is not None and kind != "initial":
+        if prompt_ids is not None and kind != "initial":
             mismatch = (
                 current is None
                 or previous is None
                 or not previous.succeeded
                 or current.model != body["model"]
                 or current.cache_salt != body.get("cache_salt")
-                or prompt[: len(current.prefix)] != current.prefix
+                or prompt_ids[: len(current.prefix)] != current.prefix
             )
 
-            if not mismatch and current is not None:
-                n = len(prompt) - len(current.prefix)
-                if n != meta.new_tokens:
-                    return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
-            else:
-                n = len(prompt)
+            if mismatch:
+                n = len(prompt_ids)
+            elif current is not None and len(prompt_ids) - len(current.prefix) != n:
+                return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
 
         matched_event = previous.tool_event if previous is not None and not mismatch else None
         if matched_event is not None and meta is not None:
@@ -531,7 +532,7 @@ class _Service:
             if matched_event is not None and meta is not None and previous is not None:
                 self._update(meta, previous.idx, matched_event, recv_mono)
 
-            return await self._execute(body, request.url.path, plan, entry, current, turn)
+            return await self._execute(body, request.url.path, plan, entry, current, turn, prompt_ids)
         except asyncio.CancelledError:
             if warmup is not None and self.staging is not None:
                 self.staging.close(warmup, StageState.ABANDONED)
@@ -580,8 +581,8 @@ class _Service:
         return plan
 
     @staticmethod
-    def _validate_prompt(meta: _Completion, body: dict[str, Any], endpoint: str) -> None:
-        """Require one unmodified token-ID prompt with consistent turn metadata."""
+    def _validate_prompt(meta: _Completion, body: dict[str, Any], endpoint: str) -> list[int]:
+        """Return the unmodified token-ID prompt after checking turn metadata."""
         prompt = body.get("prompt")
         if (
             endpoint != "/v1/completions"
@@ -615,6 +616,7 @@ class _Service:
                 raise ValueError("initial metadata must describe all prompt tokens and no observations")
         elif meta.turn_idx == 0:
             raise ValueError("resume and final requests must follow an initial turn")
+        return prompt
 
     def _update(self, meta: _Completion, previous_idx: int, event: MatchedToolEvent, recv_mono: float) -> None:
         if self.predictor is None:
@@ -671,9 +673,10 @@ class _Service:
         entry: RequestRecord,
         session: SessionState | None,
         turn: Turn | None,
+        prompt_ids: list[int] | None,
     ) -> Response:
         wants_stream = body.get("stream", False)
-        agentic = turn is not None
+        agentic = prompt_ids is not None
 
         if Phase.PREFILL in plan.phases:
             body["kv_transfer_params"] = await self._prefill_for_decode(body, endpoint, plan, entry, session)
@@ -693,7 +696,7 @@ class _Service:
                     phase,
                     capture,
                     require_token_ids=agentic,
-                    on_complete=partial(self._commit_decode, body, capture, entry, session, turn),
+                    on_complete=partial(self._commit_decode, prompt_ids, capture, entry, session, turn),
                 )
                 async with aclosing(relay) as lines:
                     async for chunk in lines:
@@ -739,15 +742,15 @@ class _Service:
 
     def _commit_decode(
         self,
-        body: dict[str, Any],
+        prompt_ids: list[int] | None,
         capture: DecodeCapture,
         entry: RequestRecord,
         session: SessionState | None,
         turn: Turn | None,
     ) -> None:
         """Publish the finalized session before the client receives the terminal event."""
-        if session is not None and turn is not None and not session.ended:
-            session.prefix = body["prompt"] + capture.token_ids
+        if prompt_ids is not None and session is not None and turn is not None and not session.ended:
+            session.prefix = prompt_ids + capture.token_ids
             turn.succeeded = True
             if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
                 # The upstream lease can still be forwarded without a coverage

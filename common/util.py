@@ -7,8 +7,9 @@ import json
 import subprocess
 import threading
 import time
+from collections.abc import Generator, Iterable
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 from common.config import REPO_ROOT
 
@@ -49,7 +50,8 @@ def git_commit() -> str | None:
         return None
 
 
-def read_jsonl(path: str | Path) -> Iterator[dict[str, Any]]:
+def read_jsonl(path: str | Path) -> Generator[dict[str, Any], None, None]:
+    """Yield JSONL rows, closing the file when the generator is closed."""
     with open(path) as f:
         for line_no, line in enumerate(f, 1):
             line = line.strip()

@@ -59,6 +59,7 @@ async def test_prefill_faults_match_once_and_preserve_phase() -> None:
                 assert executor.p_inflight == 1
                 phase = failure.value.phase
                 assert phase.status == 503
+                assert phase.t_send is not None and phase.t_done is not None
                 assert phase.error and phase.t_done >= phase.t_send
 
         _, phase = warmup.result()
@@ -124,7 +125,8 @@ async def test_mock_fabric_rejects_reused_or_expired_decode_handles() -> None:
     now = 0.0
     fabric = MockFabric(handle_ttl_s=1, direct_returns_handle=True, cache_align_tokens=8, clock=lambda: now)
     executor = Executor(P_URL, D_URL, 1, _mock_workers(fabric))
-    body = {"model": "qwen", "prompt": list(range(17)), "max_tokens": 2, "return_token_ids": True}
+    prompt = list(range(17))
+    body = {"model": "qwen", "prompt": prompt, "max_tokens": 2, "return_token_ids": True}
 
     async def decode_handle(request_id: str) -> dict[str, Any]:
         phase = WorkerPhase("D", "generate")
@@ -133,7 +135,7 @@ async def test_mock_fabric_rejects_reused_or_expired_decode_handles() -> None:
         async for _ in executor.relay(response, phase, capture):
             pass
 
-        assert capture.token_ids == gen_tokens(body["prompt"], 2)
+        assert capture.token_ids == gen_tokens(prompt, 2)
         assert capture.params is not None
         assert capture.params["remote_host"] == "decode.test"
         return capture.params

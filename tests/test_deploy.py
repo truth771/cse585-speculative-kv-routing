@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 import yaml
@@ -213,7 +214,8 @@ def test_unconfirmed_proxy_does_not_snapshot_and_still_stops_workers(
         log_path = run_dir / "proxy.log"
         if marker_run_id is not None:
             (run_dir / "proxy.jsonl").write_text(f'{{"event":"proxy_drained","run_id":"{marker_run_id}"}}\n')
-        return launch.Launched("proxy", "http://proxy", SimpleNamespace(returncode=returncode), log_path)
+        proc = create_autospec(launch.subprocess.Popen, instance=True, returncode=returncode)
+        return launch.Launched("proxy", "http://proxy", proc, log_path)
 
     async def replay(cfg, run_dir, run_id, planned, *, final_snapshot):
         assert not final_snapshot

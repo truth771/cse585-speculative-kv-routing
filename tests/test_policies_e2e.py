@@ -26,6 +26,7 @@ class FixtureTokenizer:
     """Provide deterministic prompt segments without downloading a tokenizer."""
 
     def initial_prompt_ids(self, session: Session) -> list[int]:
+        assert session.initial_len_tokens is not None
         return list(range(session.initial_len_tokens))
 
     def observation_segment_ids(

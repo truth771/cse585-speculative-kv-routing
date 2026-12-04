@@ -77,6 +77,8 @@ by_b:
 
 def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
+    assert settings.filler_corpus is not None
+    corpus_sha256 = util.sha256_file(settings.filler_corpus)
     output = tmp_path / "report"
     report = predictor_eval.evaluate(
         traces,
@@ -97,7 +99,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
             provenance["history_sha256"] == manifest["history_sha256"] == util.sha256_file(provenance["history_file"])
         )
         assert provenance["planner"] == manifest["planner"]
-        assert provenance["planner"]["filler_corpus_sha256"] == util.sha256_file(settings.filler_corpus)
+        assert provenance["planner"]["filler_corpus_sha256"] == corpus_sha256
         assert provenance["n_eval_sessions"] == 1
         assert provenance["n_replayable_resume_turns"] == 3
 

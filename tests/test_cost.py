@@ -149,10 +149,11 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
 def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) -> None:
     oracle = Oracle(cost)
     m_h = 8192
+    expected_threshold = 540
     staged, unstaged = cost.final_thresholds(4, m_h, 0)
-    assert staged == 540 < unstaged
+    assert staged == expected_threshold < unstaged
     stage_s, _ = cost.staging_cost(4, m_h, 0)
-    truth = OracleTruth(staged, stage_s / 2)
+    truth = OracleTruth(expected_threshold, stage_s / 2)
     event = ToolEvent(categories=("cat",), b=4, m_h=m_h, m_r=0, mode="pull", oracle=truth)
 
     # At the staged break-even length, exposed warm-up favors inline decode,
