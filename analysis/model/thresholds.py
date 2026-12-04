@@ -60,7 +60,7 @@ class _LoadRow(TypedDict):
 
 
 class _RoutingTable(TypedDict):
-    """Describe the section 7.1 YAML contract consumed by the proxy."""
+    """Describe the routing YAML consumed by the proxy."""
 
     objective: str
     params: str
@@ -73,11 +73,11 @@ class _RoutingTable(TypedDict):
 
 
 def routing_table() -> _RoutingTable:
-    """Build the section 7.1 routing table for the pinned, uncalibrated spec point.
+    """Build the routing table for the pinned, uncalibrated serving setup.
 
     The spec cost assumes zero D transfer slowdown, so exposed prefix time in
     seconds is also the added objective cost. Staging waste uses separate load
-    assumptions from section 7.2.
+    assumptions about P and link utilization.
 
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
@@ -97,7 +97,7 @@ def routing_table() -> _RoutingTable:
         raise ValueError("the spec routing grid requires zero transfer slowdown")
 
     rc0, rc1 = cost.recompute_fit(p)
-    # 01_math_model.md section 7.1: Cover both the exact and proxy-linear extremes.
+    # Cover both the exact recompute cost and the proxy's linear approximation.
     max_miss = max(
         cost.prefill_s(p, limit, 0),
         limit * max(rc0 + rc1 * x, p.model.kv_bytes_per_token / p.link_bytes_per_s) + p.transfer_overhead_s,

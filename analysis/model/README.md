@@ -1,8 +1,8 @@
 # Spec model and TraceLab reference run
 
-This run uses spec parameters. It needs no GPU, serving deployment, or model
-download. The [math plan](../../plan/01_math_model.md) defines the equations,
-component responsibilities, and proxy contract.
+The model estimates resume latency and decode interference for Qwen3-1.7B
+on two A40s. It uses hardware specs, not fitted measurements, and needs no GPU,
+serving deployment, or model download.
 
 ## Generate the routing table
 
@@ -43,6 +43,7 @@ reactive prefix refreshes.
   load summary, and the predictor requirement. It checks the free-staging
   bound and the loss breakdown on every resume.
 
-See [TraceLab reference inputs](../../plan/01_math_model.md#82-tracelab) for
-the window filters and modeling assumptions. These reports do not validate
-hardware gates or measure the project predictor's operating point.
+Replay uses consecutive tool-only rounds whose prompt and output fit the
+context limit. The wait spans the first tool call to the last result and may
+include approval or network time. These reports do not validate hardware
+gates or measure the serving predictor's operating point.

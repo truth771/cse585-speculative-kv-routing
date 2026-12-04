@@ -38,7 +38,7 @@ def test_pinned_runtime_shape_matches_unique_checkpoint_weights(p: cost.Paramete
     ("victims", "decode_ms", "chunk_ms", "free_tokens", "slowdown", "stall_s", "saving_ms"),
     [(4, 21, 105, 380, 5.4, 0.85, 5), (16, 54, 104, 1050, 2.2, 0.58, 36)],
 )
-def test_section_3_decode_projection(
+def test_spec_decode_projection(
     p: cost.Parameters,
     victims: int,
     decode_ms: float,
@@ -68,7 +68,7 @@ def test_section_3_decode_projection(
     ("handle_tokens", "recompute_tokens", "miss_ms", "staged_ms"),
     [(8192, 0, 29, 207), (32768, 0, 117, 365), (0, 8192, 252, 207), (0, 32768, 1624, 365)],
 )
-def test_section_3_staging_projection(
+def test_spec_staging_projection(
     p: cost.Parameters, handle_tokens: int, recompute_tokens: int, miss_ms: float, staged_ms: float
 ) -> None:
     r = cost.Resume(4096, handle_tokens + recompute_tokens, 4, 16384)
@@ -82,7 +82,7 @@ def test_section_3_staging_projection(
 
 
 @pytest.mark.parametrize(("victims", "worked_tokens"), [(4, [537, 690, 2691]), (16, [1115, 1152, 1559])])
-def test_section_7_exact_thresholds(p: cost.Parameters, victims: int, worked_tokens: list[int]) -> None:
+def test_spec_exact_thresholds(p: cost.Parameters, victims: int, worked_tokens: list[int]) -> None:
     prefix_tokens = spec.X_EVAL_TOKENS
     exposures_s = [
         0.0,

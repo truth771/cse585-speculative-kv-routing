@@ -203,7 +203,7 @@ class _Replay:
             if self.policy == "oracle":
                 if not long:
                     return
-                # 01_math_model.md section 7.2: Compare routes using the state visible at launch.
+                # The oracle knows the append and wait, but not future cache evictions.
                 miss = (
                     cost.prefix_work(self.p, turn.prefix_tokens, handle_tokens, recompute_tokens)
                     if self.force_recompute
@@ -248,7 +248,7 @@ class _Replay:
             if offload:
                 self.cache.get(session, touch=True)
 
-            # 01_math_model.md sections 5–6: Compare each route with the common zero-queue envelope.
+            # Use a queue-free bound so the queue cost stays separate in the loss breakdown.
             base_offload = ready.total_s - self.p.queue_s
             base = min(inline.total_s, base_offload)
             misroute_s = (base_offload if offload else inline.total_s) - base
@@ -256,7 +256,7 @@ class _Replay:
 
             gain_s = waste_s = 0.0
             if launch_work is not None:
-                # 01_math_model.md section 7.2: Price staged work at launch and the alternatives at return.
+                # A handle available at launch can expire before tool return.
                 gain_s = min(inline.total_s, unstaged.total_s) - self._staged_cost(r, launch_work, turn.wait_s).total_s
                 waste_s = cost.staging_waste_s(launch_work, *self.cw)
 
@@ -485,7 +485,6 @@ def _win_region(
                 point, prefix_tokens, handle_tokens, recompute_tokens, force_recompute=force_recompute
             )
             advantage_s = []
-            # 01_math_model.md section 7.4: Subtract the staged route's cost from the best unstaged route.
             for n_tokens in append_tokens:
                 r = cost.Resume(int(n_tokens), prefix_tokens, b, spec.X_EVAL_TOKENS)
                 unstaged_s = cost.offload_cost(point, r, miss.total_s, prefix_transfer_s=miss.transfer_s).total_s
@@ -548,7 +547,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         frame = reactive.loc[reactive["b"] == b]
         target = frame["predictor_target"]
         base_rate = target.mean()
-        # 01_math_model.md section 7.3: Use reactive prefix states for both expectations.
+        # Use the same reactive timeline for both expectations to avoid mixing policy states.
         benefit_s = frame.loc[target, "counterfactual_gain_s"].mean()
         waste_s = frame.loc[~target, "counterfactual_waste_s"].mean()
         pi_min = None
@@ -556,7 +555,6 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
             pi_min = waste_s / (benefit_s + waste_s)
             precision = np.linspace(0.01, 1, 100)
             recall = np.linspace(0, 1, 101)
-            # 01_math_model.md section 7.3: Evaluate the gain fraction over precision and recall.
             closed = recall[:, None] * (1 - (1 - precision) / precision * waste_s / benefit_s)[None, :]
             image = ax.contourf(precision, recall, np.maximum(closed, 0), np.linspace(0, 1, 11), cmap="Blues")
             fig.colorbar(image, ax=ax, label="Projected net gain / long-resume staging gain")

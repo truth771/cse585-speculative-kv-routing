@@ -52,7 +52,7 @@ def _read_model_shape(path: Path) -> tuple[Model, int]:
     vocab_size = _positive_dimension(config, "vocab_size")
     context_limit_tokens = _positive_dimension(config, "max_position_embeddings")
 
-    # 01_math_model.md section 1.2: Count the tied matrix once and include the Q/K and RMS norms.
+    # Count the tied embedding and LM head once and include the Q/K and RMS norms.
     attention = 2 * hidden * (heads + kv_heads) * head_dim
     mlp = 3 * hidden * intermediate
     norms = 2 * hidden + 2 * head_dim
@@ -72,7 +72,7 @@ def spec_parameters() -> Parameters:
         ValueError: If the snapshot is malformed or violates the model assumptions.
     """
     model, context_limit_tokens = _read_model_shape(Path(__file__).with_name("qwen3_1_7b.json"))
-    # 01_math_model.md section 1.3: Use the A40 datasheet and per-direction PCIe bandwidth.
+    # Use dense BF16 throughput and per-direction PCIe bandwidth from the A40 specs.
     return Parameters(
         model=model,
         peak_flops_per_s=149.7e12,
@@ -90,7 +90,7 @@ def spec_parameters() -> Parameters:
 
 
 def comparison_points() -> dict[str, Parameters]:
-    """Return the five uncalibrated rooflines from section 1.3.
+    """Return the five uncalibrated model and hardware comparison points.
 
     Returns:
         Serving parameters keyed by model and hardware display name.
@@ -102,7 +102,7 @@ def comparison_points() -> dict[str, Parameters]:
     p = spec_parameters()
     # https://huggingface.co/Qwen/Qwen3-{0.6B,4B,8B}/tree/main
     # https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
-    # 01_math_model.md section 1.3: Use NanoFlow Table 1 for the H100 and one 400G NIC per GPU.
+    # Use NanoFlow Table 1 for the H100 and one 400 Gbit/s NIC per GPU.
     return {
         "Qwen3-0.6B / A40": replace(p, model=Model(600_000_000, 28, 16, 8, 128)),
         "Qwen3-1.7B / A40": p,

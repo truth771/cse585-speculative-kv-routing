@@ -166,7 +166,7 @@ class Cost:
 
     @property
     def total_s(self) -> float:
-        """Return section 2.6's completion-time cost."""
+        """Return resume latency plus total victim delay, in seconds."""
         return self.resume_s + self.victim_s
 
 
@@ -211,7 +211,7 @@ def _require_prefill_room(p: Parameters, victims: int) -> None:
 
 
 def _iteration(p: Parameters, n: int, x: int, b: int, mean_x: float, eta: float) -> float:
-    # 01_math_model.md section 2.1: Keep the resuming session in the memory term even at n = 0.
+    # The decode baseline still reads the resuming session's KV cache.
     m = p.model
     compute = (2 * m.parameters * (n + b) + m.attention_flops_per_pair * n * (x + n / 2)) / (eta * p.peak_flops_per_s)
     memory = (m.weight_bytes + m.kv_bytes_per_token * (b * mean_x + x + n)) / p.memory_bytes_per_s
@@ -273,7 +273,7 @@ def free_tokens(p: Parameters, r: Resume) -> float:
     Raises:
         ValueError: If the context or decode budget is exceeded.
     """
-    # 01_math_model.md section 2.1: Linearize the compute term at the original prefix.
+    # Linearize attention compute at the original prefix.
     headroom = p.eta_d * p.peak_flops_per_s * (decode_s(p, r) - p.overhead_s) - 2 * p.model.parameters * r.victims
     return max(0.0, headroom / (2 * p.model.parameters + p.model.attention_flops_per_pair * r.prefix_tokens))
 
@@ -305,7 +305,7 @@ def inline_cost(p: Parameters, r: Resume) -> Cost:
         ValueError: If context or decode budget is exceeded, or a positive
             append has no remaining D iteration budget.
     """
-    # 01_math_model.md section 2.2: Hold the D baseline fixed across chunks.
+    # Use one decode baseline so the growing prefix counts toward victim delay.
     baseline = decode_s(p, r)
     chunks = _inline_chunks(p, r)
     return Cost(sum(chunks) if chunks else baseline, r.victims * sum(t - baseline for t in chunks))
@@ -331,7 +331,6 @@ def decode_slowdown(p: Parameters, r: Resume) -> float:
 
 
 def _transfer_s(p: Parameters, tokens: int) -> float:
-    # 01_math_model.md section 2.3: Only a nonempty transfer pays the fixed overhead.
     return p.transfer_overhead_s + p.model.kv_bytes_per_token * tokens / p.link_bytes_per_s if tokens else 0.0
 
 
@@ -386,7 +385,7 @@ def recompute_fit(p: Parameters) -> tuple[float, float]:
         ``(intercept, slope)`` in seconds per new token and seconds per new
         token per context token, respectively.
     """
-    # 01_math_model.md section 2.3: Amortize launch overhead over a full P chunk.
+    # Amortize launch overhead over a full prefill chunk.
     compute = p.eta_p * p.peak_flops_per_s
     return 2 * p.model.parameters / compute + p.overhead_s / p.budget_tokens, p.model.attention_flops_per_pair / compute
 
@@ -412,7 +411,7 @@ def prefix_work(
         ValueError: If counts are not nonnegative integers, the missing parts
             do not fit the prefix, or the prefix exceeds the serving context limit.
     """
-    # 01_math_model.md section 2.3: Recompute the suffix at its actual context position.
+    # Start recomputation at the suffix's original position to price attention correctly.
     _require_counts(0, prefix_tokens=prefix_tokens, handle_tokens=handle_tokens, recompute_tokens=recompute_tokens)
     _validate_context(p, prefix_tokens)
     if handle_tokens + recompute_tokens > prefix_tokens:
@@ -440,7 +439,6 @@ def offload_cost(p: Parameters, r: Resume, exposed_s: float = 0.0, *, prefix_tra
         ValueError: If context or decode budget is exceeded, or either duration
             is negative or nonfinite.
     """
-    # 01_math_model.md section 2.4: Charge D's first step and both actual transfers.
     if any(not isfinite(t) or t < 0 for t in (exposed_s, prefix_transfer_s)):
         raise ValueError("exposure and prefix transfer must be finite and nonnegative")
     baseline = decode_s(p, r)
@@ -463,7 +461,7 @@ def staging_exposure_s(work: PrefixWork, wait_s: float, prediction_s: float = 0.
     Raises:
         ValueError: If the wait or prediction delay is negative or nonfinite.
     """
-    # 01_math_model.md section 2.4: Prediction delay matters only if there is staging work.
+    # With no staging work, prediction cannot delay the resume.
     if any(not isfinite(t) or t < 0 for t in (wait_s, prediction_s)):
         raise ValueError("wait and prediction time must be finite and nonnegative")
     return max(0.0, prediction_s + work.total_s - wait_s) if work.total_s else 0.0
@@ -489,7 +487,7 @@ def staging_gain_s(
         ValueError: If the resume cannot run inline or either timing input is
             negative or nonfinite.
     """
-    # 01_math_model.md section 7.2: A reactive turn may prefer to stay inline.
+    # Reactive routing can choose inline even when staged offload would win.
     return (
         min(
             inline_cost(p, r).total_s,
@@ -520,7 +518,7 @@ def waste_coefficients(
     Raises:
         ValueError: If a count or coefficient is outside its stated range.
     """
-    # 01_math_model.md section 2.5: The recompute coefficient is the M/G/1 queue sensitivity.
+    # The recompute coefficient is the M/G/1 queue sensitivity to added work.
     _require_counts(0, victims=victims)
     if (
         not 0 <= transfer_slowdown <= 1
@@ -557,7 +555,6 @@ def staging_waste_s(
     Raises:
         ValueError: If a weight, probability or eviction cost is outside its stated range.
     """
-    # 01_math_model.md section 2.5: Account for the expected cost of displacement.
     if (
         any(not isfinite(v) or v < 0 for v in (transfer_weight, recompute_weight, evicted_prefix_s))
         or not 0 <= eviction_probability <= 1
@@ -586,7 +583,6 @@ def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squa
     Raises:
         ValueError: If a rate or moment is outside its stated range.
     """
-    # 01_math_model.md section 2.6: Use service moments, not the variance alone.
     if any(not isfinite(v) or v < 0 for v in (arrival_per_s, mean_service_s, mean_service_squared_s2)):
         raise ValueError("arrival rate and service moments must be finite and nonnegative")
     if mean_service_s == 0 and mean_service_squared_s2 != 0:
@@ -623,7 +619,7 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
         ValueError: If context or decode budget is exceeded, counts are invalid,
             or a positive append has no remaining D iteration budget.
     """
-    # 01_math_model.md section 7.1: Evaluate both chunked curves without assuming a monotone difference.
+    # P and D can start chunks at different lengths, making their cost difference nonmonotone.
     baseline = decode_s(p, Resume(0, prefix_tokens, victims, victim_context_tokens))
     if prefix_tokens == p.context_limit_tokens:
         return []

@@ -52,7 +52,7 @@ def exact_thresholds(
 
     advantages = cost.offload_advantages(p, prefix_tokens, b, victim_context_tokens)
 
-    # 01_math_model.md section 7.1: A threshold must also work past any later chunk boundary.
+    # A threshold must also work past any later chunk boundary.
     suffix_min = list(accumulate(reversed(advantages), min))
     suffix_min.reverse()
 
