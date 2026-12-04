@@ -26,7 +26,8 @@ def test_host_cleanup_when_capture_stages_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
 ) -> None:
     commands: list[tuple[str, ...]] = []
-    owner_filter = ("ps", "-q", "--filter", f"label=cse585.capture=linux-4090-{tmp_path.name}")
+    owner = "a" * 32
+    owner_filter = ("ps", "-aq", "--filter", f"label=cse585.capture={owner}")
 
     def docker(*args: str, check: bool = True) -> str:
         commands.append(args)
@@ -37,6 +38,7 @@ def test_host_cleanup_when_capture_stages_fail(
 
     monkeypatch.setattr(run, "docker", docker)
     monkeypatch.setattr(run, "_compute_processes", lambda: "")
+    monkeypatch.setattr(run, "reap_owned_processes", lambda _: None)
     monkeypatch.setattr(run, "_server", lambda *_: nullcontext(("http://127.0.0.1:8000/v1", lambda: None)))
     monkeypatch.setattr(run, "retrieval", lambda *_: nullcontext("retrieval"))
     monkeypatch.setattr(run, "_probe_model", lambda *_, **_options: None)
@@ -55,10 +57,62 @@ def test_host_cleanup_when_capture_stages_fail(
             tasks={SWE: [Task("task", "smoke", "swe-image")]},
             prompts={},
             configs={SWE: {}, BCP: {}},
+            owner=owner,
             until="smoke",
         )
 
     assert commands[-4:] == [("image", "rm", "swe-image"), owner_filter, ("rm", "-f", "owned-container"), ("ps", "-q")]
+
+
+def test_recovery_targets_only_recorded_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType) -> None:
+    owner = "1" * 32
+    commands: list[tuple[str, ...]] = []
+
+    def docker(*args: str) -> str:
+        commands.append(args)
+        return "owned-container" if args[0] == "ps" else ""
+
+    monkeypatch.setattr(run, "docker", docker)
+    monkeypatch.setattr(run, "reap_owned_processes", lambda token: commands.append(("vllm", token)))
+
+    run._recover_services(tmp_path)
+    assert not commands
+    write_json(tmp_path / "services.json", {"owner": owner})
+    run._recover_services(tmp_path)
+    assert commands == [
+        ("vllm", owner),
+        ("ps", "-aq", "--filter", f"label=cse585.capture={owner}"),
+        ("rm", "-f", "owned-container"),
+    ]
+
+
+def test_resume_before_manifest_rebuilds_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
+    profile = {"capture_root": str(tmp_path), "host_label": "test"}
+    recovered = []
+    froze = []
+    captured = []
+    monkeypatch.setattr(run, "_load_profile", lambda _: profile)
+    monkeypatch.setattr(run, "_recover_services", recovered.append)
+    monkeypatch.setattr(run, "_host_preflight", lambda _: {})
+    monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17}, "paths": {}})
+    monkeypatch.setattr(run, "image_ids", lambda _: {})
+    monkeypatch.setattr(run, "load_prompts", lambda _: {})
+    monkeypatch.setattr(run, "_freeze_tasks", lambda _dir, _prompts, _inputs, _images, resume: froze.append(resume))
+    monkeypatch.setattr(run, "merged_config", lambda *_: {})
+    monkeypatch.setattr(run, "build_manifest", lambda *_: {"identity": "test"})
+    monkeypatch.setattr(
+        run, "write_run_metadata", lambda directory, manifest, *_: write_json(directory / "manifest.json", manifest)
+    )
+    monkeypatch.setattr(run, "_capture_on_host", lambda ledger, *_: captured.append(ledger.root))
+    monkeypatch.setattr(run, "finish", lambda *_: None)
+
+    run.execute(tmp_path / "profile.yaml", tmp_path, True, "smoke", lambda _: None)
+    assert recovered == [tmp_path]
+    assert froze == [False]
+    assert captured == [tmp_path]
+    assert (tmp_path / "manifest.json").is_file()
 
 
 def test_image_probe_can_consume_the_remaining_stage_budget(

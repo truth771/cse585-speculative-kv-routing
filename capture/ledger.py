@@ -18,6 +18,8 @@ from threading import Lock
 from types import TracebackType
 from typing import Any
 
+_OUTCOMES = {"submitted", "step_limit", "format_errors", "context_exhausted", "infra_failed", "interrupted"}
+
 
 def write_json(path: Path, value: Any) -> None:
     """Atomically replace a JSON artifact with a flushed complete value.
@@ -161,8 +163,16 @@ class Ledger:
         for history in self._attempts.values():
             attempt = history[-1]
             if "termination" not in attempt:
-                write_json(self.attempt_path(attempt) / "result.json", {"termination": "interrupted"})
-                self.end(attempt, "interrupted")
+                path = self.attempt_path(attempt) / "result.json"
+                try:
+                    # The attempt may have committed its result just before the runner died.
+                    termination = json.loads(path.read_text())["termination"]
+                except FileNotFoundError:
+                    termination = "interrupted"
+                    write_json(path, {"termination": termination})
+                if termination not in _OUTCOMES:
+                    raise ValueError(f"{path}: invalid attempt termination {termination!r}")
+                self.end(attempt, termination)
 
     def attempt_path(self, attempt: dict[str, Any]) -> Path:
         """Return the artifact directory for a numbered attempt.

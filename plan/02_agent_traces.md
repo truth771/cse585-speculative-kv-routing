@@ -8,7 +8,11 @@ Capture does not evaluate patches or judge answers. Acceptance measures the inte
 
 ```mermaid
 flowchart TB
+    SUP["Optional supervisor"] -->|"launch, watch, stop"| JOB
     subgraph host["agent-box (linux-4090)"]
+        JOB["Job lifecycle and host lock"] --> RUN
+        JOB --> STATUS[("Job state and log")]
+        STATUS -->|"status and progress"| SUP
         PINS["Verified pins and frozen tasks"] --> RUN["Orchestrator"]
         RUN --> LED[("Attempt ledger")]
         RUN --> AG["Stock DefaultAgent with recording adapters"]
@@ -31,7 +35,8 @@ flowchart TB
 
 | Owner | Responsibility |
 |---|---|
-| [Orchestrator](../capture/run.py) and [ledger](../capture/ledger.py) | The runner owns the host lock, preflight, vLLM and stage progression. The ledger owns the run lock, attempt IDs, retry accounting and journal recovery. |
+| [Job lifecycle](../capture/job.py) | Holds the host and job locks across detached launch, publishes live state, and directs stop requests to the recorded runner. |
+| [Orchestrator](../capture/run.py) and [ledger](../capture/ledger.py) | The runner owns preflight, service recovery, vLLM and stage progression. The ledger owns the run lock, attempt IDs, retry accounting and journal recovery. |
 | [Pins](../capture/pins.py) and [task selection](../capture/tasks.py) | Pins fetch and verify inputs. Task selection freezes the order and stage assignments using IDs only; the runner adds immutable image references before smoke. |
 | [Sandboxes](../capture/sandbox.py) | Resolve SWE-bench image digests, build BrowseComp-Plus images, enforce task isolation and manage the retrieval service. The upstream searcher defines the retrieval result format. |
 | [Attempt runner](../capture/attempt.py) and [recording adapters](../capture/instrumented.py) | Configure one attempt, record requests and tool execution, and persist the outcome. The stock harness still owns the agent loop, action parsing and message formatting. |
@@ -84,12 +89,41 @@ export HF_HOME=/root/.cache/huggingface
 uv sync --group serve --group capture --frozen
 uv run --group serve --group capture --frozen python -m capture.pins fetch
 flock -n /var/lock/agent-box.lock uv run --group serve --group capture --frozen python -m capture.sandbox build
-uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
 ```
 
-The runner takes the host lock itself. It generates a timestamp run ID unless given `--run-id ID` and proceeds through expansion if needed. Use `--until smoke` or `--until pilot` for a planned stop, and follow [ledger and resume](#ledger-and-resume) before restarting a run.
+### Launch and supervise an overnight run
 
-Run local capture tests with `uv run --locked --group capture pytest`.
+Use the same run ID and checkout in each SSH session. Activate the capture environment so the runner can find `vllm`, and put the host's `zstd` on `PATH`:
+
+```bash
+source .venv/bin/activate
+PROFILE=capture/profiles/linux-4090.yaml
+RUN_ID=ws02-overnight-20261204
+RUN_DIR="/root/cse585-traces/runs/linux-4090/$RUN_ID"
+
+# Start a new run through expansion.
+python -m capture.job --profile "$PROFILE" --run-id "$RUN_ID" --detach
+
+# Snapshot, periodic status, or detailed log. These do not launch anything.
+python -m capture.job --profile "$PROFILE" --status "$RUN_ID"
+python -m capture.job --profile "$PROFILE" --watch "$RUN_ID" --interval 60 --stall-after 1800
+tail -F "$RUN_DIR/runner.log"
+
+# Request graceful shutdown. Check until active=false before resuming.
+python -m capture.job --profile "$PROFILE" --stop "$RUN_ID"
+
+# Only if graceful shutdown is stuck:
+python -m capture.job --profile "$PROFILE" --stop "$RUN_ID" --force
+
+# Resume an inactive run under the same ID.
+python -m capture.job --profile "$PROFILE" --resume "$RUN_ID" --detach
+```
+
+`--detach` puts the runner in its own session with no terminal input. SSH or the supervisor can disconnect without stopping it. The launcher passes the held host and job locks to the runner, so neither another launch nor a resume can overlap it. Omit `--detach` for a foreground run. `--until smoke` or `--until pilot` sets a planned endpoint; resume reuses the last requested endpoint unless `--until` overrides it.
+
+`--status` and `--watch` report lock ownership (`active`), phase, closed-attempt outcome counts, open attempts, and separate capture and archive results. A live job with no recent phase change, ledger entry, or open-attempt event is flagged `stalled`. Set the threshold above normal silent periods for the workload; a stall does not prove a failure or stop the runner. `--watch` prints JSON snapshots and exits 0 on completion, 1 on failure or interruption, or 2 on a stall. Disconnecting or stopping the watcher has no effect on the job.
+
+Run capture tests with `uv run --locked --group capture pytest tests/test_capture*.py`. On Linux, `tests/test_capture_job.py` tests supervisor disconnect, both stop modes, resume and stall/error reporting without a GPU, Docker, or a model server.
 
 ### Host and preflight
 
@@ -119,13 +153,11 @@ Accepted smoke sessions remain in the dataset with `meta.stage = "smoke"`.
 
 The separate per-run `run.lock` protects the ledger. The ledger appends and fsyncs a `start` row before attempt work and an `end` row after the result is written. Attempt IDs (`a0`, `a1`, ...) are per task and never reused.
 
-`--resume` checks the manifest under the run lock before ledger recovery. Changed pins, inputs, profile, source, lockfile, task list or images require a new run ID. Recovery truncates a torn final ledger line and closes open attempts as `interrupted`. An eligible task continues with a new attempt ID; a closed attempt is never rerun under its old ID.
+`--resume` first takes the host lock. It removes only subprocesses and Docker containers carrying the exact ownership token saved in `services.json` before the previous launch. The runner then checks that the host is idle. Unexpected resources remain untouched and cause preflight to fail. If a legacy run left resources without an ownership token, use the [host-exclusive rules](05_tools_and_conventions.md#exclusive-single-task-rule) to inspect them under the host lock before removing anything.
 
-After an unclean stop, take the **host** lock before checking Docker or GPU resources. The runner does not adopt orphaned services on resume.
+Before ledger recovery, the runner compares the manifest under the run lock. Changed pins, inputs, profile, source, lockfile, task list or images require a new run ID. If initial setup stopped before the first manifest and there is no ledger, resume can finish setup under the same ID. Recovery truncates a torn final ledger line. An open attempt with a committed result keeps that outcome; one without a result closes as `interrupted`. Eligible tasks continue under new attempt IDs, and terminal tasks do not run again.
 
-Match containers by the exact `cse585.capture=<host_label>-<run_id>` label. Match vLLM by the boot ID, PID, kernel start ticks, process group and launch command in `vllm/process.json`. Remove only resources confirmed to belong to the stopped run. If ownership cannot be established or another task holds the lock, stop without removing resources.
-
-Verify no containers or GPU compute processes remain. Release the manual lock and start `--resume`; the runner reacquires the lock and rechecks idleness.
+A lost supervisor needs no restart. If the runner itself exits or the host reboots, run `--resume` once the host is available. The runner is not registered as a boot service.
 
 ## Artifacts
 
@@ -137,8 +169,9 @@ Each run writes available outputs under `<capture_root>/<host_label>/<run_id>/`.
 | Progress and raw data | `tasks/` holds the frozen lists, `ledger.jsonl` the attempt journal, and `stages.json` the block decisions and counts. `attempts/<benchmark>/<task_id>/<attempt_id>/` holds the event log, stock trajectory and result when available. `preflight/`, warm-up journals, and `smoke_memory.json` contain diagnostics, not sessions. |
 | Replay and audit | `converted/<benchmark>.jsonl` contains candidates, including sessions later rejected. Its adjacent `.report.json` records conversion counts and errors. `accepted/<benchmark>.jsonl` is the input for independent replay. `validation/<benchmark>.json` records errors, selected IDs, candidate and accepted digests and internal planner results. `coverage/<benchmark>.json` and the plots under `coverage/<benchmark>/` report workload distributions and gate counts. |
 | Capture vs. archive status | `status.json` records the capture outcome. `complete` means the requested `--until` stage completed, so a smoke or pilot stop is not proof of coverage. Separately, `archive_status.json` tracks local packing; `published` means a local archive was written, not uploaded. An archive can contain diagnostics from a failed or interrupted capture, and packing can fail after a successful capture. |
+| Job state | `job.json` records the latest invocation, including startup errors and the runner identity. `job.lock` distinguishes ownership from a stale `running` record. `runner.log` contains detached console output across invocations. |
 
-At normal finalization the runner writes `SHA256SUMS` for the packaged files and atomically replaces the sibling `cse585-traces-<host_label>-<run_id>.tar.zst` only after packing succeeds. The checksum file is included; run locks, temporary files and `archive_status.json` are excluded. Early preflight failure or a hard stop can leave no finalized archive or archive status.
+At normal finalization the runner writes `SHA256SUMS` for the packaged files and atomically replaces the sibling `cse585-traces-<host_label>-<run_id>.tar.zst` only after packing succeeds. The checksum file is included; locks, live job state, the console log, temporary files and `archive_status.json` are excluded. Early preflight failure or a hard stop can leave no finalized archive or archive status.
 
 ### Private handoff
 

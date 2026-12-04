@@ -77,6 +77,20 @@ def test_resume_rejects_complete_end_without_termination(tmp_path: Path) -> None
     assert not result.exists()
 
 
+def test_resume_preserves_result_committed_before_ledger_end(tmp_path: Path) -> None:
+    with Ledger(tmp_path) as ledger:
+        attempt = ledger.start("swebench-verified", "done", "smoke")
+        assert attempt is not None
+        path = ledger.attempt_path(attempt) / "result.json"
+        write_json(path, {"termination": "submitted", "submission": "preserve this"})
+        original = path.read_bytes()
+
+    with Ledger(tmp_path, resume=True) as ledger:
+        assert ledger.start("swebench-verified", "done", "smoke") is None
+        assert ledger.histories("swebench-verified")[0][0]["termination"] == "submitted"
+        assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize(
     ("failure", "message", "recovered"),
     [

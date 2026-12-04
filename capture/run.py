@@ -4,13 +4,11 @@ The host lock covers Docker, vLLM and acceptance. A separate run lock protects
 the ledger and resume. Stage decisions are based on the same plans used by
 the replay entry point.
 
-Run ``python -m capture.run --profile capture/profiles/linux-4090.yaml``.
+Use ``python -m capture.job`` to launch or supervise this workload.
 """
 
 from __future__ import annotations
 
-import argparse
-import fcntl
 import json
 import logging
 import os
@@ -23,11 +21,11 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from runpy import run_path
 from threading import Event, Lock, Thread
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import yaml
@@ -42,8 +40,10 @@ from capture.instrumented import (
     InstrumentedDockerEnvironment,
     InstrumentedTextModel,
 )
+from capture.job import STAGES, cli
 from capture.ledger import Ledger, write_json
 from capture.pins import input_root, verify
+from capture.process import OWNER_ENV, process_identity, reap_owned_processes
 from capture.sandbox import (
     NETWORK,
     assert_isolated,
@@ -59,8 +59,6 @@ from capture.tasks import BCP, BENCHMARKS, SWE, Task, freeze, load_prompts, seri
 from capture.validate import validate
 from traces.convert_minisweagent import MiniSweAgentConverter
 
-HOST_LOCK = Path("/var/lock/agent-box.lock")
-STAGES = ("smoke", "pilot", "expansion")
 WARMUPS = (
     "world history",
     "french revolution",
@@ -151,16 +149,9 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[
             stopped = True
 
         try:
-            process_stat = Path(f"/proc/{process.pid}/stat").read_text()
             write_json(
                 path / "process.json",
-                {
-                    "pid": process.pid,
-                    "process_group": process.pid,
-                    "start_ticks": int(process_stat.rsplit(")", 1)[1].split()[19]),
-                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                    "argv": argv,
-                },
+                process_identity(process.pid) | {"process_group": process.pid, "argv": argv},
             )
 
             deadline = time.monotonic() + 1200
@@ -492,6 +483,7 @@ def _stages(
     stop_server: Callable[[], None],
     owner: str,
     until: str,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> None:
     run_dir = ledger.root
     path = run_dir / "stages.json"
@@ -504,6 +496,7 @@ def _stages(
 
     for stage in STAGES[: STAGES.index(until) + 1]:
         smoke_failures = []
+        progress(f"{stage}: model warmup")
         _probe_model(run_dir / "vllm" / f"warmup-{stage}.jsonl", api_base, configs[SWE], parity=False)
         deadline = time.monotonic() + profile["stage_budget_s"][stage]
 
@@ -530,6 +523,7 @@ def _stages(
                     else nullcontext()
                 )
 
+                progress(f"{stage}/{benchmark}: preparing")
                 with scope as service:
                     if service:
                         ensure_retrieval(service, images[BCP], list(WARMUPS), owner, profile)
@@ -538,6 +532,7 @@ def _stages(
                         key = (stage, benchmark, i)
                         decision = completed.get(key)
                         if decision is None:
+                            progress(f"{stage}/{benchmark} block {i + 1}: capturing")
                             complete = _capture_block(
                                 ledger,
                                 benchmark,
@@ -551,6 +546,7 @@ def _stages(
                                 service,
                                 stop_server,
                             )
+                            progress(f"{stage}/{benchmark} block {i + 1}: validating")
                             decision = _summarize(
                                 ledger,
                                 benchmark,
@@ -578,6 +574,7 @@ def _stages(
         if smoke_failures:
             raise RuntimeError(f"smoke acceptance failed for {', '.join(smoke_failures)}; see {run_dir / 'validation'}")
 
+    progress("checking replay handoff")
     latest = _refresh_missing_handoff(ledger, profile, decisions)
     if until == "expansion":
         failed = [name for name in BENCHMARKS if latest[name]["expand"]]
@@ -609,13 +606,6 @@ def _load_profile(path: Path) -> dict[str, Any]:
     if profile["vllm_port"] > 65535:
         raise ValueError("vllm_port must be at most 65535")
 
-    host = profile.get("host_label")
-    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
-        raise ValueError("host_label must be a safe path component")
-    root = profile.get("capture_root")
-    if not isinstance(root, str) or not Path(root).is_absolute():
-        raise ValueError("capture_root must be an absolute path")
-
     budgets = profile.get("stage_budget_s")
     if not isinstance(budgets, dict) or any(
         type(budgets.get(stage)) is not int or budgets[stage] < 1 for stage in STAGES
@@ -627,6 +617,38 @@ def _load_profile(path: Path) -> dict[str, Any]:
     return profile
 
 
+def _remove_owned_containers(owner: str) -> None:
+    for container in docker("ps", "-aq", "--filter", f"label=cse585.capture={owner}").split():
+        docker("rm", "-f", container)
+
+
+def _recover_services(run_dir: Path) -> None:
+    try:
+        owner = json.loads((run_dir / "services.json").read_text())["owner"]
+    except FileNotFoundError:
+        return
+    if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
+        raise ValueError("invalid run service ownership token")
+    reap_owned_processes(owner)
+    _remove_owned_containers(owner)
+
+
+@contextmanager
+def _service_owner(run_dir: Path) -> Iterator[str]:
+    owner = uuid4().hex
+    # Persist ownership before spawning subprocesses or creating containers.
+    write_json(run_dir / "services.json", {"owner": owner})
+    previous = os.environ.get(OWNER_ENV)
+    os.environ[OWNER_ENV] = owner
+    try:
+        yield owner
+    finally:
+        if previous is None:
+            del os.environ[OWNER_ENV]
+        else:
+            os.environ[OWNER_ENV] = previous
+
+
 def _capture_on_host(
     ledger: Ledger,
     profile: dict[str, Any],
@@ -635,14 +657,17 @@ def _capture_on_host(
     tasks: dict[str, list[Task]],
     prompts: dict[str, dict[str, str]],
     configs: dict[str, Any],
+    owner: str,
     until: str,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> None:
     """Run service preflight and capture stages, then check host cleanup."""
     run_dir = ledger.root
-    owner = f"{profile['host_label']}-{run_dir.name}"
 
     try:
+        progress("starting vLLM")
         with _server(run_dir, inputs, profile["vllm_port"]) as (api_base, stop_server):
+            progress("checking model and sandbox parity")
             _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
 
             with retrieval(
@@ -662,13 +687,27 @@ def _capture_on_host(
                 if not already_pulled:
                     docker("pull", image)
                 _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
-                _stages(ledger, profile, inputs, images, tasks, prompts, configs, api_base, stop_server, owner, until)
+                _stages(
+                    ledger,
+                    profile,
+                    inputs,
+                    images,
+                    tasks,
+                    prompts,
+                    configs,
+                    api_base,
+                    stop_server,
+                    owner,
+                    until,
+                    progress,
+                )
             finally:
                 if not already_pulled:
                     prune_swe_image(image)
     finally:
-        for container in docker("ps", "-q", "--filter", f"label=cse585.capture={owner}").split():
-            docker("rm", "-f", container)
+        progress("cleaning up host services")
+        _remove_owned_containers(owner)
+        reap_owned_processes(owner)
 
         deadline = time.monotonic() + 30
         while _compute_processes() and time.monotonic() < deadline:
@@ -677,75 +716,49 @@ def _capture_on_host(
             raise RuntimeError("capture cleanup did not leave agent-box idle")
 
 
-def main() -> None:
-    """Run capture and acceptance through the requested stage under the host lock."""
+def execute(profile_path: Path, run_dir: Path, resume: bool, until: str, progress: Callable[[str], None]) -> None:
+    """Run capture and acceptance while the lifecycle owner holds the host lock."""
     for name in ("agent", "minisweagent.environment", "httpx"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", type=Path, required=True)
-    ids = parser.add_mutually_exclusive_group()
-    ids.add_argument("--run-id")
-    ids.add_argument("--resume")
-    parser.add_argument("--until", choices=STAGES, default="expansion")
-    args = parser.parse_args()
 
-    try:
-        profile = _load_profile(args.profile)
-    except (OSError, ValueError, yaml.YAMLError) as error:
-        parser.error(str(error))
-    run_id = args.resume or args.run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id):
-        parser.error("run ID must be a safe path component")
-    root = Path(profile["capture_root"])
-    if os.environ.get("CAPTURE_ROOT", str(root)) != str(root):
-        parser.error("CAPTURE_ROOT must match the capture profile")
+    profile = _load_profile(profile_path)
+    has_manifest = (run_dir / "manifest.json").is_file()
+    if resume:
+        if not has_manifest and (run_dir / "ledger.jsonl").exists():
+            raise ValueError("cannot resume attempts without their original manifest")
+        progress("recovering owned host services")
+        _recover_services(run_dir)
 
-    os.umask(0o077)
-    run_dir = root / profile["host_label"] / run_id
-    if args.resume and not run_dir.is_dir():
-        parser.error(f"run directory does not exist: {run_dir}")
+    progress("checking host and pinned inputs")
+    host = _host_preflight(profile)
+    inputs = verify(input_root(Path(profile["capture_root"])))
+    images = image_ids(inputs)
+    prompts = load_prompts(inputs["paths"])
+    progress("loading frozen task lists" if has_manifest else "freezing task lists")
+    tasks = _freeze_tasks(run_dir, prompts, inputs, images, has_manifest)
+    configs = {name: merged_config(name, inputs["pins"]) for name in BENCHMARKS}
+    manifest = build_manifest(run_dir, profile_path, inputs, images, request_sampling(inputs["pins"]), TEMPLATE_KWARGS)
 
-    with HOST_LOCK.open("a") as lock:
+    with (
+        Ledger(run_dir, resume=has_manifest, verify_resume=lambda: verify_resume(run_dir, manifest)) as ledger,
+        _service_owner(run_dir) as owner,
+    ):
+        write_json(run_dir / "status.json", {"status": "running", "until": until})
+        write_json(run_dir / "archive_status.json", {"status": "pending"})
+        outcome = {"until": until}
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("agent-box lock is held by another task") from None
-        if not args.resume and run_dir.exists():
-            parser.error(f"run directory already exists: {run_dir}; use --resume")
-
-        try:
-            host = _host_preflight(profile)
-            inputs = verify(input_root(root))
-            images = image_ids(inputs)
-            prompts = load_prompts(inputs["paths"])
-            tasks = _freeze_tasks(run_dir, prompts, inputs, images, bool(args.resume))
-            configs = {name: merged_config(name, inputs["pins"]) for name in BENCHMARKS}
-            manifest = build_manifest(
-                run_dir, args.profile, inputs, images, request_sampling(inputs["pins"]), TEMPLATE_KWARGS
-            )
-        except Exception as error:
-            if not args.resume:
-                write_json(run_dir / "status.json", {"status": "failed", "error": str(error)})
+            write_run_metadata(run_dir, manifest, configs, host)
+            _capture_on_host(ledger, profile, inputs, images, tasks, prompts, configs, owner, until, progress)
+        except KeyboardInterrupt as error:
+            finish(run_dir, profile["host_label"], outcome | {"status": "interrupted"}, error)
             raise
-
-        with Ledger(
-            run_dir, resume=bool(args.resume), verify_resume=lambda: verify_resume(run_dir, manifest)
-        ) as ledger:
-            write_json(run_dir / "status.json", {"status": "running", "until": args.until})
-            write_json(run_dir / "archive_status.json", {"status": "pending"})
-
-            try:
-                write_run_metadata(run_dir, manifest, configs, host)
-                _capture_on_host(ledger, profile, inputs, images, tasks, prompts, configs, args.until)
-            except KeyboardInterrupt as error:
-                finish(run_dir, profile["host_label"], {"status": "interrupted", "until": args.until}, error)
-                raise
-            except Exception as error:
-                finish(run_dir, profile["host_label"], {"status": "failed", "error": str(error)}, error)
-                raise
-            else:
-                finish(run_dir, profile["host_label"], {"status": "complete", "until": args.until})
+        except Exception as error:
+            finish(run_dir, profile["host_label"], outcome | {"status": "failed", "error": str(error)}, error)
+            raise
+        else:
+            progress("packing archive")
+            finish(run_dir, profile["host_label"], outcome | {"status": "complete"})
 
 
 if __name__ == "__main__":
-    main()
+    cli(execute)

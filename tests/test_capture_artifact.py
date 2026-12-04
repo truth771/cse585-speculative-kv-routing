@@ -28,6 +28,9 @@ def test_archive_failure_is_distinct_from_capture_outcome(tmp_path: Path, monkey
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="archive creation needs zstd")
 def test_interrupted_run_can_publish_diagnostics(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for name in ("job.json", "job.lock", "runner.log"):
+        (run_dir / name).write_text("live-only state")
 
     artifact.finish(run_dir, "linux-4090", {"status": "interrupted", "until": "expansion"}, KeyboardInterrupt())
 
