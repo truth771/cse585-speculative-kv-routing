@@ -269,6 +269,8 @@ def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
                     raise JobError(f"run directory already exists: {run_dir}; use --resume") from None
             with _lock(run_dir / _JOB_LOCK) as lock:
                 old_until = _read(path).get("until") or _read(run_dir / "status.json").get("until")
+                if args.until and old_until in STAGES and STAGES.index(args.until) < STAGES.index(old_until):
+                    raise JobError(f"cannot resume to an earlier stage ({args.until}); use {old_until} or later")
                 job = Job(path, {})
                 job.update(status="launching", phase="startup", until=args.until or old_until or "expansion")
                 if args.detach:

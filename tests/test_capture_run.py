@@ -12,6 +12,7 @@ import pytest
 
 from capture.ledger import Ledger, write_json
 from capture.tasks import BCP, SWE, Task
+from common.util import sha256_file
 
 
 @pytest.fixture
@@ -210,6 +211,68 @@ def test_interrupt_stops_server_before_waiting_for_blocked_workers(
                 stop_server=stream_closed.set,
             )
         assert ledger.histories(BCP)[0][0]["termination"] == "interrupted"
+
+
+def test_confirmed_retrieval_outage_closes_attempt_without_retrying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
+    def failed_attempt(*_args: object, stopped: Event) -> str:
+        stopped.set()
+        raise run.RetrievalUnavailable("retrieval request timed out")
+
+    monkeypatch.setattr(run, "run_attempt", failed_attempt)
+    tasks = [Task(name, "pilot", "image") for name in ("failed", "untouched")]
+    stop_server = Event()
+
+    with Ledger(tmp_path) as ledger:
+        with pytest.raises(RuntimeError, match="resume the run after host recovery"):
+            run._capture_block(
+                ledger, BCP, tasks, {"failed": "prompt"}, {}, {"concurrency": 1, "host_label": "test"},
+                "api", "owner", float("inf"), "retrieval", stop_server.set,
+            )
+        (history,) = ledger.histories(BCP)
+        assert [(row["task_id"], row["termination"]) for row in history] == [("failed", "infra_failed")]
+    assert stop_server.is_set()
+
+
+def test_handoff_is_rebuilt_if_accepted_file_was_replaced_before_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
+    for folder, name in (
+        ("converted", f"{SWE}.jsonl"),
+        ("converted", f"{SWE}.report.json"),
+        ("accepted", f"{SWE}.jsonl"),
+        ("coverage", f"{SWE}.json"),
+        (f"coverage/{SWE}", "tool_output_tokens.png"),
+        (f"coverage/{SWE}", "latencies_s.png"),
+    ):
+        path = tmp_path / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("completed smoke output")
+    candidate = tmp_path / "converted" / f"{SWE}.jsonl"
+    accepted = tmp_path / "accepted" / f"{SWE}.jsonl"
+    validation = tmp_path / "validation" / f"{SWE}.json"
+    decision = {"benchmark": SWE, "stage": "smoke", "complete": True, "invalid": 0}
+    rebuilt = []
+
+    def write_report() -> None:
+        write_json(validation, {"candidate_sha256": sha256_file(candidate), "accepted_sha256": sha256_file(accepted)})
+
+    def summarize(_ledger: Ledger, benchmark: str, _profile: object, decision: dict) -> dict:
+        rebuilt.append(benchmark)
+        write_report()
+        return decision
+
+    write_report()
+    monkeypatch.setattr(run, "_summarize", summarize)
+    with Ledger(tmp_path) as ledger:
+        run._refresh_handoff(ledger, {}, [decision])
+        assert not rebuilt
+        accepted.write_text("pilot output before its report")
+        run._refresh_handoff(ledger, {}, [decision])
+
+    assert rebuilt == [SWE]
+    assert run._handoff_matches_report(tmp_path, SWE)
 
 
 def test_missing_handoff_is_rebuilt_without_rerunning_completed_stages(

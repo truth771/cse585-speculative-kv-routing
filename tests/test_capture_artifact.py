@@ -31,6 +31,9 @@ def test_interrupted_run_can_publish_diagnostics(tmp_path: Path) -> None:
     run_dir.mkdir()
     for name in ("job.json", "job.lock", "runner.log"):
         (run_dir / name).write_text("live-only state")
+    staging = run_dir / "converted" / "abandoned.tmp"
+    staging.mkdir(parents=True)
+    (staging / "benchmark.jsonl").write_text("partial candidate\n")
 
     artifact.finish(run_dir, "linux-4090", {"status": "interrupted", "until": "expansion"}, KeyboardInterrupt())
 
@@ -43,3 +46,4 @@ def test_interrupted_run_can_publish_diagnostics(tmp_path: Path) -> None:
     assert subprocess.check_output(["tar", "-xOf", archive, "status.json"]) == status_path.read_bytes()
     sums = subprocess.check_output(["tar", "-xOf", archive, "SHA256SUMS"], text=True)
     assert sums == f"{sha256_file(status_path)}  status.json\n"
+    assert "abandoned.tmp" not in subprocess.check_output(["tar", "-tf", archive], text=True)

@@ -62,24 +62,40 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
 """
 
 
-def docker(*args: str, check: bool = True) -> str:
+class RetrievalUnavailable(RuntimeError):
+    """A known-good request to the shared retrieval service failed."""
+
+
+def docker(*args: str, check: bool = True, timeout: float | None = None) -> str:
     """Run Docker and return stdout.
 
     Args:
         *args: Docker subcommand and arguments, passed without a shell.
         check: Whether to raise on nonzero exit; False allows probes for absent resources.
+        timeout: Maximum seconds to wait, or None to wait for Docker.
 
     Returns:
         Docker stdout as emitted, including any trailing newline.
 
     Raises:
         RuntimeError: If Docker exits nonzero and checking is enabled.
+        subprocess.TimeoutExpired: If the command exceeds its timeout.
     """
-    result = subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+    result = subprocess.run(["docker", *args], capture_output=True, text=True, check=False, timeout=timeout)
     if check and result.returncode:
         raise RuntimeError(f"docker {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
 
     return result.stdout
+
+
+def check_retrieval(container: str) -> None:
+    """Require the shared service to answer a known-good search within ten seconds."""
+    try:
+        docker(
+            "exec", container, "python", "-c", _DIRECT_RETRIEVAL_PROBE, "search", "query", "world history", timeout=10
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        raise RetrievalUnavailable(f"BrowseComp-Plus retrieval is unavailable: {error}") from error
 
 
 def _image_receipts(inputs: dict[str, Any]) -> dict[str, str]:

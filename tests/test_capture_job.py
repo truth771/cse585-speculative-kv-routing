@@ -186,3 +186,16 @@ def test_watch_flags_preflight_error(capture_job: tuple[list[str], Path], monkey
     watch = subprocess.run([*command, "--watch", "test", "--interval", "1"], capture_output=True, timeout=5)
     assert watch.returncode == 1 and b"test preflight failed" in watch.stdout
     assert snapshot(run_dir, 30)["status"] == "failed"
+
+
+def test_resume_cannot_lower_the_previous_endpoint(capture_job: tuple[list[str], Path]) -> None:
+    command, run_dir = capture_job
+    job = {"status": "interrupted", "until": "pilot"}
+    write_json(run_dir / "job.json", job)
+
+    rejected = subprocess.run([*command, "--resume", "test", "--until", "smoke"], capture_output=True, timeout=5)
+
+    assert rejected.returncode == 1
+    assert b"cannot resume to an earlier stage" in rejected.stderr
+    assert snapshot(run_dir, 30)["until"] == "pilot"
+    assert not (run_dir / "ledger.jsonl").exists()

@@ -46,7 +46,9 @@ from capture.pins import input_root, verify
 from capture.process import OWNER_ENV, process_identity, reap_owned_processes
 from capture.sandbox import (
     NETWORK,
+    RetrievalUnavailable,
     assert_isolated,
+    check_retrieval,
     docker,
     ensure_retrieval,
     image_ids,
@@ -57,6 +59,7 @@ from capture.sandbox import (
 )
 from capture.tasks import BCP, BENCHMARKS, SWE, Task, freeze, load_prompts, serialize
 from capture.validate import validate
+from common.util import sha256_file
 from traces.convert_minisweagent import MiniSweAgentConverter
 
 WARMUPS = (
@@ -310,18 +313,22 @@ def _capture_block(
                     "run_id": ledger.root.name,
                     "host_label": profile["host_label"],
                 }
-                outcome = run_attempt(
-                    path,
-                    identity,
-                    config,
-                    profile,
-                    prompts[task.task_id],
-                    image,
-                    api_base,
-                    owner,
-                    service,
-                    stopped=stopped,
-                )
+                try:
+                    outcome = run_attempt(
+                        path,
+                        identity,
+                        config,
+                        profile,
+                        prompts[task.task_id],
+                        image,
+                        api_base,
+                        owner,
+                        service,
+                        stopped=stopped,
+                    )
+                except RetrievalUnavailable as error:
+                    ledger.end(attempt, "infra_failed")
+                    raise RuntimeError(f"{error}; resume the run after host recovery") from error
                 ledger.end(attempt, outcome)
                 print(f"{benchmark}/{task.task_id}/{attempt['attempt_id']}: {outcome}", flush=True)
 
@@ -372,8 +379,11 @@ def _capture_block(
 
 
 def _unavailable_service(api_base: str, retrieval_id: str | None) -> str | None:
-    if retrieval_id and not docker("ps", "-q", "--filter", f"id={retrieval_id}").strip():
-        return "BrowseComp-Plus retrieval"
+    if retrieval_id:
+        try:
+            check_retrieval(retrieval_id)
+        except RetrievalUnavailable:
+            return "BrowseComp-Plus retrieval"
 
     try:
         response = httpx.get(f"{api_base.removesuffix('/v1')}/health", timeout=3, trust_env=False)
@@ -446,22 +456,40 @@ def _summarize(
     }
 
 
-def _refresh_missing_handoff(
+def _handoff_matches_report(run_dir: Path, benchmark: str) -> bool:
+    candidate = run_dir / "converted" / f"{benchmark}.jsonl"
+    accepted = run_dir / "accepted" / candidate.name
+    validation = run_dir / "validation" / f"{benchmark}.json"
+    plots = run_dir / "coverage" / benchmark
+    if not all(
+        path.is_file()
+        for path in (
+            candidate.with_suffix(".report.json"),
+            plots.with_suffix(".json"),
+            plots / "tool_output_tokens.png",
+            plots / "latencies_s.png",
+        )
+    ):
+        return False
+
+    try:
+        report = json.loads(validation.read_text())
+        return (
+            report["candidate_sha256"] == sha256_file(candidate)
+            and report["accepted_sha256"] == sha256_file(accepted)
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _refresh_handoff(
     ledger: Ledger, profile: dict[str, Any], decisions: list[dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
     run_dir = ledger.root
     latest = {row["benchmark"]: row for row in decisions if row["complete"]}
 
     for benchmark, decision in latest.items():
-        required = (
-            run_dir / "converted" / f"{benchmark}.jsonl",
-            run_dir / "accepted" / f"{benchmark}.jsonl",
-            run_dir / "validation" / f"{benchmark}.json",
-            run_dir / "coverage" / f"{benchmark}.json",
-            run_dir / "coverage" / benchmark / "tool_output_tokens.png",
-            run_dir / "coverage" / benchmark / "latencies_s.png",
-        )
-        if not all(path.is_file() for path in required):
+        if not _handoff_matches_report(run_dir, benchmark):
             decision.update(_summarize(ledger, benchmark, profile, decision))
             write_json(run_dir / "stages.json", decisions)
 
@@ -575,7 +603,7 @@ def _stages(
             raise RuntimeError(f"smoke acceptance failed for {', '.join(smoke_failures)}; see {run_dir / 'validation'}")
 
     progress("checking replay handoff")
-    latest = _refresh_missing_handoff(ledger, profile, decisions)
+    latest = _refresh_handoff(ledger, profile, decisions)
     if until == "expansion":
         failed = [name for name in BENCHMARKS if latest[name]["expand"]]
         if failed:

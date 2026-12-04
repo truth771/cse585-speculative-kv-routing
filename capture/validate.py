@@ -11,6 +11,9 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+import yaml
+from jinja2 import StrictUndefined, Template, TemplateError
+
 from capture.instrumented import message_hash
 from capture.ledger import Ledger, write_json
 from capture.sandbox import assert_isolated
@@ -38,7 +41,9 @@ def _require(predicate: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _tool_observation(idx: int, message: dict[str, Any], observation: dict[str, Any], tool: dict[str, Any]) -> None:
+def _tool_observation(
+    idx: int, message: dict[str, Any], observation: dict[str, Any], tool: dict[str, Any], template: Template
+) -> None:
     content = observation["content"]
     extra = message["extra"]
     _require(
@@ -51,9 +56,14 @@ def _tool_observation(idx: int, message: dict[str, Any], observation: dict[str, 
         f"call {idx}: tool observation does not match trajectory",
     )
 
-    _require("<elided_chars>" not in content, f"call {idx}: observation elided output")
-    expected_body = f"<output>\n{tool['raw_output']}</output>"
-    _require(content.endswith(expected_body), f"call {idx}: delivered tool output differs from raw output")
+    raw_output = tool["raw_output"]
+    expected = template.render(
+        output={"output": raw_output, "returncode": tool["returncode"], "exception_info": tool["exception_info"]},
+    )
+    _require(
+        content == expected and expected.endswith(f"<output>\n{raw_output}</output>"),
+        f"call {idx}: delivered tool output differs from the full rendered observation",
+    )
 
 
 def _trajectory_exit(attempt: RawAttempt, message: dict[str, Any], last_idx: int) -> None:
@@ -77,7 +87,7 @@ def _trajectory_exit(attempt: RawAttempt, message: dict[str, Any], last_idx: int
         )
 
 
-def _trajectory(attempt: RawAttempt) -> None:
+def _trajectory(attempt: RawAttempt, observation_template: Template) -> None:
     messages = attempt.messages
     calls = attempt.calls
     cursor = 2
@@ -135,7 +145,7 @@ def _trajectory(attempt: RawAttempt) -> None:
             continue
 
         _require(observation is not None and observation["kind"] == "tool", f"call {idx}: missing observation")
-        _tool_observation(idx, messages[cursor], observation, tool)
+        _tool_observation(idx, messages[cursor], observation, tool, observation_template)
         cursor += 1
 
     _require(
@@ -330,6 +340,7 @@ def validate(
     candidate_sha256 = None
     candidates: list[Session] = []
     candidate_valid = False
+    observation_template = None
     try:
         candidate_sha256 = sha256_file(candidate_path)
         candidates = load_sessions(candidate_path)
@@ -340,8 +351,10 @@ def validate(
                 and sha256(template.encode()).hexdigest() == converter.manifest["pins"]["chat_template_sha256"],
                 "loaded chat template digest does not match the pin",
             )
+            config = yaml.safe_load((run_dir / "configs" / f"{benchmark}.yaml").read_text())
+            observation_template = Template(config["model"]["observation_template"], undefined=StrictUndefined)
         candidate_valid = True
-    except (ValueError, OSError, AttributeError, KeyError) as error:
+    except (ValueError, OSError, AttributeError, KeyError, TypeError, TemplateError, yaml.YAMLError) as error:
         errors.append({"error": str(error)})
 
     sessions = {session.session_id: session for session in candidates}
@@ -376,7 +389,8 @@ def validate(
                 _require(len(raw.sandbox) == 1, "expected one sandbox inspection")
                 assert_isolated(raw.sandbox[0]["inspect"], benchmark, profile, raw.sandbox[0]["image_env"])
                 _requests(raw, converter.manifest)
-                _trajectory(raw)
+                _require(observation_template is not None, "missing observation template")
+                _trajectory(raw, observation_template)
                 _require(session_id in sessions, "replayable closed attempt has no converted session")
                 full_lengths[session_id] = _continuity(raw, sessions[session_id], converter)
             except SkipSession as skip:
@@ -385,7 +399,7 @@ def validate(
                     errors.append({"attempt": label, "error": "ledger and result termination differ"})
                 elif record is history[-1] and record["termination"] != "interrupted":
                     errors.append({"attempt": label, "error": reason})
-            except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError) as error:
+            except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, TemplateError) as error:
                 errors.append({"attempt": label, "error": str(error)})
 
     eligible_lengths = {key: length for key, length in full_lengths.items() if key not in duplicate_ids}

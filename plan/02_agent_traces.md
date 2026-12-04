@@ -119,7 +119,7 @@ python -m capture.job --profile "$PROFILE" --stop "$RUN_ID" --force
 python -m capture.job --profile "$PROFILE" --resume "$RUN_ID" --detach
 ```
 
-`--detach` puts the runner in its own session with no terminal input. SSH or the supervisor can disconnect without stopping it. The launcher passes the held host and job locks to the runner, so neither another launch nor a resume can overlap it. Omit `--detach` for a foreground run. `--until smoke` or `--until pilot` sets a planned endpoint; resume reuses the last requested endpoint unless `--until` overrides it.
+`--detach` puts the runner in its own session with no terminal input. SSH or the supervisor can disconnect without stopping it. The launcher passes the held host and job locks to the runner, so neither another launch nor a resume can overlap it. Omit `--detach` for a foreground run. `--until smoke` or `--until pilot` sets a planned endpoint. Resume keeps that endpoint unless `--until` advances it.
 
 `--status` and `--watch` report lock ownership (`active`), phase, closed-attempt outcome counts, open attempts, and separate capture and archive results. A live job with no recent phase change, ledger entry, or open-attempt event is flagged `stalled`. Set the threshold above normal silent periods for the workload; a stall does not prove a failure or stop the runner. `--watch` prints JSON snapshots and exits 0 on completion, 1 on failure or interruption, or 2 on a stall. Disconnecting or stopping the watcher has no effect on the job.
 
@@ -147,7 +147,7 @@ Accepted smoke sessions remain in the dataset with `meta.stage = "smoke"`.
 
 - **Order and concurrency.** SWE-bench runs before BrowseComp-Plus in each stage. The runner admits up to two concurrent attempts against one vLLM instance. It pulls missing SWE-bench images on demand and prunes them after use, preserving images already present. Stage wall budgets stop admission of new attempts; in-flight attempts may finish.
 - **Timing controls.** One model warm-up request before each stage is excluded from traces. The prefix cache is not reset between attempts, so capture model timings are reference data only. Transport retries follow the stock harness policy; each request in such a retry sequence has its own `request_attempt` number.
-- **Outcomes and retries.** `submitted`, `step_limit`, `format_errors` and `context_exhausted` are terminal agent outcomes and are not retried. `submitted` means the harness saw its submission marker, irrespective of correctness. A task may get up to two fresh attempts after an `infra_failed` outcome. On a confirmed shared vLLM or retrieval outage, the runner stops admitting attempts and retrying until the run is resumed after host recovery. `interrupted` attempts do not consume the infrastructure retry budget.
+- **Outcomes and retries.** `submitted`, `step_limit`, `format_errors` and `context_exhausted` are terminal agent outcomes and are not retried. `submitted` means the harness saw its submission marker, irrespective of correctness. A task may get up to two fresh attempts after an `infra_failed` outcome. After a nonzero BrowseComp-Plus command, a bounded known-good MCP search checks the shared service. A healthy service leaves the command result unchanged; a failed probe ends the attempt as `infra_failed`. On a confirmed shared vLLM or retrieval outage, the runner stops admitting attempts and retrying until the run is resumed after host recovery. `interrupted` attempts do not consume the infrastructure retry budget.
 
 ### Ledger and resume
 
@@ -171,7 +171,7 @@ Each run writes available outputs under `<capture_root>/<host_label>/<run_id>/`.
 | Capture vs. archive status | `status.json` records the capture outcome. `complete` means the requested `--until` stage completed, so a smoke or pilot stop is not proof of coverage. Separately, `archive_status.json` tracks local packing; `published` means a local archive was written, not uploaded. An archive can contain diagnostics from a failed or interrupted capture, and packing can fail after a successful capture. |
 | Job state | `job.json` records the latest invocation, including startup errors and the runner identity. `job.lock` distinguishes ownership from a stale `running` record. `runner.log` contains detached console output across invocations. |
 
-At normal finalization the runner writes `SHA256SUMS` for the packaged files and atomically replaces the sibling `cse585-traces-<host_label>-<run_id>.tar.zst` only after packing succeeds. The checksum file is included; locks, live job state, the console log, temporary files and `archive_status.json` are excluded. Early preflight failure or a hard stop can leave no finalized archive or archive status.
+Before finalizing a completed run, the runner regenerates missing handoff outputs or JSONL files whose hashes disagree with validation. The runner writes `SHA256SUMS` for the packaged files and atomically replaces the sibling `cse585-traces-<host_label>-<run_id>.tar.zst` only after packing succeeds. The checksum file is included; locks, live job state, the console log, temporary files and directories, and `archive_status.json` are excluded. Early preflight failure or a hard stop can leave no finalized archive or archive status.
 
 ### Private handoff
 
@@ -189,7 +189,7 @@ The model adapter streams directly from `/v1/chat/completions` to preserve promp
 |---|---|
 | Model call | `t_send` before sending, `t_first_token` at the first nonempty content chunk (null if none), and `t_done` when stream handling ends. |
 | Tool latency | `t_end - t_start`, including `docker exec` overhead. |
-| Replay wait | Next successful call's `t_send` minus the previous successful call's `t_done`. This includes tool execution and any intervening harness work or transport retries. |
+| Replay wait | Next successful call's `t_send` minus the previous successful call's `t_done`. This includes tool execution and any intervening harness work, retrieval health probes or transport retries. |
 
 Latencies are not padded. A format-error observation records zero tool latency and still uses the measured between-call wait.
 
@@ -213,7 +213,7 @@ The validator checks closed attempts against the candidates, then calls the [off
 
 1. Ledger, result, event journal and trajectory must agree on attempt identity and outcome. Executed actions, tool and observation events, successful responses and format errors must join to the trajectory. The request message digests must match.
 2. Requests must match the pinned sampling and thinking settings, including the seed and absence of `max_tokens`. Successful requests must have finish reasons and usage consistent with streamed IDs. Retry, tool and observation timestamps must be ordered; context exhaustion requires a terminal HTTP 400 rejection.
-3. Sandbox inspection must match the image environment, profile limits and network and show no host mounts, devices, published ports or privileged mode. Tool observations must preserve the full output body without elision.
+3. Sandbox inspection must match the image environment, profile limits and network and show no host mounts, devices, published ports or privileged mode. Each observation must exactly match the saved template's rendering and preserve the full output body.
 4. The loaded template must match its pinned hash. The validator reconverts the raw attempt and compares the candidate, including token lengths and drift metadata. The replay's initial prompt must equal the first live prompt IDs, and each later live prompt must end in the corresponding replay observation segment.
 5. To be accepted, a session must yield a plan at 40,960 tokens with zero margin and all kept waits from the recording. Only `context_exhausted` sessions may be truncated.
 
@@ -243,4 +243,4 @@ The coverage gate uses accepted plans at the capture budget. After the pilot and
 
 The runner records the numbers and expansion decision in `stages.json`. If a benchmark is below either target, it takes another block up to the task cap. Reaching the cap below a target fails the [long-output gate](00_master_plan.md#gates). Acceptance is independent of coverage; sessions are not rejected to improve these counts.
 
-The report uses two populations. All converted candidates contribute the descriptive statistics, command output-length CDFs (15 most frequent commands by first word, plus `other`), threshold counts and contributing sessions at 512, 2,048 and 8,192 tokens, latency and wait distributions, and outcome counts. Accepted plans supply kept turns, final planned context length and the reported session drift. `dropped_long_outputs` counts long observations in omitted turns of accepted plans, not observations in wholly rejected candidates.
+The report uses two populations. All converted candidates contribute descriptive statistics, command output-length CDFs (15 most frequent commands by first word, plus `other`), threshold counts and contributing sessions at 512, 2,048 and 8,192 tokens, latency and wait distributions, and outcome counts. The command CDFs, thresholds and tool latency distribution include trailing tool executions. Accepted plans supply kept turns, final planned context length and the reported session drift. `dropped_long_outputs` counts long observations in omitted turns of accepted plans, not trailing executions or observations in wholly rejected candidates.

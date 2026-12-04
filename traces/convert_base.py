@@ -109,7 +109,7 @@ class Converter(ABC):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         report_path = out_path.with_suffix(".report.json")
 
-        with TemporaryDirectory(dir=out_path.parent) as directory:
+        with TemporaryDirectory(dir=out_path.parent, suffix=".tmp") as directory:
             candidate = Path(directory) / out_path.name
             diagnostic = Path(directory) / report_path.name
             report.n_written = write_sessions(candidate, sessions())

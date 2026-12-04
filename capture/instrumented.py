@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -210,10 +211,13 @@ class InstrumentedTextModel(LitellmTextbasedModel):
 class InstrumentedDockerEnvironment(DockerEnvironment):
     """Record combined output and execution timing around the stock Docker environment."""
 
-    def __init__(self, *, events: AttemptEvents, **kwargs: Any) -> None:
+    def __init__(
+        self, *, events: AttemptEvents, on_tool_error: Callable[[], None] | None = None, **kwargs: Any
+    ) -> None:
         """Start the stock sandbox with recording enabled."""
         self.events = events
         self.output: dict[str, Any] = {}
+        self.on_tool_error = on_tool_error
         super().__init__(**kwargs)
 
     def _start_container(self) -> None:
@@ -255,7 +259,7 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
         t_start = time.monotonic_ns()
 
         try:
-            return super().execute(action, cwd, timeout=timeout)
+            result = super().execute(action, cwd, timeout=timeout)
         except Submitted:
             submitted = True
             raise
@@ -275,6 +279,10 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
                 raw_output=self.output.get("output", ""),
                 submitted=submitted,
             )
+
+        if result["returncode"] and self.on_tool_error is not None:
+            self.on_tool_error()
+        return result
 
     def cleanup(self) -> None:
         """Remove the owned container synchronously before releasing host resources."""

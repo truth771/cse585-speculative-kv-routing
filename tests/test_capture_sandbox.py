@@ -6,6 +6,7 @@ import errno
 import json
 import shutil
 import socket
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -89,6 +90,24 @@ def test_swe_image_helpers_inspect_and_remove_the_exact_pin(monkeypatch: pytest.
         assert call.args == ("image", "inspect", "--format", "{{.Id}}", image)
         assert call.kwargs == {"check": False}
     docker.assert_called_with("image", "rm", image, check=False)
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("request refused"), subprocess.TimeoutExpired("docker", 10)])
+def test_retrieval_health_requires_a_bounded_mcp_search(
+    monkeypatch: pytest.MonkeyPatch, error: Exception | None
+) -> None:
+    docker = MagicMock(side_effect=error)
+    monkeypatch.setattr(sandbox, "docker", docker)
+
+    if error is None:
+        sandbox.check_retrieval("service")
+    else:
+        with pytest.raises(sandbox.RetrievalUnavailable, match="retrieval is unavailable"):
+            sandbox.check_retrieval("service")
+
+    assert docker.call_args.args[:4] == ("exec", "service", "python", "-c")
+    assert docker.call_args.args[-3:] == ("search", "query", "world history")
+    assert docker.call_args.kwargs == {"timeout": 10}
 
 
 @pytest.mark.parametrize(

@@ -83,6 +83,14 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
     tool_latencies_s: list[float] = []
     long_outputs = dropped_long_outputs = 0
 
+    def describe_tool(session_id: str, name: str, tokens: int, latency_s: float) -> None:
+        output_tokens_by_command[name].append(tokens)
+        tool_latencies_s.append(latency_s)
+        for threshold, ids in contributing.items():
+            if tokens >= threshold:
+                reached[threshold] += 1
+                ids.add(session_id)
+
     for session in sessions:
         kept_prefix = kept_turns.get(session.session_id)
         kept_long = 0
@@ -94,13 +102,7 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
                 if obs.kind != "tool":
                     continue
                 output_tokens = obs.output_len_tokens
-                output_tokens_by_command[obs.name].append(output_tokens)
-                tool_latencies_s.append(obs.latency_s)
-
-                for threshold in contributing:
-                    if output_tokens >= threshold:
-                        reached[threshold] += 1
-                        contributing[threshold].add(session.session_id)
+                describe_tool(session.session_id, obs.name, output_tokens, obs.latency_s)
 
                 if output_tokens >= LONG_OUTPUT_TOKENS and kept_prefix is not None:
                     if turn.turn_idx < kept_prefix:
@@ -108,6 +110,8 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
                     else:
                         dropped_long_outputs += 1
 
+        if trailing := session.meta.get("trailing_observation"):
+            describe_tool(session.session_id, trailing["name"], trailing["output_len_tokens"], trailing["latency_s"])
         long_outputs += min(MAX_LONG_OUTPUTS_PER_SESSION, kept_long)
 
     replayable_sessions = sum(len(plan.turns) >= MIN_SESSION_TURNS for plan in plans)

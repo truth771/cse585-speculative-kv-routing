@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -26,7 +27,7 @@ from capture.instrumented import (
     InstrumentedTextModel,
 )
 from capture.ledger import write_json
-from capture.sandbox import assert_isolated, docker, run_args, swe_image_is_local
+from capture.sandbox import RetrievalUnavailable, assert_isolated, check_retrieval, docker, run_args, swe_image_is_local
 from capture.tasks import BCP
 
 CONFIGS = Path(__file__).with_name("configs")
@@ -117,6 +118,10 @@ def run_attempt(
 
     Returns:
         The termination reason written to ``result.json``.
+
+    Raises:
+        RetrievalUnavailable: After persisting an infrastructure failure due to
+            a shared retrieval outage. The caller still closes the ledger entry.
     """
     benchmark = identity["benchmark"]
     events = AttemptEvents(path / "events.jsonl")
@@ -126,17 +131,21 @@ def run_attempt(
     model = None
     termination = "infra_failed"
     result: dict[str, Any] = {}
+    outage = None
     phase = "retrieval_check" if benchmark == BCP else "image_pull"
 
     try:
-        if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
-            raise RuntimeError("BrowseComp-Plus retrieval service is missing")
-        if benchmark != BCP and not swe_image_is_local(image):
+        on_tool_error = None
+        if benchmark == BCP:
+            if not retrieval or not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
+                raise RetrievalUnavailable("BrowseComp-Plus retrieval service is missing")
+            on_tool_error = partial(check_retrieval, retrieval)
+        elif not swe_image_is_local(image):
             docker("pull", image)
 
         phase = "sandbox_start"
         env_config = sandbox_config(config, profile, benchmark, image, owner)
-        env = InstrumentedDockerEnvironment(events=events, **env_config)
+        env = InstrumentedDockerEnvironment(events=events, on_tool_error=on_tool_error, **env_config)
         assert_isolated(env.inspect, benchmark, profile, env.image_env)
 
         phase = "agent"
@@ -149,7 +158,7 @@ def run_attempt(
         termination = _OUTCOMES[result["exit_status"]]
 
         if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
-            raise RuntimeError("BrowseComp-Plus retrieval service stopped during the attempt")
+            raise RetrievalUnavailable("BrowseComp-Plus retrieval service stopped during the attempt")
         if not docker("ps", "-q", "--filter", f"id={env.container_id}").strip():
             raise RuntimeError("task sandbox stopped during the attempt")
 
@@ -160,6 +169,10 @@ def run_attempt(
         termination = "interrupted"
         result = {"exit_status": type(error).__name__, "submission": ""}
     except Exception as error:
+        if isinstance(error, RetrievalUnavailable):
+            outage = error
+            if stopped is not None:
+                stopped.set()
         termination = "infra_failed"
         result = {
             "exit_status": type(error).__name__,
@@ -185,4 +198,6 @@ def run_attempt(
         events.close()
 
     write_json(path / "result.json", result | {"termination": termination})
+    if outage is not None:
+        raise outage
     return termination

@@ -117,7 +117,7 @@ def _archive(run_dir: Path, host_label: str) -> Path:
         if path.is_file()
         and path != sums
         and path.name not in {"run.lock", "archive_status.json", "job.lock", "job.json", "runner.log"}
-        and not path.name.endswith(".tmp")
+        and not any(part.endswith(".tmp") for part in path.relative_to(run_dir).parts)
     )
     sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
 

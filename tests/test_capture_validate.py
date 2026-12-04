@@ -8,9 +8,10 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from jinja2 import StrictUndefined, Template
 
 from capture.coverage import report as coverage_report
-from capture.ledger import Ledger
+from capture.ledger import Ledger, write_json
 from common.util import sha256_file, write_jsonl
 from replayer import planning
 from tests.test_convert_minisweagent import SyntheticTokenizer
@@ -59,6 +60,10 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
     }
     monkeypatch.setattr(validator, "assert_isolated", lambda *_: None)
     monkeypatch.setattr(planning, "ChatTokenizer", lambda *_, **__: tok)
+    write_json(
+        tmp_path / "configs" / f"{BENCHMARK}.yaml",
+        {"model": {"observation_template": "<output>\n{{ output.output }}</output>"}},
+    )
     return converter
 
 
@@ -68,6 +73,7 @@ def _record_attempt(
     task: str,
     *,
     last_output_tokens: int = 2048,
+    trailing_output_tokens: int = 5,
     final_generation_tokens: int = 1,
     termination: str = "step_limit",
 ) -> Path:
@@ -86,7 +92,7 @@ def _record_attempt(
         "sampling": converter.manifest["sampling"],
         "chat_template_kwargs": converter.manifest["chat_template_kwargs"],
     }
-    output_lengths = [2048, 2048, last_output_tokens, 5]
+    output_lengths = [2048, 2048, last_output_tokens, trailing_output_tokens]
     prompt_tokens = 1
     for idx, length in enumerate(output_lengths):
         t = 10 * idx
@@ -211,6 +217,38 @@ def test_accepted_file_and_coverage_share_the_same_plans(
     coverage = coverage_report(tmp_path, BENCHMARK, plans)
     assert coverage["replayable_sessions"] == 1
     assert coverage["long_outputs"] == 5
+
+
+def test_trailing_tool_counts_only_in_descriptive_coverage(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter
+) -> None:
+    with Ledger(tmp_path) as ledger:
+        _record_attempt(ledger, converter, "task", trailing_output_tokens=8192)
+        converter.run([tmp_path], _candidate_path(tmp_path))
+        _, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
+
+    coverage = coverage_report(tmp_path, BENCHMARK, plans)
+    assert coverage["thresholds"]["8192"] == {"outputs": 1, "sessions": 1}
+    assert coverage["long_outputs"] == 3
+    assert coverage["dropped_long_outputs"] == 0
+
+
+def test_full_render_allows_literal_elision_marker_but_rejects_an_extra_wrapper(validator: ModuleType) -> None:
+    from capture.attempt import merged_config
+    from capture.pins import load_pins
+
+    source = merged_config(BENCHMARK, load_pins())["model"]["observation_template"]
+    template = Template(source, undefined=StrictUndefined)
+    output = {"output": "literal <elided_chars> marker\n", "returncode": -1, "exception_info": "timed out"}
+    content = template.render(output=output)
+    extra = {"raw_output": output["output"], "returncode": -1, "exception_info": "timed out"}
+    tool = extra | {"timed_out": True}
+    message = {"role": "user", "content": content, "extra": extra | {"exception_type": "TimeoutExpired"}}
+    validator._tool_observation(0, message, {"content": content}, tool, template)
+
+    malformed = "<output>truncated</output>\n" + content
+    with pytest.raises(ValueError, match="differs from the full rendered observation"):
+        validator._tool_observation(0, message | {"content": malformed}, {"content": malformed}, tool, template)
 
 
 @pytest.mark.parametrize("failure", ["empty", "malformed", "template"])
