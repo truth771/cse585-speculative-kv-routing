@@ -13,7 +13,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from scripts import check_layout, check_writing
+from scripts import check_layout, check_python, check_writing
 
 _ROOT = Path(__file__).resolve().parents[1]
 _EXCLUDED_DIRS = ("proxy/upstream/", "plan/nanoflow/", "plan/tracelab/")
@@ -21,7 +21,7 @@ _EXCLUDED_FILES = {"uv.lock"}
 _CONFIG_SUFFIXES = {".sh", ".toml", ".yaml", ".yml"}
 _DATA_SUFFIXES = {".json", ".jsonl"}
 _PYTHON_TOOLS = {"capture/sandbox/bcp/search", "capture/sandbox/bcp/get_document"}
-_CHECKS = ("format", "layout", "writing")
+_CHECKS = ("format", "layout", "writing", "code")
 
 
 def _files(pathspecs: list[str]) -> Iterator[tuple[str, Path, str]]:
@@ -59,11 +59,11 @@ def _ruff(python_paths: list[str], python_tools: list[str]) -> int:
     return status
 
 
-def _findings(source: str, kind: str, checks: set[str]) -> Iterator[check_layout.Finding]:
+def _findings(source: str, name: str, kind: str, checks: set[str]) -> Iterator[check_layout.Finding]:
     if "format" in checks and kind != "python":
         yield from check_layout.whitespace(source, markdown=kind == "markdown")
 
-    if kind == "python" and checks & {"layout", "writing"}:
+    if kind == "python" and checks & {"layout", "writing", "code"}:
         try:
             tree = ast.parse(source)
         except SyntaxError as error:
@@ -72,8 +72,12 @@ def _findings(source: str, kind: str, checks: set[str]) -> Iterator[check_layout
             return
         if "layout" in checks:
             yield from check_layout.python_layout(source, tree)
+            yield from check_layout.python_test_placement(tree, name)
         if "writing" in checks:
             yield from check_writing.python_writing(source, tree)
+        if "code" in checks:
+            yield from check_python.public_annotations(tree)
+            yield from check_python.local_paths(tree)
     elif kind == "config":
         if "layout" in checks:
             yield from check_layout.text_layout(source)
@@ -102,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}:1: IO001 {error}")
             count += 1
             continue
-        for line, rule, message in sorted(_findings(source, kind, checks)):
+        for line, rule, message in sorted(_findings(source, name, kind, checks)):
             print(f"{name}:{line}: {rule} {message}")
             count += 1
 

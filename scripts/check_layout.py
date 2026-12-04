@@ -38,6 +38,15 @@ def python_layout(source: str, tree: ast.Module) -> Iterator[Finding]:
             yield from _statement_block(run)
 
 
+def python_test_placement(tree: ast.Module, name: str) -> Iterator[Finding]:
+    """Locate module-level test functions declared outside the test directory."""
+    if name.startswith("tests/"):
+        return
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            yield node.lineno, "LAY003", "Keep test functions under tests/."
+
+
 def _statement_block(run: list[ast.stmt]) -> Iterator[Finding]:
     if len(run) > MAX_ADJACENT_STATEMENTS:
         yield (

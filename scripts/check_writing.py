@@ -24,6 +24,7 @@ _DIRECTIVE = re.compile(r"(?:[!]|(?:type|noqa|ruff|fmt|isort|pylint|pragma|pyrig
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,}|\$\$)")
 _LIST_ITEM = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+")
+_DECORATIVE_LIST_ITEM = re.compile(r"^[•‣◦▪]\s+")
 _MARKDOWN_STRUCTURE = re.compile(r"^\s*(?:#(?:\s|#)|\||(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|!?\[[^\]]+\]:)")
 
 _SECTION = re.compile(r"^(Args|Returns|Yields|Raises|Example|Examples|Attributes):\s*$")
@@ -60,6 +61,10 @@ def markdown_writing(source: str) -> Iterator[Finding]:
             continue
 
         item = _LIST_ITEM.match(line)
+        if decorative := _DECORATIVE_LIST_ITEM.match(line):
+            yield number, "WRT003", "Use a standard Markdown list marker."
+            item = decorative
+
         boundary = not line or marker or item or _MARKDOWN_STRUCTURE.match(line) or line.startswith("<!--")
         if boundary and paragraph:
             yield from _long_prose(" ".join(paragraph), start)

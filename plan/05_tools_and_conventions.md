@@ -28,11 +28,13 @@ Pass repository-relative paths to narrow the review. Repeat `--only` to select m
 | Check | What it reports |
 |---|---|
 | `--only format` | Ruff lint and formatting diagnostics for Python, including the sandbox's extensionless Python tools. Trailing whitespace and missing final newlines in other maintained text files. |
-| `--only layout` | Python blocks with more than seven adjacent statements at the same level. Configuration and shell blocks with more than 30 consecutive nonblank lines. |
-| `--only writing` | Unowned TODOs, possible commented-out Python, overlong inline Python comments, standalone comments missing sentence punctuation, and Google docstring section order. Also reports prose paragraphs over 100 words and estimated sentences over 35 words in Markdown, comments, and docstrings. |
+| `--only layout` | Dense blocks in Python, configuration and shell files. Also checks for top-level Python test functions outside `tests/`. |
+| `--only writing` | Comment conventions, Google docstring section order, decorative Markdown list markers, and long paragraphs and sentences. |
+| `--only code` | Missing annotations on public Python functions and methods, and literal paths inside specific home directories. |
 
-The command exits with status 1 when it reports findings. Layout and readability findings are prompts for review.
-Check whether a blank line marks a real change in purpose and whether a comment explains a reason or a constraint.
+The command exits with status 1 when it reports findings. Review layout, readability, and path findings in context. A threshold marks a place to review.
+
+Use the full guide during code review. Check that components have clear responsibilities, validation lives at the boundary, and resources are available in each supported environment. Check that docs describe current contracts in one place and comments explain reasons or constraints. [Development and documentation guide](../AGENTS.md)
 
 ### Docstrings
 
