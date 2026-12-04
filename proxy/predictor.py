@@ -128,9 +128,11 @@ class Predictor:
             source: Source = "category"
             if history is None or len(history.lengths) <= self._min_history:
                 history, source = self._global, "global"
+
             p_long = sum(length >= threshold_tokens for length in history.lengths) / len(history.lengths)
             if p_long > best_p:
                 best_p, best_history, best_source = p_long, history, source
+
         return Estimate(best_p, tuple(best_history.waits_s), best_source, len(best_history.lengths))
 
     def update(self, categories: list[str | None], lengths: list[int], wait_s: float) -> None:
@@ -187,6 +189,7 @@ class Predictor:
         """
         if type(latency_scale) not in (int, float) or not math.isfinite(latency_scale) or latency_scale < 0:
             raise ValueError("latency_scale must be finite and nonnegative")
+
         rows = read_jsonl(path)
         header = next(rows, None)
         if not isinstance(header, dict):
@@ -220,11 +223,13 @@ class Predictor:
             key = turn_key(row)
             category, length, wait_s = (row.get(k) for k in ("category", "output_len_tokens", "wait_s"))
             observation_count = row.get("observation_count")
+
             _validate_wait(wait_s)
             if not isinstance(category, str) or not category or not _is_count(length):
                 raise ValueError(f"{path}: invalid category or length for training turn {key}")
             if observation_count is not None and (not _is_count(observation_count) or observation_count == 0):
                 raise ValueError(f"{path}: invalid observation_count for training turn {key}")
+
             turn = turns.setdefault(key, _TrainingTurn(wait_s, observation_count))
             if turn.wait_s != wait_s or turn.observation_count != observation_count:
                 raise ValueError(f"{path}: inconsistent wait or observation_count for training turn {key}")
@@ -246,6 +251,7 @@ class Predictor:
             if turn.observation_count is not None and turn.observation_count < len(turn.tools):
                 raise ValueError(f"{path}: too many tool rows for training turn {key}")
             _validate_wait(turn.wait_s * latency_scale)
+
         for turn in turns.values():
             count = turn.observation_count if turn.observation_count is not None else len(turn.tools)
             self._record(turn.tools, turn.wait_s * latency_scale, single=count == 1)

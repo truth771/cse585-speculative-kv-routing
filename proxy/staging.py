@@ -80,6 +80,7 @@ class StagingManager:
                 await asyncio.wait_for(turn.finalized.wait(), self.config.response_wait_s)
             except TimeoutError:
                 return Reason.RESPONSE_NOT_READY
+
         if session.ended or session.turn is not turn:
             return Reason.STALE_EVENT
         if not turn.succeeded:
@@ -111,9 +112,11 @@ class StagingManager:
         warmup = self._record(session, turn, mode, StageState.INFLIGHT)
         prefix = session.prefix.copy()
         warmup.prefix_len = len(prefix)
+
         payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
         if session.cache_salt is not None:
             payload["cache_salt"] = session.cache_salt
+
         self._reserved += 1
         task = asyncio.create_task(self._run(session, warmup, payload, session.cache_epoch))
         warmup.task = task
@@ -130,6 +133,7 @@ class StagingManager:
     async def _run(self, session: SessionState, warmup: Warmup, payload: dict[str, Any], cache_epoch: int) -> None:
         self._reserved -= 1
         fields = warmup.fields
+
         if fields.final_state is not None:
             warmup.dispatched.set()
             self._write_closed(warmup)
@@ -152,6 +156,7 @@ class StagingManager:
 
         fields.t_send = now()
         warmup.dispatched.set()
+
         try:
             response, phase = await self.executor.prefill(payload, params, fields.staging_id)
         except WorkerError as exc:
@@ -166,6 +171,7 @@ class StagingManager:
             fields.cached_tokens = phase.cached_tokens
             fields.p_lease_unused = fields.mode == "pull" and bool(response.get("kv_transfer_params"))
             fields.status = "ready"
+
             if fields.final_state is None:
                 warmup.state = StageState.READY
             if fields.final_state != StageState.ABANDONED:
@@ -178,6 +184,7 @@ class StagingManager:
         """Wait for a sent warm-up without propagating caller cancellation."""
         if warmup.task is None or warmup.task.done():
             return 0.0
+
         start = monotonic()
         await asyncio.shield(warmup.task)
         return monotonic() - start
@@ -186,6 +193,7 @@ class StagingManager:
         """Close a warm-up without cancelling sent worker I/O."""
         if warmup.fields.final_state is not None:
             return
+
         warmup.state = warmup.fields.final_state = state
         self._write_closed(warmup)
 
@@ -193,8 +201,10 @@ class StagingManager:
         fields = warmup.fields
         if warmup.logged or fields.final_state is None or (fields.t_send is not None and fields.t_done is None):
             return
+
         if fields.status == "ready" and fields.final_state in (StageState.UNUSED, StageState.ABANDONED):
             fields.wasted_tokens = max(0, warmup.prefix_len - (fields.cached_tokens or 0))
+
         warmup.logged = True
         self.log.write(fields, warmup.session_id)
 

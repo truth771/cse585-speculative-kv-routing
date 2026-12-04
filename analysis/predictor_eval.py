@@ -279,8 +279,10 @@ def evaluate(
         raise ValueError("latency_scale and t_pred_s must be finite and nonnegative")
     if not scenarios or len({scenario.mode for scenario in scenarios}) != len(scenarios):
         raise ValueError("provide at least one staging scenario, with each mode at most once")
+
     cost = CostModel.load(thresholds_file)
     turns, histories, inputs = _inputs(traces, split_root, settings)
+
     results = []
     for b in cost.batch_sizes:
         for scenario in scenarios:
@@ -294,9 +296,11 @@ def evaluate(
                         preload = benchmark
                     elif configuration == "cross_workload":
                         preload = next(other for other in BENCHMARKS if other != benchmark)
+
                     predictor = Predictor(min_history, default_p_long)
                     if preload is not None:
                         predictor.preload(histories[preload], latency_scale)
+
                     scores, by_category = _score_turns(turns[benchmark], predictor, point, latency_scale, t_pred_s)
                     pooled.extend(scores)
                     by_benchmark[benchmark] = {
@@ -307,6 +311,7 @@ def evaluate(
                             for category, group in sorted(by_category.items())
                         },
                     }
+
                 point_fields = asdict(point)
                 if math.isinf(point.l_star_0_tokens):
                     point_fields["l_star_0_tokens"] = None
@@ -339,6 +344,7 @@ def evaluate(
 def _write_report(output_dir: Path, report: dict[str, Any]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
     with (output_dir / "per_category.csv").open("w", encoding="utf-8", newline="") as stream:
         fields = (
             "b",
@@ -356,6 +362,7 @@ def _write_report(output_dir: Path, report: dict[str, Any]) -> None:
         category_fields = ["benchmark", "preload_benchmark", "category"]
         writer = csv.DictWriter(stream, fieldnames=[*fields, *category_fields, *metric_fields])
         writer.writeheader()
+
         for result in report["results"]:
             keys = {key: result[key] for key in fields}
             for benchmark, groups in result["by_benchmark"].items():

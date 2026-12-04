@@ -60,6 +60,7 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
     """Validate a benchmark's traces and return its manifest and trace-order sessions."""
     if benchmark not in BENCHMARKS:
         raise ValueError(f"unknown benchmark {benchmark!r}")
+
     sessions = load_sessions(trace_path)
     for session in sessions:
         source_benchmark = session.source.partition("/")[0]
@@ -68,12 +69,15 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
             declared_benchmark is not None and declared_benchmark != benchmark
         ):
             raise ValueError(f"{trace_path}: session {session.session_id!r} does not belong to {benchmark}")
+
     ids = sorted(session.session_id for session in sessions)
     if len(set(ids)) != len(ids) or "" in ids:
         raise ValueError(f"{trace_path}: session IDs must be unique and nonempty")
+
     train, evaluation = [], []
     for session_id in ids:
         (train if is_training_session(session_id) else evaluation).append(session_id)
+
     return {
         "benchmark": benchmark,
         "hash_rule": HASH_RULE,
@@ -109,6 +113,7 @@ def write_split(
     partition, sessions = partition_sessions(trace_path, benchmark)
     history_file = output_dir / "history.jsonl"
     split_file = output_dir / "split.json"
+
     protected = [trace_path, settings.latency_model, history_file, split_file]
     if settings.filler_corpus is not None:
         protected.append(settings.filler_corpus)
@@ -122,6 +127,7 @@ def write_split(
     train_ids = set(partition["train"])
     non_tool_waits: list[TurnWaitRow] = []
     rows: list[HistoryRow] = []
+
     for turn in replay_turns(benchmark, [s for s in sessions if s.session_id in train_ids], settings):
         wait: TurnWaitRow = {"session_id": turn.session_id, "turn_idx": turn.turn_idx, "wait_s": turn.wait_s}
         tools = [
@@ -129,8 +135,10 @@ def write_split(
             for category, length in zip(turn.categories, turn.lengths, strict=True)
             if category is not None
         ]
+
         if not tools:
             non_tool_waits.append(wait)
+
         for category, length in tools:
             rows.append(
                 {
@@ -148,9 +156,11 @@ def write_split(
         "non_tool_turn_waits": non_tool_waits,
     }
     write_jsonl(history_file, [dict(header), *(dict(row) for row in rows)])
+
     if eval_jsonl is not None:
         eval_ids = set(partition["eval"])
         write_sessions(eval_jsonl, (s for s in sessions if s.session_id in eval_ids))
+
     split: Split = {**partition, "planner": planner, "history_sha256": sha256_file(history_file)}
     split_file.write_text(json.dumps(split, indent=2) + "\n", encoding="utf-8")
     return split

@@ -141,9 +141,11 @@ def _export(value: Any) -> dict[str, Any] | None:
     params = _optional_object(value, "kv_transfer_params")
     if not params:
         return None
+
     for key in ("remote_request_id", "remote_engine_id"):
         if not _text(params.get(key), f"kv_transfer_params.{key}"):
             raise ValueError(f"kv_transfer_params.{key} is required")
+
     blocks = params.get("remote_block_ids")
     if not isinstance(blocks, list):
         raise ValueError("kv_transfer_params.remote_block_ids must be a list")
@@ -223,13 +225,16 @@ class Executor:
             payload.pop(key, None)
         if params is not None:
             payload["kv_transfer_params"] = params
+
         phase = WorkerPhase(self.p_name, "prefill", kv_in=summarize_kv(params))
         self.p_inflight += 1
         phase.t_send = now()
+
         try:
             resp = await self._client.post(self._p_url + endpoint, json=payload, headers=_headers(request_id))
             phase.status = resp.status_code
             resp.raise_for_status()
+
             data = _object(resp.json(), "prefill response")
             export = _export(data.get("kv_transfer_params"))
             if require_export and (export is None or export.get("do_remote_prefill") is not True):
@@ -258,6 +263,7 @@ class Executor:
         payload = {**body, "stream": True}
         phase.kv_in = summarize_kv(payload.get("kv_transfer_params"))
         request = self._client.build_request("POST", self._d_url + endpoint, json=payload, headers=_headers(request_id))
+
         phase.t_send = now()
         response = None
         try:
@@ -282,6 +288,7 @@ class Executor:
         reaches the client, but marks the capture unsuccessful.
         """
         active = False
+
         try:
             async for line in response.aiter_lines():
                 if line == "data: [DONE]":
@@ -295,6 +302,7 @@ class Executor:
                     # wait for worker EOF after D has completed the request.
                     yield b"\n"
                     return
+
                 if line.startswith("data: "):
                     try:
                         has_token = self._capture_chunk(line[6:], phase, capture)
@@ -305,7 +313,9 @@ class Executor:
                         phase.t_first_chunk = now()
                         self.b += 1
                         active = True
+
                 yield (line + "\n").encode()
+
             phase.error = phase.error or "decode stream ended without [DONE]"
         except (asyncio.CancelledError, GeneratorExit):
             if phase.t_done is None:
@@ -325,10 +335,12 @@ class Executor:
         chunk = _object(json.loads(data), "decode event")
         if chunk.get("error"):
             phase.error = str(chunk["error"])
+
         if capture.response_id is None:
             capture.response_id = _text(chunk.get("id"), "id")
             capture.model = _text(chunk.get("model"), "model")
             capture.created = _count(chunk.get("created"), "created")
+
         has_token = False
         choices = chunk.get("choices", [])
         if not isinstance(choices, list):
@@ -339,6 +351,7 @@ class Executor:
             text = (_text(choice.get("text"), "choice.text") or "") + (
                 _text(delta.get("content"), "delta.content") or ""
             )
+
             token_ids = choice.get("token_ids", delta.get("token_ids"))
             if token_ids is not None:
                 if not isinstance(token_ids, list) or any(type(token) is not int or token < 0 for token in token_ids):
@@ -350,9 +363,11 @@ class Executor:
             has_token |= bool(text or token_ids)
             if finish_reason := _text(choice.get("finish_reason"), "choice.finish_reason"):
                 capture.finish_reason = finish_reason
+
         if params := _export(chunk.get("kv_transfer_params")):
             capture.params = {**params, "remote_host": self.d_host}
             capture.t_issued = monotonic()
             phase.kv_out = summarize_kv(capture.params)
+
         _record_usage(phase, chunk.get("usage"))
         return has_token

@@ -26,16 +26,19 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
     for row in read_jsonl(Path(run_dir) / "requests.jsonl"):
         if row.get("error") is not None:
             continue
+
         session_id = row.get("session_id")
         if session_id is None:
             session_id = row["trace_session_id"]
         key = (session_id, int(row["turn_idx"]))
         if key in out:
             raise ValueError(f"{run_dir}: duplicate successful request {key!r}")
+
         tokens = row.get("output_token_ids")
         if tokens is None:
             raise ValueError(f"{run_dir}: no output_token_ids logged for {key!r}; use replay.log_token_ids=true")
         out[key] = tokens
+
     if not out:
         raise ValueError(f"{run_dir}: no successful requests to compare")
     return out
@@ -65,16 +68,19 @@ def compare(ref_dir: Path, other_dir: Path, early_tokens: int = 8) -> dict[str, 
         s = sessions.setdefault(sid, {"turns_compared": 0, "first_divergence": None})
         if s["first_divergence"] is not None:
             continue  # after a divergence the prompts differ; later turns are not comparable
+
         s["turns_compared"] += 1
         pos = first_divergence(ref[(sid, turn)], other[(sid, turn)])
         if pos is not None:
             s["first_divergence"] = {"turn_idx": turn, "token": pos, "early": pos < early_tokens}
+
     n_div = sum(s["first_divergence"] is not None for s in sessions.values())
     n_early = sum(bool(s["first_divergence"] and s["first_divergence"]["early"]) for s in sessions.values())
     if n_early:
         verdict = "FAIL: early divergence suggests misplaced KV"
     else:
         verdict = "check: late divergence only" if n_div else "ok"
+
     return {
         "reference": str(ref_dir),
         "other": str(other_dir),

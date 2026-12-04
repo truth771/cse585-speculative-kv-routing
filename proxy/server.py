@@ -259,24 +259,29 @@ class _Service:
 
     async def tool_call(self, request: Request) -> JSONResponse:
         event_at = monotonic()
+
         try:
             event = _ToolCall.model_validate(await _json_object(request))
         except ValueError as exc:
             return _bad_request(exc)
+
         session = self.sessions.get(event.session_id)
         turn = session.turn if session is not None else None
         source = session.source if session is not None else ""
         categories = [category_key(source, call.model_dump()) for call in event.tool_calls]
         log = ToolCallRecord(event.turn_idx, event.prefix_len, len(categories), categories)
+
         if event.oracle is not None:
             log.truth_new_tokens = event.oracle.new_tokens
             log.truth_wait_s = event.oracle.wait_s
+
         if session is None or turn is None:
             log.reason = Reason.UNKNOWN_SESSION
         elif turn.idx != event.turn_idx or turn.event_at is not None:
             log.reason = Reason.STALE_EVENT
         else:
             await self._stage_tool(session, turn, event, event_at, log)
+
         self.log.write(log, event.session_id)
         return JSONResponse({"ok": True})
 
@@ -286,6 +291,7 @@ class _Service:
         stage = self.staging
         if stage is None:
             return
+
         failed = await stage.ready(session, turn)
         if failed is not None:
             log.reason = failed
@@ -296,10 +302,12 @@ class _Service:
         if len(session.prefix) != event.prefix_len:
             log.reason = Reason.PREFIX_MISMATCH
             return
+
         turn.event_at = event_at
         turn.event_prefix_len = event.prefix_len
         turn.categories = log.categories
         turn.observations = [(call.kind, call.name) for call in event.tool_calls]
+
         if not any(log.categories):
             log.reason = Reason.NON_TOOL
             stage.skip(session, turn)
@@ -307,6 +315,7 @@ class _Service:
 
         log.m_h, log.m_r = session.missing(monotonic(), self.ttl_s)
         mode = stage.mode(log.m_h)
+
         truth = None
         if self.policy.name == "oracle" and event.oracle is not None:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
@@ -323,15 +332,18 @@ class _Service:
             monotonic() - turn.event_at,
         )
         decision = self.policy.decide_staging(session, inputs)
+
         log.category_source = decision.source
         log.history_n = decision.history_n
         log.p_long = decision.p_long
         log.wait_q50_s = decision.wait_q50_s
         log.wait_cover_prob = decision.wait_cover_prob
         log.mode = decision.mode
+
         denied = stage.admission_reason(log.m_h, log.m_r) if decision.stage else None
         log.reason = denied or decision.reason
         log.decision = decision.stage and denied is None
+
         if log.decision:
             warmup = stage.start(session, turn, decision.mode or mode)
             await warmup.dispatched.wait()
@@ -345,6 +357,7 @@ class _Service:
     async def complete(self, request: Request) -> Response:
         t_recv = now()
         recv_mono = monotonic()
+
         try:
             body = await _json_object(request)
             meta = _Completion.model_validate(body.pop("agentic")) if "agentic" in body else None
@@ -361,11 +374,13 @@ class _Service:
         if current is not None and previous is not None and meta is not None:
             if meta.turn_idx != previous.idx + 1:
                 return _bad_request(ValueError("agentic.turn_idx must advance by one within a session"))
+
             if not previous.finalized.is_set():
                 try:
                     await asyncio.wait_for(previous.finalized.wait(), self.timeout_s)
                 except TimeoutError:
                     return JSONResponse({"error": "previous turn is still active"}, status_code=409)
+
             if current.ended or current.turn is not previous:
                 return JSONResponse({"error": "session already advanced or ended"}, status_code=409)
 
@@ -387,6 +402,7 @@ class _Service:
                     return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
             else:
                 n = len(prompt)
+
         matched_event = (
             not mismatch
             and current is not None
@@ -396,6 +412,7 @@ class _Service:
         if matched_event and meta is not None and previous is not None:
             if [(obs.kind, obs.name) for obs in meta.observations] != previous.observations:
                 return _bad_request(ValueError("observations must match the previous tool_call by position"))
+
         if mismatch and current is not None:
             current.invalidate_cache()
 
@@ -407,6 +424,7 @@ class _Service:
             n=n,
             t_recv=t_recv,
         )
+
         stamp = monotonic()
         state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
         m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
@@ -418,6 +436,7 @@ class _Service:
         entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
         if current is not None and current.d_handle is not None:
             entry.handle_covered_tokens = current.d_handle.covered_tokens
+
         turn = Turn(meta.turn_idx) if meta else None
         if meta is not None and turn is not None:
             if current is None:
@@ -427,16 +446,19 @@ class _Service:
                 current.turn = turn
                 current.model = body["model"]
                 current.cache_salt = body.get("cache_salt")
+
         try:
             if warmup is not None and current is not None:
                 plan = await self._settle_staging(current, warmup, snapshot, plan, entry)
             if plan.thresholds is not None:
                 entry.l_star_0, entry.l_star_m = plan.thresholds
             entry.route, entry.route_reason = plan.label, plan.reason
+
             if current is not None and current.ended:
                 raise ValueError("session ended before the request was dispatched")
             if matched_event and meta is not None and previous is not None:
                 self._update(meta, previous, recv_mono)
+
             return await self._execute(body, request.url.path, plan, entry, current, turn)
         except asyncio.CancelledError:
             if warmup is not None and self.staging is not None:
@@ -457,12 +479,14 @@ class _Service:
     ) -> RoutePlan:
         """Resolve a provisional staged route and close the previous turn's warm-up."""
         assert self.staging is not None
+
         if plan.label == "Pstaged>D":
             session.resuming_warmup = warmup
             try:
                 entry.late_wait_s = await self.staging.wait(warmup)
             finally:
                 session.resuming_warmup = None
+
             if warmup.state == StageState.FAILED:
                 plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
             elif warmup.state == StageState.SKIPPED:
@@ -479,6 +503,7 @@ class _Service:
             else:
                 disposition = StageState.FALLBACK
             self.staging.close(warmup, disposition)
+
         entry.staging_state = warmup.state
         return plan
 
@@ -492,10 +517,12 @@ class _Service:
             or any(type(token) is not int or token < 0 for token in prompt)
         ):
             raise ValueError("agentic requests require a nonempty flat token-ID completion prompt")
+
         if not isinstance(body.get("model"), str) or not body["model"]:
             raise ValueError("agentic requests require a model")
         if body.get("cache_salt") is not None and not isinstance(body["cache_salt"], str):
             raise ValueError("cache_salt must be a string")
+
         for field in ("n", "best_of"):
             count = body.get(field, 1)
             if count is not None and (type(count) is not int or count != 1):
@@ -504,6 +531,7 @@ class _Service:
             raise ValueError("agentic requests require return_token_ids=true and echo=false")
         if type(body.get("stream", False)) is not bool:
             raise ValueError("stream must be a boolean")
+
         if meta.prompt_len != len(prompt) or meta.new_tokens > meta.prompt_len:
             raise ValueError("agentic token counts do not match the prompt")
         if meta.request_kind == "initial":
@@ -534,6 +562,7 @@ class _Service:
         turn: Turn | None,
     ) -> Response:
         wants_stream = body.get("stream", False)
+
         if Phase.PREFILL not in plan.phases:
             body.pop("kv_transfer_params", None)
         else:
@@ -546,6 +575,7 @@ class _Service:
                 else:
                     entry.handle_state = HandleState.EXPIRED
                     entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
+
             try:
                 response, prefill = await self.executor.prefill(
                     body, params, entry.request_id, endpoint, require_export=self.policy.name != "upstream_offload"
@@ -554,6 +584,7 @@ class _Service:
                 if plan.label == "Pstaged>D" and session is not None:
                     session.p_len = 0
                 raise
+
             entry.phases.append(prefill)
             if session is not None:
                 if plan.label == "Pstaged>D" and self.stage_config is not None:
@@ -562,6 +593,7 @@ class _Service:
                     entry.reuse_cached = prefill.cached_tokens
                     entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
                 session.p_len = len(body["prompt"])
+
             p_params = response.get("kv_transfer_params")
             body["kv_transfer_params"] = {**p_params, "remote_host": self.executor.p_host} if p_params else params
 
@@ -598,10 +630,12 @@ class _Service:
                         self._finish(entry, session, turn)
 
             return _DecodeResponse(chunks(), close_stream, self._headers(entry))
+
         async for _ in chunks():
             pass
         if entry.error is not None:
             raise ValueError(entry.error)
+
         self._finish(entry, session, turn)
         return JSONResponse(nonstream_body(body, entry.request_id, capture), headers=self._headers(entry))
 
@@ -628,6 +662,7 @@ class _Service:
                 session.d_handle = DHandle(
                     capture.params, capture.params.get("remote_num_tokens") or 0, capture.t_issued, turn.idx
                 )
+
         self._finish(entry, session, turn)
 
     def _finish(self, entry: RequestRecord, session: SessionState | None, turn: Turn | None) -> None:

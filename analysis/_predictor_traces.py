@@ -76,9 +76,11 @@ def _tokenizer_identity(session: Session) -> TokenizerIdentity:
 def _trace_tokenizer(sessions: list[Session]) -> TokenizerIdentity | None:
     if not sessions:
         return None
+
     identity = _tokenizer_identity(sessions[0])
     if any(_tokenizer_identity(session) != identity for session in sessions):
         raise ValueError("trace mixes tokenizers, tokenizer revisions or chat templates")
+
     return identity
 
 
@@ -88,6 +90,7 @@ def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
         "chat_template_kwargs": identity["chat_template_kwargs"],
     }
     options = {key: value for key, value in requested.items() if value is not None}
+
     if options:
         parameters = inspect.signature(ChatTokenizer).parameters
         unsupported = [
@@ -101,6 +104,7 @@ def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
                 f"trace requires ChatTokenizer option(s) {', '.join(unsupported)}; "
                 "this replayer is incompatible until WS02 tokenizer support is merged"
             )
+
     return options
 
 
@@ -115,6 +119,7 @@ def planner_provenance(sessions: list[Session], settings: ReplaySettings) -> Pla
     identity = _trace_tokenizer(sessions)
     if identity is not None:
         _tokenizer_options(identity)
+
     return {
         "max_model_len": settings.max_model_len,
         "margin_tokens": settings.margin_tokens,
@@ -153,15 +158,18 @@ def replay_turns(benchmark: str, sessions: list[Session], settings: ReplaySettin
     identity = _trace_tokenizer(sessions)
     if identity is None:
         return
+
     tokenizer = ChatTokenizer(
         identity["name"], settings.filler_corpus, settings.filler_seed, **_tokenizer_options(identity)
     )
     latency = LatencyModel.from_file(settings.latency_model, settings.seed)
+
     for session in sessions:
         try:
             plan = plan_session(session, tokenizer, latency, settings.max_model_len, settings.margin_tokens)
         except DroppedSession:
             continue
+
         for turn in plan.turns:
             yield ReplayTurn(
                 session.session_id,

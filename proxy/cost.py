@@ -129,15 +129,18 @@ class CostModel:
         try:
             transfer = data["transfer"]
             recompute = data["recompute"]
+
             theta_r_tokens = _count(transfer["theta_r_tokens"], "theta_r_tokens")
             tau_x_s = _number(transfer["tau_x_s"], "tau_x_s")
             bandwidth = _number(transfer["b_x_bytes_per_s"], "b_x_bytes_per_s")
             if bandwidth == 0:
                 raise ValueError("b_x_bytes_per_s must be positive")
             kappa = _number(transfer["kappa_bytes_per_token"], "kappa_bytes_per_token")
+
             x_eval_tokens = _count(data["x_eval_tokens"], "x_eval_tokens")
             t_rc0 = _number(recompute["t_rc0_s_per_token"], "t_rc0_s_per_token")
             t_rc1 = _number(recompute["t_rc1_s_per_token_per_context_token"], "t_rc1_s_per_token_per_context_token")
+
             grid = tuple(_number(t, "t_miss_grid_s") for t in data["t_miss_grid_s"])
             rows = tuple(
                 _BatchRow(
@@ -156,6 +159,7 @@ class CostModel:
         _ordered(grid, "t_miss_grid_s")
         if grid[0] != 0:
             raise ValueError("t_miss_grid_s must start at zero")
+
         for row in rows:
             if len(row.l_star_tokens) != len(grid):
                 raise ValueError(f"l_star_tokens at b={row.b} must match t_miss_grid_s")
@@ -193,16 +197,19 @@ class CostModel:
             ValueError: If the batch size is not finite or a count is negative.
         """
         t_miss_s = sum(self._prefix_times(m_h, m_r))
+
         # 01_math_model.md section 7.1: interpolate the exact offline solutions.
         b_lo, b_hi, b_fraction = _bracket(self.batch_sizes, _number(b, "b"))
         t_lo, t_hi, t_fraction = _bracket(self._t_miss_grid_s, t_miss_s)
         left, right = self._rows[b_lo].l_star_tokens, self._rows[b_hi].l_star_tokens
+
         staged = _lerp(left[0], right[0], b_fraction)
         exposed = _lerp(
             _lerp(left[t_lo], left[t_hi], t_fraction),
             _lerp(right[t_lo], right[t_hi], t_fraction),
             b_fraction,
         )
+
         return (
             staged if math.isinf(staged) else math.ceil(staged),
             exposed if math.isinf(exposed) else math.ceil(exposed),
@@ -226,6 +233,7 @@ class CostModel:
         t_x_s, t_rc_s = self._prefix_times(m_h, m_r, mode)
         lo, hi, fraction = _bracket(self.batch_sizes, _number(b, "b"))
         left, right = self._rows[lo], self._rows[hi]
+
         # 01_math_model.md section 2.5: the published table supplies transfer and recompute waste.
         c_w_x = _lerp(left.c_w_x, right.c_w_x, fraction)
         c_w_rc = _lerp(left.c_w_rc, right.c_w_rc, fraction)
@@ -248,6 +256,7 @@ class CostModel:
         if p_long > 1:
             raise ValueError("p_long must be at most one")
         t_pred_s = _number(inputs.t_pred_s, "t_pred_s")
+
         if inputs.m_h + inputs.m_r == 0:
             return False, "m_zero"
         if not inputs.waits_s:
@@ -260,6 +269,7 @@ class CostModel:
         t_miss_s = sum(self._prefix_times(inputs.m_h, inputs.m_r))
         hidden_s = fmean(min(t_stage_s, max(0.0, _number(wait_s, "waits_s") - t_pred_s)) for wait_s in inputs.waits_s)
         gain_s = hidden_s - (t_stage_s - t_miss_s)
+
         if t_miss_s <= 0 or p_long <= c_waste_s / (c_waste_s + t_miss_s):
             return False, "below_threshold"
         if gain_s <= 0 or p_long <= c_waste_s / (c_waste_s + gain_s):
