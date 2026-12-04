@@ -25,7 +25,7 @@ def exact_thresholds(
     Args:
         p: Serving point that sets the context and iteration limits.
         b: Nonnegative count of other D decodes, below the iteration budget
-            if there is context room for an append.
+            if a positive append and its first output token fit.
         prefix_tokens: Nonnegative prefix length in tokens, within the serving context limit.
         victim_context_tokens: Finite nonnegative mean context of the victims in tokens,
             within the serving context limit.
@@ -35,8 +35,9 @@ def exact_thresholds(
 
     Returns:
         For each exposure, the smallest positive append length in tokens at
-        which offload is no more expensive than inline for all remaining legal
-        appends, or ``None`` if there is no such crossing.
+        which offload is no more expensive than inline for all remaining appends
+        that leave room for the first output token, or ``None`` if there is no
+        such crossing.
 
     Raises:
         ValueError: If an exposure, context or decode count is outside its

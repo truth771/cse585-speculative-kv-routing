@@ -153,16 +153,37 @@ def test_prefix_refresh_splits_pull_and_recompute(
     assert work.recompute_s == cost.prefill_s(p, expected_recompute_tokens, 8192 - expected_recompute_tokens)
 
 
+@pytest.mark.parametrize("invalid", [True, False, "0.5", nan, inf, -inf, 10**400])
+@pytest.mark.parametrize("index", range(4))
+def test_waste_coefficients_reject_invalid_numbers(invalid: float, index: int) -> None:
+    coefficients = [0.046, 0.02, 0.2, 1.0]
+    coefficients[index] = invalid
+    with pytest.raises(ValueError, match="load, slowdown or service variation"):
+        cost.waste_coefficients(4, *coefficients)
+
+
+@pytest.mark.parametrize("invalid", [True, False, "0.5", nan, inf, -inf, 10**400])
+@pytest.mark.parametrize("index", range(4))
+def test_staging_waste_rejects_invalid_numbers(invalid: float, index: int) -> None:
+    coefficients = [0.2, 0.4, 0.5, 0.1]
+    coefficients[index] = invalid
+    with pytest.raises(ValueError, match="staging waste coefficients or eviction risk"):
+        cost.staging_waste_s(cost.PrefixWork(0, 0.0, 0.1), *coefficients)
+
+
+@pytest.mark.parametrize("invalid", [True, False, "0.5", nan, inf, -inf, 10**400])
+@pytest.mark.parametrize("index", range(3))
+def test_queue_rejects_invalid_numbers(invalid: float, index: int) -> None:
+    inputs = [2.0, 0.2, 0.05]
+    inputs[index] = invalid
+    with pytest.raises(ValueError, match="arrival rate and service moments"):
+        cost.queue_delay_s(*inputs)
+
+
 def test_staging_exposure_hides_only_time_available_after_prediction(p: cost.Parameters) -> None:
     work = cost.prefix_work(p, 16384, 0, 8192)
     assert cost.staging_exposure_s(work, 0.3, 0.1) == pytest.approx(work.total_s - 0.2)
     assert cost.staging_exposure_s(work, 1, 0.1) == 0
-
-
-def test_staging_gain_includes_work_hidden_after_prediction(p: cost.Parameters) -> None:
-    work = cost.prefix_work(p, 16384, 0, 8192)
-    ready = cost.Resume(8192, 16384, 16, 16384)
-    assert cost.staging_gain_s(p, ready, work, work, 0.3, 0.1) == pytest.approx(0.2)
 
 
 def test_prefix_transfers_charge_victim_delay_even_when_hidden(p: cost.Parameters) -> None:
@@ -178,7 +199,7 @@ def test_prefix_transfers_charge_victim_delay_even_when_hidden(p: cost.Parameter
 def test_offload_prefills_tail_and_append_across_chunk_boundary(p: cost.Parameters) -> None:
     p = replace(p, transfer_overhead_s=0.001, transfer_slowdown=0.046)
     append_tokens = p.budget_tokens
-    r = cost.Resume(append_tokens, p.context_limit_tokens - append_tokens, 16, spec.X_EVAL_TOKENS)
+    r = cost.Resume(append_tokens, p.context_limit_tokens - append_tokens - 1, 16, spec.X_EVAL_TOKENS)
     tail_tokens = 13
     exposed_s = 0.1
     pull_s = cost.transfer_s(p, 8192)
@@ -237,11 +258,43 @@ def test_accumulated_chunks_match_scalar_costs(p: cost.Parameters, transfer_slow
     p = replace(p, transfer_slowdown=transfer_slowdown)
     prefix_tokens, victims = 16384, 16
     curve_s = cost.offload_advantages(p, prefix_tokens, victims, prefix_tokens)
-    for append_tokens in (1, 2032, 2033, 2048, 2049, 16384, p.context_limit_tokens - prefix_tokens):
+    append_limit_tokens = cost.max_append_tokens(p, prefix_tokens)
+    assert len(curve_s) == append_limit_tokens
+    for append_tokens in (1, 2032, 2033, 2048, 2049, 16384, append_limit_tokens):
         r = cost.Resume(append_tokens, prefix_tokens, victims, prefix_tokens)
         assert curve_s[append_tokens - 1] == pytest.approx(
             cost.inline_cost(p, r).total_s - cost.offload_cost(p, r).total_s
         )
+
+
+def test_only_ttft_bearing_costs_reserve_the_first_output_slot(p: cost.Parameters) -> None:
+    prefix_tokens = p.context_limit_tokens - 2
+    assert cost.max_append_tokens(p, prefix_tokens) == 1
+    assert cost.max_append_tokens(p, prefix_tokens + 1) == 0
+    assert cost.max_append_tokens(p, p.context_limit_tokens) == -1
+
+    last_legal_resume = cost.Resume(1, prefix_tokens, 4, p.context_limit_tokens)
+    prefill_to_limit = replace(last_legal_resume, append_tokens=2)
+    no_append_at_limit = replace(last_legal_resume, append_tokens=0, prefix_tokens=p.context_limit_tokens)
+    for price in (cost.inline_cost, cost.offload_cost):
+        assert price(p, last_legal_resume).resume_s > 0
+        assert price(p, replace(last_legal_resume, append_tokens=0, prefix_tokens=prefix_tokens + 1)).resume_s > 0
+        for r in (prefill_to_limit, no_append_at_limit):
+            with pytest.raises(ValueError, match="room for the first output token"):
+                price(p, r)
+
+    assert cost.decode_s(p, no_append_at_limit) > 0
+    assert cost.decode_slowdown(p, prefill_to_limit) >= 1
+    prefill_s = cost.prefill_s(p, 2, prefix_tokens)
+    assert prefill_s > 0
+    assert cost.iteration_s(p, cost.Resume(2, prefix_tokens, 0, 0), on_prefill=True) == prefill_s
+    assert cost.prefix_work(p, p.context_limit_tokens, 0, 2).recompute_s == prefill_s
+
+
+@pytest.mark.parametrize("prefix_tokens", [-1, True, 1.5, 40961])
+def test_max_append_rejects_invalid_prefixes(p: cost.Parameters, prefix_tokens: int | float) -> None:
+    with pytest.raises(ValueError, match="prefix_tokens|context exceeds"):
+        cost.max_append_tokens(p, prefix_tokens)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("r", [cost.Resume(2, 40959, 4, 16384), cost.Resume(2, 0, 2048, 16384)])

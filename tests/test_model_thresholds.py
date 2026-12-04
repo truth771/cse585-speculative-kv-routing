@@ -1,6 +1,9 @@
 """Verify routing tables, snapshot publication, and the thresholds CLI."""
 
+from __future__ import annotations
+
 import csv
+import gzip
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -97,6 +100,12 @@ def test_routing_table_rejects_nonzero_transfer_slowdown() -> None:
         routing_table.build_routing_table(replace(p, transfer_slowdown=0.5), revision)
 
 
+def test_routing_table_requires_room_for_append_and_output() -> None:
+    p, revision = spec.load_spec()
+    with pytest.raises(ValueError, match="room for an append and its first output token"):
+        routing_table.build_routing_table(replace(p, context_limit_tokens=spec.X_EVAL_TOKENS + 1), revision)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 def test_snapshot_publication_preserves_existing_permissions(tmp_path: Path) -> None:
     destination = tmp_path / "thresholds.yaml"
@@ -143,15 +152,19 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, source: Path | None, destination: 
     assert exc_info.value.code == 2
 
 
-def test_cli_worked_report_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def worked_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     source = tmp_path / "trace.jsonl"
-    source.write_bytes(TRACE)
+    source.write_bytes(TRACE + b'{"newly_append_tokens": 0}\n{"newly_append_tokens": 50000}\n')
     out = tmp_path / "reports"
     _set_cli(monkeypatch, source, tmp_path / "thresholds.yaml", out)
 
     thresholds.main()
+    return out
 
-    with (out / "T-M4_thresholds.csv").open(newline="", encoding="utf-8") as file:
+
+def test_cli_worked_report_values(worked_reports: Path) -> None:
+    with (worked_reports / "T-M4_thresholds.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
     assert [
         tuple(int(row[key]) for key in ("b", "handle_tokens", "recompute_tokens", "l_star_tokens")) for row in rows
@@ -168,6 +181,100 @@ def test_cli_worked_report_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
     assert [float(row["p_min_pull"]) for row in rows] == pytest.approx([0.16943521595] * 3 + [0.4305239180] * 3)
     assert [float(row["p_min_recompute"]) for row in rows] == pytest.approx([0.2380952381] * 6)
+
+
+def test_ttft_projection_distinguishes_forced_offload_from_reactive_choice(worked_reports: Path) -> None:
+    with (worked_reports / "projected_staging.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 8
+    by_case = {(int(row["b"]), int(row["handle_tokens"]), int(row["recompute_tokens"])): row for row in rows}
+
+    recompute = by_case[4, 0, 32768]
+    assert recompute["reactive_route"] == "inline"
+    assert float(recompute["reactive_offload_ttft_s"]) == pytest.approx(1.989, abs=0.0005)
+    assert float(recompute["ttft_share_hidden_if_offloaded"]) == pytest.approx(0.8165, abs=0.0001)
+    assert float(recompute["reactive_ttft_s"]) == pytest.approx(0.343, abs=0.0005)
+    assert float(recompute["staged_ttft_s"]) == pytest.approx(0.365, abs=0.0005)
+    assert float(recompute["staged_minus_reactive_ttft_s"]) == pytest.approx(0.022, abs=0.0005)
+
+    pull = by_case[4, 8192, 0]
+    assert pull["reactive_route"] == "offload"
+    assert pull["reactive_ttft_s"] == pull["reactive_offload_ttft_s"]
+    assert float(pull["staged_minus_reactive_ttft_s"]) == pytest.approx(-0.029360128)
+
+
+def test_cli_comparison_points_are_labeled_as_extrapolations(worked_reports: Path) -> None:
+    with (worked_reports / "T-M2_constants.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 10
+    assert {row["projection_scope"] for row in rows if row["model_hardware"] == "Qwen3-1.7B / A40"} == {
+        "Reference roofline"
+    }
+    assert {row["projection_scope"] for row in rows if row["model_hardware"] != "Qwen3-1.7B / A40"} == {
+        "Roofline extrapolation; VRAM fit not modeled"
+    }
+
+
+def test_cli_append_bucket_totals_include_raw_appends_outside_plot(worked_reports: Path) -> None:
+    with (worked_reports / "tracelab_append_buckets.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert sum(int(row["steps"]) for row in rows) == 3
+    assert sum(int(row["append_tokens"]) for row in rows) == 50_128
+    assert sum(float(row["step_share"]) for row in rows) == pytest.approx(1)
+    assert sum(float(row["token_share"]) for row in rows) == pytest.approx(1)
+    assert rows[-1]["append_tokens_bucket"] == "outside plotted buckets"
+    assert rows[-1]["steps"] == "2"
+    assert rows[-1]["append_tokens"] == "50000"
+
+
+def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, revision = spec.load_spec()
+    table = routing_table.build_routing_table(p, revision)
+    row = table["by_b"][0]
+    row["l_star_tokens"][0] = 1234
+    reports = {name: tmp_path / name for name in ("constants", "thresholds", "decode", "staging", "grid")}
+    monkeypatch.setattr(thresholds, "exact_thresholds", lambda *_: pytest.fail("reference crossing already solved"))
+
+    thresholds._write_projections(reports, p, {"reference": p}, table)
+
+    for name in ("constants", "thresholds"):
+        with reports[name].open(newline="", encoding="utf-8") as file:
+            assert next(csv.DictReader(file))["l_star_tokens"] == "1234"
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "error"),
+    [
+        ("trace.jsonl", None, "No such file or directory"),
+        ("trace.jsonl", b"not JSON\n", ":1: invalid JSON"),
+        ("trace.jsonl", b"[]\n", ":1: expected a JSON object"),
+        ("trace.jsonl", b"\xff\n", "invalid start byte"),
+        ("trace.jsonl.gz", b"not gzip", "Not a gzipped file"),
+        ("trace.jsonl.gz", gzip.compress(TRACE)[:-8], "end-of-stream marker"),
+    ],
+)
+def test_cli_diagnoses_unreadable_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    content: bytes | None,
+    error: str,
+) -> None:
+    source = tmp_path / name
+    if content is not None:
+        source.write_bytes(content)
+    destination = tmp_path / "thresholds.yaml"
+    out = tmp_path / "reports"
+
+    _run_cli(monkeypatch, source, destination, out)
+
+    stderr = capsys.readouterr().err
+    assert f"could not read TraceLab input {source}" in stderr
+    assert error in stderr
+    assert "Traceback" not in stderr
+    assert not destination.exists()
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("filename", REPORT_NAMES)

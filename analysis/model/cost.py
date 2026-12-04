@@ -244,8 +244,33 @@ def _validate_context(p: Parameters, context_tokens: float) -> None:
         raise ValueError("context exceeds the serving limit")
 
 
-def _validate_resume_context(p: Parameters, r: Resume) -> None:
+def max_append_tokens(p: Parameters, prefix_tokens: int) -> int:
+    """Return the largest append that leaves one slot for the first output token.
+
+    Args:
+        p: Serving point that sets the context limit.
+        prefix_tokens: Nonnegative integer prefix length in tokens.
+
+    Returns:
+        Maximum append length in tokens, or -1 if a full-context prefix
+        leaves no room even for the first output token.
+
+    Raises:
+        ValueError: If the prefix is not a nonnegative integer within the limit.
+    """
+    _require_counts(0, prefix_tokens=prefix_tokens)
+    _validate_context(p, prefix_tokens)
+    return p.context_limit_tokens - prefix_tokens - 1
+
+
+def _validate_work_context(p: Parameters, r: Resume) -> None:
     _validate_context(p, max(r.prefix_tokens + r.append_tokens, r.victim_context_tokens))
+
+
+def _validate_ttft_context(p: Parameters, r: Resume) -> None:
+    if r.append_tokens > max_append_tokens(p, r.prefix_tokens):
+        raise ValueError("resume context must leave room for the first output token")
+    _validate_context(p, r.victim_context_tokens)
 
 
 def _require_prefill_room(p: Parameters, victims: int) -> None:
@@ -269,6 +294,7 @@ def iteration_s(p: Parameters, r: Resume, *, on_prefill: bool = False) -> float:
     Args:
         p: Serving point that sets the context and iteration limits.
         r: Work for this iteration; append tokens and victims share the budget.
+            No output slot is reserved when pricing an isolated iteration.
         on_prefill: Use P throughput. A P iteration cannot have decode victims.
 
     Returns:
@@ -278,11 +304,17 @@ def iteration_s(p: Parameters, r: Resume, *, on_prefill: bool = False) -> float:
     Raises:
         ValueError: If the context or budget is exceeded, or P has decode victims.
     """
-    _validate_resume_context(p, r)
+    _validate_work_context(p, r)
     if (on_prefill and r.victims) or r.append_tokens + r.victims > p.budget_tokens:
         raise ValueError("iteration exceeds its budget or schedules decode victims on P")
     eta = p.eta_p if on_prefill else p.eta_d
     return _iteration(p, r.append_tokens, r.prefix_tokens, r.victims, r.victim_context_tokens, eta)
+
+
+def _decode_baseline_s(p: Parameters, r: Resume) -> float:
+    if r.victims > p.budget_tokens:
+        raise ValueError("decode victims exceed the iteration budget")
+    return _iteration(p, 0, r.prefix_tokens, r.victims, r.victim_context_tokens, p.eta_d)
 
 
 def decode_s(p: Parameters, r: Resume) -> float:
@@ -292,6 +324,7 @@ def decode_s(p: Parameters, r: Resume) -> float:
         p: Serving point that sets the context and iteration limits.
         r: Resume whose prefix and victims set the baseline. Its full context
             extension must fit, but the append does not consume decode budget.
+            This baseline does not reserve an output slot.
 
     Returns:
         Baseline iteration time in seconds.
@@ -299,10 +332,8 @@ def decode_s(p: Parameters, r: Resume) -> float:
     Raises:
         ValueError: If the context or decode budget is exceeded.
     """
-    _validate_resume_context(p, r)
-    if r.victims > p.budget_tokens:
-        raise ValueError("decode victims exceed the iteration budget")
-    return _iteration(p, 0, r.prefix_tokens, r.victims, r.victim_context_tokens, p.eta_d)
+    _validate_work_context(p, r)
+    return _decode_baseline_s(p, r)
 
 
 def free_tokens(p: Parameters, r: Resume) -> float:
@@ -340,7 +371,8 @@ def inline_cost(p: Parameters, r: Resume) -> Cost:
 
     Args:
         p: Serving point.
-        r: Resume whose append runs on D alongside the victims.
+        r: Resume whose append runs on D alongside the victims and leaves an
+            output slot.
 
     Returns:
         TTFT and total victim delay in seconds. With no append, TTFT is
@@ -351,7 +383,8 @@ def inline_cost(p: Parameters, r: Resume) -> Cost:
             append has no remaining D iteration budget.
     """
     # Use one decode baseline so the growing prefix counts toward victim delay.
-    baseline = decode_s(p, r)
+    _validate_ttft_context(p, r)
+    baseline = _decode_baseline_s(p, r)
     chunks = _inline_chunks(p, r)
     return Cost(sum(chunks) if chunks else baseline, r.victims * sum(t - baseline for t in chunks))
 
@@ -361,7 +394,8 @@ def decode_slowdown(p: Parameters, r: Resume) -> float:
 
     Args:
         p: Serving point.
-        r: Resume whose append runs on D alongside the victims.
+        r: Work whose append runs on D alongside the victims. No output slot
+            is needed for this prefill slowdown.
 
     Returns:
         Dimensionless slowdown, or 1.0 when there is no append.
@@ -480,7 +514,8 @@ def offload_cost(
 
     Args:
         p: Serving point.
-        r: Resume whose append runs on P and whose first decode step runs on D.
+        r: Resume whose append runs on P and leaves an output slot for the
+            first decode step on D.
         exposed_s: Finite nonnegative prefix refresh time on the critical path, in seconds.
         prefix_transfer_s: Finite nonnegative total duration of the prefix transfer, in seconds.
         prefill_tail_tokens: Number of trailing prefix tokens recomputed with the append on P.
@@ -501,7 +536,8 @@ def offload_cost(
     if prefill_tail_tokens > r.prefix_tokens:
         raise ValueError("prefill_tail_tokens must fit inside the prefix")
 
-    baseline = decode_s(p, r)
+    _validate_ttft_context(p, r)
+    baseline = _decode_baseline_s(p, r)
     xfer = _transfer_s(p, r.append_tokens)
     prefill_time_s = _prefill_s(p, r.append_tokens, r.prefix_tokens)
     if prefill_tail_tokens:
@@ -534,38 +570,6 @@ def staging_exposure_s(work: PrefixWork, wait_s: float, prediction_s: float = 0.
     return max(0.0, prediction_s + work.total_s - wait_s) if work.total_s else 0.0
 
 
-def staging_gain_s(
-    p: Parameters, r: Resume, reactive: PrefixWork, stage: PrefixWork, wait_s: float, prediction_s: float = 0.0
-) -> float:
-    """Return the benefit of staged offload over the cheaper reactive route.
-
-    Args:
-        p: Serving point.
-        r: Resume to compare across routes.
-        reactive: Prefix work if offload starts at tool return.
-        stage: Prefix work if warm-up starts during the tool wait.
-        wait_s: Finite nonnegative tool wait in seconds.
-        prediction_s: Finite nonnegative delay before the warm-up can start, in seconds.
-
-    Returns:
-        Completion-time savings in seconds, negative if staged offload costs more.
-
-    Raises:
-        ValueError: If the resume cannot run inline or either timing input is
-            negative or nonfinite.
-    """
-    # Reactive routing can choose inline even when staged offload would win.
-    return (
-        min(
-            inline_cost(p, r).total_s,
-            offload_cost(p, r, reactive.total_s, prefix_transfer_s=reactive.transfer_s).total_s,
-        )
-        - offload_cost(
-            p, r, staging_exposure_s(stage, wait_s, prediction_s), prefix_transfer_s=stage.transfer_s
-        ).total_s
-    )
-
-
 def waste_coefficients(
     victims: int, transfer_slowdown: float, link_utilization: float, utilization: float, service_cv: float
 ) -> tuple[float, float]:
@@ -588,11 +592,10 @@ def waste_coefficients(
     # The recompute coefficient is the M/G/1 queue sensitivity to added work.
     _require_counts(0, victims=victims)
     if (
-        not 0 <= transfer_slowdown <= 1
-        or not 0 <= link_utilization <= 1
-        or not 0 <= utilization < 1
-        or not isfinite(service_cv)
-        or service_cv < 0
+        not (_is_real_number(transfer_slowdown) and 0 <= transfer_slowdown <= 1)
+        or not (_is_real_number(link_utilization) and 0 <= link_utilization <= 1)
+        or not (_is_real_number(utilization) and 0 <= utilization < 1)
+        or not (_is_real_number(service_cv) and service_cv >= 0)
     ):
         raise ValueError("invalid load, slowdown or service variation")
     return victims * transfer_slowdown + link_utilization, utilization * (1 + service_cv**2) / (
@@ -622,10 +625,9 @@ def staging_waste_s(
     Raises:
         ValueError: If a weight, probability or eviction cost is outside its stated range.
     """
-    if (
-        any(not isfinite(v) or v < 0 for v in (transfer_weight, recompute_weight, evicted_prefix_s))
-        or not 0 <= eviction_probability <= 1
-    ):
+    if any(
+        not _is_real_number(value) or value < 0 for value in (transfer_weight, recompute_weight, evicted_prefix_s)
+    ) or not (_is_real_number(eviction_probability) and 0 <= eviction_probability <= 1):
         raise ValueError("invalid staging waste coefficients or eviction risk")
     return (
         transfer_weight * work.transfer_s
@@ -650,7 +652,9 @@ def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squa
     Raises:
         ValueError: If a rate or moment is outside its stated range.
     """
-    if any(not isfinite(v) or v < 0 for v in (arrival_per_s, mean_service_s, mean_service_squared_s2)):
+    if any(
+        not _is_real_number(value) or value < 0 for value in (arrival_per_s, mean_service_s, mean_service_squared_s2)
+    ):
         raise ValueError("arrival rate and service moments must be finite and nonnegative")
     if mean_service_s == 0 and mean_service_squared_s2 != 0:
         raise ValueError("zero mean service requires a zero second moment")
@@ -680,15 +684,17 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
 
     Returns:
         Completion-time differences in seconds, starting at an append of one token.
-        The list is empty if the context has no room for an append.
+        Each append leaves one slot for the first output token. The list is
+        empty if no positive append fits.
 
     Raises:
         ValueError: If context or decode budget is exceeded, counts are invalid,
             or a positive append has no remaining D iteration budget.
     """
     # P and D can start chunks at different lengths, making their cost difference nonmonotone.
+    append_limit_tokens = max_append_tokens(p, prefix_tokens)
     baseline = decode_s(p, Resume(0, prefix_tokens, victims, victim_context_tokens))
-    if prefix_tokens == p.context_limit_tokens:
+    if append_limit_tokens < 1:
         return []
     _require_prefill_room(p, victims)
 
@@ -698,7 +704,7 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
     fixed_off = p.round_trip_s + p.queue_s + baseline
 
     advantages = []
-    for append in range(1, p.context_limit_tokens - prefix_tokens + 1):
+    for append in range(1, append_limit_tokens + 1):
         d_chunk = _iteration(p, append - d_offset, prefix_tokens + d_offset, victims, victim_context_tokens, p.eta_d)
         p_chunk = _iteration(p, append - p_offset, prefix_tokens + p_offset, 0, 0, p.eta_p)
         inline = (1 + victims) * (d_full + d_chunk) - victims * (d_count + 1) * baseline

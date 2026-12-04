@@ -17,7 +17,6 @@ from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
 
 from analysis.model import cost, spec
-from analysis.model.solver import exact_thresholds
 
 _RESUMES = "resumes_tracelab.csv"
 _SUMMARY = "gap_tracelab.csv"
@@ -41,23 +40,20 @@ def report_paths(out: Path) -> tuple[Path, ...]:
     return tuple(out / name for name in names)
 
 
-def _cdf(out: Path, reactive: pd.DataFrame, tables: dict[int, int | None], prediction_s: float) -> None:
+def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int | None], prediction_s: float) -> None:
     fig = Figure(figsize=(11, 6), layout="constrained")
     FigureCanvasAgg(fig)
     appends_ax, waits_ax = fig.subplots(1, 2)
 
     for provider, rows in reactive.loc[reactive["b"] == spec.LOADS[0]].groupby("provider"):
-        append_tokens = np.sort(rows["append_tokens"])
-        waits_s = np.sort(rows["wait_s"])
-        appends_ax.step(
-            append_tokens, np.arange(1, len(append_tokens) + 1) / len(append_tokens), label=f"{provider} resumes"
-        )
-        appends_ax.step(
-            append_tokens, np.cumsum(append_tokens) / sum(append_tokens), ls=":", label=f"{provider} tokens"
-        )
-        waits_ax.step(waits_s, np.arange(1, len(waits_s) + 1) / len(waits_s), label=provider)
+        append_tokens, append_counts = np.unique(rows["append_tokens"], return_counts=True)
+        waits_s, wait_counts = np.unique(rows["wait_s"], return_counts=True)
+        appends_ax.ecdf(append_tokens, weights=append_counts, label=f"{provider} resumes")
+        appends_ax.ecdf(append_tokens, weights=append_tokens * append_counts, ls=":", label=f"{provider} tokens")
+        waits_ax.ecdf(waits_s, weights=wait_counts, label=provider)
 
-    for (b, threshold_tokens), linestyle in zip(tables.items(), ("--", ":"), strict=True):
+    for b, linestyle in zip(spec.LOADS, ("--", ":"), strict=True):
+        threshold_tokens = reference_thresholds[b]
         if threshold_tokens is not None:
             appends_ax.axvline(threshold_tokens, ls=linestyle, label=f"$L^*_0$, b={b}")
         long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
@@ -88,18 +84,22 @@ def _win_region(
         median_handle_tokens, median_recompute_tokens = (
             map(int, long[["handle_tokens", "recompute_tokens"]].median()) if not long.empty else (0, 8192)
         )
-        for j, (name, point, handle_tokens, recompute_tokens) in enumerate(
+        reference_source = "Long-resume median" if not long.empty else "Assumed fallback"
+        for j, (name, source, point, handle_tokens, recompute_tokens) in enumerate(
             (
-                ("Qwen3 reference median", p, median_handle_tokens, median_recompute_tokens),
-                ("Qwen3 handle-only", p, 8192, 0),
-                ("Llama-3.1-8B / 400G", llama, 8192, 0),
+                (f"Qwen3 reference, b={b}", reference_source, p, median_handle_tokens, median_recompute_tokens),
+                (f"Qwen3 handle-only, b={b}", "Assumed", p, 8192, 0),
+                (f"Llama-3.1-8B / 400G, b={b}\nRoofline extrapolation", "Assumed", llama, 8192, 0),
             )
         ):
             ax = axes[i, j]
             prefix_tokens = max(spec.X_EVAL_TOKENS, handle_tokens + recompute_tokens)
             tail_tokens = prefix_tokens % point.block_tokens
-            max_append_tokens = point.context_limit_tokens - prefix_tokens
-            title = f"{name}, b={b}\nmissing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered"
+            max_append_tokens = cost.max_append_tokens(point, prefix_tokens)
+            title = (
+                f"{name}\nAssumed prefix: {prefix_tokens:,} tokens\n"
+                f"{source} missing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered"
+            )
             ax.set(xscale="log", yscale="log", xlabel="Wait (s)", ylabel="Append (tokens)", title=title)
             if max_append_tokens < 1:
                 ax.text(0.5, 0.5, "No feasible append", ha="center", transform=ax.transAxes)
@@ -133,18 +133,22 @@ def _win_region(
             gain_s[:, waits_s <= prediction_s] = 0.0
             if not warmup.total_s or prefix_tokens - tail_tokens > point.p_capacity_tokens:
                 gain_s.fill(0)
-            image = ax.pcolormesh(waits_s, append_tokens, gain_s * 1000, cmap="Blues", shading="auto")
+
+            # Share the plotted range with the density overlay, including a one-token append range.
+            wait_edges_s = np.r_[waits_s[0], np.sqrt(waits_s[:-1]) * np.sqrt(waits_s[1:]), waits_s[-1]]
+            append_edges_tokens = np.r_[
+                append_tokens[0] - 0.5, (append_tokens[:-1] + append_tokens[1:]) / 2, append_tokens[-1] + 0.5
+            ]
+            image = ax.pcolormesh(wait_edges_s, append_edges_tokens, gain_s * 1000, cmap="Blues")
             fig.colorbar(image, ax=ax, label="Gain (ms)")
 
-            # Half-token edges include the endpoints even when only one append size fits.
-            append_edges_tokens = np.r_[append_tokens - 0.5, append_tokens[-1] + 0.5]
             hist, _, _ = np.histogram2d(
-                load_rows["wait_s"], load_rows["append_tokens"], bins=(waits_s, append_edges_tokens)
+                load_rows["wait_s"], load_rows["append_tokens"], bins=(wait_edges_s, append_edges_tokens)
             )
             covered_share = hist.sum() / len(load_rows)
             if hist.max() > 0:
                 ax.pcolormesh(
-                    waits_s,
+                    wait_edges_s,
                     append_edges_tokens,
                     np.ma.masked_equal(hist.T, 0),
                     alpha=0.25,
@@ -154,7 +158,10 @@ def _win_region(
             ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)
 
     mode = "recompute" if force_recompute else "pull when eligible"
-    fig.suptitle(f"F-M4: Best unstaged route versus staged offload ({mode}); orange = TraceLab density")
+    fig.suptitle(
+        f"F-M4: Best unstaged route versus staged offload ({mode})\n"
+        f"Launch delay: {prediction_s:g} s; orange = TraceLab density"
+    )
     fig.savefig(out / _WIN_REGION, dpi=150)
 
 
@@ -211,14 +218,19 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
                 else "Both target classes are required"
             )
             ax.text(0.5, 0.5, reason, ha="center", transform=ax.transAxes)
-        ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
+        if base_rate > 0:
+            ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
 
         pred = predictive.loc[predictive["b"] == b]
         caught = (pred["predictor_target"] & pred["staged"]).sum()
-        pi = caught / pred["staged"].sum() if pred["staged"].any() else 0.0
-        rho = caught / pred["predictor_target"].sum() if pred["predictor_target"].any() else 0.0
-        ax.scatter([pi], [rho], label="Executed stages", color="red", clip_on=False)
-        ax.legend(loc="lower right", fontsize=8)
+        stages = pred["staged"].sum()
+        positives = pred["predictor_target"].sum()
+        pi = caught / stages if stages else None
+        rho = caught / positives if positives else None
+        if pi is not None and rho is not None:
+            ax.scatter([pi], [rho], label="Executed stages", color="red", clip_on=False)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="lower right", fontsize=8)
         ax.set(title=f"b = {b}", xlabel="Precision", ylabel="Recall", xlim=(0, 1), ylim=(0, 1))
 
         rows.append(
@@ -246,6 +258,7 @@ def write_reports(
     frame: pd.DataFrame,
     p: cost.Parameters,
     *,
+    reference_thresholds: dict[int, int | None],
     policies: tuple[str, ...],
     losses: tuple[str, ...],
     prediction_s: float,
@@ -257,6 +270,8 @@ def write_reports(
         out: Existing report directory with validated file destinations.
         frame: Validated replay rows for every reference load and policy.
         p: Serving point used to produce the rows.
+        reference_thresholds: Ready-prefix crossings at the reference context,
+            keyed by load, with ``None`` for unreachable crossings.
         policies: Policy display order.
         losses: Replay loss columns in the order shown in the figure.
         prediction_s: Nonnegative delay before warm-up can start, in seconds.
@@ -273,8 +288,7 @@ def write_reports(
     summary.to_csv(out / _SUMMARY, index=False)
 
     reactive = frame.loc[frame["policy"] == "reactive"]
-    thresholds = {b: exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])[0] for b in spec.LOADS}
-    _cdf(out, reactive, thresholds, prediction_s)
+    _cdf(out, reactive, reference_thresholds, prediction_s)
     _win_region(out, reactive, p, prediction_s, force_recompute)
     _gap_plot(out, summary, policies, losses)
     _requirement(out, reactive, frame.loc[frame["policy"] == "predictive"])

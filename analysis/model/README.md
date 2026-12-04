@@ -16,7 +16,8 @@ uv run pytest tests/test_model_*.py
 
 The command writes `analysis/model/thresholds.yaml` for the proxy. Use
 `--thresholds PATH` to write the table elsewhere. Neither this command nor
-the tests require TraceLab.
+the tests require TraceLab. This table describes Qwen3-1.7B with a
+40,960-token context, not the Qwen2.5/32,768 deployment profiles.
 
 ## Generate the TraceLab reports
 
@@ -49,7 +50,8 @@ reactive prefix refreshes.
   shows executed stages. Use the per-resume and aggregate CSVs for replayed
   policy costs.
 
-Replay uses consecutive tool-only rounds whose prompt and output fit the
-context limit. The wait spans the first tool call to the last result and may
-include approval or network time. These reports do not validate hardware
-gates or measure the serving predictor's operating point.
+Replay uses consecutive tool-only rounds with matched call and result IDs
+whose prompt and output fit the context limit. The observed wait spans the
+first tool call to the last result and may include approval or network time.
+These reports do not validate hardware gates or measure the serving
+predictor's operating point.

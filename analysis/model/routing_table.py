@@ -67,15 +67,15 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
         grid in seconds. The context limit encodes an unreachable crossing and
-        is above every legal append at the fixed evaluation prefix.
+        is above every append that leaves an output slot at the fixed prefix.
 
     Raises:
         ValueError: If the pinned inputs are invalid or cannot encode the sentinel.
     """
     x = spec.X_EVAL_TOKENS
     limit = p.context_limit_tokens
-    if not 0 < x < limit:
-        raise ValueError("the spec evaluation prefix must be positive and below the context limit")
+    if not 0 < x < limit or cost.max_append_tokens(p, x) < 1:
+        raise ValueError("the spec evaluation prefix must leave room for an append and its first output token")
     if p.transfer_slowdown != 0:
         raise ValueError("the spec routing grid requires zero transfer slowdown")
 

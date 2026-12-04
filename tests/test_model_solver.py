@@ -1,5 +1,7 @@
 """Verify exact threshold crossings against the cost model."""
 
+from __future__ import annotations
+
 from dataclasses import replace
 from math import inf, nan, ulp
 
@@ -36,13 +38,23 @@ def test_zero_victims_equal_gpus_have_no_crossing_at_zero_prefix(p: cost.Paramet
 def test_threshold_does_not_precede_a_cheaper_inline_region(
     monkeypatch: pytest.MonkeyPatch, p: cost.Parameters
 ) -> None:
-    p = replace(p, context_limit_tokens=6)
+    p = replace(p, context_limit_tokens=7)
     monkeypatch.setattr(cost, "offload_advantages", lambda *_: [-1.0, 1.0, 2.0, -1.0, 1.0, 2.0])
     assert solver.exact_thresholds(p, 4, 0, 0, [0.0, 1.5, 3.0, 2.0]) == [5, 6, None, 6]
 
 
-def test_threshold_has_no_crossing_when_prefix_fills_context(p: cost.Parameters) -> None:
-    assert solver.exact_thresholds(p, 4, p.context_limit_tokens, 0, [0.0]) == [None]
+@pytest.mark.parametrize("free_slots", [0, 1])
+def test_threshold_has_no_crossing_without_room_for_append_and_output(p: cost.Parameters, free_slots: int) -> None:
+    assert solver.exact_thresholds(p, p.budget_tokens, p.context_limit_tokens - free_slots, 0, [0.0]) == [None]
+
+
+def test_sustained_crossing_ignores_context_filling_append(p: cost.Parameters) -> None:
+    prefix_tokens, victims, exposure_s = 38_911, 4, 0.5792
+    crossing_tokens = 2045
+    assert solver.exact_thresholds(p, victims, prefix_tokens, spec.X_EVAL_TOKENS, [exposure_s]) == [crossing_tokens]
+    curve_s = cost.offload_advantages(p, prefix_tokens, victims, spec.X_EVAL_TOKENS)
+    assert len(curve_s) == 2048
+    assert curve_s[crossing_tokens - 2] < exposure_s <= min(curve_s[crossing_tokens - 1 :])
 
 
 def test_threshold_and_scalar_cost_agree_to_machine_precision_at_tie(p: cost.Parameters) -> None:

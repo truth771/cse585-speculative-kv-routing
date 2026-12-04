@@ -8,12 +8,23 @@ from pathlib import Path
 
 import pytest
 
-from analysis.model.tracelab import ToolResume, read_tracelab
+from analysis.model.tracelab import ReplayWindow, ToolResume, read_tracelab
 
 
 def _round(
-    index: int, prompt_tokens: int, output_tokens: int, append_tokens: int, *, emitted_second: int = 0
+    index: int,
+    prompt_tokens: int,
+    output_tokens: int,
+    append_tokens: int,
+    *,
+    emitted_second: int = 0,
+    call_ids: tuple[str | None, str | None] | None = None,
+    result_ids: tuple[str | None, ...] | None = None,
 ) -> dict[str, object]:
+    if call_ids is None:
+        call_ids = (f"read-{index}", f"search-{index}")
+    if result_ids is None:
+        result_ids = (f"search-{index - 1}", f"read-{index - 1}") if index else ()
     return {
         "provider": "claude",
         "session_id": "test",
@@ -21,16 +32,19 @@ def _round(
         "input_tokens_total": prompt_tokens,
         "output_tokens": output_tokens,
         "newly_append_tokens": append_tokens,
-        "current_tool_result_count": 2,
+        "current_tool_result_count": 2 if index else 0,
         "current_user_message_count": 0,
+        "timing_events": [{"event_type": "tool_result", "tool_call_id": result_id} for result_id in result_ids],
         "tools": [
             {
                 "tool_name": "Read",
+                "tool_call_id": call_ids[0],
                 "emitted_at": f"2026-01-01T00:00:{emitted_second + 1:02}Z",
                 "result_at": f"2026-01-01T00:00:{emitted_second + 3:02}Z",
             },
             {
                 "tool_name": "Search",
+                "tool_call_id": call_ids[1],
                 "emitted_at": f"2026-01-01T00:00:{emitted_second:02}Z",
                 "result_at": f"2026-01-01T00:00:{emitted_second + 2:02}Z",
             },
@@ -48,18 +62,42 @@ def test_adapter_uses_adjacent_net_growth_and_wall_span(tmp_path: Path) -> None:
     (window,) = trace.windows
 
     assert window.provider == "claude"
+    assert window.source_order == 0
+    assert trace.unmatched_pairs_by_provider == {}
     assert [(r.prefix_tokens, r.append_tokens, r.wait_s) for r in window.resumes] == [(1050, 450, 3), (1510, 490, 3)]
     for resume in window.resumes:
         assert resume.tool_emission_offsets_s == (1.0, 0.0)
+        assert resume.prefix_ready_offset_s == 1.0
         assert resume.tools_at(0.0) == resume.tools_at(0.99) == ("Search",)
         assert resume.tools_at(1.0) == resume.tools_at(3.0) == ("Read", "Search")
 
 
-def test_manually_constructed_resume_defaults_to_names_known_at_wait_start() -> None:
+def test_manually_constructed_replay_inputs_keep_their_defaults() -> None:
     resume = ToolResume(1050, 450, 10, 3.0, ("Read", "Read"))
 
     assert resume.tool_emission_offsets_s == ()
+    assert resume.prefix_ready_offset_s == 0.0
     assert resume.tools_at(0.0) == resume.tools_at(3.0) == ("Read", "Read")
+    assert ReplayWindow("claude", 0.0, (resume,)).source_order is None
+
+
+def test_adapter_subtracts_datetimes_before_converting_to_seconds(tmp_path: Path) -> None:
+    prev = _round(0, 1000, 50, 1000)
+    tools = prev["tools"]
+    assert isinstance(tools, list)
+    tools[0].update(emitted_at="2026-01-01T01:00:00.000001+01:00", result_at="2026-01-01T00:00:00.000005Z")
+    tools[1].update(emitted_at="2025-12-31T23:59:59.999999Z", result_at="2026-01-01T00:00:00.000004Z")
+    path = tmp_path / "test.jsonl"
+    path.write_text("\n".join(map(json.dumps, (prev, _round(1, 1500, 10, 450)))), encoding="utf-8")
+
+    (window,) = read_tracelab(path, 40960).windows
+    (resume,) = window.resumes
+
+    assert resume.wait_s == 6e-6
+    assert resume.tool_emission_offsets_s == (2e-6, 0.0)
+    assert resume.prefix_ready_offset_s == 2e-6
+    assert resume.tools_at(1.999e-6) == ("Search",)
+    assert resume.tools_at(2e-6) == ("Read", "Search")
 
 
 def test_adapter_splits_overlapping_waits_without_dropping_resumes(tmp_path: Path) -> None:
@@ -75,19 +113,20 @@ def test_adapter_splits_overlapping_waits_without_dropping_resumes(tmp_path: Pat
     first, second = read_tracelab(path, 40960).windows
 
     assert second.start_s - first.start_s == 2.0
+    assert (first.source_order, second.source_order) == (0, 1)
     assert [[r.append_tokens for r in w.resumes] for w in (first, second)] == [[450], [490, 400]]
 
 
 def test_adapter_window_order_is_independent_of_jsonl_order(tmp_path: Path) -> None:
     rows = [
         dict(row, provider=provider, session_id=session)
-        for provider, session, emitted_second, append_tokens in (
-            ("openai", "a", 0, 100),
-            ("claude", "b", 10, 200),
-            ("claude", "a", 20, 300),
+        for provider, session, append_tokens in (
+            ("codex", "a", 100),
+            ("claude", "b", 200),
+            ("claude", "a", 300),
         )
         for row in (
-            _round(0, 1000, 50, 1000, emitted_second=emitted_second),
+            _round(0, 1000, 50, 1000),
             _round(1, 1050 + append_tokens, 10, append_tokens),
         )
     ]
@@ -98,11 +137,64 @@ def test_adapter_window_order_is_independent_of_jsonl_order(tmp_path: Path) -> N
     path.write_text("\n".join(map(json.dumps, reversed(rows))), encoding="utf-8")
 
     assert read_tracelab(path, 40960) == trace
-    assert [(w.provider, w.resumes[0].append_tokens) for w in trace.windows] == [
-        ("claude", 300),
-        ("claude", 200),
-        ("openai", 100),
+    assert [(w.source_order, w.provider, w.resumes[0].append_tokens) for w in trace.windows] == [
+        (0, "claude", 300),
+        (1, "claude", 200),
+        (2, "codex", 100),
     ]
+
+
+def test_equal_result_count_with_wrong_ids_breaks_windows_without_dropping_raw_counts(tmp_path: Path) -> None:
+    claude_rows = (
+        _round(0, 1000, 50, 1000),
+        _round(1, 1500, 10, 450, emitted_second=3),
+        _round(2, 2000, 100, 490, emitted_second=6, result_ids=("read-1", "search-other")),
+        _round(3, 2500, 50, 400),
+        _round(4, 40960, 1, 38410, result_ids=("read-3", "search-other")),
+    )
+    codex_rows = tuple(
+        dict(row, provider="codex")
+        for row in (
+            _round(0, 1000, 50, 1000),
+            _round(1, 1500, 10, 450, result_ids=("read-other", "search-other")),
+        )
+    )
+    path = tmp_path / "test.jsonl"
+    path.write_text("\n".join(map(json.dumps, (*claude_rows, *codex_rows))), encoding="utf-8")
+
+    trace = read_tracelab(path, 40960)
+    raw_only = read_tracelab(path, 40960, include_windows=False)
+
+    assert [(w.source_order, [r.append_tokens for r in w.resumes]) for w in trace.windows] == [(0, [450]), (1, [400])]
+    assert trace.unmatched_pairs_by_provider == {"claude": 1, "codex": 1}
+    assert trace.bucket_counts == raw_only.bucket_counts == (0, 4, 2, 1, 0)
+    assert trace.bucket_tokens == raw_only.bucket_tokens == (0, 1790, 2000, 38410, 0)
+    assert not raw_only.windows
+    assert not raw_only.unmatched_pairs_by_provider
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids"),
+    [
+        (None, ()),
+        (None, (None, "search-0")),
+        (None, ("read-0", "read-0")),
+        (None, ("read-0", "search-0", "search-0")),
+        ((None, "search-0"), (None, "search-0")),
+        (("read-0", "read-0"), ("read-0", "read-0")),
+    ],
+)
+def test_adapter_requires_one_to_one_nonempty_tool_ids(
+    tmp_path: Path, call_ids: tuple[str | None, str | None] | None, result_ids: tuple[str | None, ...]
+) -> None:
+    rows = (_round(0, 1000, 50, 1000, call_ids=call_ids), _round(1, 1500, 10, 450, result_ids=result_ids))
+    path = tmp_path / "test.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+
+    trace = read_tracelab(path, 40960)
+
+    assert trace.windows == ()
+    assert trace.unmatched_pairs_by_provider == {"claude": 1}
 
 
 def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
@@ -118,10 +210,12 @@ def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
     trace = read_tracelab(path, 40960)
 
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [400]]
+    assert trace.unmatched_pairs_by_provider == {}
 
 
-def test_adapter_skips_resumes_whose_output_overflows_context(tmp_path: Path) -> None:
-    rows = (_round(0, 1000, 50, 1000), _round(1, 40960, 1, 39910))
+@pytest.mark.parametrize("output_tokens", [0, 1])
+def test_adapter_skips_resumes_without_room_for_the_first_token(tmp_path: Path, output_tokens: int) -> None:
+    rows = (_round(0, 1000, 50, 1000), _round(1, 40960, output_tokens, 39910))
     path = tmp_path / "test.jsonl"
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     assert not read_tracelab(path, 40960).windows
@@ -143,6 +237,7 @@ def test_duplicate_round_indices_break_windows_without_discarding_raw_counts(
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     trace = read_tracelab(path, 40960)
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [450]]
+    assert trace.unmatched_pairs_by_provider == {}
     assert sum(trace.bucket_counts) == len(rows)
 
 
