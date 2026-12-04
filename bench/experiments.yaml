@@ -1,0 +1,84 @@
+# Experiment definitions for bench.matrix.
+#
+# Workload inputs are private bundles built by `bench.matrix bundle` from verified
+# accepted traces: split.json, history.jsonl and eval.jsonl from the predictor split
+# tool, plus bundle.json with the source digests. Bundles live under runs/inputs/,
+# which is not tracked by git.
+
+# Replay settings shared by the split, the dry plan, the pilot and the policy matrix.
+replay:
+  max_model_len: 40960
+  margin_tokens: 0
+  latency_scale: 1.0
+  filler_seed: 0
+
+workloads:
+  swe: {benchmark: swebench-verified, bundle: runs/inputs/swe}
+  bcp: {benchmark: browsecomp-plus, bundle: runs/inputs/bcp}
+  gate: {generated: gate_sessions}
+  fixture: {sessions: traces/fixtures/sample_sessions.jsonl}
+
+# Sessions replayed per run, frozen per workload before pilot rate confirmation.
+# Null replays every held-out session once. A count above the held-out size
+# turns on replay.allow_repeat, and each extra copy gets its own cache salt.
+session_counts:
+  swe: null
+  bcp: null
+
+# Calibrated routing table from the cost model. The core and full matrices require `params: a40`.
+thresholds: analysis/model/thresholds.yaml
+# Confirmed pilot rates, written by `bench.matrix pilot`.
+load_points_file: bench/load_points.yaml
+# Target mean decode batch for each named load point.
+targets: {b16: 16, b4: 4}
+
+experiments:
+  smoke:
+    description: Every policy on gate and fixture sessions, against mock workers or the 4090.
+    policies: [upstream_offload, decode_inline, reactive, predictive, stage_always, oracle]
+    workloads: [gate, fixture]
+    rates: {smoke: 0.5}
+    seeds: [0]
+    thresholds: bench/functional_thresholds.yaml
+    require_calibrated: false
+    overrides: [replay.margin_tokens=0]
+
+  pilot:
+    description: Baseline rate sweep, rate confirmation and noise check on the A40s.
+    workloads: [swe, bcp]
+    load_points: [b16]
+    max_rates: 6
+    grid_factor: 2.0
+    start_b: 4
+    decode_gap_s: 0.025
+    noise_workload: swe
+    noise_load_point: b16
+    noise_seeds: [1, 2]
+
+  pilot-full:
+    description: The pilot for the full matrix, which also confirms b = 4.
+    workloads: [swe, bcp]
+    load_points: [b16, b4]
+    max_rates: 6
+    grid_factor: 2.0
+    start_b: 4
+    decode_gap_s: 0.025
+    noise_workload: swe
+    noise_load_point: b16
+    noise_seeds: [1, 2]
+
+  core:
+    description: Core matrix, 5 policies x 2 workloads x b = 16 x 3 seeds = 30 runs.
+    policies: [upstream_offload, decode_inline, reactive, stage_always, predictive]
+    workloads: [swe, bcp]
+    load_points: [b16]
+    seeds: [0, 1, 2]
+    require_calibrated: true
+
+  full:
+    description: Full matrix, adding timed oracle and b = 4, 72 runs.
+    policies: [upstream_offload, decode_inline, reactive, stage_always, predictive, oracle]
+    workloads: [swe, bcp]
+    load_points: [b16, b4]
+    seeds: [0, 1, 2]
+    require_calibrated: true

@@ -1,0 +1,234 @@
+"""Run one microbenchmark sweep and write its CSV with provenance.
+
+Every benchmark starts the P/D deployment of the chosen environment and
+records ``config.yaml``, ``env.json`` with effective worker settings, and
+``logs/``. Rows go to ``runs/micro/<machine>/<name>/<stem>.csv`` as each point
+finishes. ``<stem>_meta.json`` lists the points, the excluded points and the
+worker capacities. Each point runs 5 times; transfer points run 10 times.
+
+Example:
+    uv run python -m bench.micro decode --env runpod
+    uv run python -m bench.micro interference --env runpod --gate-points
+    uv run python -m bench.micro transfer --env runpod --victims
+    uv run python -m bench.micro resume --env runpod --retention
+    uv run python -m bench.micro queue --env runpod --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import json
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from bench.gates.deployment import clients, require_idle_gpu
+from bench.micro.context import Context
+from bench.micro.grids import (
+    DEFAULT_REPEATS,
+    DRY_RUN_CAPACITY,
+    TRANSFER_REPEATS,
+    decode_grid,
+    exclusion,
+    interference_grid,
+    prefill_grid,
+    queue_grid,
+    resume_grid,
+    transfer_grid,
+)
+from bench.micro.resume import run_resume
+from bench.micro.sweeps import run_decode, run_interference, run_prefill, run_queue, run_transfer
+from common.config import REPO_ROOT, load_config
+from deploy import launch
+from deploy.capture_env import capture, record_effective
+
+# Microbenchmarks wait at most 60 s, so a short worker TTL frees unread handles sooner.
+MICRO_OVERRIDES = ["vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl=150"]
+
+
+MACHINE = {"runpod": "a40", "4090": "4090", "mock": "mock"}
+
+
+BENCHMARKS: dict[str, tuple[Callable[..., list[dict[str, Any]]], Callable[..., Any], int]] = {
+    "decode": (decode_grid, run_decode, DEFAULT_REPEATS),
+    "interference": (interference_grid, run_interference, DEFAULT_REPEATS),
+    "prefill": (prefill_grid, run_prefill, DEFAULT_REPEATS),
+    "transfer": (transfer_grid, run_transfer, TRANSFER_REPEATS),
+    "resume": (resume_grid, run_resume, DEFAULT_REPEATS),
+    "queue": (queue_grid, run_queue, 1),
+}
+
+
+def grid_for(name: str, args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Return the grid for a benchmark and its flags."""
+    grid_fn = BENCHMARKS[name][0]
+    if name == "interference":
+        return grid_fn(args.gate_points)
+    if name == "transfer":
+        return grid_fn(args.victims)
+    if name == "resume":
+        return grid_fn(args.retention)
+    return grid_fn()
+
+
+def output_name(name: str, args: argparse.Namespace) -> str:
+    """Return the CSV stem: the benchmark name, with a suffix for variant sweeps."""
+    if name == "transfer" and args.victims:
+        return "transfer_victims"
+    if name == "resume" and args.retention:
+        return "retention"
+    if name == "interference" and args.gate_points:
+        return "interference"
+    return name
+
+
+def write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Write rows as CSV with the union of their keys, appending to an existing file."""
+    if not rows:
+        return
+    existing: list[dict[str, Any]] = []
+    if path.exists():
+        with path.open(newline="") as f:
+            existing = list(csv.DictReader(f))
+    keys: list[str] = []
+    for row in [*existing, *rows]:
+        keys += [k for k in row if k not in keys]
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows([*existing, *rows])
+
+
+def capacities(run_dir: Path, fallback: int | None) -> dict[str, int]:
+    """Read each worker's KV capacity from the recorded effective settings."""
+    path = run_dir / "env.json"
+    caps: dict[str, int] = {}
+    if path.exists():
+        workers = (json.loads(path.read_text()).get("effective_vllm") or {}).get("workers") or {}
+        caps = {name: info["kv_capacity_tokens"] for name, info in workers.items() if "kv_capacity_tokens" in info}
+    if fallback is not None:
+        caps = {"P": caps.get("P", fallback), "D": caps.get("D", fallback)}
+    return caps
+
+
+async def run_benchmark(
+    name: str, ctx: Context, points: list[dict[str, Any]], repeats: int, csv_path: Path
+) -> dict[str, Any]:
+    """Run every point and repeat, appending rows to the CSV as each point finishes."""
+    run = BENCHMARKS[name][1]
+    errors = []
+    for index, point in enumerate(points):
+        rows = []
+        for repeat in range(repeats):
+            try:
+                rows += await run(ctx, point, index, repeat)
+            except Exception as exc:  # noqa: BLE001 - a failed repeat is reported and the sweep continues
+                errors.append({"point": point, "repeat": repeat, "error": f"{type(exc).__name__}: {exc}"})
+                print(f"[micro] {name} point {index} repeat {repeat} failed: {exc}", file=sys.stderr, flush=True)
+        for row in rows:
+            row["point"] = index
+        write_rows(csv_path, rows)
+        print(f"[micro] {name} point {index + 1}/{len(points)} {point}: {len(rows)} rows", flush=True)
+    return {"errors": errors}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one microbenchmark sweep."""
+    parser = argparse.ArgumentParser(
+        prog="python -m bench.micro", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("name", choices=sorted(BENCHMARKS))
+    parser.add_argument("--env", default=None)
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--victims", action="store_true", help="transfer: run b = 16 victims on D")
+    parser.add_argument("--retention", action="store_true", help="resume: run the retention sweep")
+
+    parser.add_argument("--gate-points", action="store_true", help="interference: only the interference-gate points")
+    parser.add_argument("--repeats", type=int, default=None)
+    parser.add_argument("--max-points", type=int, default=None, help="run only the first N points")
+    parser.add_argument("--out", type=Path, default=None, help="default runs/micro/<machine>/<name>")
+    parser.add_argument("--assume-capacity", type=int, default=None, help="KV tokens when logs do not report it")
+    parser.add_argument("--dry-run", action="store_true", help="print the grid and exclusions")
+    args = parser.parse_args(argv)
+
+    name = args.name
+    cfg = load_config(overrides=["deployment=pd", *MICRO_OVERRIDES, *args.set], env=args.env)
+    points = grid_for(name, args)[: args.max_points]
+    repeats = args.repeats or BENCHMARKS[name][2]
+    stem = output_name(name, args)
+    out = args.out or REPO_ROOT / "runs" / "micro" / MACHINE.get(cfg.get("env") or "", "local") / name
+
+    if args.dry_run:
+        caps = {"P": args.assume_capacity or DRY_RUN_CAPACITY, "D": args.assume_capacity or DRY_RUN_CAPACITY}
+        excluded = [(p, why) for p in points if (why := exclusion(name, p, caps))]
+        launch.up(cfg, Path("/dev/null"), dry_run=True)
+        print(
+            json.dumps(
+                {
+                    "benchmark": name,
+                    "csv": str(out / f"{stem}.csv"),
+                    "repeats": repeats,
+                    "points": len(points),
+                    "excluded": len(excluded),
+                    "assumed_capacity": caps,
+                    "exclusions": [{"point": p, "reason": w} for p, w in excluded],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if cfg["vllm"].get("launcher") != "mock":
+        require_idle_gpu()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    capture(out, cfg.get("env"))
+    servers = launch.up(cfg, out, extra_env={"UCX_PROTO_INFO": "y"} if name == "transfer" else None)
+    try:
+        launch.wait_healthy(servers)
+
+        if cfg["vllm"].get("launcher") != "mock":
+            record_effective(out, cfg)
+        caps = capacities(out, args.assume_capacity)
+        caps["budget"] = int(cfg["vllm"]["serve_args"]["max-num-batched-tokens"])
+        runnable = [p for p in points if not exclusion(name, p, caps)]
+        excluded = [{"point": p, "reason": exclusion(name, p, caps)} for p in points if exclusion(name, p, caps)]
+        cs = clients(cfg)
+        ctx = Context(cs["P"], cs["D"], int(cfg["vllm"]["serve_args"]["block-size"]), caps)
+
+        async def go() -> dict[str, Any]:
+            try:
+                return await run_benchmark(name, ctx, runnable, repeats, out / f"{stem}.csv")
+            finally:
+                await ctx.p.aclose()
+                await ctx.d.aclose()
+
+        result = asyncio.run(go())
+    finally:
+        launch.stop(servers)
+        (out / "pids.json").unlink(missing_ok=True)
+
+    meta = {
+        "benchmark": name,
+        "csv": f"{stem}.csv",
+        "env": cfg.get("env"),
+        "repeats": repeats,
+        "capacities": caps,
+        "points": runnable,
+        "excluded": excluded,
+        "errors": result["errors"],
+        "finished_at": time.time(),
+    }
+    (out / f"{stem}_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"[micro] {name}: {len(runnable)} points, {len(excluded)} excluded, {len(result['errors'])} errors")
+    return 0 if not result["errors"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

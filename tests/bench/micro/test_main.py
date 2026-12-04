@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import asyncio
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from bench.client import WorkerClient
+from bench.micro import context
+from bench.micro.__main__ import main, run_benchmark
+from tests.support.mock_vllm import MockState, create_app
+from tests.support.servers import ServerThread, free_port
+
+CAPS = {"P": 330_000, "D": 330_000}
+
+
+def _context(p_port: int, d_port: int) -> context.Context:
+    return context.Context(
+        WorkerClient(f"http://127.0.0.1:{p_port}", "qwen"), WorkerClient(f"http://127.0.0.1:{d_port}", "qwen"), 16, CAPS
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "point"),
+    [
+        ("transfer", {"n_tokens": 256, "b": 0, "victims": False}),
+        ("transfer", {"n_tokens": 256, "b": 2, "victims": True}),
+        ("decode", {"b": 2, "context_tokens": 64}),
+        (
+            "interference",
+            {
+                "b": 2,
+                "prefix_tokens": 64,
+                "victim_context_tokens": 64,
+                "append_tokens": 128,
+                "gate_point": True,
+                "fit": False,
+            },
+        ),
+        ("prefill", {"context_tokens": 128, "append_tokens": 64}),
+        (
+            "resume",
+            {
+                "retention": False,
+                "route": "staged",
+                "stage_mode": "pull",
+                "append_tokens": 64,
+                "b": 0,
+                "wait_s": 0.2,
+                "m_h": 256,
+                "m_r": 0,
+            },
+        ),
+        (
+            "resume",
+            {
+                "retention": False,
+                "route": "pull_on_return",
+                "stage_mode": None,
+                "append_tokens": 64,
+                "b": 2,
+                "wait_s": 0.1,
+                "m_h": 256,
+                "m_r": 128,
+            },
+        ),
+        ("resume", {"retention": True, "prefix_tokens": 512, "wait_s": 0.3, "loaded": True, "b": 2}),
+    ],
+)
+def test_benchmark_rows_carry_identifiers_and_measurements(name: str, point: dict, tmp_path: Path) -> None:
+    from tests.support.mock_vllm import MockFabric
+
+    fabric = MockFabric()
+    p_port, d_port = free_port(), free_port()
+    p = ServerThread(create_app(MockState("P", "producer", token_delay_s=0.001, fabric=fabric)), p_port)
+    d = ServerThread(create_app(MockState("D", "consumer", token_delay_s=0.001, fabric=fabric)), d_port)
+    out = tmp_path / f"{name}.csv"
+
+    async def go() -> dict:
+        ctx = _context(p_port, d_port)
+        try:
+            return await run_benchmark(name, ctx, [point], 2, out)
+        finally:
+            await ctx.p.aclose()
+            await ctx.d.aclose()
+
+    with p, d:
+        result = asyncio.run(go())
+
+    assert result["errors"] == []
+    rows = list(csv.DictReader(out.open()))
+    assert {r["repeat"] for r in rows} == {"0", "1"} and all(r["point"] == "0" for r in rows)
+    if name == "transfer":
+        assert {r["direction"] for r in rows} == {"p_to_d", "d_to_p"}
+        assert all(float(r["transferred_tokens"]) > 0 and float(r["bytes"]) > 0 for r in rows)
+    if name == "resume" and not point.get("retention"):
+        assert all(float(r["resume_ttft_s"]) > 0 for r in rows)
+        if point["route"] == "staged":
+            assert all(r["ready_before_return"] == "True" for r in rows)
+    if point.get("retention"):
+        assert all(float(r["p_local_hit_tokens"]) > 0 and int(r["competing_requests"]) >= 0 for r in rows)
+
+
+def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["decode", "--env", "runpod", "--dry-run"]) == 0
+
+    text = capsys.readouterr().out
+    report = json.loads(text[text.index('{\n  "benchmark"') :])
+    assert report["points"] == 15 and report["excluded"] == 4

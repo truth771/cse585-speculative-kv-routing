@@ -1,0 +1,123 @@
+"""Run one hardware gate from the command line.
+
+Example:
+    uv run python -m bench.gates bringup --env 4090
+    uv run python -m bench.gates nixl_same_gpu --env 4090
+    uv run python -m bench.gates pd_correctness --env 4090
+    uv run python -m bench.gates output_equivalence --env 4090
+    uv run python -m bench.gates functional_runs --env 4090 --sample swe=EVAL.jsonl
+    uv run python -m bench.gates interference --micro-dir runs/micro/a40
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from bench.gates.bringup import run_bringup, run_nixl_same_gpu
+from bench.gates.deployment import gate_config
+from bench.gates.pd_correctness import CHECKS, run_pd_correctness
+from bench.gates.replays import run_functional_runs, run_output_equivalence
+from bench.gates.scores import score_interference, score_link, score_retention, score_staging_gain
+from bench.gates.verdict import RESULTS_DIR, overall, overall_allowing_ties, write_verdict
+from common.config import REPO_ROOT
+from deploy import launch
+
+
+def _samples(items: list[str]) -> dict[str, Path]:
+    out = {}
+    for item in items:
+        name, sep, path = item.partition("=")
+        if not sep:
+            raise SystemExit(f"--sample must look like NAME=PATH, got {item!r}")
+        out[name] = Path(path)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one gate and return 0 on pass, probe, pending or a nonblocking staging-gain result."""
+    parser = argparse.ArgumentParser(
+        prog="python -m bench.gates", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "gate",
+        choices=[
+            "bringup",
+            "nixl_same_gpu",
+            "pd_correctness",
+            "output_equivalence",
+            "functional_runs",
+            "retention",
+            "interference",
+            "link",
+            "staging_gain",
+        ],
+    )
+    parser.add_argument("--env", default=None)
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument("--checks", default=",".join(CHECKS), help="comma-separated P/D correctness checks")
+    parser.add_argument("--run-root", type=Path, default=None, help="default runs/gates/<gate>-<time>")
+    parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
+
+    parser.add_argument(
+        "--sample", action="append", default=[], metavar="NAME=EVAL.jsonl", help="functional-run trace sample"
+    )
+    parser.add_argument("--sample-sessions", type=int, default=2)
+    parser.add_argument(
+        "--samples-only", action="store_true", help="functional_runs: skip the fixture runs validated on another host"
+    )
+    parser.add_argument("--micro-dir", type=Path, default=REPO_ROOT / "runs" / "micro" / "a40")
+    parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "analysis" / "model" / "thresholds.yaml")
+
+    parser.add_argument("--target-b", type=int, default=16)
+    parser.add_argument("--transfer-checks", action="store_true", help="bringup: also run the P-to-D and D-to-P checks")
+    parser.add_argument("--dry-run", action="store_true", help="print the worker commands and exit")
+    args = parser.parse_args(argv)
+
+    run_root = args.run_root or REPO_ROOT / "runs" / "gates" / f"{args.gate}-{time.strftime('%Y%m%d-%H%M%S')}"
+    if args.dry_run:
+        for deployment in ("single", "pd"):
+            print(f"## {deployment}")
+            launch.up(gate_config(args.env, deployment, args.set), Path("/dev/null"), dry_run=True)
+        return 0
+
+    g = args.gate
+    micro = args.micro_dir
+    if g == "bringup":
+        verdict, payload = run_bringup(args.env, run_root, args.set, args.transfer_checks or args.env == "runpod")
+    elif g == "nixl_same_gpu":
+        verdict, payload = run_nixl_same_gpu(args.env, run_root, args.set)
+        payload["env"] = args.env
+    elif g == "pd_correctness":
+        selected = set(args.checks.split(","))
+        if unknown := selected - set(CHECKS):
+            parser.error(f"unknown checks {sorted(unknown)}; choose from {', '.join(CHECKS)}")
+        checks = run_pd_correctness(args.env, selected, run_root, args.set)
+        payload = {"env": args.env, "run_root": run_root, "checks": checks}
+        verdict, payload["verdict_allowing_ties"] = overall(checks), overall_allowing_ties(checks)
+    elif g == "output_equivalence":
+        verdict, payload = run_output_equivalence(args.env, run_root, args.set)
+    elif g == "functional_runs":
+        verdict, payload = run_functional_runs(
+            args.env, run_root, args.set, _samples(args.sample), args.sample_sessions, samples_only=args.samples_only
+        )
+    elif g == "retention":
+        verdict, payload = score_retention(micro / "resume" / "retention.csv", 16)
+    elif g == "interference":
+        verdict, payload = score_interference(micro / "interference" / "interference.csv")
+    elif g == "link":
+        transfer_env = micro / "transfer" / "env.json"
+        verdict, payload = score_link(
+            micro / "link" / "link_probe.json", micro / "transfer" / "transfer.csv", transfer_env
+        )
+    else:
+        verdict, payload = score_staging_gain(micro / "resume" / "resume.csv", args.thresholds, args.target_b)
+
+    write_verdict(g, verdict, payload, args.results_dir)
+    return 0 if verdict in ("pass", "probe", "pending") or g == "staging_gain" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
