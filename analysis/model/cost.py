@@ -607,37 +607,23 @@ def waste_coefficients(
     )
 
 
-def staging_waste_s(
-    work: PrefixWork,
-    transfer_weight: float,
-    recompute_weight: float,
-    eviction_probability: float = 0.0,
-    evicted_prefix_s: float = 0.0,
-) -> float:
-    """Return work's priced externalities plus the expected cost of an eviction.
+def staging_waste_s(work: PrefixWork, transfer_weight: float, recompute_weight: float) -> float:
+    """Return the priced transfer and recompute costs of unused staging.
 
     Args:
         work: Transfer and recompute spent on an unnecessary warm-up.
         transfer_weight: Finite nonnegative objective seconds per transfer second.
         recompute_weight: Finite nonnegative objective seconds per recompute second.
-        eviction_probability: Probability the warm-up evicts a prefix, in [0, 1].
-        evicted_prefix_s: Finite nonnegative cost in seconds of restoring an evicted prefix.
 
     Returns:
         Expected waste in seconds of completion-time cost.
 
     Raises:
-        ValueError: If a weight, probability or eviction cost is outside its stated range.
+        ValueError: If a weight is outside its stated range.
     """
-    if any(
-        not _is_real_number(value) or value < 0 for value in (transfer_weight, recompute_weight, evicted_prefix_s)
-    ) or not (_is_real_number(eviction_probability) and 0 <= eviction_probability <= 1):
-        raise ValueError("invalid staging waste coefficients or eviction risk")
-    return (
-        transfer_weight * work.transfer_s
-        + recompute_weight * work.recompute_s
-        + eviction_probability * evicted_prefix_s
-    )
+    if any(not _is_real_number(weight) or weight < 0 for weight in (transfer_weight, recompute_weight)):
+        raise ValueError("invalid staging waste coefficients")
+    return transfer_weight * work.transfer_s + recompute_weight * work.recompute_s
 
 
 def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squared_s2: float) -> float:

@@ -13,7 +13,7 @@ import gzip
 import json
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
@@ -91,14 +91,11 @@ class TraceLab:
         bucket_counts: Round counts per append bucket, followed by out-of-range rounds.
         bucket_tokens: Append-token sums in the same order as ``bucket_counts``.
         windows: Context-fitting replay windows.
-        unmatched_pairs_by_provider: Otherwise eligible round pairs excluded
-            for unresolved tool identity. Providers with no exclusions are omitted.
     """
 
     bucket_counts: tuple[int, ...]
     bucket_tokens: tuple[int, ...]
     windows: tuple[ReplayWindow, ...]
-    unmatched_pairs_by_provider: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -201,11 +198,8 @@ def _tool_ids_match(calls: tuple[_ToolTiming, ...], result_ids: tuple[str | None
     return None not in call_ids and len(call_ids) == len(calls) == len(result_ids) and call_ids == set(result_ids)
 
 
-def _build_windows(
-    groups: dict[tuple[str, str], list[_Round]], context_limit_tokens: int
-) -> tuple[tuple[ReplayWindow, ...], dict[str, int]]:
+def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_tokens: int) -> tuple[ReplayWindow, ...]:
     windows = []
-    unmatched_pairs: Counter[str] = Counter()
 
     for (provider, _), rounds in sorted(groups.items()):
         rounds.sort(key=lambda row: row.index)
@@ -219,7 +213,6 @@ def _build_windows(
             unambiguous = index_counts[prev.index] == index_counts[current.index] == 1
             observed = _resume_candidate(prev, current, context_limit_tokens) if unambiguous else None
             if observed is not None and not _tool_ids_match(prev.calls, current.tool_result_ids):
-                unmatched_pairs[provider] += 1
                 observed = None
 
             if last_result is not None and (observed is None or observed[0] < last_result):
@@ -237,7 +230,7 @@ def _build_windows(
         if resumes:
             windows.append(ReplayWindow(provider, start_s, tuple(resumes), source_order=len(windows)))
 
-    return tuple(windows), dict(unmatched_pairs)
+    return tuple(windows)
 
 
 def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Round]]) -> None:
@@ -267,8 +260,8 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
         context_limit_tokens: Positive integer maximum prompt plus output size
             for an eligible round. Replay reserves one output slot even if
             the trace reports zero output tokens.
-        include_windows: Build replay windows and count tool ID exclusions.
-            If false, return only raw append aggregates.
+        include_windows: Build replay windows. If false, return empty windows
+            and only populate the raw append aggregates.
 
     Returns:
         Counts and token sums for nonnegative integer ``newly_append_tokens``
@@ -318,5 +311,5 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
             if include_windows:
                 _group_round(row, groups)
 
-    windows, unmatched_pairs = _build_windows(groups, context_limit_tokens)
-    return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), windows, unmatched_pairs)
+    windows = _build_windows(groups, context_limit_tokens) if include_windows else ()
+    return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), windows)

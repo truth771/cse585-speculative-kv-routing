@@ -64,7 +64,6 @@ def test_adapter_uses_adjacent_net_growth_and_wall_span(tmp_path: Path) -> None:
 
     assert window.provider == "claude"
     assert window.source_order == 0
-    assert trace.unmatched_pairs_by_provider == {}
     assert [(r.prefix_tokens, r.append_tokens, r.wait_s) for r in window.resumes] == [(1050, 450, 3), (1510, 490, 3)]
     for resume in window.resumes:
         assert resume.tool_emission_offsets_s == (1.0, 0.0)
@@ -166,12 +165,13 @@ def test_equal_result_count_with_wrong_ids_breaks_windows_without_dropping_raw_c
     trace = read_tracelab(path, 40960)
     raw_only = read_tracelab(path, 40960, include_windows=False)
 
-    assert [(w.source_order, [r.append_tokens for r in w.resumes]) for w in trace.windows] == [(0, [450]), (1, [400])]
-    assert trace.unmatched_pairs_by_provider == {"claude": 1, "codex": 1}
+    assert [(w.provider, w.source_order, [r.append_tokens for r in w.resumes]) for w in trace.windows] == [
+        ("claude", 0, [450]),
+        ("claude", 1, [400]),
+    ]
     assert trace.bucket_counts == raw_only.bucket_counts == (0, 4, 2, 1, 0)
     assert trace.bucket_tokens == raw_only.bucket_tokens == (0, 1790, 2000, 38410, 0)
     assert not raw_only.windows
-    assert not raw_only.unmatched_pairs_by_provider
 
 
 @pytest.mark.parametrize(
@@ -195,7 +195,6 @@ def test_adapter_requires_one_to_one_nonempty_tool_ids(
     trace = read_tracelab(path, 40960)
 
     assert trace.windows == ()
-    assert trace.unmatched_pairs_by_provider == {"claude": 1}
 
 
 def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
@@ -211,7 +210,6 @@ def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
     trace = read_tracelab(path, 40960)
 
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [400]]
-    assert trace.unmatched_pairs_by_provider == {}
 
 
 @pytest.mark.parametrize("output_tokens", [0, 1])
@@ -238,7 +236,6 @@ def test_duplicate_round_indices_break_windows_without_discarding_raw_counts(
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     trace = read_tracelab(path, 40960)
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [450]]
-    assert trace.unmatched_pairs_by_provider == {}
     assert sum(trace.bucket_counts) == len(rows)
 
 

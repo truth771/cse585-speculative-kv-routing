@@ -162,12 +162,12 @@ def test_waste_coefficients_reject_invalid_numbers(invalid: float, index: int) -
         cost.waste_coefficients(4, *coefficients)
 
 
-@pytest.mark.parametrize("invalid", [True, False, "0.5", nan, inf, -inf, 10**400])
-@pytest.mark.parametrize("index", range(4))
+@pytest.mark.parametrize("invalid", [-0.5, True, False, "0.5", nan, inf, -inf, 10**400])
+@pytest.mark.parametrize("index", range(2))
 def test_staging_waste_rejects_invalid_numbers(invalid: float, index: int) -> None:
-    coefficients = [0.2, 0.4, 0.5, 0.1]
+    coefficients = [0.2, 0.4]
     coefficients[index] = invalid
-    with pytest.raises(ValueError, match="staging waste coefficients or eviction risk"):
+    with pytest.raises(ValueError, match="invalid staging waste coefficients"):
         cost.staging_waste_s(cost.PrefixWork(0, 0.0, 0.1), *coefficients)
 
 

@@ -85,8 +85,8 @@ class _PrefixCache:
 class _Handle:
     """Track D's transferable prefix until the handle is consumed or expires."""
 
-    tokens: int = 0
-    expiry_s: float = 0.0
+    tokens: int
+    expiry_s: float
 
 
 @dataclass
