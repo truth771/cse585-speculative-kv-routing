@@ -1,0 +1,384 @@
+"""Score the online predictor on both held-out workloads.
+
+Scores are for tool turns; non-tool turns still update the global wait history.
+A multi-tool turn contributes once to each distinct category on that turn.
+The wait-cover rate uses the empirical median; the report also gives the mean
+empirical probability of covering the warm-up. No wait estimate counts as
+uncovered. Undefined ratios and infinite append thresholds are JSON null.
+
+``uv run python -m analysis.predictor_eval --name NAME --swebench-traces SWE.jsonl
+--browsecomp-traces BROWSE.jsonl``
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from statistics import median
+from typing import Any, Literal
+
+from analysis._predictor_traces import (
+    DEFAULT_REPLAY_SETTINGS,
+    ReplaySettings,
+    ReplayTurn,
+    add_replay_options,
+    replay_settings,
+    replay_turns,
+)
+from analysis.predictor_split import DEFAULT_SPLIT_ROOT, partition_sessions
+from common.util import read_jsonl, sha256_file
+from proxy.category import BENCHMARKS
+from proxy.cost import CostModel
+from proxy.predictor import Predictor
+
+
+@dataclass(frozen=True)
+class Scenario:
+    """Specify a fixed missing prefix for the offline operating point.
+
+    Attributes:
+        mode: How P stages the prefix.
+        m_h: Missing tokens covered by the D handle.
+        m_r: Missing tokens not covered by the D handle.
+    """
+
+    mode: Literal["pull", "recompute"]
+    m_h: int
+    m_r: int
+
+    def __post_init__(self) -> None:
+        """Require a staging mode and a nonempty missing prefix."""
+        if self.mode not in ("pull", "recompute"):
+            raise ValueError("mode must be pull or recompute")
+        if any(type(n) is not int or n < 0 for n in (self.m_h, self.m_r)) or self.m_h + self.m_r == 0:
+            raise ValueError("missing counts must be nonnegative integers with a positive sum")
+
+
+DEFAULT_SCENARIOS = (Scenario("pull", 8192, 0), Scenario("recompute", 0, 8192))
+
+
+@dataclass(frozen=True)
+class _Point:
+    l_star_0_tokens: float
+    t_stage_s: float
+    c_waste_s: float
+    t_miss_s: float
+    p_threshold: float
+
+
+@dataclass(frozen=True)
+class _Score:
+    p_long: float
+    is_long: bool
+    covered: bool
+    has_wait: bool
+    wait_covers: bool
+    wait_cover_probability: float
+
+
+def _point(cost: CostModel, b: int, scenario: Scenario) -> _Point:
+    m_h, m_r = scenario.m_h, scenario.m_r
+    l_star_0_tokens, _ = cost.final_thresholds(b, m_h, m_r)
+    t_stage_s, c_waste_s = cost.staging_cost(b, m_h, m_r, mode=scenario.mode)
+    t_miss_s, _ = cost.staging_cost(b, m_h, m_r, mode="pull")
+    if t_miss_s <= 0 or t_stage_s <= 0:
+        raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
+    # 01_math_model.md section 7.2: a full wait hides reactive's missing-prefix
+    # time. For a recompute warm-up this may differ from the warm-up duration.
+    return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, c_waste_s / (c_waste_s + t_miss_s))
+
+
+def _ratio(numerator: float, denominator: int) -> float | None:
+    return numerator / denominator if denominator else None
+
+
+def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[dict[str, Any]]:
+    # Bucket ties so every point implements the same inclusive comparison.
+    bins: dict[float, list[int]] = defaultdict(lambda: [0, 0])
+    for score in scores:
+        bins[score.p_long][0] += 1
+        bins[score.p_long][1] += score.is_long
+    n_positive = n_true_positive = 0
+    points = []
+    for threshold in sorted(bins.keys() | {0.0, 1.0, operating_point}, reverse=True):
+        n_at_threshold, n_long_at_threshold = bins[threshold]
+        n_positive += n_at_threshold
+        n_true_positive += n_long_at_threshold
+        points.append(
+            {
+                "threshold": threshold,
+                "precision": _ratio(n_true_positive, n_positive),
+                "recall": _ratio(n_true_positive, n_long),
+                "n_predicted_long": n_positive,
+            }
+        )
+    return points
+
+
+def _metrics(scores: list[_Score], operating_point: float) -> dict[str, Any]:
+    long = [score for score in scores if score.is_long]
+    predicted = [score for score in scores if score.p_long >= operating_point]
+    n_true_positive = sum(score.is_long for score in predicted)
+    return {
+        "n_turns": len(scores),
+        "n_long": len(long),
+        "n_predicted_long": len(predicted),
+        "n_true_positive": n_true_positive,
+        "precision": _ratio(n_true_positive, len(predicted)),
+        "recall": _ratio(n_true_positive, len(long)),
+        "base_rate": _ratio(len(long), len(scores)),
+        "coverage": _ratio(sum(score.covered for score in scores), len(scores)),
+        "n_long_with_wait_estimate": sum(score.has_wait for score in long),
+        "wait_cover_rate_true_long": _ratio(sum(score.wait_covers for score in long), len(long)),
+        "wait_cover_probability_true_long": _ratio(sum(score.wait_cover_probability for score in long), len(long)),
+        "precision_recall_curve": _curve(scores, len(long), operating_point),
+    }
+
+
+def _score_turns(
+    turns: list[ReplayTurn],
+    predictor: Predictor,
+    point: _Point,
+    latency_scale: float,
+    t_pred_s: float,
+) -> tuple[list[_Score], dict[str, list[_Score]]]:
+    scores = []
+    by_category: dict[str, list[_Score]] = defaultdict(list)
+    needed_wait_s = t_pred_s + point.t_stage_s
+    for turn in turns:
+        categories = dict.fromkeys(category for category in turn.categories if category is not None)
+        if categories:
+            estimate = predictor.predict(turn.categories, point.l_star_0_tokens)
+            waits = estimate.waits_s
+            score = _Score(
+                estimate.p_long,
+                turn.append_tokens >= point.l_star_0_tokens,
+                estimate.source != "default",
+                bool(waits),
+                bool(waits) and median(waits) >= needed_wait_s,
+                _ratio(sum(wait_s >= needed_wait_s for wait_s in waits), len(waits)) or 0.0,
+            )
+            scores.append(score)
+            for category in categories:
+                by_category[category].append(score)
+        predictor.update(turn.categories, turn.lengths, turn.wait_s * latency_scale)
+    return scores, by_category
+
+
+def _inputs(
+    traces: dict[str, Path], split_root: Path, settings: ReplaySettings
+) -> tuple[dict[str, list[ReplayTurn]], dict[str, Path], dict[str, Any]]:
+    turns = {}
+    histories = {}
+    inputs = {}
+    for benchmark in BENCHMARKS:
+        trace = traces[benchmark]
+        folder = split_root / benchmark
+        history_file = folder / "history.jsonl"
+        split_file = folder / "split.json"
+        split, sessions = partition_sessions(trace, benchmark)
+        persisted = json.loads(split_file.read_text(encoding="utf-8"))
+        if not isinstance(persisted, dict) or any(persisted.get(key) != value for key, value in split.items()):
+            raise ValueError(f"{split_file}: split does not match the trace and hash rule")
+        rows = read_jsonl(history_file)
+        try:
+            header = next(rows, None)
+        finally:
+            rows.close()
+        if (
+            not isinstance(header, dict)
+            or header.get("benchmark") != benchmark
+            or header.get("source_sha256") != split["source_sha256"]
+            or header.get("train_session_ids") != split["train"]
+        ):
+            raise ValueError(f"{history_file}: history header does not match the training split")
+        eval_ids = set(split["eval"])
+        turns[benchmark] = list(replay_turns(benchmark, [s for s in sessions if s.session_id in eval_ids], settings))
+        histories[benchmark] = history_file
+        inputs[benchmark] = {
+            "traces_file": str(trace),
+            "source_sha256": split["source_sha256"],
+            "split_file": str(split_file),
+            "history_file": str(history_file),
+            "n_eval_sessions": len(eval_ids),
+        }
+    return turns, histories, inputs
+
+
+def evaluate(
+    traces: dict[str, Path],
+    thresholds_file: Path,
+    split_root: Path,
+    output_dir: Path,
+    *,
+    settings: ReplaySettings = DEFAULT_REPLAY_SETTINGS,
+    scenarios: tuple[Scenario, ...] = DEFAULT_SCENARIOS,
+    min_history: int = 20,
+    default_p_long: float = 0.0,
+    latency_scale: float = 1.0,
+    t_pred_s: float = 0.0,
+) -> dict[str, Any]:
+    """Run all three preload configurations and write JSON/CSV evaluation reports.
+
+    Trace paths must identify both supported benchmarks. Their persisted
+    splits and history headers must match the trace hashes and training IDs.
+    Each workload starts with an independent predictor, updated only after
+    scoring each replayable eval turn.
+
+    Args:
+        traces: Converted JSONL paths keyed by the two supported benchmarks.
+        thresholds_file: Published completion-time threshold and cost table.
+        split_root: Directory containing both benchmark manifests and histories.
+        output_dir: Directory for ``report.json`` and ``per_category.csv``.
+        settings: Planner settings for exact replay append lengths and tool waits.
+        scenarios: Missing-prefix counts and staging mode at each operating point.
+        min_history: Nonnegative cold-start cutoff.
+        default_p_long: Cold-start probability in [0, 1].
+        latency_scale: Finite, nonnegative multiplier for recorded waits.
+        t_pred_s: Finite, nonnegative delay before a warm-up can start.
+
+    Returns:
+        The report written to ``report.json``.
+
+    Raises:
+        ValueError: If a split, history, threshold table, or evaluation setting is invalid.
+    """
+    if set(traces) != set(BENCHMARKS):
+        raise ValueError("evaluation needs traces for both benchmarks")
+    if any(not math.isfinite(n) or n < 0 for n in (latency_scale, t_pred_s)):
+        raise ValueError("latency_scale and t_pred_s must be finite and nonnegative")
+    if not scenarios or len({scenario.mode for scenario in scenarios}) != len(scenarios):
+        raise ValueError("provide at least one staging scenario, with each mode at most once")
+    cost = CostModel.load(thresholds_file)
+    turns, histories, inputs = _inputs(traces, split_root, settings)
+    results = []
+    for b in cost.batch_sizes:
+        for scenario in scenarios:
+            point = _point(cost, b, scenario)
+            for configuration in ("in_domain", "cross_workload", "cold_start"):
+                pooled = []
+                by_benchmark = {}
+                for benchmark in BENCHMARKS:
+                    preload = None
+                    if configuration == "in_domain":
+                        preload = benchmark
+                    elif configuration == "cross_workload":
+                        preload = next(other for other in BENCHMARKS if other != benchmark)
+                    predictor = Predictor(min_history, default_p_long)
+                    if preload is not None:
+                        predictor.preload(histories[preload], latency_scale)
+                    scores, by_category = _score_turns(turns[benchmark], predictor, point, latency_scale, t_pred_s)
+                    pooled.extend(scores)
+                    by_benchmark[benchmark] = {
+                        "preload_benchmark": preload,
+                        "overall": _metrics(scores, point.p_threshold),
+                        "per_category": {
+                            category: _metrics(group, point.p_threshold)
+                            for category, group in sorted(by_category.items())
+                        },
+                    }
+                point_fields = asdict(point)
+                if math.isinf(point.l_star_0_tokens):
+                    point_fields["l_star_0_tokens"] = None
+                results.append(
+                    {
+                        "b": b,
+                        **asdict(scenario),
+                        **point_fields,
+                        "configuration": configuration,
+                        "overall": _metrics(pooled, point.p_threshold),
+                        "by_benchmark": by_benchmark,
+                    }
+                )
+
+    report = {
+        "thresholds_file": str(thresholds_file),
+        "thresholds_sha256": sha256_file(thresholds_file),
+        "inputs": inputs,
+        "replay": {key: str(value) if isinstance(value, Path) else value for key, value in asdict(settings).items()},
+        "latency_scale": latency_scale,
+        "t_pred_s": t_pred_s,
+        "min_history": min_history,
+        "default_p_long": default_p_long,
+        "results": results,
+    }
+    _write_report(output_dir, report)
+    return report
+
+
+def _write_report(output_dir: Path, report: dict[str, Any]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    with (output_dir / "per_category.csv").open("w", encoding="utf-8", newline="") as stream:
+        fields = (
+            "b",
+            "mode",
+            "m_h",
+            "m_r",
+            "l_star_0_tokens",
+            "t_stage_s",
+            "c_waste_s",
+            "t_miss_s",
+            "p_threshold",
+            "configuration",
+        )
+        metric_fields = [key for key in _metrics([], 0) if key != "precision_recall_curve"]
+        category_fields = ["benchmark", "preload_benchmark", "category"]
+        writer = csv.DictWriter(stream, fieldnames=[*fields, *category_fields, *metric_fields])
+        writer.writeheader()
+        for result in report["results"]:
+            keys = {key: result[key] for key in fields}
+            for benchmark, groups in result["by_benchmark"].items():
+                for category, metrics in groups["per_category"].items():
+                    writer.writerow(
+                        {
+                            **keys,
+                            "benchmark": benchmark,
+                            "preload_benchmark": groups["preload_benchmark"],
+                            "category": category,
+                            **{key: metrics[key] for key in metric_fields},
+                        }
+                    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the offline evaluation command."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--swebench-traces", type=Path, required=True)
+    parser.add_argument("--browsecomp-traces", type=Path, required=True)
+    parser.add_argument("--thresholds", type=Path, default=Path("analysis/model/thresholds.yaml"))
+    parser.add_argument("--split-root", type=Path, default=DEFAULT_SPLIT_ROOT)
+    parser.add_argument("--runs-root", type=Path, default=Path("runs/predictor_eval"))
+    parser.add_argument("--pull-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(8192, 0))
+    parser.add_argument("--recompute-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(0, 8192))
+    parser.add_argument("--min-history", type=int, default=20)
+    parser.add_argument("--default-p-long", type=float, default=0.0)
+    parser.add_argument("--latency-scale", type=float, default=1.0)
+    parser.add_argument("--t-pred-s", type=float, default=0.0)
+    add_replay_options(parser)
+    args = parser.parse_args(argv)
+    if Path(args.name).name != args.name or args.name == "..":
+        parser.error("--name must be a single run directory name")
+    evaluate(
+        {"swebench-verified": args.swebench_traces, "browsecomp-plus": args.browsecomp_traces},
+        args.thresholds,
+        args.split_root,
+        args.runs_root / args.name,
+        settings=replay_settings(args),
+        scenarios=(Scenario("pull", *args.pull_missing), Scenario("recompute", *args.recompute_missing)),
+        min_history=args.min_history,
+        default_p_long=args.default_p_long,
+        latency_scale=args.latency_scale,
+        t_pred_s=args.t_pred_s,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

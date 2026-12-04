@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from analysis.metrics import RESUME_KINDS, load_requests, run_config  # noqa: E402
+from analysis.metrics import RESUME_KINDS, load_requests, run_config, run_policy  # noqa: E402
 
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]  # fixed order, never cycled
 SURFACE = "#fcfcfb"
@@ -125,8 +125,7 @@ def plot_run(run_dir: Path) -> list[Path]:
 def plot_compare(run_dirs: list[Path], out_dir: Path) -> list[Path]:
     runs = []
     for rd in run_dirs:
-        cfg = run_config(rd)
-        label = (cfg.get("router") or {}).get("policy") or Path(rd).name
+        label = run_policy(run_config(rd)) or Path(rd).name
         runs.append((label, load_requests(rd)))
     made: list[Path] = []
     resume = [(lbl, df[df["ok"] & df["request_kind"].isin(RESUME_KINDS)]["resume_ttft_s"].to_numpy()) for lbl, df in runs if not df.empty]

@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Execute worker HTTP phases and capture decode results without changing SSE payloads.
+
+The worker calls and response shaping derive from vLLM's
+``disagg_proxy_multiturn.py`` at commit ``62d4bc3c7e33b1b6c906e233e6af2d3506c482ca``.
+The server selects phases and owns session state; this module owns the worker
+client, timings and in-flight counters.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Any
+
+import httpx
+
+from common.util import now
+from proxy.records import WorkerPhase
+
+
+def fresh_remote_decode_params() -> dict[str, Any]:
+    """Return the upstream placeholder that asks P to export fresh KV."""
+    return {
+        "do_remote_decode": True,
+        "do_remote_prefill": False,
+        "remote_engine_id": None,
+        "remote_block_ids": None,
+        "remote_host": None,
+        "remote_port": None,
+    }
+
+
+def pull_from_d_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Copy D's handle and set the flags for a P pull."""
+    return {**copy.deepcopy(params), "do_remote_decode": True, "do_remote_prefill": False}
+
+
+def summarize_kv(params: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Describe a KV transfer without logging every block ID."""
+    if not params:
+        return None
+    blocks = params.get("remote_block_ids")
+    n_blocks = None
+    if isinstance(blocks, list) and blocks:
+        n_blocks = [len(group) for group in blocks] if all(isinstance(group, list) for group in blocks) else len(blocks)
+    return {
+        "do_remote_prefill": params.get("do_remote_prefill"),
+        "do_remote_decode": params.get("do_remote_decode"),
+        "remote_engine_id": params.get("remote_engine_id"),
+        "remote_request_id": params.get("remote_request_id"),
+        "remote_num_tokens": params.get("remote_num_tokens"),
+        "n_blocks": n_blocks,
+        "expiry": params.get("remote_blocks_expiry_time"),
+    }
+
+
+@dataclass
+class DecodeCapture:
+    """Hold values observed while relaying a single D response.
+
+    Attributes:
+        token_ids: Generated IDs, excluding any echoed prompt IDs.
+        missing_token_ids: Whether any generated text arrived without token IDs.
+        params: D's transfer params with D's configured host, if issued.
+        t_issued: Local monotonic clock when D's handle arrived.
+        success: Whether the relay reached the SSE completion marker.
+        text_parts: Generated text for non-streaming response assembly.
+        finish_reason: Last reported finish reason.
+        response_id: First reported completion ID.
+        model: Model from the chunk that reported the response ID.
+        created: Timestamp from the chunk that reported the response ID.
+    """
+
+    token_ids: list[int] = field(default_factory=list)
+    missing_token_ids: bool = False
+    params: dict[str, Any] | None = None
+    t_issued: float | None = None
+    success: bool = False
+    text_parts: list[str] = field(default_factory=list)
+    finish_reason: str | None = None
+    response_id: str | None = None
+    model: str | None = None
+    created: int | None = None
+
+
+class WorkerError(Exception):
+    """Report a failed worker request with its phase available as ``phase``."""
+
+    def __init__(self, phase: WorkerPhase) -> None:
+        """Attach the failed phase without dropping its HTTP status or timings."""
+        self.phase = phase
+        super().__init__(phase.error)
+
+
+def _headers(request_id: str) -> dict[str, str]:
+    headers = {"X-Request-Id": request_id}
+    if api_key := os.environ.get("OPENAI_API_KEY"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _object(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    return value
+
+
+def _optional_object(value: Any, name: str) -> dict[str, Any] | None:
+    return None if value is None else _object(value, name)
+
+
+def _count(value: Any, name: str) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return value
+
+
+def _text(value: Any, name: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
+def _record_usage(phase: WorkerPhase, usage: Any) -> None:
+    if usage is None:
+        return
+    usage = _object(usage, "usage")
+    details = _optional_object(usage.get("prompt_tokens_details"), "usage.prompt_tokens_details") or {}
+    phase.prompt_tokens = _count(usage.get("prompt_tokens"), "usage.prompt_tokens")
+    phase.cached_tokens = _count(details.get("cached_tokens"), "usage.prompt_tokens_details.cached_tokens")
+
+
+def nonstream_body(body: dict[str, Any], request_id: str, capture: DecodeCapture) -> dict[str, Any]:
+    """Build the upstream-style JSON response after draining the decode relay."""
+    text = "".join(capture.text_parts)
+    is_chat = "messages" in body
+    content = {"message": {"role": "assistant", "content": text}} if is_chat else {"text": text, "logprobs": None}
+    return {
+        "id": capture.response_id or request_id,
+        "object": "chat.completion" if is_chat else "text_completion",
+        "created": capture.created or int(now()),
+        "model": capture.model or body.get("model", ""),
+        "choices": [{"index": 0, **content, "finish_reason": capture.finish_reason}],
+        "usage": None,
+    }
+
+
+class Executor:
+    """Own calls to one P and one D, without taking ownership of session handles."""
+
+    def __init__(
+        self,
+        p_url: str,
+        d_url: str,
+        timeout_s: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        p_name: str = "P",
+        d_name: str = "D",
+    ) -> None:
+        """Configure worker base URLs and initialize the P and D counters."""
+        self._p_url = p_url.rstrip("/")
+        self._d_url = d_url.rstrip("/")
+        self.p_host = httpx.URL(p_url).host
+        self.d_host = httpx.URL(d_url).host
+        self.p_name = p_name
+        self.d_name = d_name
+        self.p_inflight = 0
+        self.b = 0
+        self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)
+
+    async def aclose(self) -> None:
+        """Close the worker HTTP client after callers finish their requests."""
+        await self._client.aclose()
+
+    async def prefill(
+        self,
+        body: dict[str, Any],
+        params: dict[str, Any] | None,
+        request_id: str,
+        endpoint: str = "/v1/completions",
+    ) -> tuple[dict[str, Any], WorkerPhase]:
+        """Send a one-token prefill and validate the response fields the proxy uses.
+
+        Args:
+            body: Original worker request fields, excluding proxy metadata.
+            params: Transfer parameters, or none for a recompute warm-up.
+            request_id: Request correlation ID.
+            endpoint: Completion endpoint on the worker.
+
+        Returns:
+            P's unmodified response object and its measured phase.
+
+        Raises:
+            WorkerError: If the HTTP call or response contract fails.
+        """
+        payload = {**body, "stream": False, "max_tokens": 1}
+        for key in ("max_completion_tokens", "min_tokens", "stream_options", "kv_transfer_params"):
+            payload.pop(key, None)
+        if params is not None:
+            payload["kv_transfer_params"] = params
+        phase = WorkerPhase(self.p_name, "prefill", kv_in=summarize_kv(params))
+        self.p_inflight += 1
+        phase.t_send = now()
+        try:
+            resp = await self._client.post(self._p_url + endpoint, json=payload, headers=_headers(request_id))
+            phase.status = resp.status_code
+            resp.raise_for_status()
+            data = _object(resp.json(), "prefill response")
+            phase.kv_out = summarize_kv(_optional_object(data.get("kv_transfer_params"), "kv_transfer_params"))
+            _record_usage(phase, data.get("usage"))
+            return data, phase
+        except asyncio.CancelledError:
+            phase.error = "cancelled"
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            phase.error = str(exc)
+            raise WorkerError(phase) from exc
+        finally:
+            phase.t_done = now()
+            self.p_inflight -= 1
+
+    async def open_decode(
+        self, body: dict[str, Any], request_id: str, phase: WorkerPhase, endpoint: str = "/v1/completions"
+    ) -> httpx.Response:
+        """Open D's SSE response and pass ownership to the caller for relaying."""
+        payload = {**body, "stream": True}
+        phase.kv_in = summarize_kv(payload.get("kv_transfer_params"))
+        request = self._client.build_request("POST", self._d_url + endpoint, json=payload, headers=_headers(request_id))
+        phase.t_send = now()
+        response = None
+        try:
+            response = await self._client.send(request, stream=True)
+            phase.status = response.status_code
+            response.raise_for_status()
+            return response
+        except (httpx.HTTPError, asyncio.CancelledError) as exc:
+            phase.error = "cancelled" if isinstance(exc, asyncio.CancelledError) else str(exc)
+            phase.t_done = now()
+            if response is not None:
+                await response.aclose()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise WorkerError(phase) from exc
+
+    async def relay(self, response: httpx.Response, phase: WorkerPhase, capture: DecodeCapture) -> AsyncIterator[bytes]:
+        """Yield upstream SSE lines and close the worker response.
+
+        A capture is successful only after a valid ``[DONE]`` marker with
+        no worker error or malformed data. Invalid lines still reach the client.
+        """
+        active = False
+        done = False
+        try:
+            async for line in response.aiter_lines():
+                if line == "data: [DONE]":
+                    done = True
+                    # The request no longer occupies a decode slot once D signals completion.
+                    phase.t_done = now()
+                    if active:
+                        self.b -= 1
+                        active = False
+                elif not done and line.startswith("data: "):
+                    try:
+                        has_token = self._capture_chunk(line[6:], phase, capture)
+                    except ValueError as exc:
+                        phase.error = f"invalid decode event: {exc}"
+                        has_token = False
+                    if has_token and not active:
+                        phase.t_first_chunk = now()
+                        self.b += 1
+                        active = True
+                yield (line + "\n").encode()
+            if not done:
+                phase.error = phase.error or "decode stream ended without [DONE]"
+            capture.success = done and phase.error is None
+        except (asyncio.CancelledError, GeneratorExit):
+            phase.error = "cancelled"
+            raise
+        except httpx.HTTPError as exc:
+            phase.error = str(exc)
+            raise
+        finally:
+            if phase.t_done is None:
+                phase.t_done = now()
+            if active:
+                self.b -= 1
+            await response.aclose()
+
+    def _capture_chunk(self, data: str, phase: WorkerPhase, capture: DecodeCapture) -> bool:
+        chunk = _object(json.loads(data), "decode event")
+        if chunk.get("error"):
+            phase.error = str(chunk["error"])
+        if capture.response_id is None:
+            capture.response_id = _text(chunk.get("id"), "id")
+            capture.model = _text(chunk.get("model"), "model")
+            capture.created = _count(chunk.get("created"), "created")
+        has_token = False
+        choices = chunk.get("choices", [])
+        if not isinstance(choices, list):
+            raise ValueError("choices must be a list")
+        for item in choices:
+            choice = _object(item, "choice")
+            delta = _optional_object(choice.get("delta"), "choice.delta") or {}
+            text = (_text(choice.get("text"), "choice.text") or "") + (
+                _text(delta.get("content"), "delta.content") or ""
+            )
+            token_ids = choice.get("token_ids", delta.get("token_ids"))
+            if token_ids is not None:
+                if not isinstance(token_ids, list) or any(type(token) is not int or token < 0 for token in token_ids):
+                    raise ValueError("choice token IDs must be a list of nonnegative integers")
+                capture.token_ids.extend(token_ids)
+            if text:
+                capture.text_parts.append(text)
+                capture.missing_token_ids |= not token_ids
+            has_token |= bool(text or token_ids)
+            if finish_reason := _text(choice.get("finish_reason"), "choice.finish_reason"):
+                capture.finish_reason = finish_reason
+        if params := _optional_object(chunk.get("kv_transfer_params"), "kv_transfer_params"):
+            _count(params.get("remote_num_tokens"), "kv_transfer_params.remote_num_tokens")
+            capture.params = {**params, "remote_host": self.d_host}
+            capture.t_issued = monotonic()
+            phase.kv_out = summarize_kv(capture.params)
+        _record_usage(phase, chunk.get("usage"))
+        return has_token

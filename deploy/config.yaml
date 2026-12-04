@@ -1,4 +1,4 @@
-# One config for deploy, router, replayer and analysis.
+# One config for deploy, proxy, replayer and analysis.
 # Override any key on the command line: --set replay.latency_scale=0.5
 # Every run writes the resolved copy to runs/<run_id>/config.yaml.
 
@@ -62,20 +62,32 @@ deployments:
     instances:
       S0: {gpu: 0, port: 8100}
 
-router:
+proxy:
   host: 127.0.0.1
   port: 8000
-  policy: baseline_disagg               # colocated | baseline_disagg | always_offload
-  # Release D's held blocks when no P pull will follow (design question 11b).
-  # Off until verified on the 0.5B model.
-  release_d_blocks: false
-  release_prompt_token_id: 0
+  policy: upstream_offload             # upstream_offload | decode_inline | reactive | predictive | stage_always | oracle
   upstream_timeout_s: 900
+  # d_handle_ttl_s: 450                  # if unset, uses decoder_kv_blocks_ttl minus 30 s
+  load_log_s: 1.0
+
+cost:
+  thresholds_file: analysis/model/thresholds.yaml
+
+predictor:
+  min_history: 20
+  default_p_long: 0.0
+  history_file: null
+
+staging:
+  mode: pull                            # pull | recompute
+  p_inflight_cap: 1
+  response_wait_s: 1.0
+  reuse_align_tokens: 64
 
 replay:
   sessions_file: null                   # converted session JSONL (traces/schema.py)
-  target: router                        # router | vllm (straight to the single server)
-  target_url: null                      # default: derived from router / deployment
+  target: proxy                         # proxy | vllm (straight to the single server)
+  target_url: null                       # default: derived from proxy / deployment
   mode: open                            # open (Poisson arrivals) | closed (fixed concurrency)
   rate: null                            # sessions per second, open loop; set per run
   concurrency: 4                        # sessions in flight, closed loop

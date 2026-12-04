@@ -1,0 +1,690 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Own routing proxy HTTP boundaries, turn sequencing, and service lifetime.
+
+The worker sequence follows vLLM's ``disagg_proxy_multiturn.py`` at commit
+``62d4bc3c7e33b1b6c906e233e6af2d3506c482ca``. Agentic metadata describes one
+sequential completion per session and is never forwarded to workers.
+
+``uv run python -m proxy.server --policy reactive``
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager, suppress
+from dataclasses import replace
+from pathlib import Path
+from time import monotonic
+from typing import Annotated, Any, Literal
+from uuid import uuid4
+
+import httpx
+import uvicorn
+from anyio import CancelScope
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from starlette.types import Send
+
+from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, resolve_path
+from common.util import now
+from proxy.category import category_key
+from proxy.cost import CostModel
+from proxy.executor import (
+    DecodeCapture,
+    Executor,
+    WorkerError,
+    WorkerPhase,
+    fresh_remote_decode_params,
+    nonstream_body,
+    pull_from_d_params,
+)
+from proxy.policies import COST_POLICIES, POLICIES, STAGING_POLICIES, make_policy
+from proxy.policies.base import OracleTruth, RoutePlan, ToolEvent, ValidatedRequest
+from proxy.predictor import Predictor
+from proxy.records import (
+    DecisionLog,
+    HandleState,
+    Load,
+    PredictorPreload,
+    PredictorUpdate,
+    Reason,
+    RequestRecord,
+    SessionEnd,
+    StageState,
+    ToolCallRecord,
+)
+from proxy.session import DHandle, SessionState, Turn
+from proxy.staging import StagingConfig, StagingManager, Warmup
+
+_TokenCount = Annotated[int, Field(ge=0)]
+_Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+_NonEmpty = Annotated[str, Field(min_length=1)]
+_Kind = Literal["tool", "scaffold", "user"]
+
+
+class _Metadata(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+
+class _NamedObservation(_Metadata):
+    kind: _Kind
+    name: _NonEmpty | None = None
+
+    @model_validator(mode="after")
+    def _require_tool_name(self) -> _NamedObservation:
+        if self.kind == "tool" and self.name is None:
+            raise ValueError("tool observations require a name")
+        return self
+
+
+class _Observation(_NamedObservation):
+    output_len_tokens: _TokenCount
+
+
+class _Call(_NamedObservation):
+    args: dict[str, Any] | None = None
+
+
+class _Completion(_Metadata):
+    session_id: _NonEmpty
+    source: _NonEmpty = ""
+    turn_idx: _TokenCount
+    request_kind: Literal["initial", "resume", "final"]
+    prompt_len: _TokenCount
+    new_tokens: _TokenCount
+    observations: list[_Observation] = Field(default_factory=list)
+
+
+class _Truth(_Metadata):
+    new_tokens: _TokenCount
+    wait_s: _Seconds
+
+
+class _ToolCall(_Metadata):
+    session_id: _NonEmpty
+    turn_idx: _TokenCount
+    prefix_len: _TokenCount
+    tool_calls: Annotated[list[_Call], Field(min_length=1)]
+    oracle: _Truth | None = None
+
+
+class _End(_Metadata):
+    session_id: _NonEmpty
+    status: _NonEmpty
+
+
+class _StagingSettings(_Metadata):
+    mode: Literal["pull", "recompute"]
+    p_inflight_cap: Annotated[int, Field(gt=0)]
+    response_wait_s: _Seconds
+    reuse_align_tokens: Annotated[int, Field(gt=0)]
+
+
+class _ProxySettings(_Metadata):
+    upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
+    d_handle_ttl_s: _Seconds
+    load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+
+
+async def _json_object(request: Request) -> dict[str, Any]:
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
+
+
+def _bad_request(exc: ValueError) -> JSONResponse:
+    return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+class _DecodeResponse(StreamingResponse):
+    def __init__(
+        self, chunks: AsyncGenerator[bytes, None], cleanup: Callable[[], Awaitable[None]], headers: dict[str, str]
+    ) -> None:
+        super().__init__(chunks, media_type="text/event-stream", headers=headers)
+        self._chunks = chunks
+        self._cleanup = cleanup
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # A disconnect can occur while the generator is suspended at a
+            # yield, so close it explicitly before releasing the HTTP stream.
+            with CancelScope(shield=True):
+                try:
+                    await self._chunks.aclose()
+                finally:
+                    await self._cleanup()
+
+
+class _Service:
+    def __init__(self, cfg: dict[str, Any], log_path: str | Path | None, run_id: str) -> None:
+        settings = cfg.get("proxy", {})
+        policy_name = settings.get("policy", "upstream_offload")
+        kv = cfg.get("vllm", {}).get("kv_transfer", {}).get("kv_connector_extra_config", {})
+        proxy_settings = _ProxySettings.model_validate(
+            {"d_handle_ttl_s": kv.get("decoder_kv_blocks_ttl", 480) - 30, **settings}
+        )
+        self.ttl_s = proxy_settings.d_handle_ttl_s
+        self.timeout_s = proxy_settings.upstream_timeout_s
+        self.load_log_s = proxy_settings.load_log_s
+
+        self.cost = None
+        if policy_name in COST_POLICIES:
+            path = resolve_path(cfg.get("cost", {}).get("thresholds_file", "analysis/model/thresholds.yaml"))
+            if path is None or not path.is_file():
+                raise ValueError(f"{policy_name} requires a thresholds file: {path}")
+            self.cost = CostModel.load(path)
+        self.stage_config = None
+        if policy_name in STAGING_POLICIES:
+            validated = _StagingSettings.model_validate(cfg.get("staging", {}))
+            self.stage_config = StagingConfig(**validated.model_dump())
+        self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
+        if self.stage_config is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
+            raise ValueError("kv_recompute_threshold must be a nonnegative integer")
+
+        options = cfg.get("predictor", {})
+        self.predictor = Predictor(options.get("min_history", 20), options.get("default_p_long", 0.0))
+        self.preload = None
+        if policy_name == "predictive" and (path := resolve_path(options.get("history_file"))):
+            scale = cfg.get("replay", {}).get("latency_scale", 1.0)
+            self.preload = PredictorPreload(**self.predictor.preload(path, scale))
+        self.policy = make_policy(policy_name, self.cost, self.predictor)
+        self.sessions: dict[str, SessionState] = {}
+        self.log_path = log_path
+        self.run_id = run_id
+
+    def start(self, executor: Executor) -> None:
+        self.executor = executor
+        self.log = DecisionLog(self.log_path, self.run_id, self.policy.name)
+        if self.preload is not None:
+            self.log.write(self.preload)
+        self.staging = None
+        if self.stage_config is not None:
+            self.staging = StagingManager(executor, self.log, self.stage_config, self.ttl_s, self.threshold_tokens)
+
+    async def sample_load(self) -> None:
+        while True:
+            self.log.write(Load(self.executor.b, self.executor.p_inflight))
+            await asyncio.sleep(self.load_log_s)
+
+    async def stop(self) -> None:
+        try:
+            if self.staging is not None:
+                for session in self.sessions.values():
+                    self._abandon(session)
+                await self.staging.aclose()
+        finally:
+            try:
+                await self.executor.aclose()
+            finally:
+                self.log.close()
+
+    def _abandon(self, session: SessionState) -> int:
+        session.ended = True
+        session.turn.finalized.set()
+        session.d_handle = None
+        count = 0
+        if self.staging is not None:
+            for warmup in (session.turn.staging, session.resuming_warmup):
+                if warmup is not None and warmup.fields.final_state is None:
+                    self.staging.close(warmup, StageState.ABANDONED)
+                    count += 1
+        return count
+
+    async def end(self, request: Request) -> JSONResponse:
+        try:
+            event = _End.model_validate(await _json_object(request))
+        except ValueError as exc:
+            return _bad_request(exc)
+        session = self.sessions.pop(event.session_id, None)
+        count = self._abandon(session) if session is not None else 0
+        self.log.write(SessionEnd(event.status, session is not None, count), event.session_id)
+        return JSONResponse({"ok": True})
+
+    async def tool_call(self, request: Request) -> JSONResponse:
+        event_at = monotonic()
+        try:
+            event = _ToolCall.model_validate(await _json_object(request))
+        except ValueError as exc:
+            return _bad_request(exc)
+        session = self.sessions.get(event.session_id)
+        turn = session.turn if session is not None else None
+        source = session.source if session is not None else ""
+        categories = [category_key(source, call.model_dump()) for call in event.tool_calls]
+        log = ToolCallRecord(event.turn_idx, event.prefix_len, len(categories), categories)
+        if event.oracle is not None:
+            log.truth_new_tokens = event.oracle.new_tokens
+            log.truth_wait_s = event.oracle.wait_s
+        if session is None or turn is None:
+            log.reason = Reason.UNKNOWN_SESSION
+        elif turn.idx != event.turn_idx or turn.event_at is not None:
+            log.reason = Reason.STALE_EVENT
+        else:
+            turn.event_at = event_at
+            turn.event_prefix_len = event.prefix_len
+            turn.categories = categories
+            turn.observations = [(call.kind, call.name) for call in event.tool_calls]
+            await self._stage_tool(session, turn, event, log)
+        self.log.write(log, event.session_id)
+        return JSONResponse({"ok": True})
+
+    async def _stage_tool(self, session: SessionState, turn: Turn, event: _ToolCall, log: ToolCallRecord) -> None:
+        stage = self.staging
+        if stage is None:
+            return
+        if not any(log.categories):
+            log.reason = Reason.NON_TOOL
+            stage.skip(session, turn)
+            return
+        failed = await stage.ready(session, turn)
+        if failed is not None:
+            log.reason = failed
+            if failed != Reason.STALE_EVENT:
+                stage.skip(session, turn)
+            return
+        if len(session.prefix) != event.prefix_len:
+            log.reason = Reason.PREFIX_MISMATCH
+            stage.skip(session, turn)
+            return
+
+        log.m_h, log.m_r = session.missing(monotonic(), self.ttl_s)
+        mode = stage.mode(log.m_h)
+        truth = None
+        if self.policy.name == "oracle" and event.oracle is not None:
+            truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
+        assert turn.event_at is not None
+        inputs = ToolEvent(
+            event.turn_idx,
+            event.prefix_len,
+            log.categories,
+            self.executor.b,
+            log.m_h,
+            log.m_r,
+            mode,
+            truth,
+            monotonic() - turn.event_at,
+        )
+        decision = self.policy.decide_staging(session, inputs)
+        log.category_source = decision.source
+        log.history_n = decision.history_n
+        log.p_long = decision.p_long
+        log.wait_q50_s = decision.wait_q50_s
+        log.wait_cover_prob = decision.wait_cover_prob
+        log.mode = decision.mode
+        denied = stage.admission_reason(log.m_h, log.m_r) if decision.stage else None
+        log.reason = denied or decision.reason
+        log.decision = decision.stage and denied is None
+        if log.decision:
+            warmup = stage.start(session, turn, decision.mode or mode)
+            await warmup.dispatched.wait()
+            log.mode = warmup.fields.mode
+            if warmup.fields.t_send is None:
+                log.decision = False
+                log.reason = Reason.P_INFLIGHT_CAP if warmup.state == StageState.SKIPPED else Reason.STALE_EVENT
+        else:
+            stage.skip(session, turn, mode)
+
+    async def complete(self, request: Request) -> Response:
+        t_recv = now()
+        recv_mono = monotonic()
+        try:
+            body = await _json_object(request)
+            meta = _Completion.model_validate(body.pop("agentic")) if "agentic" in body else None
+            body.pop("conversation_id", None)
+            prompt = body.get("prompt")
+            if meta is not None:
+                self._validate_prompt(meta, body, request.url.path)
+        except ValueError as exc:
+            return _bad_request(exc)
+
+        sid = meta.session_id if meta else None
+        current = self.sessions.get(sid) if sid else None
+        previous = current.turn if current is not None else None
+        if current is not None and previous is not None and meta is not None:
+            if meta.turn_idx != previous.idx + 1:
+                return _bad_request(ValueError("agentic.turn_idx must advance by one within a session"))
+            if not previous.finalized.is_set():
+                try:
+                    await asyncio.wait_for(previous.finalized.wait(), self.timeout_s)
+                except TimeoutError:
+                    return JSONResponse({"error": "previous turn is still active"}, status_code=409)
+            if current.ended or current.turn is not previous:
+                return JSONResponse({"error": "session already advanced or ended"}, status_code=409)
+
+        kind = meta.request_kind if meta else "initial"
+        n = meta.new_tokens if meta else (len(prompt) if isinstance(prompt, list) else 0)
+        mismatch = False
+        if meta is not None and kind != "initial":
+            mismatch = (
+                current is None
+                or previous is None
+                or not previous.succeeded
+                or current.model != body["model"]
+                or current.cache_salt != body.get("cache_salt")
+                or prompt[: len(current.prefix)] != current.prefix
+            )
+            if not mismatch and current is not None:
+                n = len(prompt) - len(current.prefix)
+                if n != meta.new_tokens:
+                    return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
+            else:
+                n = len(prompt)
+        matched_event = (
+            not mismatch
+            and current is not None
+            and previous is not None
+            and previous.event_prefix_len == len(current.prefix)
+        )
+        if matched_event and meta is not None and previous is not None:
+            if [(obs.kind, obs.name) for obs in meta.observations] != previous.observations:
+                return _bad_request(ValueError("observations must match the previous tool_call by position"))
+        if mismatch and current is not None:
+            current.d_handle = None
+            current.p_len = 0
+
+        entry = RequestRecord(
+            request_id=str(uuid4()),
+            turn_idx=meta.turn_idx if meta else None,
+            request_kind=kind,
+            prompt_len=meta.prompt_len if meta else None,
+            n=n,
+            t_recv=t_recv,
+        )
+        stamp = monotonic()
+        state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
+        m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
+        warmup = previous.staging if previous is not None else None
+        snapshot = ValidatedRequest(
+            kind, n, m_h, m_r, self.executor.b, state, warmup.state if warmup else None, mismatch
+        )
+        plan = self.policy.route(current, snapshot)
+        entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
+        if current is not None and current.d_handle is not None:
+            entry.handle_covered_tokens = current.d_handle.covered_tokens
+        turn = Turn(meta.turn_idx) if meta else None
+        if meta is not None and turn is not None:
+            if current is None:
+                current = SessionState(meta.session_id, body["model"], body.get("cache_salt"), turn, source=meta.source)
+                self.sessions[meta.session_id] = current
+            else:
+                current.turn = turn
+                current.model = body["model"]
+                current.cache_salt = body.get("cache_salt")
+        try:
+            if warmup is not None and current is not None:
+                plan = await self._settle_staging(current, warmup, snapshot, plan, entry)
+            if plan.thresholds is not None:
+                entry.l_star_0, entry.l_star_m = plan.thresholds
+            entry.route, entry.route_reason = plan.label, plan.reason
+            if current is not None and current.ended:
+                raise ValueError("session ended before the request was dispatched")
+            if matched_event and meta is not None and previous is not None:
+                self._update(meta, previous, recv_mono)
+            return await self._execute(body, request.url.path, plan, entry, current, turn)
+        except asyncio.CancelledError:
+            if warmup is not None and self.staging is not None:
+                self.staging.close(warmup, StageState.ABANDONED)
+            entry.error = "request cancelled"
+            self._finish(entry, current, turn)
+            raise
+        except (WorkerError, httpx.HTTPError, ValueError) as exc:
+            entry.error = str(exc)
+            phase = getattr(exc, "phase", None)
+            if phase is not None and phase not in entry.phases:
+                entry.phases.append(phase)
+            self._finish(entry, current, turn)
+            return JSONResponse({"error": entry.error}, status_code=502, headers=self._headers(entry))
+
+    async def _settle_staging(
+        self, session: SessionState, warmup: Warmup, snapshot: ValidatedRequest, plan: RoutePlan, entry: RequestRecord
+    ) -> RoutePlan:
+        """Resolve a provisional staged route and close the previous turn's warm-up."""
+        assert self.staging is not None
+        if plan.label == "Pstaged>D":
+            session.resuming_warmup = warmup
+            try:
+                entry.late_wait_s = await self.staging.wait(warmup)
+            finally:
+                session.resuming_warmup = None
+            if warmup.state == StageState.FAILED:
+                plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
+            elif warmup.state == StageState.SKIPPED:
+                refreshed = replace(snapshot, staging_state=StageState.SKIPPED)
+                plan = self.policy.route(session, refreshed)
+
+        if warmup.fields.final_state is None:
+            if snapshot.prefix_mismatch:
+                disposition = StageState.ABANDONED
+            elif plan.label == "Pstaged>D":
+                disposition = StageState.USED
+            elif plan.label == "D":
+                disposition = StageState.UNUSED
+            else:
+                disposition = StageState.FALLBACK
+            self.staging.close(warmup, disposition)
+        entry.staging_state = warmup.state
+        return plan
+
+    @staticmethod
+    def _validate_prompt(meta: _Completion, body: dict[str, Any], endpoint: str) -> None:
+        prompt = body.get("prompt")
+        if (
+            endpoint != "/v1/completions"
+            or not isinstance(prompt, list)
+            or not prompt
+            or any(type(token) is not int or token < 0 for token in prompt)
+        ):
+            raise ValueError("agentic requests require a nonempty flat token-ID completion prompt")
+        if not isinstance(body.get("model"), str) or not body["model"]:
+            raise ValueError("agentic requests require a model")
+        if body.get("cache_salt") is not None and not isinstance(body["cache_salt"], str):
+            raise ValueError("cache_salt must be a string")
+        for field in ("n", "best_of"):
+            count = body.get(field, 1)
+            if count is not None and (type(count) is not int or count != 1):
+                raise ValueError(f"agentic requests require {field}=1")
+        if body.get("return_token_ids") is not True or body.get("echo", False) is not False:
+            raise ValueError("agentic requests require return_token_ids=true and echo=false")
+        if type(body.get("stream", False)) is not bool:
+            raise ValueError("stream must be a boolean")
+        if meta.prompt_len != len(prompt) or meta.new_tokens > meta.prompt_len:
+            raise ValueError("agentic token counts do not match the prompt")
+        if meta.request_kind == "initial":
+            if meta.turn_idx != 0 or meta.new_tokens != meta.prompt_len or meta.observations:
+                raise ValueError("initial metadata must describe all prompt tokens and no observations")
+        elif meta.turn_idx == 0:
+            raise ValueError("resume and final requests must follow an initial turn")
+
+    def _update(self, meta: _Completion, previous: Turn, recv_mono: float) -> None:
+        assert previous.categories is not None and previous.event_at is not None
+        wait_s = max(0.0, recv_mono - previous.event_at)
+        lengths = [observation.output_len_tokens for observation in meta.observations]
+        if self.policy.name == "predictive":
+            self.predictor.update(previous.categories, lengths, wait_s)
+            self.log.write(PredictorUpdate(previous.idx, previous.categories, lengths, wait_s), meta.session_id)
+
+    @staticmethod
+    def _headers(entry: RequestRecord) -> dict[str, str]:
+        return {ROUTE_HEADER: entry.route, "x-agentic-request-id": entry.request_id}
+
+    async def _execute(
+        self,
+        body: dict[str, Any],
+        endpoint: str,
+        plan: RoutePlan,
+        entry: RequestRecord,
+        session: SessionState | None,
+        turn: Turn | None,
+    ) -> Response:
+        wants_stream = body.get("stream", False)
+        if plan.label == "D":
+            body.pop("kv_transfer_params", None)
+        else:
+            params = fresh_remote_decode_params()
+            if plan.label == "D>P>D" and session is not None:
+                handle = session.take_handle(monotonic(), self.ttl_s)
+                if handle is not None:
+                    params = pull_from_d_params(handle.params)
+                    entry.handle_state = HandleState.TAKEN
+                else:
+                    entry.handle_state = HandleState.EXPIRED
+                    entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
+            try:
+                response, prefill = await self.executor.prefill(body, params, entry.request_id, endpoint)
+            except (WorkerError, asyncio.CancelledError):
+                if plan.label == "Pstaged>D" and session is not None:
+                    session.p_len = 0
+                raise
+            entry.phases.append(prefill)
+            if session is not None:
+                if plan.label == "Pstaged>D" and self.stage_config is not None:
+                    block = self.stage_config.reuse_align_tokens
+                    entry.reuse_expected = len(session.prefix) // block * block
+                    entry.reuse_cached = prefill.cached_tokens
+                    entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
+                session.p_len = len(body["prompt"])
+            p_params = response.get("kv_transfer_params")
+            body["kv_transfer_params"] = {**p_params, "remote_host": self.executor.p_host} if p_params else params
+
+        phase = WorkerPhase(self.executor.d_name, "decode")
+        entry.phases.append(phase)
+        upstream = await self.executor.open_decode(body, entry.request_id, phase, endpoint)
+        capture = DecodeCapture()
+
+        async def chunks() -> AsyncGenerator[bytes, None]:
+            try:
+                async with aclosing(self.executor.relay(upstream, phase, capture)) as lines:
+                    async for chunk in lines:
+                        yield chunk
+            except BaseException as exc:
+                entry.error = str(exc) or type(exc).__name__
+                raise
+            finally:
+                if not capture.success:
+                    entry.error = entry.error or phase.error or "decode stream did not complete successfully"
+                elif session is not None and capture.missing_token_ids:
+                    entry.error = "decode response omitted token IDs for generated text"
+                elif session is not None and turn is not None and not session.ended:
+                    session.prefix = body["prompt"] + capture.token_ids
+                    turn.succeeded = True
+                    if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
+                        covered = capture.params.get("remote_num_tokens")
+                        if covered is not None:
+                            session.d_handle = DHandle(
+                                capture.params,
+                                covered,
+                                capture.t_issued,
+                                turn.idx,
+                            )
+                if wants_stream:
+                    self._finish(entry, session, turn)
+
+        if wants_stream:
+
+            async def close_stream() -> None:
+                try:
+                    await upstream.aclose()
+                finally:
+                    if entry.t_done is None:
+                        phase.t_done = now()
+                        entry.error = phase.error = "decode stream closed before relay"
+                        self._finish(entry, session, turn)
+
+            return _DecodeResponse(chunks(), close_stream, self._headers(entry))
+        async for _ in chunks():
+            pass
+        if entry.error is not None:
+            raise ValueError(entry.error)
+        self._finish(entry, session, turn)
+        return JSONResponse(nonstream_body(body, entry.request_id, capture), headers=self._headers(entry))
+
+    def _finish(self, entry: RequestRecord, session: SessionState | None, turn: Turn | None) -> None:
+        if entry.t_done is not None:
+            return
+        entry.t_done = now()
+        if turn is not None:
+            turn.finalized.set()
+        self.log.write(entry, session.session_id if session else None)
+
+
+def create_app(
+    cfg: dict[str, Any],
+    log_path: str | Path | None = None,
+    run_id: str = "local",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    """Create the proxy with a fixed policy and one P/D worker pair.
+
+    Args:
+        cfg: Resolved deploy configuration with one producer and one consumer.
+        log_path: JSONL decision log location, or none to disable disk logging.
+        run_id: Correlation ID for all log events in this process.
+        transport: Optional HTTP transport for in-process worker tests.
+
+    Returns:
+        An ASGI app whose lifetime owns the worker clients and background tasks.
+
+    Raises:
+        ValueError: If the worker pair or policy dependencies are not configured.
+    """
+    service = _Service(cfg, log_path, cfg.get("run_id") or run_id)
+    instances = deployment_instances(cfg)
+    producer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_producer"]
+    consumer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
+    if len(producer) != 1 or len(consumer) != 1:
+        raise ValueError("proxy requires exactly one kv_producer and one kv_consumer")
+    (p_name, p), (d_name, d) = producer[0], consumer[0]
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        executor = Executor(
+            instance_url(cfg, p), instance_url(cfg, d), service.timeout_s, transport, p_name=p_name, d_name=d_name
+        )
+        service.start(executor)
+        monitor = asyncio.create_task(service.sample_load())
+        try:
+            yield
+        finally:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
+            await service.stop()
+
+    app = FastAPI(lifespan=lifespan)
+    app.add_api_route("/v1/completions", service.complete, methods=["POST"], response_model=None)
+    app.add_api_route("/v1/chat/completions", service.complete, methods=["POST"], response_model=None)
+    app.add_api_route("/agentic/tool_call", service.tool_call, methods=["POST"])
+    app.add_api_route("/agentic/session_end", service.end, methods=["POST"])
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
+
+
+def main() -> None:
+    """Start the HTTP proxy with the configured policy and workers."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config")
+    parser.add_argument("--policy", choices=POLICIES)
+    parser.add_argument("--log")
+    parser.add_argument("--run-id", default="local")
+    parser.add_argument("--set", dest="overrides", action="append", default=[])
+    args = parser.parse_args()
+    overrides = args.overrides + ([f"proxy.policy={args.policy}"] if args.policy else [])
+    cfg = load_config(args.config, overrides)
+    settings = cfg.get("proxy", {})
+    uvicorn.run(
+        create_app(cfg, args.log, args.run_id), host=settings.get("host", "127.0.0.1"), port=settings.get("port", 8000)
+    )
+
+
+if __name__ == "__main__":
+    main()

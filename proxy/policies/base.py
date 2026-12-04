@@ -1,0 +1,186 @@
+"""Define pure routing and staging decisions shared by the six policies."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import ClassVar
+
+from proxy.cost import CostModel
+from proxy.records import HandleState, Reason, StageState
+from proxy.session import SessionState
+
+
+class Phase(StrEnum):
+    """Identify a worker phase in a route plan."""
+
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    """Describe worker order and D-handle use for a completion.
+
+    Attributes:
+        label: Public route label.
+        reason: Reason the policy chose the route.
+        thresholds: Staged and unstaged append thresholds, if evaluated.
+    """
+
+    label: str
+    reason: Reason
+    thresholds: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a label that does not describe a supported worker sequence."""
+        if self.label not in {"P>D", "D>P>D", "D", "Pstaged>D"}:
+            raise ValueError(f"unknown route: {self.label}")
+
+    @property
+    def phases(self) -> tuple[Phase, ...]:
+        """Return the ordered worker phases, excluding tool-time warm-up."""
+        return (Phase.DECODE,) if self.label == "D" else (Phase.PREFILL, Phase.DECODE)
+
+
+@dataclass(frozen=True)
+class ValidatedRequest:
+    """Hold the routing inputs validated by the request handler.
+
+    Attributes:
+        kind: Initial, resume, or final request.
+        n: Actual appended tokens.
+        m_h: Missing tokens covered by the D handle.
+        m_r: Remaining missing prefix tokens.
+        b: Current decode batch.
+        handle_state: D handle state.
+        staging_state: State of the previous turn's warm-up.
+        prefix_mismatch: Whether reuse was invalidated.
+    """
+
+    kind: str
+    n: int
+    m_h: int = 0
+    m_r: int = 0
+    b: int = 0
+    handle_state: HandleState = HandleState.ABSENT
+    staging_state: StageState | None = None
+    prefix_mismatch: bool = False
+
+
+@dataclass(frozen=True)
+class OracleTruth:
+    """Hold replay ground truth visible only to the oracle policy.
+
+    Attributes:
+        new_tokens: Exact appended length.
+        wait_s: Scaled replay tool wait.
+    """
+
+    new_tokens: int
+    wait_s: float
+
+
+@dataclass(frozen=True)
+class ToolEvent:
+    """Hold validated, turn-local staging inputs.
+
+    Attributes:
+        turn_idx: Response index that issued the tool call.
+        prefix_len: Expected total prefix length.
+        categories: Position-matched tool categories.
+        b: Decode batch at decision time.
+        m_h: Missing prefix tokens covered by a valid D handle.
+        m_r: Remaining missing tokens.
+        mode: Eligible warm-up mechanism.
+        oracle: Ground truth, available only to oracle.
+        t_pred_s: Time elapsed since the tool call reached the proxy.
+    """
+
+    turn_idx: int
+    prefix_len: int
+    categories: list[str | None]
+    b: int
+    m_h: int
+    m_r: int
+    mode: str
+    oracle: OracleTruth | None = None
+    t_pred_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class StageDecision:
+    """Hold a pure staging decision and the estimates that explain it.
+
+    Attributes:
+        stage: Whether to request a warm-up.
+        reason: Decision reason code.
+        mode: Requested warm-up mechanism.
+        source: Predictor history source.
+        history_n: Number of entries in the selected history.
+        p_long: Estimated probability of a long append.
+        wait_q50_s: Median estimated tool wait.
+        wait_cover_prob: Estimated probability of covering the warm-up.
+    """
+
+    stage: bool
+    reason: str
+    mode: str | None = None
+    source: str | None = None
+    history_n: int | None = None
+    p_long: float | None = None
+    wait_q50_s: float | None = None
+    wait_cover_prob: float | None = None
+
+    @classmethod
+    def no(cls, reason: Reason = Reason.POLICY) -> StageDecision:
+        """Return a decision that does not request a warm-up."""
+        return cls(False, reason)
+
+
+class Policy(ABC):
+    """Provide worker-independent decisions without mutating session state."""
+
+    name: ClassVar[str]
+
+    @abstractmethod
+    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+        """Return the route given the validated per-request snapshot."""
+
+    def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
+        """Return the default no-staging decision."""
+        return StageDecision.no()
+
+
+def initial_route(req: ValidatedRequest) -> RoutePlan | None:
+    """Return a compulsory fresh prefill for first or mismatched requests."""
+    if req.prefix_mismatch:
+        return RoutePlan("P>D", Reason.PREFIX_MISMATCH)
+    if req.kind == "initial":
+        return RoutePlan("P>D", Reason.INITIAL)
+    return None
+
+
+def offload(req: ValidatedRequest, thresholds: tuple[float, float] | None = None) -> RoutePlan:
+    """Return the offload route for the available handle state."""
+    if req.handle_state == HandleState.VALID:
+        return RoutePlan("D>P>D", Reason.HANDLE_VALID, thresholds)
+    return RoutePlan("P>D", Reason.NO_HANDLE, thresholds)
+
+
+def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True) -> RoutePlan:
+    """Select a resume route using actual tokens and the staging outcome."""
+    if compulsory := initial_route(req):
+        return compulsory
+    thresholds = cost.final_thresholds(req.b, req.m_h, req.m_r)
+    l_star_0, l_star_m = thresholds
+    if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
+        if req.n < l_star_0:
+            return RoutePlan("D", Reason.SHORT, thresholds)
+        if req.staging_state == StageState.FAILED:
+            return RoutePlan("P>D", Reason.WARMUP_FAILED, thresholds)
+        return RoutePlan("Pstaged>D", Reason.STAGED, thresholds)
+    if req.n < l_star_m:
+        return RoutePlan("D", Reason.SHORT, thresholds)
+    return offload(req, thresholds)

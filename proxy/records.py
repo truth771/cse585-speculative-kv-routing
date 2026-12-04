@@ -1,0 +1,339 @@
+"""Define the proxy's JSONL event schema and machine-readable reasons."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from math import isinf
+from pathlib import Path
+from typing import Any
+
+from common.util import JsonlWriter, now
+
+
+class Reason(StrEnum):
+    """Identify a route, staging decision, or rejected event."""
+
+    INITIAL = "initial"
+    SHORT = "short"
+    STAGED = "staged"
+    HANDLE_VALID = "handle_valid"
+    NO_HANDLE = "no_handle"
+    PREFIX_MISMATCH = "prefix_mismatch"
+    COLD_START = "cold_start"
+    BELOW_THRESHOLD = "below_threshold"
+    WAIT_TOO_SHORT = "wait_too_short"
+    P_INFLIGHT_CAP = "p_inflight_cap"
+    RESPONSE_NOT_READY = "response_not_ready"
+    STALE_EVENT = "stale_event"
+    UNKNOWN_SESSION = "unknown_session"
+    M_ZERO = "m_zero"
+    POLICY = "policy"
+    NON_TOOL = "non_tool"
+    INLINE = "inline"
+    WARMUP_FAILED = "warmup_failed"
+    REUSE_MISS = "reuse_miss"
+
+
+class HandleState(StrEnum):
+    """Describe access to a held D handle when routing."""
+
+    ABSENT = "absent"
+    VALID = "valid"
+    EXPIRED = "expired"
+    TAKEN = "taken"
+
+
+class StageState(StrEnum):
+    """Identify an observable warm-up lifecycle state."""
+
+    SKIPPED = "SKIPPED"
+    INFLIGHT = "INFLIGHT"
+    READY = "READY"
+    FAILED = "FAILED"
+    USED = "USED"
+    UNUSED = "UNUSED"
+    FALLBACK = "FALLBACK"
+    ABANDONED = "ABANDONED"
+
+
+@dataclass
+class WorkerPhase:
+    """Record the worker exchange, from send to completion or failure.
+
+    Attributes:
+        instance: Configured worker name.
+        role: Worker operation, prefill, decode, or warm-up.
+        kv_in: Summarized inbound transfer params.
+        kv_out: Summarized outbound transfer params.
+        t_send: Proxy clock at send.
+        t_first_chunk: Proxy clock at the first response chunk.
+        t_done: Proxy clock at response completion.
+        prompt_tokens: Worker-reported prompt length.
+        cached_tokens: Worker-reported cache hit length.
+        status: HTTP status.
+        error: Error description if the exchange failed.
+    """
+
+    instance: str
+    role: str
+    kv_in: dict[str, Any] | None = None
+    kv_out: dict[str, Any] | None = None
+    t_send: float | None = None
+    t_first_chunk: float | None = None
+    t_done: float | None = None
+    prompt_tokens: int | None = None
+    cached_tokens: int | None = None
+    status: int | None = None
+    error: str | None = None
+
+
+@dataclass
+class RequestRecord:
+    """Record a completion decision and its worker outcomes.
+
+    Attributes:
+        request_id: Request correlation ID.
+        turn_idx: Zero-based request index.
+        request_kind: Initial, resume, or final.
+        prompt_len: Total prompt tokens.
+        n: Actual appended tokens.
+        m_h: Missing tokens covered by a handle.
+        m_r: Remaining missing prefix tokens.
+        route: Route label.
+        route_reason: Reason for the route.
+        b: Active D requests past their first token.
+        l_star_0: Staged threshold in tokens.
+        l_star_m: Unstaged threshold in tokens.
+        handle_state: Handle state at dispatch.
+        handle_covered_tokens: Token count reported by D.
+        staging_state: Warm-up disposition.
+        late_wait_s: Time spent waiting for an in-flight warm-up.
+        reuse_expected: Expected aligned P cache hits.
+        reuse_cached: P cache hits reported by the worker.
+        reuse_miss: Whether P reported fewer hits than expected.
+        phases: Ordered worker exchanges.
+        t_recv: Proxy clock at request receipt.
+        t_done: Proxy clock when the request completed.
+        error: Request failure, if any.
+    """
+
+    request_id: str
+    turn_idx: int | None
+    request_kind: str | None
+    prompt_len: int | None
+    n: int | None
+    m_h: int = 0
+    m_r: int = 0
+    route: str = "P>D"
+    route_reason: str = Reason.INITIAL
+    b: int = 0
+    l_star_0: float | None = None
+    l_star_m: float | None = None
+    handle_state: HandleState = HandleState.ABSENT
+    handle_covered_tokens: int = 0
+    staging_state: StageState | None = None
+    late_wait_s: float = 0.0
+    reuse_expected: int | None = None
+    reuse_cached: int | None = None
+    reuse_miss: bool = False
+    phases: list[WorkerPhase] = field(default_factory=list)
+    t_recv: float = 0.0
+    t_done: float | None = None
+    error: str | None = None
+
+
+@dataclass
+class ToolCallRecord:
+    """Record the staging decision for a received tool event.
+
+    Attributes:
+        turn_idx: Response index that issued the tool call.
+        prefix_len: Expected total prefix tokens.
+        n_observations: Number of observations reported.
+        categories: Category of each observation, if any.
+        category_source: Predictor history selection.
+        history_n: Selected history length.
+        p_long: Estimated probability of a long append.
+        wait_q50_s: Median of the selected wait distribution.
+        wait_cover_prob: Probability the wait covers staging.
+        decision: Whether the warm-up was dispatched.
+        reason: Decision or rejection code.
+        mode: Effective warm-up mode.
+        m_h: Missing tokens covered by a handle.
+        m_r: Remaining missing tokens.
+        truth_new_tokens: Actual append length supplied for evaluation.
+        truth_wait_s: Actual replay wait supplied for evaluation.
+    """
+
+    turn_idx: int
+    prefix_len: int
+    n_observations: int
+    categories: list[str | None]
+    category_source: str | None = None
+    history_n: int | None = None
+    p_long: float | None = None
+    wait_q50_s: float | None = None
+    wait_cover_prob: float | None = None
+    decision: bool = False
+    reason: str = Reason.POLICY
+    mode: str | None = None
+    m_h: int = 0
+    m_r: int = 0
+    truth_new_tokens: int | None = None
+    truth_wait_s: float | None = None
+
+
+@dataclass
+class StagingLog:
+    """Record one closed warm-up and its worker outcome.
+
+    Attributes:
+        staging_id: Warm-up request ID.
+        turn_idx: Response index that issued the tool call.
+        mode: Effective warm-up mode.
+        t_decide: Decision time on the proxy clock.
+        t_send: Dispatch time on the proxy clock.
+        t_done: Worker completion time on the proxy clock.
+        status: Worker outcome, independently of reuse.
+        final_state: Terminal disposition.
+        http_status: Worker HTTP status.
+        error: Error description.
+        prompt_tokens: Worker-reported prompt length.
+        cached_tokens: Worker-reported cache hits.
+        handle_consumed: Whether dispatch took a D handle.
+        p_lease_unused: Whether a P lease was returned but not read.
+        wasted_tokens: Prefix tokens warmed but not used by a resume.
+    """
+
+    staging_id: str
+    turn_idx: int
+    mode: str
+    t_decide: float
+    t_send: float | None = None
+    t_done: float | None = None
+    status: str | None = None
+    final_state: StageState | None = None
+    http_status: int | None = None
+    error: str | None = None
+    prompt_tokens: int | None = None
+    cached_tokens: int | None = None
+    handle_consumed: bool = False
+    p_lease_unused: bool = False
+    wasted_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class PredictorUpdate:
+    """Record training observations available after the resume's decision.
+
+    Attributes:
+        turn_idx: Tool event's response index.
+        categories: Position-matched categories.
+        lengths: Observation lengths in tokens.
+        wait_s: Observed tool wait.
+    """
+
+    turn_idx: int
+    categories: list[str | None]
+    lengths: list[int]
+    wait_s: float
+
+
+@dataclass(frozen=True)
+class PredictorPreload:
+    """Record the provenance of the predictor's starting history.
+
+    Attributes:
+        history_file: Path to the history JSONL.
+        benchmark: Training workload.
+        source_sha256: Digest of the source traces.
+        n_observations: Number of training observations loaded.
+        n_training_sessions: Number of sessions in the training split.
+        latency_scale: Multiplier applied to training waits.
+    """
+
+    history_file: str
+    benchmark: str
+    source_sha256: str
+    n_observations: int
+    n_training_sessions: int
+    latency_scale: float
+
+
+@dataclass(frozen=True)
+class Load:
+    """Sample the two worker load counters.
+
+    Attributes:
+        b: D requests past their first token.
+        p_inflight: Outstanding P prefills and warm-ups.
+    """
+
+    b: int
+    p_inflight: int
+
+
+@dataclass(frozen=True)
+class SessionEnd:
+    """Record session teardown.
+
+    Attributes:
+        status: Replayer's terminal status.
+        known: Whether this session existed.
+        open_staging: Number of open warm-up records before teardown.
+    """
+
+    status: str
+    known: bool
+    open_staging: int
+
+
+class DecisionLog:
+    """Write typed records with common run and session metadata."""
+
+    def __init__(self, path: str | Path | None, run_id: str, policy: str) -> None:
+        """Open an optional append-only log for one run and policy."""
+        self._writer = JsonlWriter(path)
+        self._run_id = run_id
+        self._policy = policy
+
+    def write(
+        self,
+        record: RequestRecord | ToolCallRecord | StagingLog | PredictorUpdate | PredictorPreload | Load | SessionEnd,
+        session_id: str | None = None,
+    ) -> None:
+        """Append one JSON object; represent an infinite threshold as null.
+
+        Args:
+            record: Payload matching an event in the proxy schema.
+            session_id: Session ID, omitted for run-level events.
+        """
+        events = {
+            RequestRecord: "request",
+            ToolCallRecord: "tool_call",
+            StagingLog: "staging",
+            PredictorUpdate: "predictor_update",
+            PredictorPreload: "predictor_preload",
+            Load: "load",
+            SessionEnd: "session_end",
+        }
+        fields = asdict(record)
+        if isinstance(record, RequestRecord):
+            for key in ("l_star_0", "l_star_m"):
+                if fields[key] is not None and isinf(fields[key]):
+                    fields[key] = None
+        self._writer.write(
+            {
+                "event": events[type(record)],
+                "t": now(),
+                "run_id": self._run_id,
+                "policy": self._policy,
+                "session_id": session_id,
+                **fields,
+            }
+        )
+
+    def close(self) -> None:
+        """Close the underlying log file."""
+        self._writer.close()

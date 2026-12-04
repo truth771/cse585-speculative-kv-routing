@@ -1,4 +1,4 @@
-"""Derived metrics from a run directory (the replayer and router logs).
+"""Derived metrics from a run directory (the replayer and proxy logs).
 
     resume TTFT   t_first_token - t_tool_return    (resume and final requests)
     TPOT          (t_last_token - t_first_token) / (output_len - 1)
@@ -21,6 +21,8 @@ import json
 import math
 import re
 import sys
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -48,12 +50,26 @@ def load_sessions(run_dir: Path) -> pd.DataFrame:
     return pd.DataFrame(list(read_jsonl(path))) if path.exists() else pd.DataFrame()
 
 
+def load_proxy_events(run_dir: Path) -> Iterator[dict[str, Any]]:
+    """Yield decisions from the proxy log, if the run has one."""
+    path = Path(run_dir) / "proxy.jsonl"
+    if path.exists():
+        yield from read_jsonl(path)
+
+
 def run_config(run_dir: Path) -> dict[str, Any]:
     path = Path(run_dir) / "config.yaml"
     if not path.exists():
         return {}
     with open(path) as f:
         return yaml.safe_load(f) or {}
+
+
+def run_policy(cfg: dict[str, Any]) -> str | None:
+    """Return the configured proxy policy or the direct replay label."""
+    if (cfg.get("replay") or {}).get("target") == "vllm":
+        return "direct"
+    return (cfg.get("proxy") or {}).get("policy")
 
 
 def add_request_metrics(df: pd.DataFrame) -> pd.DataFrame:
@@ -116,12 +132,15 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
         slo = (cfg.get("analysis") or {}).get("slo") or {}
     out: dict[str, Any] = {
         "run_dir": str(run_dir),
-        "policy": (cfg.get("router") or {}).get("policy") if (cfg.get("replay") or {}).get("target") == "router" else "direct",
+        "policy": run_policy(cfg),
         "deployment": cfg.get("deployment"),
         "latency_scale": (cfg.get("replay") or {}).get("latency_scale"),
         "rate": (cfg.get("replay") or {}).get("rate"),
         "seed": (cfg.get("replay") or {}).get("seed"),
     }
+    event_counts = Counter(row["event"] for row in load_proxy_events(run_dir))
+    if event_counts:
+        out["proxy_events"] = dict(event_counts)
     if req.empty:
         out["error"] = "no requests logged"
         return out

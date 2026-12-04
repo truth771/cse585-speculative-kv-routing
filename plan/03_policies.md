@@ -30,6 +30,7 @@ flowchart TB
     end
 
     SP[Split tool<br/>analysis/predictor_split.py]
+    PE[Offline evaluation<br/>analysis/predictor_eval.py]
     HF[(Split and history files)]
     TH[(thresholds.yaml from 01)]
 
@@ -54,6 +55,8 @@ flowchart TB
 
     SP --> HF
     HF -->|preload| PR
+    HF --> PE
+    TH --> PE
     TH --> CO
     CO --> POL
     PR --> POL
@@ -101,7 +104,7 @@ This is the behavior of `disagg_proxy_multiturn.py` at `v0.34.0`. It defines `up
 - **Endpoints.** `POST /v1/completions`, `POST /v1/chat/completions` and `GET /health`.
 - **Instances.** P and D are each chosen round-robin from their configured lists.
 
-Upstream's non-streaming branch returns `usage: None`, so replay uses the streaming path. The non-streaming path stays as upstream wrote it.
+Upstream's non-streaming branch returns `usage: None`, so replay uses the streaming path. Both client response forms stream from D. Requests without `agentic`, including chat, are stateless. Stateful requests use `/v1/completions` with one choice, no prompt echo, a flat token-ID prompt, and `return_token_ids: true`.
 
 ### Changes the extended proxy makes
 
@@ -157,10 +160,11 @@ Every policy routes the initial request as `P>D`.
 
 `reactive`, `predictive`, `stage_always` and `oracle` share `final_route` in `proxy/policies/base.py`. It reads `(L*_0, L*) = final_thresholds(b, m_h, m_r)` from `proxy/cost.py`. [01_math_model.md](01_math_model.md) defines both thresholds: `L*_0(b)` applies when the prefix is staged, and `L*(b, m_h, m_r)` when the missing prefix is on the critical path.
 
-1. If the turn's staging record is `READY` or `INFLIGHT` and `n >= L*_0`, route `Pstaged>D`.
-2. Else, if `n < L*`, route `D`.
-3. Else, if the session holds a valid D handle, route `D>P>D`.
-4. Else, route `P>D`.
+1. If the turn's staging record is `READY`, `INFLIGHT`, or `FAILED`:
+   - If `n < L*_0`, route `D` and mark the warm-up unused.
+   - If staging failed, route `P>D`, even when `n < L*`.
+   - Otherwise route `Pstaged>D`. Wait for an in-flight warm-up and fall back to `P>D` if it fails.
+2. With no warm-up or a skipped warm-up, route `D` if `n < L*`. Otherwise route `D>P>D` if a valid D handle exists and `P>D` if none exists.
 
 ### Per-policy behavior
 
@@ -232,7 +236,7 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 
 ### Update timing
 
-- **Length.** Updated when the resume arrives, from `agentic.observations[*].output_len_tokens`. Categories come from the turn's stored tool event, matched by position.
+- **Length.** Updated when a matching resume arrives, from `agentic.observations[*].output_len_tokens`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
 - **Wait.** Updated when the resume arrives, as `t_recv(resume) - t_recv(tool_call event)` on the proxy clock. Every turn updates `W[*]`. Only single-observation turns update `W[f]`.
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
@@ -244,11 +248,7 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 2. writes `analysis/predictor/<benchmark>/split.json` with the hash rule, the source file's SHA-256 and the sorted session IDs of each half;
 3. writes `analysis/predictor/<benchmark>/history.jsonl` from the `train` half only.
 
-```bash
-python -m analysis.predictor_split TRACES.jsonl --benchmark swebench-verified
-```
-
-`history.jsonl` has one header line with the benchmark, the source SHA-256 and the training session IDs. Each following line is one tool observation in session and turn order: `session_id`, `turn_idx`, `category`, `output_len_tokens` and the unscaled turn wait from `replayer.session.plan_session`. `proxy/predictor.py` defines and loads this format. Both files are committed.
+[`proxy/predictor.py`](../proxy/predictor.py) defines and loads the history format. It preserves one global wait per replayable turn and assigns category waits only to single-observation turns. Commit the generated split and history files once captured traces are available.
 
 Contract with [04_benchmarking.md](04_benchmarking.md):
 
@@ -263,6 +263,7 @@ Contract with [04_benchmarking.md](04_benchmarking.md):
 
 - **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file. `n` is the exact appended segment from `replayer.session.plan_session`.
 - **Decision.** A turn is predicted long if `p_long >= threshold`. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time.
+- **Staging scenarios.** Offline traces do not record P cache coverage or D handles. The evaluator reports the operating point for explicit pull and recompute scenarios with configurable missing-prefix counts. Non-tool turns update the global wait history but do not enter the classifier scores.
 - **Configurations.** Each evaluates online on the `eval` half:
   - in-domain: preload the same benchmark's `train` history;
   - cross-workload: preload the other benchmark's `train` history, in both directions;
@@ -274,6 +275,8 @@ Contract with [04_benchmarking.md](04_benchmarking.md):
   - a precision-recall curve over the threshold;
   - how often the predicted wait covers the transfer time for true long turns.
 - **Output.** `runs/predictor_eval/<name>/report.json` and `per_category.csv`.
+
+For command examples, see [offline predictor evaluation](../README.md#offline-predictor-evaluation).
 
 ## KV staging
 

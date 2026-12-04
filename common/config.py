@@ -1,4 +1,4 @@
-"""Config loading shared by deploy, router, replayer and analysis.
+"""Config loading shared by deploy, proxy, replayer and analysis.
 
 One YAML file (deploy/config.yaml) drives everything. Sweeps override single
 keys on the command line with dotted paths: ``--set replay.latency_scale=0.5``.
@@ -15,7 +15,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "deploy" / "config.yaml"
 
-# Response header the router sets to say where a request ran (e.g. "P>D").
+# Response header the proxy sets to say where a request ran (e.g. "P>D").
 ROUTE_HEADER = "x-agentic-route"
 
 
@@ -109,9 +109,10 @@ def instance_url(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
     return f"http://{instance_host(cfg, inst)}:{inst['port']}"
 
 
-def router_url(cfg: dict[str, Any]) -> str:
-    rt = cfg["router"]
-    return f"http://{rt.get('host', '127.0.0.1')}:{rt['port']}"
+def proxy_url(cfg: dict[str, Any]) -> str:
+    """Return the proxy's HTTP base URL."""
+    proxy = cfg["proxy"]
+    return f"http://{proxy.get('host', '127.0.0.1')}:{proxy['port']}"
 
 
 def resolve_path(p: str | Path | None) -> Path | None:

@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx
 
-from common.config import deployment_instances, instance_host, instance_url, load_config, resolve_path
+from common.config import deployment_instances, instance_host, instance_url, load_config, proxy_url, resolve_path
 
 
 @dataclass
@@ -147,22 +147,22 @@ def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launch
     return launched
 
 
-def start_router(config_path: Path, run_dir: Path, run_id: str) -> Launched:
+def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
+    """Start the proxy with the resolved run configuration and decision log."""
     cfg = load_config(config_path)
-    log_path = run_dir / "logs" / "router.log"
+    log_path = run_dir / "logs" / "proxy.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-m", "router.server", "--config", str(config_path),
-            "--log", str(run_dir / "router.jsonl"), "--run-id", run_id]
-    f = open(log_path, "ab")
-    proc = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
-                            cwd=str(Path(__file__).resolve().parent.parent))
-    rt = cfg["router"]
-    url = f"http://{rt.get('host', '127.0.0.1')}:{rt['port']}"
-    print(f"[launch] router: pid {proc.pid}, {url}, log {log_path}", flush=True)
+    argv = [sys.executable, "-m", "proxy.server", "--config", str(config_path),
+            "--log", str(run_dir / "proxy.jsonl"), "--run-id", run_id]
+    with log_path.open("ab") as log:
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                cwd=str(Path(__file__).resolve().parent.parent))
+    url = proxy_url(cfg)
+    print(f"[launch] proxy: pid {proc.pid}, {url}, log {log_path}", flush=True)
     pids = _read_pids(run_dir)
-    pids["router"] = proc.pid
+    pids["proxy"] = proc.pid
     _write_pids(run_dir, pids)
-    return Launched("router", url, proc, log_path)
+    return Launched("proxy", url, proc, log_path)
 
 
 def stop(launched: list[Launched], grace_s: float = 30.0) -> None:

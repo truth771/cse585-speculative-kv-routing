@@ -1,0 +1,157 @@
+"""Verify the proxy's published threshold and empirical staging calculations."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from proxy.cost import CostModel, StageInputs
+
+_WORKED_TABLE = """\
+objective: completion_time
+params: spec
+model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+x_eval_tokens: 16384
+transfer:
+  tau_x_s: 0.0
+  b_x_bytes_per_s: 3.2e10
+  kappa_bytes_per_token: 114688
+  theta_r_tokens: 64
+recompute:
+  t_rc0_s_per_token: 2.45e-5
+  t_rc1_s_per_token_per_context_token: 1.53e-9
+t_miss_grid_s: [0.0, 0.029, 0.252]
+by_b:
+  - b: 4
+    l_star_tokens: [540, 690, 2690]
+    c_w_x: 0.20
+    c_w_rc: 0.31
+  - b: 16
+    l_star_tokens: [1120, 1150, 1560]
+    c_w_x: 0.76
+    c_w_rc: 0.31
+"""
+_TRANSFER_S_PER_TOKEN = 114688 / 3.2e10
+_RECOMPUTE_S_PER_TOKEN = 2.45e-5 + 1.53e-9 * 16384
+
+
+def _load(tmp_path: Path, text: str) -> CostModel:
+    path = tmp_path / "thresholds.yaml"
+    path.write_text(text, encoding="utf-8")
+    return CostModel.load(path)
+
+
+@pytest.fixture
+def cost(tmp_path: Path) -> CostModel:
+    # Use the online fit's seconds at the worked table's two token counts.
+    # The published illustration uses rounded, offline missing-prefix times.
+    return _load(
+        tmp_path,
+        _WORKED_TABLE.replace("0.029, 0.252", f"{8192 * _TRANSFER_S_PER_TOKEN}, {8192 * _RECOMPUTE_S_PER_TOKEN}"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("b", "staged", "pulled", "recomputed"),
+    [(4, 540, 690, 2690), (16, 1120, 1150, 1560)],
+)
+def test_worked_thresholds(cost: CostModel, b: int, staged: int, pulled: int, recomputed: int) -> None:
+    assert cost.batch_sizes == (4, 16)
+    assert cost.theta_r_tokens == 64
+    assert cost.final_thresholds(b, 0, 0) == (staged, staged)
+    assert cost.final_thresholds(b, 8192, 0) == (staged, pulled)
+    assert cost.final_thresholds(b, 0, 8192) == (staged, recomputed)
+
+
+def test_threshold_interpolation_and_clamping(cost: CostModel) -> None:
+    assert cost.final_thresholds(10, 4096, 0) == (830, 875)
+    assert cost.final_thresholds(4, 65, 0) == (540, 542)
+    assert cost.final_thresholds(0, 8192, 0) == (540, 690)
+    assert cost.final_thresholds(32, 8192, 0) == (1120, 1150)
+    assert cost.final_thresholds(16, 0, 40960) == (1120, 1560)
+
+
+def test_published_example_uses_its_rounded_time_grid(tmp_path: Path) -> None:
+    cost = _load(tmp_path, _WORKED_TABLE)
+    assert cost.final_thresholds(4, 8192, 0) == (540, 694)
+
+
+def test_infinite_threshold_stays_infinite_between_grid_points(tmp_path: Path) -> None:
+    text = (
+        _WORKED_TABLE.replace("0.029", str(8192 * _TRANSFER_S_PER_TOKEN))
+        .replace("[540, 690, 2690]", "[540, 690, .inf]")
+        .replace(
+            "by_b:",
+            "by_b:\n  - b: 0\n    l_star_tokens: [.inf, .inf, .inf]\n    c_w_x: 0.02\n    c_w_rc: 0.31",
+        )
+    )
+    cost = _load(tmp_path, text)
+    assert cost.final_thresholds(0, 0, 0) == (math.inf, math.inf)
+    assert cost.final_thresholds(2, 0, 0) == (math.inf, math.inf)
+    assert cost.final_thresholds(4, 0, 0) == (540, 540)
+    assert cost.final_thresholds(4, 8192, 0) == (540, 690)
+    assert cost.final_thresholds(4, 8193, 0) == (540, math.inf)
+    assert cost.final_thresholds(16, 0, 0) == (1120, 1120)
+    assert not cost.should_stage(StageInputs(0, 8192, 0, 1, (1.0,)))[0]
+
+
+def test_staging_cost_interpolates_waste_and_respects_the_recompute_cutoff(tmp_path: Path) -> None:
+    cost = _load(tmp_path, _WORKED_TABLE.replace("tau_x_s: 0.0", "tau_x_s: 0.001"))
+    rc_s = 64 * _RECOMPUTE_S_PER_TOKEN
+    assert cost.staging_cost(10, 0, 0) == (0.0, 0.0)
+    assert cost.staging_cost(10, 63, 1) == pytest.approx((rc_s, 0.31 * rc_s))
+
+    pull_s = 0.001 + 64 * _TRANSFER_S_PER_TOKEN
+    assert cost.staging_cost(10, 64, 64) == pytest.approx((pull_s + rc_s, 0.48 * pull_s + 0.31 * rc_s))
+    assert cost.staging_cost(10, 64, 64, "recompute") == pytest.approx((2 * rc_s, 0.62 * rc_s))
+
+
+@pytest.mark.parametrize(
+    ("b", "m_h", "m_r", "limit"),
+    [(4, 8192, 0, 0.17), (16, 8192, 0, 0.43), (4, 0, 8192, 0.24), (16, 0, 8192, 0.24)],
+)
+def test_worked_staging_conditions(cost: CostModel, b: int, m_h: int, m_r: int, limit: float) -> None:
+    inputs = StageInputs(b, m_h, m_r, limit - 0.01, (1.0,))
+    assert cost.should_stage(inputs) == (False, "below_threshold")
+    assert cost.should_stage(replace(inputs, p_long=limit + 0.01)) == (True, "staged")
+
+    stage_s, waste_s = cost.staging_cost(b, m_h, m_r)
+    exact_limit = waste_s / (waste_s + stage_s)
+    assert not cost.should_stage(replace(inputs, p_long=exact_limit))[0]
+
+
+def test_staging_uses_partial_wait_coverage_and_predictor_delay(cost: CostModel) -> None:
+    stage_s, _ = cost.staging_cost(4, 8192, 0)
+    inputs = StageInputs(4, 8192, 0, 0.25, (0.0, 1.5 * stage_s), t_pred_s=0.5 * stage_s)
+    assert cost.should_stage(inputs) == (False, "wait_too_short")
+    assert cost.should_stage(replace(inputs, p_long=0.30)) == (True, "staged")
+    assert cost.should_stage(replace(inputs, waits_s=())) == (False, "cold_start")
+    assert cost.should_stage(replace(inputs, m_h=0)) == (False, "m_zero")
+
+
+def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) -> None:
+    pull_s, _ = cost.staging_cost(4, 8192, 0)
+    recompute_s, _ = cost.staging_cost(4, 8192, 0, "recompute")
+    inputs = StageInputs(4, 8192, 0, 1.0, (recompute_s - 2 * pull_s,), mode="recompute")
+    assert cost.should_stage(inputs) == (False, "wait_too_short")
+    assert cost.should_stage(replace(inputs, waits_s=(recompute_s - 0.5 * pull_s,))) == (True, "staged")
+    assert cost.should_stage(replace(inputs, waits_s=(recompute_s,), p_long=0.5)) == (False, "below_threshold")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("completion_time", "resume_time", "objective"),
+        ("[0.0, 0.029, 0.252]", "[0.0, 0.029, 0.029]", "strictly increasing"),
+        ("[0.0, 0.029, 0.252]", "[0.001, 0.029, 0.252]", "start at zero"),
+        ("[540, 690, 2690]", "[540, 690]", "match t_miss_grid_s"),
+        ("[540, 690, 2690]", "[540, .nan, 2690]", "l_star_tokens"),
+        ("b_x_bytes_per_s: 3.2e10", "b_x_bytes_per_s: 0", "must be positive"),
+    ],
+)
+def test_rejects_invalid_cost_table(tmp_path: Path, old: str, new: str, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        _load(tmp_path, _WORKED_TABLE.replace(old, new))

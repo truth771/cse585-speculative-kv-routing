@@ -1,0 +1,109 @@
+"""Own committed session prefixes and the single-use decode handle.
+
+The server advances turns on its event loop. P coverage is an estimate based
+on the last successful P request, not a guarantee of worker cache residency.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from proxy.records import HandleState
+
+if TYPE_CHECKING:
+    from proxy.staging import Warmup
+
+
+@dataclass(frozen=True)
+class DHandle:
+    """Represent a lease issued by D and usable at most once.
+
+    Attributes:
+        params: Worker transfer parameters with D's host.
+        covered_tokens: Prefix length covered by the worker lease.
+        t_issued: Local monotonic clock when the handle was received.
+        turn_idx: Request index on which the handle was issued.
+    """
+
+    params: dict[str, Any]
+    covered_tokens: int
+    t_issued: float
+    turn_idx: int
+
+
+@dataclass
+class Turn:
+    """Track one response and the observation event that follows it.
+
+    Attributes:
+        idx: Zero-based request index.
+        finalized: Signals completion, including failure.
+        succeeded: Whether the response produced a reusable prefix.
+        event_at: Monotonic time when the observation event arrived.
+        event_prefix_len: Prefix length the event claims to describe.
+        categories: Ordered observation categories; absent until the event.
+        observations: Observation kinds and names in event order.
+        staging: Warm-up for the following resume, if any.
+    """
+
+    idx: int
+    finalized: asyncio.Event = field(default_factory=asyncio.Event)
+    succeeded: bool = False
+    event_at: float | None = None
+    event_prefix_len: int | None = None
+    categories: list[str | None] | None = None
+    observations: list[tuple[str, str | None]] = field(default_factory=list)
+    staging: Warmup | None = None
+
+
+@dataclass
+class SessionState:
+    """Represent the latest turn of a single sequential agent session.
+
+    Attributes:
+        session_id: Client session ID.
+        model: Model whose prefix state this session holds.
+        cache_salt: Cache namespace used by the workers.
+        turn: Most recent started request.
+        source: Benchmark used to categorize observations.
+        prefix: Most recent committed prompt plus generated tokens.
+        p_len: Prefix length most recently materialized on P.
+        d_handle: Latest unconsumed D handle, possibly expired.
+        resuming_warmup: Previous turn's warm-up that a resume is waiting for.
+        ended: Whether the session was removed.
+    """
+
+    session_id: str
+    model: str
+    cache_salt: str | None
+    turn: Turn
+    source: str = ""
+    prefix: list[int] = field(default_factory=list)
+    p_len: int = 0
+    d_handle: DHandle | None = None
+    resuming_warmup: Warmup | None = None
+    ended: bool = False
+
+    def handle_state(self, now_s: float, ttl_s: float) -> HandleState:
+        """Return validity using only the proxy's monotonic clock."""
+        if self.d_handle is None:
+            return HandleState.ABSENT
+        if now_s - self.d_handle.t_issued >= ttl_s:
+            return HandleState.EXPIRED
+        return HandleState.VALID
+
+    def take_handle(self, now_s: float, ttl_s: float) -> DHandle | None:
+        """Clear and return a valid handle, or clear an expired one."""
+        handle = self.d_handle if self.handle_state(now_s, ttl_s) == HandleState.VALID else None
+        self.d_handle = None
+        return handle
+
+    def missing(self, now_s: float, ttl_s: float) -> tuple[int, int]:
+        """Return missing prefix tokens split into handle and recompute shares."""
+        h = 0
+        if self.d_handle is not None and self.handle_state(now_s, ttl_s) == HandleState.VALID:
+            h = min(len(self.prefix), self.d_handle.covered_tokens)
+        p_len = min(len(self.prefix), self.p_len)
+        return max(0, h - p_len), len(self.prefix) - max(p_len, h)

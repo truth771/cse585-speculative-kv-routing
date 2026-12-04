@@ -1,0 +1,267 @@
+"""Read WS01's published cost table and evaluate WS03's routing and staging costs."""
+
+from __future__ import annotations
+
+import math
+from bisect import bisect_left
+from dataclasses import dataclass
+from pathlib import Path
+from statistics import fmean
+from typing import Any
+
+import yaml
+
+
+@dataclass(frozen=True)
+class StageInputs:
+    """Inputs to one staging decision.
+
+    Attributes:
+        b: Decode batch size.
+        m_h: Missing tokens covered by the handle.
+        m_r: Missing tokens not covered by the handle.
+        p_long: Predicted probability of an append at or above the staged threshold.
+        waits_s: Equally weighted empirical tool waits, empty when unavailable.
+        mode: Warm-up method, either ``pull`` or ``recompute``.
+        t_pred_s: Delay from the tool call until staging can start.
+    """
+
+    b: float
+    m_h: int
+    m_r: int
+    p_long: float
+    waits_s: tuple[float, ...]
+    mode: str = "pull"
+    t_pred_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class _BatchRow:
+    b: int
+    l_star_tokens: tuple[float, ...]
+    c_w_x: float
+    c_w_rc: float
+
+
+def _number(value: Any, key: str, *, allow_inf: bool = False) -> float:
+    # PyYAML can read scientific notation without an exponent sign as a string.
+    try:
+        if isinstance(value, bool):
+            raise TypeError
+        n = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{key} must be a nonnegative number") from exc
+    if not n >= 0 or (not allow_inf and not math.isfinite(n)):
+        raise ValueError(f"{key} must be nonnegative and {'not NaN' if allow_inf else 'finite'}")
+    return n
+
+
+def _count(value: Any, key: str) -> int:
+    n = _number(value, key)
+    if not n.is_integer():
+        raise ValueError(f"{key} must be an integer")
+    return int(n)
+
+
+def _ordered(values: tuple[int, ...] | tuple[float, ...], key: str) -> None:
+    if not values or any(lo >= hi for lo, hi in zip(values, values[1:], strict=False)):
+        raise ValueError(f"{key} must be nonempty and strictly increasing")
+
+
+def _bracket(grid: tuple[int, ...] | tuple[float, ...], x: float) -> tuple[int, int, float]:
+    hi = bisect_left(grid, x)
+    if hi == len(grid):
+        return hi - 1, hi - 1, 0.0
+    if hi == 0 or grid[hi] == x:
+        return hi, hi, 0.0
+    lo = hi - 1
+    return lo, hi, (x - grid[lo]) / (grid[hi] - grid[lo])
+
+
+def _lerp(lo: float, hi: float, fraction: float) -> float:
+    if fraction == 0 or lo == hi:
+        return lo
+    # An interior interpolation with an unreachable endpoint is unreachable.
+    if math.isinf(lo) or math.isinf(hi):
+        return math.inf
+    return lo + fraction * (hi - lo)
+
+
+@dataclass(frozen=True)
+class CostModel:
+    """Evaluate the completion-time model using an immutable published table.
+
+    Attributes:
+        batch_sizes: Decode batch sizes in increasing order.
+        theta_r_tokens: Minimum number of covered tokens needed for a pull.
+    """
+
+    batch_sizes: tuple[int, ...]
+    theta_r_tokens: int
+    _tau_x_s: float
+    _t_x_s_per_token: float
+    _t_rc_s_per_token: float
+    _t_miss_grid_s: tuple[float, ...]
+    _rows: tuple[_BatchRow, ...]
+
+    @classmethod
+    def load(cls, path: str | Path) -> CostModel:
+        """Load and validate a WS01 thresholds file.
+
+        Args:
+            path: Path to the published YAML table.
+
+        Returns:
+            Model with ordered grids and one threshold per time point in each batch row.
+
+        Raises:
+            ValueError: If the objective is not ``completion_time`` or the table is invalid.
+            OSError: If the file cannot be read.
+        """
+        with Path(path).open(encoding="utf-8") as file:
+            try:
+                data = yaml.safe_load(file)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"invalid thresholds YAML: {path}") from exc
+        if not isinstance(data, dict) or data.get("objective") != "completion_time":
+            raise ValueError("thresholds objective must be completion_time")
+
+        try:
+            transfer = data["transfer"]
+            recompute = data["recompute"]
+            theta_r_tokens = _count(transfer["theta_r_tokens"], "theta_r_tokens")
+            tau_x_s = _number(transfer["tau_x_s"], "tau_x_s")
+            bandwidth = _number(transfer["b_x_bytes_per_s"], "b_x_bytes_per_s")
+            if bandwidth == 0:
+                raise ValueError("b_x_bytes_per_s must be positive")
+            kappa = _number(transfer["kappa_bytes_per_token"], "kappa_bytes_per_token")
+            x_eval_tokens = _count(data["x_eval_tokens"], "x_eval_tokens")
+            t_rc0 = _number(recompute["t_rc0_s_per_token"], "t_rc0_s_per_token")
+            t_rc1 = _number(recompute["t_rc1_s_per_token_per_context_token"], "t_rc1_s_per_token_per_context_token")
+            grid = tuple(_number(t, "t_miss_grid_s") for t in data["t_miss_grid_s"])
+            rows = tuple(
+                _BatchRow(
+                    b=_count(row["b"], "b"),
+                    l_star_tokens=tuple(_number(n, "l_star_tokens", allow_inf=True) for n in row["l_star_tokens"]),
+                    c_w_x=_number(row["c_w_x"], "c_w_x"),
+                    c_w_rc=_number(row["c_w_rc"], "c_w_rc"),
+                )
+                for row in data["by_b"]
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"invalid thresholds table in {path}: {exc}") from exc
+
+        batch_sizes = tuple(row.b for row in rows)
+        _ordered(batch_sizes, "by_b batch sizes")
+        _ordered(grid, "t_miss_grid_s")
+        if grid[0] != 0:
+            raise ValueError("t_miss_grid_s must start at zero")
+        for row in rows:
+            if len(row.l_star_tokens) != len(grid):
+                raise ValueError(f"l_star_tokens at b={row.b} must match t_miss_grid_s")
+            if any(lo > hi for lo, hi in zip(row.l_star_tokens, row.l_star_tokens[1:], strict=False)):
+                raise ValueError(f"l_star_tokens at b={row.b} must be nondecreasing")
+
+        t_x_s_per_token = _number(kappa / bandwidth, "transfer seconds per token")
+        t_rc_s_per_token = _number(t_rc0 + t_rc1 * x_eval_tokens, "recompute seconds per token")
+        return cls(batch_sizes, theta_r_tokens, tau_x_s, t_x_s_per_token, t_rc_s_per_token, grid, rows)
+
+    def _prefix_times(self, m_h: int, m_r: int, mode: str = "pull") -> tuple[float, float]:
+        if m_h < 0 or m_r < 0:
+            raise ValueError("missing token counts must be nonnegative")
+        if mode not in ("pull", "recompute"):
+            raise ValueError("mode must be pull or recompute")
+
+        # 01_math_model.md section 2.3: below theta_r, recompute the covered tokens too.
+        if mode == "recompute" or not m_h or m_h < self.theta_r_tokens:
+            return 0.0, (m_h + m_r) * self._t_rc_s_per_token
+        return self._tau_x_s + m_h * self._t_x_s_per_token, m_r * self._t_rc_s_per_token
+
+    def final_thresholds(self, b: float, m_h: int, m_r: int) -> tuple[int | float, int | float]:
+        """Return the staged and critical-path thresholds in tokens.
+
+        Args:
+            b: Decode batch size, clamped to the published range.
+            m_h: Nonnegative count of missing tokens covered by the handle.
+            m_r: Nonnegative count of missing tokens not covered by the handle.
+
+        Returns:
+            ``(L*_0, L*)`` rounded up to whole tokens, or infinity if offload never pays.
+            Missing-prefix times past the table use its final column.
+
+        Raises:
+            ValueError: If the batch size is not finite or a count is negative.
+        """
+        t_miss_s = sum(self._prefix_times(m_h, m_r))
+        # 01_math_model.md section 7.1: interpolate the exact offline solutions.
+        b_lo, b_hi, b_fraction = _bracket(self.batch_sizes, _number(b, "b"))
+        t_lo, t_hi, t_fraction = _bracket(self._t_miss_grid_s, t_miss_s)
+        left, right = self._rows[b_lo].l_star_tokens, self._rows[b_hi].l_star_tokens
+        staged = _lerp(left[0], right[0], b_fraction)
+        exposed = _lerp(
+            _lerp(left[t_lo], left[t_hi], t_fraction),
+            _lerp(right[t_lo], right[t_hi], t_fraction),
+            b_fraction,
+        )
+        return (
+            staged if math.isinf(staged) else math.ceil(staged),
+            exposed if math.isinf(exposed) else math.ceil(exposed),
+        )
+
+    def staging_cost(self, b: float, m_h: int, m_r: int, mode: str = "pull") -> tuple[float, float]:
+        """Return the warm-up time and waste cost in seconds.
+
+        Args:
+            b: Decode batch size, clamped to the published range.
+            m_h: Nonnegative count of missing tokens covered by the handle.
+            m_r: Nonnegative count of missing tokens not covered by the handle.
+            mode: Warm-up method, either ``pull`` or ``recompute``.
+
+        Returns:
+            ``(t_stage_s, c_waste_s)`` using the table's interpolated waste coefficients.
+
+        Raises:
+            ValueError: If the batch size, missing counts or mode are invalid.
+        """
+        t_x_s, t_rc_s = self._prefix_times(m_h, m_r, mode)
+        lo, hi, fraction = _bracket(self.batch_sizes, _number(b, "b"))
+        left, right = self._rows[lo], self._rows[hi]
+        # 01_math_model.md section 2.5: the published table supplies transfer and recompute waste.
+        c_w_x = _lerp(left.c_w_x, right.c_w_x, fraction)
+        c_w_rc = _lerp(left.c_w_rc, right.c_w_rc, fraction)
+        return t_x_s + t_rc_s, c_w_x * t_x_s + c_w_rc * t_rc_s
+
+    def should_stage(self, inputs: StageInputs) -> tuple[bool, str]:
+        """Decide whether expected savings during the wait exceed staging waste.
+
+        Args:
+            inputs: Batch, missing counts, long probability and empirical waits.
+
+        Returns:
+            The decision and its policy reason code.
+
+        Raises:
+            ValueError: If any input is outside its supported range.
+        """
+        t_stage_s, c_waste_s = self.staging_cost(inputs.b, inputs.m_h, inputs.m_r, inputs.mode)
+        p_long = _number(inputs.p_long, "p_long")
+        if p_long > 1:
+            raise ValueError("p_long must be at most one")
+        t_pred_s = _number(inputs.t_pred_s, "t_pred_s")
+        if inputs.m_h + inputs.m_r == 0:
+            return False, "m_zero"
+        if not inputs.waits_s:
+            return False, "cold_start"
+        if math.isinf(self.final_thresholds(inputs.b, 0, 0)[0]):
+            return False, "below_threshold"
+
+        # 01_math_model.md section 7.2: L is unknown, so approximate the long
+        # case by reactive offload and subtract the expected staged exposure.
+        t_miss_s = sum(self._prefix_times(inputs.m_h, inputs.m_r))
+        hidden_s = fmean(min(t_stage_s, max(0.0, _number(wait_s, "waits_s") - t_pred_s)) for wait_s in inputs.waits_s)
+        gain_s = hidden_s - (t_stage_s - t_miss_s)
+        if t_miss_s <= 0 or p_long <= c_waste_s / (c_waste_s + t_miss_s):
+            return False, "below_threshold"
+        if gain_s <= 0 or p_long <= c_waste_s / (c_waste_s + gain_s):
+            return False, "wait_too_short"
+        return True, "staged"

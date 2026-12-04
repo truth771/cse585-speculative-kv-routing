@@ -1,15 +1,10 @@
-"""Output-equivalence check across policies (handoff 6.3.1), run before any
-timing run: replay ~5 sessions under each policy with greedy decoding, EOS
-enabled and token IDs logged, then compare the generated tokens.
+"""Compare generated tokens across replay runs.
 
-    python -m deploy.run --policy baseline_disagg ... \\
-        --set replay.num_sessions=5 --set replay.ignore_eos=false --set replay.log_token_ids=true
-    (same for colocated and always_offload)
-    python -m analysis.equivalence RUN_A RUN_B [RUN_C ...]
+Inputs are ``requests.jsonl`` files with token IDs recorded. Policy labels
+come from each run's resolved configuration when present. Early mismatches
+can indicate misplaced KV; later mismatches can come from numeric differences.
 
-A systematic mismatch from the first tokens of a resume request means KV
-landed at the wrong positions. Rare late divergences can come from
-numerics (different batch shapes on P and D) and are reported separately.
+``uv run python -m analysis.equivalence RUN_A RUN_B [RUN_C ...]``
 """
 
 from __future__ import annotations
@@ -20,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from analysis.metrics import run_config, run_policy
 from common.util import read_jsonl
 
 
@@ -57,6 +53,8 @@ def compare(ref_dir: Path, other_dir: Path, early_tokens: int = 8) -> dict[str, 
     return {
         "reference": str(ref_dir),
         "other": str(other_dir),
+        "reference_policy": run_policy(run_config(ref_dir)),
+        "other_policy": run_policy(run_config(other_dir)),
         "sessions": len(sessions),
         "identical": len(sessions) - n_div,
         "diverged": n_div,

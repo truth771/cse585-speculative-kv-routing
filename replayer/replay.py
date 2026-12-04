@@ -1,4 +1,4 @@
-"""Replay converted agent sessions against a vLLM server or the router.
+"""Replay converted agent sessions against a vLLM server or the proxy.
 
 Per session: send the initial prompt as token IDs, stream the generation,
 append the generated token IDs, sleep the tool wait (x latency_scale), append
@@ -38,8 +38,8 @@ from common.config import (
     get_dotted,
     instance_url,
     load_config,
+    proxy_url,
     resolve_path,
-    router_url,
 )
 from common.util import JsonlWriter, now, sha256_file, stable_hash
 from replayer.latency import LatencyModel
@@ -56,7 +56,7 @@ log = logging.getLogger("replayer")
 @dataclass
 class ReplayOptions:
     sessions_file: Path
-    target: str  # "router" | "vllm"
+    target: str  # "proxy" | "vllm"
     target_url: str
     served_model: str
     tokenizer: str
@@ -84,7 +84,7 @@ class ReplayOptions:
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> "ReplayOptions":
         r = cfg["replay"]
-        target = r.get("target", "router")
+        target = r.get("target", "proxy")
         target_url = r.get("target_url") or default_target_url(cfg, target)
         sessions_file = resolve_path(r.get("sessions_file"))
         if sessions_file is None:
@@ -112,7 +112,7 @@ class ReplayOptions:
             log_token_ids=bool(r.get("log_token_ids", False)),
             request_timeout_s=float(r.get("request_timeout_s", 900)),
             latency_model=resolve_path(r.get("latency_model", "deploy/latency.yaml")),  # type: ignore[arg-type]
-            policy_label=(cfg.get("router", {}).get("policy") if target == "router" else "direct") or "unknown",
+            policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),
         )
@@ -126,8 +126,8 @@ def metrics_servers(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def default_target_url(cfg: dict[str, Any], target: str) -> str:
-    if target == "router":
-        return router_url(cfg)
+    if target == "proxy":
+        return proxy_url(cfg)
     if target == "vllm":
         insts = deployment_instances(cfg)
         if len(insts) != 1:
@@ -253,7 +253,7 @@ class CompletionClient:
         }
         if cache_salt:
             payload["cache_salt"] = cache_salt
-        if self.opts.target == "router":
+        if self.opts.target == "proxy":
             payload["agentic"] = meta
         token_ids: list[int] = []
         token_times: list[float] = []
@@ -300,7 +300,7 @@ class CompletionClient:
         )
 
     async def post_event(self, path: str, body: dict[str, Any]) -> None:
-        if self.opts.target != "router":
+        if self.opts.target != "proxy":
             return
         try:
             r = await self.http.post(path, json=body)

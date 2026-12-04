@@ -1,21 +1,12 @@
-"""One command per run: deploy -> replay -> analysis.
+"""Deploy workers, replay sessions, and analyze the run.
 
-    # Step 2: a disaggregated policy on the P/D deployment
-    python -m deploy.run --deployment pd --policy baseline_disagg --sessions data/traces/swe.jsonl \\
-        --set replay.rate=0.2
-    # Colocated baseline (two plain servers, session affinity)
-    python -m deploy.run --deployment colocated --policy colocated --sessions FILE --set replay.rate=0.2
-    # Step 1: straight to one plain vLLM server, no router
-    python -m deploy.run --deployment single --target vllm --sessions FILE --set replay.mode=closed
-
-Options
-    --reuse-servers   servers are already up (deploy/launch_pd.sh); reset their
-                      prefix caches instead of relaunching
-    --keep-up         leave the servers running afterwards
-    --dry-run         print the launch commands and the plan report only
+Proxy runs use a producer/consumer pair and record decisions in
+``proxy.jsonl``. Direct runs send replay requests to one worker.
 
 Writes runs/<run_id>/: config.yaml, run_meta.json, env.json, topo.txt, logs/,
-requests.jsonl, sessions.jsonl, router.jsonl, metrics/, analysis/.
+requests.jsonl, sessions.jsonl, metrics/, analysis/.
+
+``uv run python -m deploy.run --deployment pd --policy upstream_offload --sessions FILE --set replay.rate=0.2``
 """
 
 from __future__ import annotations
@@ -38,25 +29,23 @@ from deploy.capture_env import capture
 
 
 def check_policy_deployment(cfg: dict[str, Any]) -> None:
-    from router.policies import POLICIES
-
-    if cfg["replay"].get("target", "router") != "router":
+    """Require a registered policy and a P/D pair for proxy replay."""
+    if cfg["replay"].get("target", "proxy") != "proxy":
         return
-    policy = cfg["router"]["policy"]
+    from proxy.policies import POLICIES
+
+    policy = cfg["proxy"]["policy"]
     if policy not in POLICIES:
         raise SystemExit(f"unknown policy {policy!r}; available: {sorted(POLICIES)}")
     roles = [inst.get("kv_role") for inst in deployment_instances(cfg).values()]
-    has_pd = roles.count("kv_producer") == 1 and roles.count("kv_consumer") == 1
-    if POLICIES[policy].needs_pd and not has_pd:
+    if len(roles) != 2 or "kv_producer" not in roles or "kv_consumer" not in roles:
         raise SystemExit(f"policy {policy} needs the pd deployment (one kv_producer, one kv_consumer); "
                          f"deployment {cfg['deployment']!r} has roles {roles}")
-    if not POLICIES[policy].needs_pd and any(roles):
-        raise SystemExit(f"policy {policy} expects plain servers; deployment {cfg['deployment']!r} has kv roles {roles}")
 
 
 def make_run_id(cfg: dict[str, Any]) -> str:
     r = cfg["replay"]
-    label = cfg["router"]["policy"] if r.get("target", "router") == "router" else "direct"
+    label = cfg["proxy"]["policy"] if r.get("target", "proxy") == "proxy" else "direct"
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{cfg['deployment']}-{label}-ls{r.get('latency_scale')}-s{r.get('seed')}"
 
 
@@ -65,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default=None)
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
-    p.add_argument("--target", choices=["router", "vllm"], default=None)
+    p.add_argument("--target", choices=["proxy", "vllm"], default=None)
     p.add_argument("--sessions", default=None)
     p.add_argument("--run-id", default=None)
     p.add_argument("--reuse-servers", action="store_true")
@@ -77,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     overrides = list(args.set)
-    for flag, key in ((args.deployment, "deployment"), (args.policy, "router.policy"),
+    for flag, key in ((args.deployment, "deployment"), (args.policy, "proxy.policy"),
                       (args.target, "replay.target"), (args.sessions, "replay.sessions_file")):
         if flag:
             overrides.append(f"{key}={flag}")
@@ -109,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     capture(run_dir)
 
     servers: list[launch.Launched] = []
-    router_proc: launch.Launched | None = None
+    proxy_proc: launch.Launched | None = None
     rc = 1
     try:
         if args.reuse_servers:
@@ -117,14 +106,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             servers = launch.up(cfg, run_dir)
             launch.wait_healthy(servers)
-        if cfg["replay"].get("target", "router") == "router":
-            router_proc = launch.start_router(config_path, run_dir, run_id)
-            launch.wait_healthy([router_proc], timeout_s=60)
+        if cfg["replay"].get("target", "proxy") == "proxy":
+            proxy_proc = launch.start_proxy(config_path, run_dir, run_id)
+            launch.wait_healthy([proxy_proc], timeout_s=60)
         summary = asyncio.run(replay(cfg, run_dir, run_id, planned))
         rc = 0 if summary["n_failed"] == 0 else 1
     finally:
-        if router_proc is not None:
-            launch.stop([router_proc])
+        if proxy_proc is not None:
+            # Keep P and D up while the proxy drains any sent warm-ups.
+            launch.stop([proxy_proc], grace_s=float(cfg["proxy"].get("upstream_timeout_s", 900)) + 30)
         if servers and not args.keep_up:
             launch.stop(servers)
         if not args.keep_up:

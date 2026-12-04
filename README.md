@@ -1,8 +1,8 @@
-# Speculative routing of tool-call output: Steps 1–2
+# Speculative routing of tool-call output
 
-CSE 585 (Fall 2026). This repo holds the trace replayer (Step 1) and the disaggregated baselines on vLLM (Step 2): `colocated`, `baseline_disagg` and `always_offload`, behind a router whose policy hooks Steps 4–5 plug into.
+CSE 585 (Fall 2026). This repo contains a trace replayer and an extension of vLLM's multi-turn disaggregation proxy. The proxy routes each turn between a prefill worker (P) and a decode worker (D). Staging policies warm P's prefix cache during the tool wait; the resume route still uses the actual append length.
 
-**Status (2026-11-30):** built and tested on a laptop against a mock vLLM server (36 tests). Nothing has run on a GPU yet. The trace converters for SWE-bench, TraceLab and tau-bench are not written yet; see [Converters still to write](#converters-still-to-write).
+Use the [local mock tests](#local-development) to verify routing and staging without GPUs. The [master plan](plan/00_master_plan.md) tracks captured traces and hardware validation separately.
 
 ## Layout
 
@@ -16,8 +16,12 @@ CSE 585 (Fall 2026). This repo holds the trace replayer (Step 1) and the disaggr
 | `replayer/latency.py` | Tool-wait model (recorded, else sampled); `fit` subcommand |
 | `replayer/session.py` | Plans a session (all segments and waits) and truncates it to the context |
 | `replayer/replay.py` | Open/closed-loop replayer, streaming client, logs, metrics snapshots |
-| `router/server.py` | Async proxy: routes by policy, streams back, logs every phase |
-| `router/policies/` | `base.py` (interface), `colocated.py`, `baseline_disagg.py`, `always_offload.py` |
+| `proxy/server.py`, `proxy/executor.py` | Validate replay requests and events, execute P/D plans, and stream responses |
+| `proxy/policies/` | Routing and staging decisions, one policy per proxy process |
+| `proxy/session.py`, `proxy/staging.py` | Own session prefixes, single-use D handles and background P warm-ups |
+| `proxy/predictor.py`, `proxy/cost.py` | Estimate tool output and wait distributions and read routing thresholds |
+| `proxy/upstream/` | Unmodified vLLM reference proxy for parity checks |
+| `analysis/predictor_split.py`, `analysis/predictor_eval.py` | Prepare training history and score the held-out predictor |
 | `deploy/config.yaml` | The one config file for everything |
 | `deploy/latency.yaml` | Latency model: **placeholders** the team fills in |
 | `deploy/launch.py`, `launch_pd.sh`, `launch_colocated.sh` | Start/stop vLLM instances |
@@ -26,14 +30,14 @@ CSE 585 (Fall 2026). This repo holds the trace replayer (Step 1) and the disaggr
 | `analysis/metrics.py`, `plots.py`, `equivalence.py` | Derived metrics, CDF plots, cross-policy output check |
 | `tests/mock_vllm.py` | Mock vLLM server (P/D handshake, prefix cache, streaming) |
 
-## Setup
-
-Laptop (no GPU, no vLLM):
+## Local development
 
 ```bash
 uv sync          # Python 3.12 env from uv.lock
 uv run pytest    # first run downloads the Qwen tokenizer files (a few MB)
 ```
+
+## GPU setup
 
 Great Lakes, once, on a login node:
 
@@ -54,29 +58,29 @@ uv sync --group serve                            # vllm 0.34.0, nixl 1.5.2, torc
    KV reads should show `cuda_ipc`, not `tcp` or the `mlx5_0` NIC, in `runs/servers-pd/logs/{P,D}.log`. If not, set `vllm.env.UCX_TLS` (commented in the config). The spgpu GPUs are in Exclusive Process mode, so nothing else may touch them.
 3. Smoke run on the fixtures (second shell, same node):
    ```bash
-   uv run --group serve python -m deploy.run --reuse-servers --deployment pd --policy always_offload \
+   uv run --group serve python -m deploy.run --reuse-servers --deployment pd --policy upstream_offload \
      --sessions traces/fixtures/sample_sessions.jsonl --set replay.num_sessions=3 --set replay.mode=closed \
      --set replay.latency_model=traces/fixtures/latency_smoke.yaml
    ```
 4. Correctness checks before any timing run (handoff §6.3):
-   - **Output equivalence:** run `colocated` (on `--deployment colocated`), `baseline_disagg` and `always_offload` on 5 sessions with `--set replay.ignore_eos=false --set replay.log_token_ids=true`, then `python -m analysis.equivalence RUN_COLOCATED RUN_BASELINE RUN_OFFLOAD`. Divergence in the first tokens of a resume means misplaced KV.
-   - **Prefix hits:** `analysis/summary.json` → `prefix_hit_ratio_resume` near 1. On P under `always_offload`, `vllm:prompt_tokens_by_source` in `prometheus_deltas` shows how much P computed locally versus loaded.
-   - **D-block release:** rerun with `--set router.release_d_blocks=true`. `router.jsonl` should show `release` events with status 200, and D's `vllm:kv_cache_usage_perc` in `metrics/poll.jsonl` should drop after sessions end. Each release leaves one block leased on P that expires after `kv_lease_duration`, so it also counts in P's `vllm:nixl_num_kv_expired_reqs`.
+   - **Output equivalence:** run the policies on the same 5 sessions with `--set replay.ignore_eos=false --set replay.log_token_ids=true`, then `uv run python -m analysis.equivalence RUN_UPSTREAM RUN_DECODE_INLINE [OTHER_RUNS ...]`. Divergence in the first tokens of a resume is a signal to check KV placement.
+   - **Prefix hits:** `analysis/summary.json` → `prefix_hit_ratio_resume` near 1. On P under `upstream_offload`, `vllm:prompt_tokens_by_source` in `prometheus_deltas` shows how much P computed locally versus loaded.
    - **TTL and failures:** `kv_load_failure_policy` is `fail`, so expired or failed pulls show up as errors in `requests.jsonl` and in `vllm:nixl_num_kv_expired_reqs`, never as silent recomputes.
 
 ## Running
 
 ```bash
 # One run on its own allocation (defaults to profile dev; use --set profile=prod for timing runs)
-sbatch deploy/slurm/run.sbatch --deployment pd --policy baseline_disagg --sessions FILE \
+sbatch deploy/slurm/run.sbatch --deployment pd --policy upstream_offload --sessions FILE \
   --set profile=prod --set replay.rate=0.2
 
-# Step 1 exit check: straight to one plain server, no router
-python -m deploy.run --deployment single --target vllm --sessions FILE --set replay.mode=closed
+# Direct replay to one plain vLLM server
+uv run --group serve python -m deploy.run --deployment single --target vllm --sessions FILE --set replay.mode=closed
 
 # Several runs on servers that stay up (prefix caches are reset between runs)
 deploy/launch_pd.sh --set profile=prod            # shell 1
-python -m deploy.run --reuse-servers --policy always_offload --sessions FILE --set replay.latency_scale=0.5   # shell 2
+uv run python -m deploy.run --reuse-servers --policy upstream_offload --sessions FILE \
+  --set replay.mode=closed --set replay.latency_scale=0.5
 
 # Check truncation and latency coverage without any server
 python -m replayer.replay --sessions FILE --plan-only
@@ -86,23 +90,41 @@ python -m analysis.metrics RUN1 RUN2 RUN3 --compare
 python -m analysis.plots RUN1 RUN2 --compare -o runs/compare
 ```
 
-Sweeps use `--set`: `replay.rate`, `replay.latency_scale`, `replay.seed`, `replay.mode`, `replay.concurrency`. Each run writes `runs/<run_id>/` with `config.yaml` (resolved), `run_meta.json`, `env.json`, `topo.txt`, `logs/`, `requests.jsonl`, `sessions.jsonl`, `router.jsonl`, `plan_report.json`, `metrics/` and `analysis/`.
+Sweeps use `--set`: `replay.rate`, `replay.latency_scale`, `replay.seed`, `replay.mode`, `replay.concurrency`. Each run writes `runs/<run_id>/` with `config.yaml` (resolved), `run_meta.json`, `env.json`, `topo.txt`, `logs/`, `requests.jsonl`, `sessions.jsonl`, `plan_report.json`, `metrics/` and `analysis/`. Runs targeting the proxy also write `proxy.jsonl`.
 
 ## What the replayer sends
 
 - **Requests:** `POST /v1/completions` with a token-ID `prompt`, `max_tokens` = recorded assistant length, `ignore_eos`, `temperature: 0`, `stream`, `stream_options.include_usage`, `return_token_ids`. The generated token IDs are appended as returned, so every prompt is an exact prefix of the next one.
-- **Metadata:** a top-level `agentic` field (`session_id`, `turn_idx`, `request_kind`, `new_tokens`, `prompt_len`, `observations`, `tool_output_len`). The router removes it; when the replayer targets vLLM directly it isn't sent.
-- **Events:** `POST /agentic/tool_call` at the end of each assistant turn. It carries the tool names and arguments, `predicted_latency_s` (the latency model's median) and an `oracle` block with the true wait and output length, for the oracle policy only. `POST /agentic/session_end` follows the last request.
+- **Metadata:** a top-level `agentic` field (`session_id`, `turn_idx`, `request_kind`, `new_tokens`, `prompt_len`, `observations`, `tool_output_len`). The proxy removes it; when the replayer targets vLLM directly it isn't sent.
+- **Events:** `POST /agentic/tool_call` at the end of each assistant turn. It carries the tool names and arguments and the replayed wait and append length. The proxy logs the ground truth for evaluation; only `oracle` uses it for decisions. `POST /agentic/session_end` follows the last request.
 - **`new_tokens`** on a resume is the appended segment: the end-of-turn token, the tool-result wrapper and the next assistant header, plus the output. For Qwen the wrapper adds about 11 tokens per tool result, which is why the replayed and trace CDFs separate slightly at small lengths.
 
-## Adding a policy (Steps 4–5)
+## Proxy policies
 
-Subclass `router.policies.base.Policy` and register it in `router/policies/__init__.py`.
-- `route()` returns a `RoutePlan`: prefill-only phases, then one generate phase. Each phase says which instance to use and which `kv_transfer_params` to attach (a dict, `None`, or `FROM_PREVIOUS`).
-- `on_tool_call()` receives the event above.
-- `ctx.spawn()` runs background requests, such as Step 4's warm-up.
-- `ctx.release_d_blocks()` frees blocks D is holding.
-- Per-session state lives in `router/state.py`, with an `extra` dict for policy data.
+The `pd` deployment supports six [routing policies](plan/03_policies.md#per-policy-behavior): `upstream_offload` (default), `decode_inline`, `reactive`, `stage_always`, `predictive`, and `oracle`.
+
+`deploy.run` starts the proxy automatically for `replay.target: proxy`. With workers already running, the standalone entry point is:
+
+```bash
+uv run python -m proxy.server --config deploy/config.yaml --policy upstream_offload --log proxy.jsonl --run-id local
+```
+
+The four threshold-based policies need `cost.thresholds_file` from the [cost model](plan/01_math_model.md). `predictive` learns online and can preload the training split with `predictor.history_file`. The staging policies use `staging.mode` (`pull` or `recompute`) and `staging.p_inflight_cap`; set `staging.reuse_align_tokens` to the workers' block size.
+
+See the [policy design](plan/03_policies.md) for policy interfaces, route labels, and the decision log schema.
+
+### Offline predictor evaluation
+
+Use the converted traces for both workloads and the published cost thresholds. Run from the repository root:
+
+```bash
+uv run python -m analysis.predictor_split SWE.jsonl --benchmark swebench-verified
+uv run python -m analysis.predictor_split BROWSE.jsonl --benchmark browsecomp-plus
+uv run python -m analysis.predictor_eval --name NAME \
+  --swebench-traces SWE.jsonl --browsecomp-traces BROWSE.jsonl
+```
+
+The split commands write `split.json` and `history.jsonl` under `analysis/predictor/<benchmark>/`. The evaluator writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Pass `--help` to either command for replay settings, and use the same settings for the splits and the evaluation.
 
 ## Decisions (agreed 2026-11-30)
 
@@ -112,21 +134,10 @@ Subclass `router.policies.base.Policy` and register it in `router/policies/__ini
 - 32k context; sessions are truncated at the last turn that fits.
 - Serving settings are identical on every server: `max_num_batched_tokens=2048`, block size 16, `--generation-config vllm`.
 - Roles are `kv_producer` and `kv_consumer` (`kv_both` is deprecated), with `bidirectional_kv_xfer` on both.
-- The D-block release is behind a flag until verified.
-- Colocated sessions stick to the less-loaded server, chosen when the session starts.
-- Metadata goes in a JSON field the router removes.
+- The proxy strips replay metadata before forwarding requests to workers.
 - Schema: a list of observations per turn, and nullable text with filler tokens.
 - Latency comes from recorded traces, else from per-tool placeholders (which can be fitted from recorded traces).
 - Greedy decoding.
-
-## Findings while building
-
-- **always_offload moves less KV than expected.** P's own prefix cache still holds the previous prompt, so on a resume P lacks only the tokens D generated since then. That is often fewer than `kv_recompute_threshold` (64), in which case P recomputes them instead of pulling.
-  - A large pull on the critical path only happens when P's copy is gone: evicted, or the session's recent turns ran inline on D.
-  - So what pre-staging has to move is "what P is missing", not "the session's prefix". This matters for the Step 3 cost curves and the Step 5 cost model.
-  - Source: vLLM's scheduler code plus the mock; confirm on hardware with P's `vllm:prompt_tokens_by_source`.
-- **D holds blocks.** After any request that arrived with `kv_transfer_params`, D keeps its blocks for `decoder_kv_blocks_ttl` (480 s by default) unless P reads them. Hence the release flag and the `metrics/poll.jsonl` KV-usage samples.
-- **Prompt echo.** `return_token_ids` echoes the prompt IDs once per streamed request, costing a few milliseconds of JSON. The router drops it on P's prefill-only calls.
 
 ## Converters still to write
 

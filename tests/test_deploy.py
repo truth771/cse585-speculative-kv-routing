@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+import yaml
 
 from common.config import apply_overrides, load_config
 from deploy import launch
@@ -52,9 +57,27 @@ def test_gpu_index_beyond_allocation_is_an_error():
 
 
 def test_overrides_parse_yaml_scalars():
-    cfg = apply_overrides({"replay": {"rate": None}}, ["replay.rate=0.25", "replay.mode=closed", "router.release_d_blocks=true"])
+    cfg = apply_overrides({"replay": {"rate": None}}, ["replay.rate=0.25", "replay.mode=closed", "proxy.load_log_s=2"])
     assert cfg["replay"]["rate"] == 0.25 and cfg["replay"]["mode"] == "closed"
-    assert cfg["router"]["release_d_blocks"] is True
+    assert cfg["proxy"]["load_log_s"] == 2
+
+
+def test_start_proxy_uses_run_config_and_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(load_config(overrides=["proxy.port=8123", "proxy.policy=decode_inline"])))
+
+    def popen(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        assert argv[:3] == [sys.executable, "-m", "proxy.server"]
+        assert _args_after(argv, "--config") == str(config_path)
+        assert _args_after(argv, "--log") == str(tmp_path / "proxy.jsonl")
+        assert _args_after(argv, "--run-id") == "test"
+        assert Path(kwargs["stdout"].name) == tmp_path / "logs" / "proxy.log"
+        return SimpleNamespace(pid=1234)
+
+    monkeypatch.setattr(launch.subprocess, "Popen", popen)
+    proxy = launch.start_proxy(config_path, tmp_path, "test")
+    assert (proxy.name, proxy.url) == ("proxy", "http://127.0.0.1:8123")
+    assert json.loads((tmp_path / "pids.json").read_text()) == {"proxy": 1234}
 
 
 def test_profiles_select_the_model():
@@ -77,7 +100,7 @@ def test_run_dry_run_fails_fast_on_latency_placeholders(capsys):
     from tests.conftest import FIXTURES
 
     with pytest.raises(PlaceholderError):
-        main(["--deployment", "pd", "--policy", "baseline_disagg", "--sessions", str(FIXTURES),
+        main(["--deployment", "pd", "--policy", "upstream_offload", "--sessions", str(FIXTURES),
               "--set", "replay.num_sessions=3", "--dry-run"])
 
 
@@ -85,17 +108,24 @@ def test_policy_deployment_mismatch_is_rejected():
     from deploy.run import check_policy_deployment
 
     with pytest.raises(SystemExit, match="needs the pd deployment"):
-        check_policy_deployment(load_config(overrides=["deployment=colocated", "router.policy=always_offload"]))
-    with pytest.raises(SystemExit, match="expects plain servers"):
-        check_policy_deployment(load_config(overrides=["deployment=pd", "router.policy=colocated"]))
+        check_policy_deployment(load_config(overrides=["deployment=single", "proxy.policy=upstream_offload"]))
+    with pytest.raises(SystemExit, match="unknown policy"):
+        check_policy_deployment(load_config(overrides=["deployment=pd", "proxy.policy=invalid"]))
+
+
+@pytest.mark.parametrize(
+    "policy", ["upstream_offload", "decode_inline", "reactive", "predictive", "stage_always", "oracle"]
+)
+def test_proxy_policies_use_pd(policy: str) -> None:
+    from deploy.run import check_policy_deployment
+
+    check_policy_deployment(load_config(overrides=["deployment=pd", f"proxy.policy={policy}"]))
 
 
 def test_model_overrides_win_over_profile(tmp_path):
-    import yaml
-
     cfg = load_config(overrides=["profile=prod", "model.max_model_len=4096"])
     assert cfg["model"]["max_model_len"] == 4096 and cfg["model"]["name"] == "Qwen/Qwen2.5-7B-Instruct"
-    # A run's saved config keeps the override when reloaded (router, analysis).
+    # A run's saved config keeps the override when reloaded by the proxy.
     saved = tmp_path / "config.yaml"
     saved.write_text(yaml.safe_dump(cfg))
     assert load_config(saved)["model"]["max_model_len"] == 4096

@@ -1,6 +1,6 @@
 """Mock vLLM server for laptop tests and smoke runs (no GPU).
 
-Imitates what the replayer and router rely on in vLLM 0.34's /v1/completions:
+Imitates what the replayer and proxy rely on in vLLM 0.34's /v1/completions:
 token-ID prompts, streaming with ``return_token_ids`` (prompt IDs echoed in the
 first chunk), ``ignore_eos`` lengths, ``include_usage`` with
 ``prompt_tokens_details.cached_tokens`` from a block-level prefix cache, and
@@ -9,16 +9,15 @@ the NixlConnector kv_transfer_params handshake:
     role=producer (P): a request with do_remote_decode returns P's params
         (do_remote_prefill=True, remote_block_ids, ...). If the request also
         carries D's remote_block_ids, P "pulls" the tokens it lacks locally
-        (recorded), unless that count is below kv_recompute_threshold: then
-        it skips the pull and only notifies D (the router's release request
-        uses this path with a 1-token prompt).
+        (recorded), unless the count is below kv_recompute_threshold.
     role=consumer (D): a request with do_remote_prefill pulls from P
         (recorded); in bidirectional mode the final stream chunk carries D's
         params (do_remote_decode=True, remote_num_tokens, expiry).
     role=plain: no connector.
 
 It rejects any unknown top-level field named "agentic" (HTTP 400), so a
-router that forgets to strip metadata fails the tests.
+proxy that forgets to strip metadata fails the tests. In-process P and D apps
+can share a MockFabric to check handle ownership and inject P failures.
 
     python -m tests.mock_vllm --port 8100 --role producer --name P
 """
@@ -29,8 +28,10 @@ import argparse
 import asyncio
 import hashlib
 import json
+import threading
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,7 +42,108 @@ BLOCK = 16
 
 
 @dataclass
+class _PrefillFault:
+    predicate: Callable[[dict[str, Any]], bool]
+    delay_s: float
+    status_code: int | None
+
+
+@dataclass
+class MockFabric:
+    """Track single-use D handles and ordered worker traffic.
+
+    Attributes:
+        handle_ttl_s: Lifetime of exported D handles.
+        direct_returns_handle: Whether an inline D request may export a handle.
+        cache_align_tokens: Full cache block size.
+        clock: Monotonic time source, injectable for deterministic expiry.
+        requests: Recorded traffic across both workers in arrival order.
+    """
+
+    handle_ttl_s: float = 480
+    direct_returns_handle: bool = False
+    cache_align_tokens: int = BLOCK
+    clock: Callable[[], float] = time.monotonic
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    _handles: dict[str, tuple[float, dict[str, int]]] = field(default_factory=dict, init=False)
+    _prefill_faults: list[_PrefillFault] = field(default_factory=list, init=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.cache_align_tokens < 1:
+            raise ValueError("cache_align_tokens must be positive")
+
+    def fail_next_prefill(self, predicate: Callable[[dict[str, Any]], bool], status_code: int = 500) -> None:
+        """Return the given status for the next P request whose body matches."""
+        with self._lock:
+            self._prefill_faults.append(_PrefillFault(predicate, 0, status_code))
+
+    def delay_next_prefill(self, predicate: Callable[[dict[str, Any]], bool], delay_s: float) -> None:
+        """Delay the next P request whose body matches."""
+        with self._lock:
+            self._prefill_faults.append(_PrefillFault(predicate, delay_s, None))
+
+    async def prefill_fault(self, body: dict[str, Any]) -> int | None:
+        with self._lock:
+            for i, fault in enumerate(self._prefill_faults):
+                if fault.predicate(body):
+                    self._prefill_faults.pop(i)
+                    break
+            else:
+                return None
+        if fault.delay_s:
+            await asyncio.sleep(fault.delay_s)
+        return fault.status_code
+
+    def expire_handles(self) -> None:
+        with self._lock:
+            self._expire_handles()
+
+    def _expire_handles(self) -> None:
+        now = self.clock()
+        for request_id, (expiry, held) in list(self._handles.items()):
+            if now >= expiry:
+                del self._handles[request_id]
+                held.pop(request_id, None)
+
+    def issue_handle(self, request_id: str, held: dict[str, int], n_blocks: int) -> float:
+        with self._lock:
+            self._expire_handles()
+            expiry = self.clock() + self.handle_ttl_s
+            held[request_id] = n_blocks
+            self._handles[request_id] = (expiry, held)
+            return expiry
+
+    def consume_handle(self, request_id: str | None) -> bool:
+        with self._lock:
+            self._expire_handles()
+            if request_id is None or (entry := self._handles.pop(request_id, None)) is None:
+                return False
+            _, held = entry
+            held.pop(request_id, None)
+            return True
+
+
+@dataclass
 class MockState:
+    """Hold one mock worker's configuration, cache, and request counters.
+
+    Attributes:
+        name: Worker label recorded in traffic.
+        role: Producer, consumer, or plain.
+        token_delay_s: Delay between generated tokens.
+        cache_enabled: Whether the worker reuses blocks from previous requests.
+        recompute_threshold: Minimum missing tokens for a physical KV pull.
+        engine_id: Connector engine identifier.
+        side_port: Connector side-channel port.
+        requests: Requests received by this worker.
+        block_hashes: Cached full-block hashes, including cache namespace.
+        prefix_queries: Number of input tokens checked for prefix hits.
+        prefix_hits: Number of cached input tokens reported.
+        held: Connector request IDs mapped to the number of held blocks.
+        fabric: Shared lease state, if testing both workers together.
+    """
+
     name: str
     role: str  # producer | consumer | plain
     token_delay_s: float = 0.0
@@ -54,27 +156,33 @@ class MockState:
     prefix_queries: int = 0
     prefix_hits: int = 0
     held: dict[str, int] = field(default_factory=dict)  # request id -> blocks held for a remote pull
-    released: list[str] = field(default_factory=list)
+    fabric: MockFabric | None = None
 
-    def cached_prefix(self, prompt: list[int]) -> int:
+    @property
+    def block_size(self) -> int:
+        return self.fabric.cache_align_tokens if self.fabric is not None else BLOCK
+
+    def cached_prefix(self, prompt: list[int], namespace: bytes = b"") -> int:
         if not self.cache_enabled:
             return 0
-        h = b""
+        h = namespace
         hits = 0
-        for i in range(len(prompt) // BLOCK):
-            h = hashlib.blake2b(h + json.dumps(prompt[i * BLOCK:(i + 1) * BLOCK]).encode(), digest_size=16).digest()
+        block = self.block_size
+        # vLLM always computes at least the last prompt token.
+        for i in range(max(0, len(prompt) - 1) // block):
+            h = hashlib.blake2b(h + json.dumps(prompt[i * block : (i + 1) * block]).encode(), digest_size=16).digest()
             if h not in self.block_hashes:
                 break
             hits += 1
-        # vLLM always computes at least the last prompt token.
-        return min(hits * BLOCK, max(0, len(prompt) - 1))
+        return hits * block
 
-    def insert(self, tokens: list[int]) -> None:
+    def insert(self, tokens: list[int], namespace: bytes = b"") -> None:
         if not self.cache_enabled:
             return
-        h = b""
-        for i in range(len(tokens) // BLOCK):
-            h = hashlib.blake2b(h + json.dumps(tokens[i * BLOCK:(i + 1) * BLOCK]).encode(), digest_size=16).digest()
+        h = namespace
+        block = self.block_size
+        for i in range(len(tokens) // block):
+            h = hashlib.blake2b(h + json.dumps(tokens[i * block : (i + 1) * block]).encode(), digest_size=16).digest()
             self.block_hashes.add(h)
 
 
@@ -93,13 +201,15 @@ def create_app(state: MockState) -> FastAPI:
 
     @app.get("/metrics")
     async def metrics() -> Response:
+        if state.fabric is not None:
+            state.fabric.expire_handles()
         lines = [
             f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {state.prefix_queries}',
             f'vllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {state.prefix_hits}',
             f'vllm:request_success_total{{engine="0",finished_reason="length"}} {len(state.requests)}',
             f'vllm:kv_cache_usage_perc{{engine="0"}} {min(1.0, len(state.held) / 100):.3f}',
-            f'vllm:num_requests_running{{engine="0"}} 0',
-            f'vllm:num_requests_waiting{{engine="0"}} 0',
+            'vllm:num_requests_running{engine="0"} 0',
+            'vllm:num_requests_waiting{engine="0"} 0',
         ]
         return PlainTextResponse("\n".join(lines) + "\n")
 
@@ -112,81 +222,145 @@ def create_app(state: MockState) -> FastAPI:
     async def completions(request: Request) -> Response:
         body = await request.json()
         if "agentic" in body:
-            return JSONResponse({"error": "unknown field 'agentic' (router must strip it)"}, status_code=400)
+            return JSONResponse({"error": "unknown field 'agentic' (proxy must strip it)"}, status_code=400)
         prompt = body.get("prompt")
         if not isinstance(prompt, list) or not all(isinstance(t, int) for t in prompt):
             return JSONResponse({"error": "mock only supports token-ID prompts"}, status_code=400)
-        max_tokens = int(body.get("max_tokens") or 16)
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 16)
         kv_in = body.get("kv_transfer_params")
         req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
-        cached = state.cached_prefix(prompt)
+        rec: dict[str, Any] = {
+            "t": time.time(),
+            "request_id": req_id,
+            "prompt": list(prompt),
+            "prompt_len": len(prompt),
+            "instance": state.name,
+            "endpoint": request.url.path,
+            "body": body,
+            "max_tokens": max_tokens,
+            "stream": bool(body.get("stream")),
+            "kv_in": kv_in,
+            "cached": None,
+            "pulled_from": None,
+            "pulled_tokens": 0,
+            "pull_skipped": False,
+        }
+        state.requests.append(rec)
+        fabric = state.fabric
+        if fabric is not None:
+            fabric.requests.append(rec)
+            if state.role == "producer" and (failure := await fabric.prefill_fault(body)) is not None:
+                return JSONResponse({"error": "injected prefill failure"}, status_code=failure)
+
+        namespace = json.dumps([body.get("model"), body.get("cache_salt")]).encode()
+        cached = state.cached_prefix(prompt, namespace)
+        rec["cached"] = cached
         state.prefix_queries += len(prompt)
         state.prefix_hits += cached
-        rec: dict[str, Any] = {
-            "t": time.time(), "request_id": req_id, "prompt": list(prompt), "prompt_len": len(prompt),
-            "max_tokens": max_tokens, "stream": bool(body.get("stream")), "kv_in": kv_in, "cached": cached,
-            "pulled_from": None, "pulled_tokens": 0, "pull_skipped": False,
-        }
+        block = state.block_size
         kv_out: dict[str, Any] | None = None
         if state.role == "producer" and kv_in and kv_in.get("do_remote_decode"):
             if kv_in.get("remote_block_ids"):
+                if fabric is not None and not fabric.consume_handle(kv_in.get("remote_request_id")):
+                    return JSONResponse({"error": "unknown, expired or consumed decode handle"}, status_code=500)
                 remote = min(int(kv_in.get("remote_num_tokens") or 0), len(prompt)) - cached
                 if remote > 0 and remote >= state.recompute_threshold:
                     rec["pulled_from"] = kv_in.get("remote_engine_id")
                     rec["pulled_tokens"] = remote
                 else:
-                    # Fewer remote tokens than kv_recompute_threshold: no pull,
-                    # P recomputes them and just notifies D to free its blocks.
                     rec["pull_skipped"] = True
-            n_blocks = (len(prompt) + BLOCK - 1) // BLOCK
+            n_blocks = (len(prompt) + block - 1) // block
             state.held[req_id] = n_blocks
             kv_out = {
-                "do_remote_prefill": True, "do_remote_decode": False,
-                "remote_block_ids": [list(range(n_blocks))], "remote_engine_id": state.engine_id,
-                "remote_request_id": req_id, "remote_host": "localhost", "remote_port": state.side_port,
-                "remote_num_tokens": len(prompt), "tp_size": 1,
+                "do_remote_prefill": True,
+                "do_remote_decode": False,
+                "remote_block_ids": [list(range(n_blocks))],
+                "remote_engine_id": state.engine_id,
+                "remote_request_id": req_id,
+                "remote_host": "localhost",
+                "remote_port": state.side_port,
+                "remote_num_tokens": len(prompt),
+                "tp_size": 1,
             }
         if state.role == "consumer" and kv_in and kv_in.get("do_remote_prefill"):
             rec["pulled_from"] = kv_in.get("remote_engine_id")
             rec["pulled_tokens"] = len(prompt) - cached
-        state.requests.append(rec)
-
         out = gen_tokens(prompt, max_tokens)
-        state.insert(prompt + out[:-1])
-        if state.role == "consumer" and kv_in:
-            n_blocks = (len(prompt) + len(out) + BLOCK - 1) // BLOCK
-            state.held[req_id] = n_blocks
-            kv_out = {
-                "do_remote_prefill": False, "do_remote_decode": True,
-                "remote_block_ids": [list(range(n_blocks))], "remote_engine_id": state.engine_id,
-                "remote_request_id": req_id, "remote_host": "localhost", "remote_port": state.side_port,
-                "remote_num_tokens": len(prompt) + len(out) - 1, "remote_blocks_expiry_time": time.monotonic() + 480,
+        exports = state.role == "consumer" and (
+            (kv_in and kv_in.get("do_remote_prefill"))
+            or (not kv_in and fabric is not None and fabric.direct_returns_handle)
+        )
+
+        def publish_decode_handle() -> dict[str, Any]:
+            n_blocks = (len(prompt) + len(out) + block - 1) // block
+            if fabric is not None:
+                expiry = fabric.issue_handle(req_id, state.held, n_blocks)
+            else:
+                expiry = time.monotonic() + 480
+                state.held[req_id] = n_blocks
+            return {
+                "do_remote_prefill": False,
+                "do_remote_decode": True,
+                "remote_block_ids": [list(range(n_blocks))],
+                "remote_engine_id": state.engine_id,
+                "remote_request_id": req_id,
+                "remote_host": "localhost",
+                "remote_port": state.side_port,
+                "remote_num_tokens": len(prompt) + len(out) - 1,
+                "remote_blocks_expiry_time": expiry,
                 "tp_size": 1,
             }
-        usage = {"prompt_tokens": len(prompt), "completion_tokens": len(out), "total_tokens": len(prompt) + len(out),
-                 "prompt_tokens_details": {"cached_tokens": cached}}
+
+        usage = {
+            "prompt_tokens": len(prompt),
+            "completion_tokens": len(out),
+            "total_tokens": len(prompt) + len(out),
+            "prompt_tokens_details": {"cached_tokens": cached},
+        }
         rid = f"cmpl-{req_id}"
         if not body.get("stream"):
-            return JSONResponse({
-                "id": rid, "object": "text_completion", "model": body.get("model"),
-                "choices": [{"index": 0, "text": "x" * len(out), "token_ids": out, "finish_reason": "length"}],
-                "usage": usage, "kv_transfer_params": kv_out,
-            })
+            state.insert(prompt + out[:-1], namespace)
+            if exports:
+                kv_out = publish_decode_handle()
+            return JSONResponse(
+                {
+                    "id": rid,
+                    "object": "text_completion",
+                    "model": body.get("model"),
+                    "choices": [{"index": 0, "text": "x" * len(out), "token_ids": out, "finish_reason": "length"}],
+                    "usage": usage,
+                    "kv_transfer_params": kv_out,
+                }
+            )
 
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         echo_prompt = bool(body.get("return_token_ids"))
 
-        async def stream():
+        async def stream() -> AsyncIterator[str]:
             for i, tid in enumerate(out):
                 if state.token_delay_s:
                     await asyncio.sleep(state.token_delay_s)
                 last = i == len(out) - 1
-                choice: dict[str, Any] = {"index": 0, "text": "x", "token_ids": [tid], "finish_reason": "length" if last else None}
-                if i == 0 and echo_prompt:
-                    choice["prompt_token_ids"] = list(prompt)
-                chunk: dict[str, Any] = {"id": rid, "object": "text_completion", "model": body.get("model"), "choices": [choice]}
-                if last and kv_out:
-                    chunk["kv_transfer_params"] = kv_out
+                choice: dict[str, Any] = {
+                    "index": 0,
+                    "text": "x",
+                    "finish_reason": "length" if last else None,
+                }
+                if echo_prompt:
+                    choice["token_ids"] = [tid]
+                    if i == 0:
+                        choice["prompt_token_ids"] = list(prompt)
+                chunk: dict[str, Any] = {
+                    "id": rid,
+                    "object": "text_completion",
+                    "created": 1,
+                    "model": body.get("model"),
+                    "choices": [choice],
+                }
+                if last and exports:
+                    chunk["kv_transfer_params"] = publish_decode_handle()
+                if last:
+                    state.insert(prompt + out[:-1], namespace)
                 yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
             if include_usage:
                 yield f"data: {json.dumps({'id': rid, 'choices': [], 'usage': usage}, separators=(',', ':'))}\n\n"
@@ -207,8 +381,12 @@ def main() -> None:
     args = p.parse_args()
     import uvicorn
 
-    uvicorn.run(create_app(MockState(args.name, args.role, args.token_delay)), host=args.host, port=args.port,
-                log_level="warning")
+    uvicorn.run(
+        create_app(MockState(args.name, args.role, args.token_delay)),
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+    )
 
 
 if __name__ == "__main__":
