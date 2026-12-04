@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISREG
@@ -74,7 +74,7 @@ def _output_mode(path: Path) -> int | None:
 
 
 @contextmanager
-def stage_outputs(output_dir: Path) -> Iterator[Path]:
+def stage_outputs(output_dir: Path) -> Generator[Path, None, None]:
     """Provide temporary storage on the destination filesystem.
 
     Args:

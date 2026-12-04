@@ -72,4 +72,4 @@ def test_threshold_and_scalar_cost_agree_to_machine_precision_at_tie(p: cost.Par
 @pytest.mark.parametrize("exposure_s", [nan, inf, -inf, -0.5, True, False, 10**400, [0.0], "0.5"])
 def test_threshold_rejects_invalid_exposures(p: cost.Parameters, exposure_s: float | list[float] | str) -> None:
     with pytest.raises(ValueError, match="exposures"):
-        solver.exact_thresholds(p, 4, 0, 0, [exposure_s])  # type: ignore[list-item]
+        solver.exact_thresholds(p, 4, 0, 0, [exposure_s])  # ty: ignore[invalid-argument-type]

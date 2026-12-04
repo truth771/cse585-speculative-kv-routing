@@ -295,7 +295,7 @@ def test_raw_bucket_shares_include_out_of_range_rows_in_denominator(tmp_path: Pa
 @pytest.mark.parametrize("context_limit_tokens", [0, -1, 40960.5, float("nan"), True])
 def test_adapter_rejects_invalid_context_limit(tmp_path: Path, context_limit_tokens: int | float) -> None:
     with pytest.raises(ValueError, match="positive integer token count"):
-        read_tracelab(tmp_path / "unused.jsonl", context_limit_tokens)
+        read_tracelab(tmp_path / "unused.jsonl", context_limit_tokens)  # ty: ignore[invalid-argument-type]
 
 
 def test_invalid_record_reports_jsonl_line(tmp_path: Path) -> None:

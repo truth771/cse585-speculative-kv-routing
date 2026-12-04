@@ -206,7 +206,7 @@ def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losse
 
 
 def _plot_requirement_contours(
-    ax: Axes, base_rate: float, positive_count: int, benefit_s: float, waste_s: float
+    fig: Figure, ax: Axes, base_rate: float, positive_count: int, benefit_s: float, waste_s: float
 ) -> float | None:
     """Plot feasible fixed-state gains and return any break-even precision.
 
@@ -249,7 +249,7 @@ def _plot_requirement_contours(
                 break_even, ymax=max_recall, label=f"Break-even {break_even:.2f} (gain below)", ls="--", color="black"
             )
 
-    ax.get_figure().colorbar(image, ax=ax, label=label)
+    fig.colorbar(image, ax=ax, label=label)
     return break_even
 
 
@@ -269,7 +269,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         benefit_s = effect_s[target].mean()
         waste_s = -effect_s[~target].mean()
 
-        break_even = _plot_requirement_contours(ax, base_rate, int(target.sum()), benefit_s, waste_s)
+        break_even = _plot_requirement_contours(fig, ax, base_rate, int(target.sum()), benefit_s, waste_s)
         if base_rate > 0:
             ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
 

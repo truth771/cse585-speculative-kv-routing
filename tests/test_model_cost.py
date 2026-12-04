@@ -241,7 +241,7 @@ def test_offload_tail_never_costs_less_than_a_fully_cached_prefix(p: cost.Parame
 def test_offload_rejects_invalid_prefix_tail(p: cost.Parameters, tail_tokens: int | float) -> None:
     r = cost.Resume(1, 13, 16, spec.X_EVAL_TOKENS)
     with pytest.raises(ValueError, match="prefill_tail_tokens"):
-        cost.offload_cost(p, r, prefill_tail_tokens=tail_tokens)  # type: ignore[arg-type]
+        cost.offload_cost(p, r, prefill_tail_tokens=tail_tokens)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("duration", [True, False, nan, inf, -inf, -0.5, 10**400])
@@ -294,7 +294,7 @@ def test_only_ttft_bearing_costs_reserve_the_first_output_slot(p: cost.Parameter
 @pytest.mark.parametrize("prefix_tokens", [-1, True, 1.5, 40961])
 def test_max_append_rejects_invalid_prefixes(p: cost.Parameters, prefix_tokens: int | float) -> None:
     with pytest.raises(ValueError, match="prefix_tokens|context exceeds"):
-        cost.max_append_tokens(p, prefix_tokens)  # type: ignore[arg-type]
+        cost.max_append_tokens(p, prefix_tokens)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("r", [cost.Resume(2, 40959, 4, 16384), cost.Resume(2, 0, 2048, 16384)])
@@ -325,7 +325,7 @@ def test_offload_requires_first_decode_slot_even_when_p_can_prefill(p: cost.Para
 @pytest.mark.parametrize("invalid_count", [nan, 2.5, True, -1])
 def test_resume_rejects_invalid_append_count(invalid_count: int | float) -> None:
     with pytest.raises(ValueError, match="append_tokens"):
-        cost.Resume(invalid_count, 0, 4, 0)  # type: ignore[arg-type]
+        cost.Resume(invalid_count, 0, 4, 0)  # ty: ignore[invalid-argument-type]
 
 
 def test_model_rejects_nonfinite_layer_count(p: cost.Parameters) -> None:
@@ -411,4 +411,4 @@ def test_prefix_work_rejects_invalid_duration(transfer_s: float) -> None:
 
 def test_prefix_work_rejects_noninteger_missing_handle_count(p: cost.Parameters) -> None:
     with pytest.raises(ValueError, match="handle_tokens"):
-        cost.prefix_work(p, 1024, 64.5, 0)  # type: ignore[arg-type]
+        cost.prefix_work(p, 1024, 64.5, 0)  # ty: ignore[invalid-argument-type]

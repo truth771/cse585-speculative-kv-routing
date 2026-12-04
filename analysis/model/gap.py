@@ -481,8 +481,14 @@ class _Replay:
         end_tokens = prompt_tokens + trace.output_tokens
         decode_s = cost.decode_s(self.p, cost.Resume(0, end_tokens, self.b, spec.X_EVAL_TOKENS))
         done_tick = response_tick + _event_ticks(max(0, trace.output_tokens - 1) * decode_s)
+
         if offload:
-            self.schedule(response_tick, _Event.CACHE_UPDATE, session, lambda _: self.cache.put(session, prompt_tokens))
+
+            def cache_prompt(_: int) -> None:
+                self.cache.put(session, prompt_tokens)
+
+            self.schedule(response_tick, _Event.CACHE_UPDATE, session, cache_prompt)
+
         self.schedule(done_tick, _Event.TURN_START, session, partial(self._finish_turn, turn, offload, end_tokens))
 
     def _counterfactual(self, turn: _Turn, reactive: cost.Cost) -> tuple[float, float, float]:
