@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from common.util import write_jsonl
 from traces.convert_base import SkipSession
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
 from traces.schema import Observation, Session
@@ -124,6 +126,21 @@ def test_format_error_becomes_scaffold(converter: MiniSweAgentConverter, attempt
 def test_skips_interrupted_attempt_without_trajectory(tmp_path: Path) -> None:
     (tmp_path / "result.json").write_text('{"termination":"interrupted"}')
     with pytest.raises(SkipSession, match="interrupted"):
+        RawAttempt.read(tmp_path)
+
+
+def test_terminal_event_must_match_result_before_conversion(tmp_path: Path) -> None:
+    result = {"termination": "submitted", "exit_status": "Submitted", "submission": "original"}
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    write_jsonl(
+        tmp_path / "events.jsonl",
+        [
+            {"event": "attempt_start", "event_version": 1},
+            result | {"event": "attempt_end", "event_version": 1, "submission": "different"},
+        ],
+    )
+
+    with pytest.raises(ValueError, match="terminal event differs from result"):
         RawAttempt.read(tmp_path)
 
 

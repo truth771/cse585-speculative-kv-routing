@@ -1,20 +1,24 @@
-"""Token construction and planning. Needs the Qwen tokenizer files."""
+"""Test token construction and replay planning."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from common.config import load_config
+from replayer import replay
 from replayer.latency import LatencyModel
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
 from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER
-from traces.schema import Session, load_sessions
-
-pytestmark = pytest.mark.usefixtures("needs_tokenizer")
+from traces.schema import Session, load_sessions, write_sessions
 
 
 @pytest.fixture(scope="module")
-def tok() -> ChatTokenizer:
+def tok(tokenizer_available: bool) -> ChatTokenizer:
+    if not tokenizer_available:
+        pytest.skip(f"tokenizer {TOKENIZER} not available")
     return ChatTokenizer(TOKENIZER)
 
 
@@ -204,3 +208,40 @@ def test_schema_rejects_unusable_replay_metadata(sessions, update, message):
     session = sessions["fixture:swe-like"]
     with pytest.raises(ValueError, match=message):
         Session.model_validate(session.model_dump() | update)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_tokenizer_mismatch_only_fails_for_pinned_traces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, pinned: bool
+) -> None:
+    class SyntheticTokenizer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            assert not pinned, "reject a pinned mismatch before loading the replay tokenizer"
+
+        def initial_prompt_ids(self, _session: Session) -> list[int]:
+            return [1]
+
+    monkeypatch.setattr(replay, "ChatTokenizer", SyntheticTokenizer)
+    path = tmp_path / "input.jsonl"
+    session = Session(
+        session_id="test",
+        source="test",
+        tokenizer="capture/model",
+        initial_len_tokens=1,
+        final_len_tokens=1,
+        turns=[],
+        meta={"tokenizer_revision": "revision"} if pinned else {},
+    )
+    write_sessions(path, [session])
+    cfg = load_config(
+        None, [f"replay.sessions_file={path}", "model.tokenizer=replay/model", "replay.num_sessions=null"]
+    )
+    opts = replay.ReplayOptions.from_config(cfg, "test")
+
+    if pinned:
+        with pytest.raises(ValueError, match="pinned trace tokenizer.*does not match replay tokenizer"):
+            replay.build_plans(opts)
+    else:
+        [plan], _ = replay.build_plans(opts)
+        assert plan.session_id == session.session_id
+        assert "lengths are used as given" in caplog.text

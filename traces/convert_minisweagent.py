@@ -76,10 +76,12 @@ class RawAttempt:
             len(events) < 2
             or events[0]["event"] != "attempt_start"
             or events[-1]["event"] != "attempt_end"
-            or events[-1]["termination"] != result["termination"]
+            or any(row["event"] in {"attempt_start", "attempt_end"} for row in events[1:-1])
             or any(row["event_version"] != 1 for row in events)
         ):
             raise ValueError(f"{path}: invalid event journal boundaries")
+        if {key: value for key, value in events[-1].items() if key not in {"event", "event_version"}} != result:
+            raise ValueError(f"{path}: terminal event differs from result")
 
         def indexed(event: str) -> dict[int, dict[str, Any]]:
             rows = [row for row in events if row["event"] == event]

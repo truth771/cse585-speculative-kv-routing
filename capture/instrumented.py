@@ -11,6 +11,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx
@@ -44,14 +45,21 @@ class AttemptEvents(JsonlWriter):
         self.write({"event_version": 1, "event": event, **fields})
 
 
+class CaptureStopped(Exception):
+    """Abort the stock retry loop when the runner tears down its services."""
+
+
 class InstrumentedTextModel(LitellmTextbasedModel):
     """Use vLLM's SSE response to preserve prompt and completion token IDs."""
 
-    def __init__(self, *, api_base: str, events: AttemptEvents, **kwargs: Any) -> None:
+    abort_exceptions = [*LitellmTextbasedModel.abort_exceptions, CaptureStopped]
+
+    def __init__(self, *, api_base: str, events: AttemptEvents, stopped: Event | None = None, **kwargs: Any) -> None:
         """Create the stock text model and its local vLLM transport."""
         super().__init__(**kwargs)
         self.api_base = api_base
         self.events = events
+        self._stopped = stopped
         self.request_attempt = 0
         self.client = httpx.Client(timeout=None, trust_env=False)
 
@@ -87,6 +95,9 @@ class InstrumentedTextModel(LitellmTextbasedModel):
         return messages
 
     def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> ModelResponse:
+        if self._stopped is not None and self._stopped.is_set():
+            raise CaptureStopped("capture stopped before the request")
+
         options = self.config.model_kwargs | kwargs
         extra_body = options.pop("extra_body", {})
         options.pop("drop_params", None)
@@ -180,11 +191,11 @@ class InstrumentedTextModel(LitellmTextbasedModel):
             )
         except Exception as error:
             row["error"] = f"{type(error).__name__}: {error}"
+            if self._stopped is not None and self._stopped.is_set():
+                raise CaptureStopped("capture stopped during the request") from error
             raise
         finally:
             row["t_done"] = time.monotonic_ns()
-            if row["error"] is None and row["t_first_token"] is None:
-                row["t_first_token"] = row["t_done"]
             self.events.record("model_request", **row, content="".join(parts))
 
 

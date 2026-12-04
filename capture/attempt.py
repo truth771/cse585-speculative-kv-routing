@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import yaml
@@ -20,6 +21,7 @@ from minisweagent.utils.serialize import recursive_merge
 from capture.instrumented import (
     TEMPLATE_KWARGS,
     AttemptEvents,
+    CaptureStopped,
     InstrumentedDockerEnvironment,
     InstrumentedTextModel,
 )
@@ -63,6 +65,18 @@ def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
+def sandbox_config(
+    config: dict[str, Any], profile: dict[str, Any], benchmark: str, image: str, owner: str
+) -> dict[str, Any]:
+    """Apply task-local Docker settings and reject environment injection."""
+    options = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
+    options.pop("environment_class")
+    if options.get("env") or options.get("forward_env"):
+        raise ValueError("the task execution environment must not inject or forward variables")
+
+    return options
+
+
 def run_attempt(
     path: Path,
     identity: dict[str, Any],
@@ -73,6 +87,8 @@ def run_attempt(
     api_base: str,
     owner: str,
     retrieval: str | None = None,
+    *,
+    stopped: Event | None = None,
 ) -> str:
     """Run a numbered attempt and persist its result before the ledger closes it.
 
@@ -86,6 +102,7 @@ def run_attempt(
         api_base: Host-local vLLM API base URL.
         owner: Label used by the runner to find resources it owns.
         retrieval: Running retrieval container ID for BrowseComp-Plus.
+        stopped: Set by the runner to abort model retries during host teardown.
 
     Returns:
         The termination reason written to ``result.json``.
@@ -107,15 +124,14 @@ def run_attempt(
             docker("pull", image)
 
         phase = "sandbox_start"
-        env_config = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
-        env_config.pop("environment_class")
+        env_config = sandbox_config(config, profile, benchmark, image, owner)
         env = InstrumentedDockerEnvironment(events=events, **env_config)
         assert_isolated(env.inspect, benchmark, profile, env.image_env)
 
         phase = "agent"
         model_config = config["model"].copy()
         model_config.pop("model_class")
-        model = InstrumentedTextModel(api_base=api_base, events=events, **model_config)
+        model = InstrumentedTextModel(api_base=api_base, events=events, stopped=stopped, **model_config)
 
         agent = DefaultAgent(model, env, **(config["agent"] | {"output_path": path / "traj.json"}))
         result = agent.run(task=prompt)
@@ -127,6 +143,9 @@ def run_attempt(
             raise RuntimeError("task sandbox stopped during the attempt")
     except ContextWindowExceededError as error:
         termination = "context_exhausted"
+        result = {"exit_status": type(error).__name__, "submission": ""}
+    except CaptureStopped as error:
+        termination = "interrupted"
         result = {"exit_status": type(error).__name__, "submission": ""}
     except Exception as error:
         termination = "infra_failed"

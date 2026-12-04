@@ -74,6 +74,18 @@ def _verify_upstream(path: Path, pin: dict[str, str], inventory: dict[str, str])
             raise ValueError(f"upstream digest mismatch for {entry.path}")
 
 
+def _verify_code_checkout(path: Path, pin: dict[str, str]) -> None:
+    git = ["git", "-C", str(path)]
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    # Ignored files can affect execution too: the retrieval build copies the searcher tree.
+    dirty = subprocess.check_output(
+        [*git, "status", "--porcelain", "--untracked-files=all", "--ignored"],
+        text=True,
+    ).strip()
+    if revision != pin["revision"] or dirty:
+        raise ValueError("BrowseComp-Plus checkout differs from the pin")
+
+
 def fetch(root: Path) -> dict[str, Any]:
     """Fetch pinned inputs, decrypt queries upstream, and record their digests.
 
@@ -112,6 +124,7 @@ def _fetch(root: Path, pins: dict[str, Any]) -> dict[str, Any]:
     for name in ("swebench", "browsecomp", "index"):
         _verify_upstream(paths[name], pins[name], inventories[name])
 
+    _verify_code_checkout(code, pins["browsecomp_code"])
     decrypt = run_path(str(code / "scripts_build_index/decrypt_dataset.py"))
     queries = root / "queries.jsonl"
     tmp = queries.with_suffix(".tmp")
@@ -159,13 +172,7 @@ def verify(root: Path) -> dict[str, Any]:
         actual = sha256_file(paths[name]) if name == "queries" else _inventory(paths[name])
         if not actual or actual != inventory:
             raise ValueError(f"capture input {name} failed digest verification")
-    revision = subprocess.check_output(["git", "-C", str(paths["code"]), "rev-parse", "HEAD"], text=True).strip()
-    dirty = subprocess.check_output(
-        ["git", "-C", str(paths["code"]), "status", "--porcelain"],
-        text=True,
-    ).strip()
-    if revision != pins["browsecomp_code"]["revision"] or dirty:
-        raise ValueError("BrowseComp-Plus checkout differs from the pin")
+    _verify_code_checkout(paths["code"], pins["browsecomp_code"])
     for package, version in {"mini-swe-agent": pins["harness"], "vllm": pins["vllm_version"]}.items():
         if metadata.version(package) != version:
             raise ValueError(f"{package} differs from its locked version {version}")

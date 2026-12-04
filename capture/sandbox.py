@@ -10,6 +10,7 @@ Run ``python -m capture.sandbox build``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -25,12 +26,31 @@ import httpx
 
 from capture.pins import input_root
 from capture.tasks import BCP
+from common.util import sha256_file
 
 NETWORK = "cse585-bcp"
 BCP_IMAGE = "cse585-bcp-sandbox"
 RETRIEVAL_IMAGE = "cse585-bcp-retrieval"
 RETRIEVAL = "cse585-bcp-retrieval"
 SANDBOX_FILES = Path(__file__).with_suffix("")
+_BUILD_LABEL = "cse585.capture.build-inputs"
+_EGRESS_PROBE = """
+import errno
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+    conn.settimeout(2)
+    try:
+        conn.connect(("1.1.1.1", 443))
+    except OSError as error:
+        if not isinstance(error, TimeoutError) and error.errno not in {
+            errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM,
+        }:
+            raise
+        print("denied")
+    else:
+        print("connected")
+"""
 
 
 def docker(*args: str, check: bool = True) -> str:
@@ -49,6 +69,28 @@ def docker(*args: str, check: bool = True) -> str:
     return result.stdout
 
 
+def _image_receipts(inputs: dict[str, Any]) -> dict[str, str]:
+    task_context = SANDBOX_FILES / "bcp"
+    task_files = {
+        name: sha256_file(task_context / name) for name in ("Dockerfile", "constraints.txt", "search", "get_document")
+    }
+    receipt_inputs = {
+        BCP: task_files,
+        "retrieval": {
+            "Dockerfile": sha256_file(SANDBOX_FILES / "retrieval" / "Dockerfile"),
+            "constraints.txt": task_files["constraints.txt"],
+            "code": inputs["pins"]["browsecomp_code"],
+            "tokenizer": inputs["pins"]["snippet_tokenizer"],
+            "tokenizer_snapshot": Path(inputs["paths"]["snippet_tokenizer"]).name,
+            "tokenizer_sha256": inputs["sha256"]["snippet_tokenizer"],
+        },
+    }
+    return {
+        name: hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        for name, receipt in receipt_inputs.items()
+    }
+
+
 def build(inputs: dict[str, Any]) -> dict[str, str]:
     """Build images from pinned inputs and verify the internal network.
 
@@ -58,13 +100,17 @@ def build(inputs: dict[str, Any]) -> dict[str, str]:
     Returns:
         Immutable local IDs for the BrowseComp-Plus task and retrieval images.
     """
+    receipts = _image_receipts(inputs)
     if not docker("network", "ls", "--filter", f"name=^{NETWORK}$", "--format", "{{.Name}}").strip():
         docker("network", "create", "--internal", NETWORK)
     net = json.loads(docker("network", "inspect", NETWORK))[0]
     if not net["Internal"] or net["Driver"] != "bridge" or net.get("Containers"):
         raise ValueError(f"{NETWORK} must be an idle internal bridge")
 
-    subprocess.run(["docker", "build", "-t", BCP_IMAGE, str(SANDBOX_FILES / "bcp")], check=True)
+    subprocess.run(
+        ["docker", "build", "-t", BCP_IMAGE, "--label", f"{_BUILD_LABEL}={receipts[BCP]}", str(SANDBOX_FILES / "bcp")],
+        check=True,
+    )
     paths = inputs["paths"]
     with tempfile.TemporaryDirectory() as directory:
         context = Path(directory)
@@ -76,16 +122,27 @@ def build(inputs: dict[str, Any]) -> dict[str, str]:
         shutil.copytree(tokenizer, dest / "snapshots" / tokenizer.name)
         (dest / "refs").mkdir()
         (dest / "refs" / "main").write_text(tokenizer.name)
-        subprocess.run(["docker", "build", "-t", RETRIEVAL_IMAGE, str(context)], check=True)
-    return image_ids()
+        label = f"{_BUILD_LABEL}={receipts['retrieval']}"
+        subprocess.run(
+            ["docker", "build", "-t", RETRIEVAL_IMAGE, "--label", label, str(context)],
+            check=True,
+        )
+    return image_ids(inputs)
 
 
-def image_ids() -> dict[str, str]:
-    """Return the current immutable IDs of the two local BrowseComp-Plus images."""
-    return {
-        name: docker("image", "inspect", "--format", "{{.Id}}", image).strip()
-        for name, image in ((BCP, BCP_IMAGE), ("retrieval", RETRIEVAL_IMAGE))
-    }
+def image_ids(inputs: dict[str, Any]) -> dict[str, str]:
+    """Return immutable local image IDs after matching their labels to verified build inputs."""
+    receipts = _image_receipts(inputs)
+    ids = {}
+    for name, tag in ((BCP, BCP_IMAGE), ("retrieval", RETRIEVAL_IMAGE)):
+        image = json.loads(docker("image", "inspect", tag))[0]
+        labels = image["Config"].get("Labels") or {}
+        if labels.get(_BUILD_LABEL) != receipts[name]:
+            raise ValueError(
+                f"{tag} does not match the capture build inputs; rebuild with python -m capture.sandbox build"
+            )
+        ids[name] = image["Id"]
+    return ids
 
 
 def swe_image(task_id: str) -> str:
@@ -109,6 +166,16 @@ def swe_image(task_id: str) -> str:
     )
     manifest.raise_for_status()
     return f"docker.io/{name}@{manifest.headers['Docker-Content-Digest']}"
+
+
+def swe_image_is_local(image: str) -> bool:
+    """Return whether the pinned SWE-bench image is available locally."""
+    return bool(docker("image", "inspect", "--format", "{{.Id}}", image, check=False).strip())
+
+
+def prune_swe_image(image: str) -> None:
+    """Remove a task image if possible; the caller owns selection and serialization."""
+    docker("image", "rm", image, check=False)
 
 
 def run_args(profile: dict[str, Any], benchmark: str, owner: str) -> list[str]:
@@ -210,26 +277,12 @@ def retrieval(
             docker("rm", "-f", container, check=False)
 
 
-def ensure_retrieval(container: str, image: str, queries: list[str], owner: str) -> None:
-    """Warm up the service and compare both sandbox commands with direct MCP calls."""
-    probe = docker(
-        "run",
-        "-d",
-        "--rm",
-        "--network",
-        NETWORK,
-        "--cpus",
-        "2",
-        "--memory",
-        "8g",
-        "--security-opt",
-        "no-new-privileges",
-        "--label",
-        f"cse585.capture={owner}",
-        image,
-        "sleep",
-        "600",
-    ).strip()
+def ensure_retrieval(container: str, image: str, queries: list[str], owner: str, profile: dict[str, Any]) -> None:
+    """Warm up retrieval, compare sandbox commands with direct MCP and check egress."""
+    if not queries:
+        raise ValueError("retrieval preflight needs at least one warm-up query")
+
+    probe = docker("run", "-d", *run_args(profile, BCP, owner), image, "sleep", "600").strip()
     direct = """
 import asyncio, sys
 from fastmcp import Client
@@ -273,20 +326,14 @@ asyncio.run(main())
         for query in queries[1:]:
             docker("exec", probe, "search", query)
 
-        rc = subprocess.run(
-            [
-                "docker",
-                "exec",
-                probe,
-                "python",
-                "-c",
-                "import socket; socket.create_connection(('1.1.1.1', 443), timeout=2)",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if rc.returncode == 0:
+        try:
+            egress = docker("exec", probe, "python", "-c", _EGRESS_PROBE).strip()
+        except RuntimeError as error:
+            raise RuntimeError(f"could not verify BrowseComp-Plus egress: {error}") from error
+        if egress == "connected":
             raise ValueError("BrowseComp-Plus sandbox has internet egress")
+        if egress != "denied":
+            raise RuntimeError(f"unexpected BrowseComp-Plus egress probe output: {egress!r}")
     finally:
         docker("rm", "-f", probe, check=False)
 

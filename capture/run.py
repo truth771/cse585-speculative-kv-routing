@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -20,21 +19,22 @@ import re
 import signal
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from runpy import run_path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 
 import httpx
 import yaml
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 
-from capture.attempt import merged_config, request_sampling, run_attempt
+from capture.artifact import build_manifest, finish, verify_resume, write_run_metadata
+from capture.attempt import merged_config, request_sampling, run_attempt, sandbox_config
 from capture.coverage import report as coverage_report
 from capture.instrumented import (
     TEMPLATE_KWARGS,
@@ -50,15 +50,13 @@ from capture.sandbox import (
     docker,
     ensure_retrieval,
     image_ids,
+    prune_swe_image,
     retrieval,
-    run_args,
     swe_image,
+    swe_image_is_local,
 )
 from capture.tasks import BCP, BENCHMARKS, SWE, Task, freeze, load_prompts, serialize
 from capture.validate import validate
-from common.config import REPO_ROOT
-from common.util import git_commit, sha256_file
-from deploy.capture_env import capture as capture_environment
 from traces.convert_minisweagent import MiniSweAgentConverter
 
 HOST_LOCK = Path("/var/lock/agent-box.lock")
@@ -115,7 +113,7 @@ def _host_preflight(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextmanager
-def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[str]:
+def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[str, Callable[[], None]]]:
     pin = inputs["pins"]["model"]
     argv = [
         "vllm",
@@ -135,7 +133,34 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[str]:
     api_base = f"http://127.0.0.1:{port}/v1"
     with (path / "server.log").open("ab") as out:
         process = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        stopped = False
+
+        def stop() -> None:
+            nonlocal stopped
+            if stopped:
+                return
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=30)
+            except ProcessLookupError:
+                process.wait()
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            stopped = True
+
         try:
+            process_stat = Path(f"/proc/{process.pid}/stat").read_text()
+            write_json(
+                path / "process.json",
+                {
+                    "pid": process.pid,
+                    "process_group": process.pid,
+                    "start_ticks": int(process_stat.rsplit(")", 1)[1].split()[19]),
+                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                    "argv": argv,
+                },
+            )
             deadline = time.monotonic() + 1200
             with httpx.Client(timeout=3, trust_env=False) as client:
                 while True:
@@ -165,16 +190,9 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[str]:
                     "sampling": request_sampling(inputs["pins"]),
                 },
             )
-            yield api_base
+            yield api_base, stop
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.wait(timeout=30)
-            except ProcessLookupError:
-                pass
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            stop()
 
 
 def _probe_model(path: Path, api_base: str, config: dict[str, Any], *, parity: bool) -> None:
@@ -218,8 +236,7 @@ def _probe_sandbox(
     image: str,
     owner: str,
 ) -> None:
-    options = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
-    options.pop("environment_class")
+    options = sandbox_config(config, profile, benchmark, image, owner)
     events = AttemptEvents(run_dir / "preflight" / f"{benchmark}.jsonl")
     env = None
     try:
@@ -274,14 +291,22 @@ def _capture_block(
     owner: str,
     deadline: float,
     service: str | None,
+    stop_server: Callable[[], None],
 ) -> bool:
+    stopped = Event()
+    prune_lock = Lock()
+
     def capture_task(task: Task) -> None:
         image = task.image
-        if image is None:
-            raise ValueError(f"selected task {task.task_id} has no image pin")
-        preexisting = benchmark == SWE and bool(docker("image", "inspect", "--format", "{{.Id}}", image, check=False))
+        if image is None or task.stage is None:
+            raise ValueError(f"selected task {task.task_id} has no image or stage")
+        preexisting = benchmark == SWE and swe_image_is_local(image)
         try:
-            while attempt := ledger.start(benchmark, task.task_id, task.stage):
+            while not stopped.is_set() and time.monotonic() < deadline:
+                attempt = ledger.start(benchmark, task.task_id, task.stage)
+                if attempt is None:
+                    return
+
                 path = ledger.attempt_path(attempt)
                 identity = {key: attempt[key] for key in ("benchmark", "task_id", "attempt_id", "stage")} | {
                     "run_id": ledger.root.name,
@@ -297,33 +322,46 @@ def _capture_block(
                     api_base,
                     owner,
                     service,
+                    stopped=stopped,
                 )
                 ledger.end(attempt, outcome)
                 print(f"{benchmark}/{task.task_id}/{attempt['attempt_id']}: {outcome}", flush=True)
-                if time.monotonic() >= deadline:
-                    break
+
+                if outcome == "infra_failed" and not stopped.is_set():
+                    if failed := _unavailable_service(api_base, service):
+                        stopped.set()
+                        raise RuntimeError(f"{failed} is unavailable; resume the run after host recovery")
         finally:
             if benchmark == SWE and not preexisting:
-                docker("image", "rm", image, check=False)
+                with prune_lock:
+                    prune_swe_image(image)
 
     remaining = iter(tasks)
     exhausted = False
     with ThreadPoolExecutor(max_workers=profile["concurrency"]) as pool:
         pending = set()
-        while pending or not exhausted:
-            while len(pending) < profile["concurrency"] and not exhausted:
-                if time.monotonic() >= deadline:
-                    exhausted = True
-                    break
-                task = next(remaining, None)
-                if task is None:
-                    exhausted = True
-                else:
-                    pending.add(pool.submit(capture_task, task))
-            if pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    future.result()
+        try:
+            while pending or not exhausted:
+                while len(pending) < profile["concurrency"] and not exhausted:
+                    if stopped.is_set() or time.monotonic() >= deadline:
+                        exhausted = True
+                        break
+                    task = next(remaining, None)
+                    if task is None:
+                        exhausted = True
+                    else:
+                        pending.add(pool.submit(capture_task, task))
+
+                if pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+        except (Exception, KeyboardInterrupt):
+            stopped.set()
+            # Closing the owned server releases model streams before the pool drains.
+            stop_server()
+            raise
+
     histories = {history[-1]["task_id"]: history for history in ledger.histories(benchmark)}
     return all(
         task.task_id in histories
@@ -333,6 +371,20 @@ def _capture_block(
         )
         for task in tasks
     )
+
+
+def _unavailable_service(api_base: str, retrieval_id: str | None) -> str | None:
+    if retrieval_id and not docker("ps", "-q", "--filter", f"id={retrieval_id}").strip():
+        return "BrowseComp-Plus retrieval"
+
+    try:
+        response = httpx.get(f"{api_base.removesuffix('/v1')}/health", timeout=3, trust_env=False)
+    except httpx.ConnectError:
+        return "vLLM"
+    except httpx.RequestError:
+        return None
+
+    return "vLLM" if response.status_code >= 500 else None
 
 
 @contextmanager
@@ -405,6 +457,7 @@ def _stages(
     prompts: dict[str, dict[str, str]],
     configs: dict[str, Any],
     api_base: str,
+    stop_server: Callable[[], None],
     owner: str,
     until: str,
 ) -> None:
@@ -443,7 +496,7 @@ def _stages(
                 )
                 with scope as service:
                     if service:
-                        ensure_retrieval(service, images[BCP], list(WARMUPS), owner)
+                        ensure_retrieval(service, images[BCP], list(WARMUPS), owner, profile)
                     for i, block in enumerate(blocks):
                         key = (stage, benchmark, i)
                         decision = completed.get(key)
@@ -459,6 +512,7 @@ def _stages(
                                 owner,
                                 deadline,
                                 service,
+                                stop_server,
                             )
                             decision = _summarize(
                                 ledger,
@@ -484,110 +538,27 @@ def _stages(
                             print(f"{benchmark}: coverage targets unmet at the task cap", flush=True)
         if smoke_failures:
             raise RuntimeError(f"smoke acceptance failed for {', '.join(smoke_failures)}; see {run_dir / 'validation'}")
+
+    latest = {row["benchmark"]: row for row in decisions if row["complete"]}
+    for benchmark, decision in latest.items():
+        required = (
+            run_dir / "converted" / f"{benchmark}.jsonl",
+            run_dir / "accepted" / f"{benchmark}.jsonl",
+            run_dir / "validation" / f"{benchmark}.json",
+            run_dir / "coverage" / f"{benchmark}.json",
+            run_dir / "coverage" / benchmark / "tool_output_tokens.png",
+            run_dir / "coverage" / benchmark / "latencies_s.png",
+        )
+        if not all(path.is_file() for path in required):
+            decision.update(_summarize(ledger, benchmark, profile, decision))
+            write_json(path, decisions)
+        if decision["stage"] == "smoke" and decision["invalid"]:
+            raise RuntimeError(f"smoke acceptance failed for {benchmark}; see {run_dir / 'validation'}")
+
     if until == "expansion":
-        latest = {row["benchmark"]: row for row in decisions}
         failed = [name for name in BENCHMARKS if latest[name]["expand"]]
         if failed:
             raise RuntimeError(f"coverage gate failed for {', '.join(failed)}; see {path}")
-
-
-def _manifest(
-    run_dir: Path,
-    profile: dict[str, Any],
-    profile_path: Path,
-    inputs: dict[str, Any],
-    images: dict[str, str],
-) -> dict[str, Any]:
-    paths = sorted(
-        path
-        for directory in ("capture", "traces", "replayer", "common", "deploy")
-        for path in (REPO_ROOT / directory).rglob("*")
-        if path.is_file()
-        and "__pycache__" not in path.parts
-        and "fixtures" not in path.parts
-        and path.name != "artifacts.yaml"
-        and path.suffix != ".pyc"
-    )
-    code_hash = hashlib.sha256()
-    for path in paths:
-        code_hash.update(f"{path.relative_to(REPO_ROOT)} {sha256_file(path)}\n".encode())
-    return {
-        "run_id": run_dir.name,
-        "host_label": profile["host_label"],
-        "profile_sha256": sha256_file(profile_path),
-        "code_sha256": code_hash.hexdigest(),
-        "git_commit": git_commit() or os.environ.get("CAPTURE_GIT_COMMIT"),
-        "pins": inputs["pins"],
-        "input_sha256": inputs["sha256"],
-        "images": images,
-        "task_list_sha256": {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in BENCHMARKS},
-        "sampling": request_sampling(inputs["pins"]),
-        "chat_template_kwargs": TEMPLATE_KWARGS,
-        "uv_lock_sha256": sha256_file(REPO_ROOT / "uv.lock"),
-    }
-
-
-def _verify_resume(run_dir: Path, manifest: dict[str, Any]) -> None:
-    if json.loads((run_dir / "manifest.json").read_text()) != manifest:
-        raise ValueError("run pins, profile, source or images changed since capture started")
-
-
-def _write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[str, Any], host: dict[str, Any]) -> None:
-    write_json(run_dir / "manifest.json", manifest)
-    write_json(run_dir / "env.json", capture_environment() | host | {"git_commit": manifest["git_commit"]})
-
-    for benchmark, config in configs.items():
-        target = run_dir / "configs" / f"{benchmark}.yaml"
-        target.parent.mkdir(exist_ok=True)
-        target.write_text(yaml.safe_dump(config, sort_keys=False))
-
-
-def _archive(run_dir: Path, host_label: str) -> Path:
-    sums = run_dir / "SHA256SUMS"
-    files = sorted(
-        path
-        for path in run_dir.rglob("*")
-        if path.is_file()
-        and path != sums
-        and path.name not in {"run.lock", "archive_status.json"}
-        and not path.name.endswith(".tmp")
-    )
-    sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
-
-    archive = run_dir.parent / f"cse585-traces-{host_label}-{run_dir.name}.tar.zst"
-    tmp = archive.with_suffix(".tmp")
-
-    try:
-        subprocess.run(
-            ["tar", "--zstd", "-cf", str(tmp), "-C", str(run_dir), "-T", "-"],
-            input="".join(f"{path.relative_to(run_dir)}\n" for path in [*files, sums]),
-            text=True,
-            check=True,
-        )
-        tmp.replace(archive)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-    return archive
-
-
-def _finish(
-    run_dir: Path, host_label: str, outcome: dict[str, Any], capture_error: BaseException | None = None
-) -> None:
-    write_json(run_dir / "status.json", outcome)
-    path = run_dir / "archive_status.json"
-    write_json(path, {"status": "packing"})
-
-    try:
-        archive = _archive(run_dir, host_label)
-    except (OSError, subprocess.SubprocessError) as error:
-        write_json(path, {"status": "failed", "error": str(error)})
-        if capture_error is None:
-            raise
-        capture_error.add_note(f"Archive publication failed: {error}")
-    else:
-        write_json(path, {"status": "published", "archive": archive.name})
-        print(archive, flush=True)
 
 
 def _load_profile(path: Path) -> dict[str, Any]:
@@ -647,7 +618,7 @@ def _capture_on_host(
     owner = f"{profile['host_label']}-{run_dir.name}"
 
     try:
-        with _server(run_dir, inputs, profile["vllm_port"]) as api_base:
+        with _server(run_dir, inputs, profile["vllm_port"]) as (api_base, stop_server):
             _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
 
             with retrieval(
@@ -656,19 +627,21 @@ def _capture_on_host(
                 images["retrieval"],
                 owner,
             ) as service:
-                ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner)
+                ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner, profile)
                 _probe_sandbox(run_dir, configs[BCP], profile, BCP, images[BCP], owner)
 
             image = tasks[SWE][0].image
-            already_pulled = bool(docker("image", "inspect", "--format", "{{.Id}}", image, check=False))
+            if image is None:
+                raise ValueError("SWE-bench preflight task has no image pin")
+            already_pulled = swe_image_is_local(image)
             try:
                 if not already_pulled:
                     docker("pull", image)
                 _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
-                _stages(ledger, profile, inputs, images, tasks, prompts, configs, api_base, owner, until)
+                _stages(ledger, profile, inputs, images, tasks, prompts, configs, api_base, stop_server, owner, until)
             finally:
                 if not already_pulled:
-                    docker("image", "rm", image, check=False)
+                    prune_swe_image(image)
     finally:
         for container in docker("ps", "-q", "--filter", f"label=cse585.capture={owner}").split():
             docker("rm", "-f", container)
@@ -719,33 +692,35 @@ def main() -> None:
         try:
             host = _host_preflight(profile)
             inputs = verify(input_root(root))
-            images = image_ids()
+            images = image_ids(inputs)
             prompts = load_prompts(inputs["paths"])
             tasks = _freeze_tasks(run_dir, prompts, inputs, images, bool(args.resume))
             configs = {name: merged_config(name, inputs["pins"]) for name in BENCHMARKS}
-            manifest = _manifest(run_dir, profile, args.profile, inputs, images)
+            manifest = build_manifest(
+                run_dir, args.profile, inputs, images, request_sampling(inputs["pins"]), TEMPLATE_KWARGS
+            )
         except Exception as error:
             if not args.resume:
                 write_json(run_dir / "status.json", {"status": "failed", "error": str(error)})
             raise
 
         with Ledger(
-            run_dir, resume=bool(args.resume), verify_resume=lambda: _verify_resume(run_dir, manifest)
+            run_dir, resume=bool(args.resume), verify_resume=lambda: verify_resume(run_dir, manifest)
         ) as ledger:
             write_json(run_dir / "status.json", {"status": "running", "until": args.until})
             write_json(run_dir / "archive_status.json", {"status": "pending"})
 
             try:
-                _write_run_metadata(run_dir, manifest, configs, host)
+                write_run_metadata(run_dir, manifest, configs, host)
                 _capture_on_host(ledger, profile, inputs, images, tasks, prompts, configs, args.until)
             except KeyboardInterrupt as error:
-                _finish(run_dir, profile["host_label"], {"status": "interrupted", "until": args.until}, error)
+                finish(run_dir, profile["host_label"], {"status": "interrupted", "until": args.until}, error)
                 raise
             except Exception as error:
-                _finish(run_dir, profile["host_label"], {"status": "failed", "error": str(error)}, error)
+                finish(run_dir, profile["host_label"], {"status": "failed", "error": str(error)}, error)
                 raise
             else:
-                _finish(run_dir, profile["host_label"], {"status": "complete", "until": args.until})
+                finish(run_dir, profile["host_label"], {"status": "complete", "until": args.until})
 
 
 if __name__ == "__main__":

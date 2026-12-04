@@ -151,10 +151,15 @@ uv run --group serve --group capture --frozen python -m capture.run --profile ca
 The runner acquires the host lock before checking Docker and GPU availability.
 For a planned review stop, launch with `--until smoke` or `--until pilot`.
 Use `--resume ID` to continue only with the same inputs, configuration, and
-code.
+code. After a crash, follow the
+[ledger and resume instructions](plan/02_agent_traces.md#ledger-and-resume)
+before using the host again.
 
 Each run writes conversion, validation, and coverage reports under
-`$CAPTURE_ROOT/linux-4090/ID/`. Coverage counts only accepted replay plans.
+`$CAPTURE_ROOT/linux-4090/ID/`. Use `accepted/<benchmark>.jsonl` for replay.
+The [acceptance command](plan/02_agent_traces.md#acceptance-checks) uses the
+full 40,960-token capture budget. Coverage counts only accepted replay plans;
+an accepted file can still fall short of the coverage targets.
 
 `status.json` records the capture outcome; `archive_status.json` separately
 records whether the archive was published. Keep the raw traces and archives private.

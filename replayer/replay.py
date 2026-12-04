@@ -139,10 +139,21 @@ def default_target_url(cfg: dict[str, Any], target: str) -> str:
 # ---- planning -------------------------------------------------------------------
 
 
-def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]:
+def build_plans(
+    opts: ReplayOptions, *, session_ids: set[str] | None = None
+) -> tuple[list[SessionPlan], dict[str, Any]]:
+    """Plan a trace file, optionally limiting capture planning to raw-validated IDs."""
     sessions = load_sessions(opts.sessions_file)
+    n_in_file = len(sessions)
+    if session_ids is not None:
+        sessions = [s for s in sessions if s.session_id in session_ids]
     if not sessions:
         raise ValueError(f"{opts.sessions_file} has no sessions")
+    pinned_mismatches = sorted(
+        {s.tokenizer for s in sessions if s.meta.get("tokenizer_revision") and s.tokenizer != opts.tokenizer}
+    )
+    if pinned_mismatches:
+        raise ValueError(f"pinned trace tokenizer {pinned_mismatches} does not match replay tokenizer {opts.tokenizer}")
     template_kwargs = sessions[0].chat_template_kwargs or {}
     if any((session.chat_template_kwargs or {}) != template_kwargs for session in sessions):
         raise ValueError(f"{opts.sessions_file} mixes chat_template_kwargs")
@@ -159,8 +170,11 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
     mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
     if mismatched:
-        log.warning("sessions were tokenized with %s, serving tokenizer is %s; lengths are used as given",
-                    mismatched, opts.tokenizer)
+        log.warning(
+            "sessions were tokenized with %s, serving tokenizer is %s; lengths are used as given",
+            mismatched,
+            opts.tokenizer,
+        )
 
     rng = np.random.default_rng([opts.seed, stable_hash("session-order")])
     order = rng.permutation(len(sessions)).tolist()
@@ -195,7 +209,8 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     report = {
         "sessions_file": str(opts.sessions_file),
         "sessions_file_sha256": sha256_file(opts.sessions_file),
-        "n_in_file": len(sessions),
+        "n_in_file": n_in_file,
+        "n_eligible": len(sessions),
         "n_planned": len(plans),
         "n_dropped": len(dropped),
         "dropped": dropped,
@@ -204,6 +219,7 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
         "turns_planned": sum(len(p.turns) for p in plans),
         "max_model_len": opts.max_model_len,
         "margin_tokens": opts.margin_tokens,
+        "budget_tokens": opts.max_model_len - opts.margin_tokens,
         "total_tokens_p50": float(np.median([p.total_tokens for p in plans])) if plans else None,
         "total_tokens_max": max((p.total_tokens for p in plans), default=None),
         "wait_sources": _count(t.wait_source for p in plans for t in p.turns),

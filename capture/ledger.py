@@ -57,6 +57,7 @@ class Ledger:
         self._verify_resume = verify_resume
         self._guard = Lock()
         self._attempts: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        self._append_failed = False
 
     def __enter__(self) -> Ledger:
         """Lock the run directory and recover open attempts on resume."""
@@ -85,38 +86,56 @@ class Ledger:
         self._lock.close()
 
     def _append(self, row: dict[str, Any]) -> None:
+        if self._append_failed:
+            raise OSError("ledger state is uncertain after an append failure; reopen with --resume")
+
+        self._validate_transition(row)
         payload = (json.dumps(row, separators=(",", ":")) + "\n").encode()
         fd = os.open(self.path, os.O_APPEND | os.O_WRONLY | os.O_CREAT, 0o600)
         try:
+            # A failed write or sync can leave bytes that only replay can reconcile.
+            self._append_failed = True
             if os.write(fd, payload) != len(payload):
                 raise OSError("short ledger write")
             os.fsync(fd)
         finally:
             os.close(fd)
         self._apply(row)
+        self._append_failed = False
+
+    def _validate_transition(self, row: dict[str, Any]) -> None:
+        history = self._attempts.get((row["benchmark"], row["task_id"]), [])
+        if row["event"] == "start":
+            if row["attempt_id"] != f"a{len(history)}" or (history and "termination" not in history[-1]):
+                raise ValueError("invalid attempt start order")
+        elif row["event"] == "end":
+            if not history or history[-1]["attempt_id"] != row["attempt_id"] or "termination" in history[-1]:
+                raise ValueError("attempt end without a unique open start")
+        else:
+            raise ValueError(f"unknown ledger event {row['event']!r}")
 
     def _apply(self, row: dict[str, Any]) -> None:
         history = self._attempts[row["benchmark"], row["task_id"]]
         if row["event"] == "start":
-            if row["attempt_id"] != f"a{len(history)}" or (history and "termination" not in history[-1]):
-                raise ValueError("invalid attempt start order")
             history.append(row)
-        elif row["event"] == "end":
-            if not history or history[-1]["attempt_id"] != row["attempt_id"] or "termination" in history[-1]:
-                raise ValueError("attempt end without a unique open start")
-            history[-1] = history[-1] | {k: v for k, v in row.items() if k != "event"}
         else:
-            raise ValueError(f"unknown ledger event {row['event']!r}")
+            history[-1] = history[-1] | {k: v for k, v in row.items() if k != "event"}
 
     def _recover(self) -> None:
+        self._attempts.clear()
         if self.path.exists():
             with self.path.open("r+b") as stream:
                 while line := stream.readline():
                     if not line.endswith(b"\n"):
                         stream.truncate(stream.tell() - len(line))
-                        os.fsync(stream.fileno())
                         break
-                    self._apply(json.loads(line))
+                    row = json.loads(line)
+                    self._validate_transition(row)
+                    self._apply(row)
+                # Complete rows can survive an append whose original sync failed.
+                os.fsync(stream.fileno())
+        self._append_failed = False
+
         for history in self._attempts.values():
             attempt = history[-1]
             if "termination" not in attempt:
@@ -135,7 +154,7 @@ class Ledger:
         the retry budget.
         """
         with self._guard:
-            history = self._attempts[benchmark, task_id]
+            history = self._attempts.get((benchmark, task_id), [])
             reasons = [attempt.get("termination") for attempt in history]
             if (
                 any(reason not in {"interrupted", "infra_failed"} for reason in reasons)
@@ -151,7 +170,7 @@ class Ledger:
                 "attempt_id": f"a{len(history)}",
             }
             self._append(row)
-            return row
+            return row.copy()
 
     def end(self, attempt: dict[str, Any], termination: str) -> None:
         """Close an attempt after its result file has been written."""
@@ -161,4 +180,8 @@ class Ledger:
     def histories(self, benchmark: str) -> list[list[dict[str, Any]]]:
         """Return a snapshot of each task's attempt records for a benchmark."""
         with self._guard:
-            return [list(history) for (name, _), history in self._attempts.items() if name == benchmark and history]
+            return [
+                [attempt.copy() for attempt in history]
+                for (name, _), history in self._attempts.items()
+                if name == benchmark
+            ]

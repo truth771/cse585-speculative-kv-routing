@@ -27,24 +27,28 @@ flowchart TB
     end
     EV --> CONV["traces.convert_minisweagent"]
     TR --> CONV
-    CONV --> J[("session JSONL")]
+    CONV --> J[("Candidate JSONL")]
     J --> VAL["capture.validate"]
+    EV --> VAL
+    TR --> VAL
     VAL --> PO["replayer.replay --plan-only"]
-    J --> COV["capture.coverage"]
+    VAL --> A[("Accepted JSONL")]
+    VAL -->|"accepted plans"| COV["capture.coverage"]
     COV -->|"expansion decision"| RUN
 ```
 
 | Component | Module | Owns |
 |---|---|---|
-| Orchestrator | `capture/run.py` | Preflight, vLLM lifecycle, stage order, the expansion rule, the manifest and checksums |
+| Orchestrator | `capture/run.py` | Host lock, preflight, vLLM lifecycle, stage order and expansion decisions |
+| Artifacts | `capture/artifact.py` | Run manifest, checksums and private archive publication |
 | Pins | `capture/pins.py`, `capture/pins.yaml` | Resolving, fetching and verifying capture-only pins |
 | Task freezer | `capture/tasks.py` | Hash ordering and stage assignment of tasks |
 | Sandbox manager | `capture/sandbox.py`, `capture/sandbox/` | Sandbox images, networks and the retrieval service |
-| Instrumentation | `capture/instrumented.py` | Subclasses of the model and environment that record events and change no behavior |
+| Instrumentation | `capture/instrumented.py` | Records model requests and tool events without changing normal agent execution |
 | Attempt runner | `capture/attempt.py` | One attempt with the stock `DefaultAgent`, its termination and `result.json` |
 | Ledger | `capture/ledger.py` | Attempt ledger, run lock and resume |
 | Converter | `traces/convert_minisweagent.py` | Raw attempt to `Session` |
-| Validator | `capture/validate.py` | Acceptance checks |
+| Validator | `capture/validate.py` | Raw and replay acceptance checks, accepted JSONL |
 | Coverage | `capture/coverage.py` | Coverage report and expansion-rule numbers |
 | Capture configs | `capture/configs/` | mini-SWE-agent overlays and the BrowseComp-Plus task template |
 
@@ -194,7 +198,7 @@ After the pilot and after each expansion block, `capture/coverage.py` computes f
 - `replayable_sessions`: sessions that plan-only replay keeps with at least 3 turns inside the 40,960-token budget;
 - `long_outputs`: tool observations with `output_len_tokens >= 2048` in turns that plan-only replay keeps, at most 5 per session. An output that overflows the context never reaches a resume and does not count.
 
-The next block runs while `replayable_sessions < 40` or `long_outputs < 30`, up to the cap. Reaching the cap with a target unmet fails the "enough long tool outputs" gate in [00_master_plan.md](00_master_plan.md). The orchestrator writes the decision and numbers to `stages.json`. No session is dropped to improve coverage.
+The next block runs while `replayable_sessions < 40` or `long_outputs < 30`, up to the cap. Reaching the cap with a target unmet fails the "enough long tool outputs" gate in [00_master_plan.md](00_master_plan.md). The orchestrator writes the decision and numbers to `stages.json`. An accepted file can exist before coverage passes. No session is dropped to improve coverage.
 
 ### Execution
 
@@ -204,6 +208,7 @@ The next block runs while `replayable_sessions < 40` or `long_outputs < 30`, up 
 - **Transport retries.** Stock mini-SWE-agent retries. Each request attempt gets its own `request_attempt` number.
 - **Images.** SWE-bench images are pulled per block and pruned after their tasks finish.
 - **Infrastructure failures.** An image pull or start failure, vLLM crash or lost retrieval service marks the attempt `infra_failed`. The task is retried from a fresh sandbox at most twice. Agent outcomes are never retried.
+- **Shared-service failure.** After a confirmed vLLM or retrieval outage, the runner stops attempt admission and retries. Resume after restoring the host rather than spending task retries against a stopped service.
 - **Stage wall budget.** When it runs out, no new attempt starts. Running attempts finish.
 
 ### Termination reasons
@@ -223,13 +228,14 @@ The next block runs while `replayable_sessions < 40` or `long_outputs < 30`, up 
 - Attempt IDs (`a0`, `a1`, ...) are numbered per task and never reused.
 - Each attempt appends a `start` row before any work and an `end` row after `result.json`. Rows are single `O_APPEND` writes, fsynced.
 - On `--resume`, a torn last line is skipped, an open attempt gets an `interrupted` end row and restarts with a new ID (not counted as an infrastructure retry), and closed attempts are never rerun.
+- After an unclean stop, check host idleness under the exclusive host lock before resuming. A runner killed before cleanup may leave behind its vLLM process group and labeled containers. Identify containers by the exact `cse585.capture` run label. For vLLM, match the boot ID, PID, kernel start ticks, process group, and launch command in `vllm/process.json` against the live process. Remove only positively identified resources from that run, verify the host is idle, then release the lock before starting `--resume`. If ownership cannot be established, leave the resources alone.
 
 ## Run command
 
 One command runs preflight, smoke, pilot, expansion, conversion, validation and coverage:
 
 ```bash
-uv run --group serve --group capture python -m capture.run --profile capture/profiles/linux-4090.yaml
+uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
 ```
 
 Options: `--run-id ID` (default: UTC timestamp), `--resume ID`, and `--until {smoke,pilot,expansion}` (default `expansion`).
@@ -265,12 +271,13 @@ Each run writes to `<capture_root>/<host_label>/<run_id>/`:
 |---|---|
 | `manifest.json`, `env.json` | Resolved pins, profile hash, git commit, effective vLLM and sampling settings, host record, task-list hashes |
 | `configs/<benchmark>.yaml` | Merged mini-SWE-agent config |
-| `vllm/` | `effective.json`, server log |
+| `vllm/` | Effective configuration, process identity for crash recovery, server log |
 | `tasks/<benchmark>.json` | Frozen ordered task IDs with stages |
 | `ledger.jsonl`, `stages.json` | Attempt ledger; stage decisions and their numbers |
 | `attempts/<benchmark>/<task_id>/<attempt_id>/` | `traj.json`, `events.jsonl`, `result.json` |
-| `converted/<benchmark>.jsonl` | Converted sessions and the converter report |
-| `validation/<benchmark>.json` | Acceptance check results |
+| `converted/<benchmark>.jsonl` | Candidate sessions for audit, including any subsequently rejected sessions |
+| `accepted/<benchmark>.jsonl` | Benchmark input containing only sessions that passed acceptance |
+| `validation/<benchmark>.json` | Acceptance errors and candidate and accepted file digests |
 | `coverage/<benchmark>.json`, `coverage/<benchmark>/*.png` | Coverage report and plots |
 | `SHA256SUMS` | Hashes of every file above |
 
@@ -413,22 +420,22 @@ Per attempt:
 
 1. Each successful `model_request` maps to exactly one assistant or format-error message in `traj.json`, with matching content hashes.
 2. Each executed action has a complete `tool_exec` event. Each delivered observation has a matching `observation` event.
-3. `usage.completion_tokens == len(token_ids)` when token IDs exist, and `finish_reason` is present.
+3. Successful responses have a finish reason, and prompt and completion token counts match the streamed token IDs.
 4. Every request carried the four card sampling values and `enable_thinking: false`, and no `max_tokens`.
-5. Times are ordered: `t_send <= t_first_token <= t_done <= t_start <= t_end <= t_ready <=` the next `t_send`.
+5. Request attempts, tool executions and observations have ordered timestamps. `t_first_token` is null when no content arrived.
 6. No delivered observation contains `<elided_chars>`, and every `<output>` body equals the raw output exactly.
 7. The `docker inspect` record shows no mounts, no Docker socket, only the configured environment variables and network.
-8. The ledger has one `end` per `start`, and each completed task has exactly one final attempt.
+8. The ledger has one `end` per `start`, and each completed task has exactly one final attempt. The result matches the trajectory exit, and context exhaustion has a terminal HTTP 400 context rejection.
 
-Per converted file:
+Per accepted file:
 
-1. `python -m traces.schema check converted/<benchmark>.jsonl` reports 0 invalid.
+1. `python -m traces.schema check accepted/<benchmark>.jsonl` reports 0 invalid.
 2. Plan-only replay succeeds with `n_dropped == 0`, truncation only for `context_exhausted` sessions, and all waits `recorded`:
 
    ```bash
-   uv run python -m replayer.replay --sessions RUN_DIR/converted/<benchmark>.jsonl --plan-only \
+   uv run --frozen python -m replayer.replay --sessions RUN_DIR/accepted/<benchmark>.jsonl --plan-only \
        --set model.tokenizer=Qwen/Qwen3-1.7B --set model.max_model_len=40960 \
-       --set replay.num_sessions=null
+       --set replay.margin_tokens=0 --set replay.num_sessions=null
    ```
 
 3. The token continuity assertions pass for every session.
@@ -463,12 +470,12 @@ Per converted file:
 
 Create:
 
-- `capture/__init__.py`, `capture/run.py`, `capture/pins.py`, `capture/tasks.py`, `capture/sandbox.py`, `capture/instrumented.py`, `capture/attempt.py`, `capture/ledger.py`, `capture/validate.py`, `capture/coverage.py`
+- `capture/__init__.py`, `capture/run.py`, `capture/artifact.py`, `capture/pins.py`, `capture/tasks.py`, `capture/sandbox.py`, `capture/instrumented.py`, `capture/attempt.py`, `capture/ledger.py`, `capture/validate.py`, `capture/coverage.py`
 - `capture/pins.yaml`, `capture/artifacts.yaml`, `capture/profiles/linux-4090.yaml`
 - `capture/configs/common.yaml`, `capture/configs/swebench_verified.yaml`, `capture/configs/browsecomp_plus.yaml`
 - `capture/sandbox/retrieval/Dockerfile`, `capture/sandbox/bcp/Dockerfile`, `capture/sandbox/bcp/search`, `capture/sandbox/bcp/get_document`
 - `traces/convert_minisweagent.py`, `traces/fixtures/minisweagent/`
-- `tests/test_convert_minisweagent.py`, `tests/test_capture_ledger.py`, `tests/test_capture_tasks.py`
+- `tests/test_convert_minisweagent.py` and `tests/test_capture_*.py`
 
 Modify:
 
