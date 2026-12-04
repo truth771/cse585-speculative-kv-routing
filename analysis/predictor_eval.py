@@ -135,6 +135,7 @@ def _metrics(scores: list[_Score], operating_point: float) -> dict[str, Any]:
         "recall": _ratio(n_true_positive, len(long)),
         "base_rate": _ratio(len(long), len(scores)),
         "coverage": _ratio(sum(score.covered for score in scores), len(scores)),
+        "n_turns_with_wait_estimate": sum(score.has_wait for score in scores),
         "n_long_with_wait_estimate": sum(score.has_wait for score in long),
         "wait_cover_rate_true_long": _ratio(sum(score.wait_covers for score in long), len(long)),
         "wait_cover_probability_true_long": _ratio(sum(score.wait_cover_probability for score in long), len(long)),
@@ -231,10 +232,12 @@ def _load_eval_turns(
             "n_eval_sessions": len(eval_ids),
         }
 
-    turns = {
-        benchmark: list(_predictor_traces.replay_turns(sessions, settings))
-        for benchmark, sessions in eval_sessions.items()
-    }
+    turns = {}
+    for benchmark, sessions in eval_sessions.items():
+        planned = list(_predictor_traces.replay_turns(sessions, settings))
+        turns[benchmark] = planned
+        inputs[benchmark]["n_replayable_resume_turns"] = len(planned)
+
     return turns, inputs
 
 
@@ -257,7 +260,8 @@ def evaluate(
     splits and histories must match the trace, training IDs, planner inputs,
     and recorded history digests.
     Each workload starts with an independent predictor, updated only after
-    scoring each replayable eval turn.
+    each replayable eval turn. Precision and recall score tool turns against
+    the inclusive probability cutoff; they do not model live admission.
 
     Args:
         traces: Converted JSONL paths keyed by the two supported benchmarks.

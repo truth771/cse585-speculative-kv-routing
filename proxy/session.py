@@ -34,6 +34,21 @@ class DHandle:
     turn_idx: int
 
 
+@dataclass(frozen=True)
+class MatchedToolEvent:
+    """Keep the observation data of one event matched to a committed turn.
+
+    Attributes:
+        received_at_s: Receipt time on the proxy's monotonic clock.
+        categories: Predictor categories in observation order.
+        observations: Observation kinds and names in the same order.
+    """
+
+    received_at_s: float
+    categories: tuple[str | None, ...]
+    observations: tuple[tuple[str, str | None], ...]
+
+
 @dataclass
 class Turn:
     """Track one response and the observation event that follows it.
@@ -42,20 +57,14 @@ class Turn:
         idx: Zero-based request index.
         finalized: Signals completion, including failure.
         succeeded: Whether the response produced a reusable prefix.
-        event_at: Monotonic time when the observation event arrived.
-        event_prefix_len: Prefix length the event claims to describe.
-        categories: Ordered observation categories; absent until the event.
-        observations: Observation kinds and names in event order.
+        tool_event: The event accepted for the committed prefix, if any.
         staging: Warm-up for the following resume, if any.
     """
 
     idx: int
     finalized: asyncio.Event = field(default_factory=asyncio.Event)
     succeeded: bool = False
-    event_at: float | None = None
-    event_prefix_len: int | None = None
-    categories: list[str | None] | None = None
-    observations: list[tuple[str, str | None]] = field(default_factory=list)
+    tool_event: MatchedToolEvent | None = None
     staging: Warmup | None = None
 
 

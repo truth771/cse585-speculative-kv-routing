@@ -165,12 +165,16 @@ def test_decode_accepts_missing_coverage_and_overrides_worker_host():
     asyncio.run(run())
 
 
-def test_terminal_marker_does_not_wait_for_worker_eof() -> None:
+@pytest.mark.parametrize("line_end", [b"\n", b"\r\n", b"\r"], ids=["LF", "CRLF", "CR"])
+def test_terminal_marker_does_not_wait_for_worker_eof(line_end: bytes) -> None:
+    event = b'data: {"choices":[{"token_ids":[2]}]}\n\ndata: [DONE]\n\n'
+
     class OpenStream(httpx.AsyncByteStream):
         closed = False
 
         async def __aiter__(self):
-            yield b'data: {"choices":[{"token_ids":[2]}]}\n\ndata: [DONE]\n\n'
+            for byte in event.replace(b"\n", line_end):
+                yield bytes([byte])
             await asyncio.Event().wait()
 
         async def aclose(self) -> None:
@@ -186,9 +190,8 @@ def test_terminal_marker_does_not_wait_for_worker_eof() -> None:
         try:
             response = await executor.open_decode({"prompt": [1]}, "test", phase)
             async with asyncio.timeout(1):
-                async for line in executor.relay(response, phase, capture):
-                    if line == b"data: [DONE]\n":
-                        assert capture.success
+                assert b"".join([line async for line in executor.relay(response, phase, capture)]) == event
+            assert capture.success
             assert stream.closed and executor.b == 0
         finally:
             await executor.aclose()

@@ -25,5 +25,5 @@ class Predictive(StagingPolicy):
         threshold, _ = self.cost.final_thresholds(event.b, event.m_h, event.m_r)
         estimate = self.predictor.predict(event.categories, threshold)
         return estimated_decision(
-            self.cost, event, estimate.p_long, estimate.waits_s, estimate.source, estimate.history_n
+            self.cost, event, estimate.p_long, estimate.waits_s, estimate.source, estimate.history_n, l_star_0=threshold
         )

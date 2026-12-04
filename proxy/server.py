@@ -15,8 +15,9 @@ import argparse
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Annotated, Any, Literal
@@ -27,7 +28,7 @@ import uvicorn
 from anyio import CancelScope
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from starlette.types import Send
 
 from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, resolve_path
@@ -52,13 +53,14 @@ from proxy.records import (
     Load,
     PredictorPreload,
     PredictorUpdate,
+    ProxyDrained,
     Reason,
     RequestRecord,
     SessionEnd,
     StageState,
     ToolCallRecord,
 )
-from proxy.session import DHandle, SessionState, Turn
+from proxy.session import DHandle, MatchedToolEvent, SessionState, Turn
 from proxy.staging import StagingConfig, StagingManager, Warmup
 
 _TokenCount = Annotated[int, Field(ge=0)]
@@ -121,8 +123,9 @@ class _End(_Metadata):
 class _StagingSettings(_Metadata):
     mode: Literal["pull", "recompute"]
     p_inflight_cap: Annotated[int, Field(gt=0)]
-    response_wait_s: _Seconds
-    reuse_align_tokens: Annotated[int, Field(gt=0)]
+
+    # Older saved configs carry this field; worker configuration determines the size.
+    reuse_align_tokens: Annotated[int, Field(gt=0)] | None = None
 
 
 class _ProxySettings(_Metadata):
@@ -130,6 +133,20 @@ class _ProxySettings(_Metadata):
     upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+
+
+def _staging_block_size(vllm: dict[str, Any]) -> int:
+    serve_args = vllm.get("serve_args") or {}
+    extra_args = vllm.get("extra_args") or []
+    if "block_size" in serve_args or any(
+        str(arg).split("=", 1)[0].replace("_", "-") == "--block-size" for arg in extra_args
+    ):
+        raise ValueError("set the worker block-size only in vllm.serve_args.block-size for staging")
+
+    block_size = serve_args.get("block-size")
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError("staging requires a positive integer vllm.serve_args.block-size")
+    return block_size
 
 
 async def _json_object(request: Request) -> dict[str, Any]:
@@ -167,7 +184,8 @@ class _DecodeResponse(StreamingResponse):
 class _Service:
     def __init__(self, cfg: dict[str, Any], log_path: str | Path | None, run_id: str) -> None:
         settings = cfg.get("proxy", {})
-        kv = cfg.get("vllm", {}).get("kv_transfer", {}).get("kv_connector_extra_config", {})
+        vllm = cfg.get("vllm", {})
+        kv = vllm.get("kv_transfer", {}).get("kv_connector_extra_config", {})
         worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
         if type(worker_ttl_s) not in (int, float) or not 0 < worker_ttl_s < float("inf"):
             raise ValueError("decoder_kv_blocks_ttl must be finite and positive")
@@ -178,6 +196,10 @@ class _Service:
         self.ttl_s = proxy_settings.d_handle_ttl_s
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
+        staging_settings = cfg.get("staging", {})
+        self.response_wait_s = TypeAdapter(_Seconds).validate_python(
+            staging_settings.get("response_wait_s", 1.0), strict=True
+        )
 
         self.cost = None
         if policy_name in COST_POLICIES:
@@ -186,12 +208,13 @@ class _Service:
                 raise ValueError(f"{policy_name} requires a thresholds file: {path}")
             self.cost = CostModel.load(path)
         self.stage_config = None
+        self.block_size = None
         if policy_name in STAGING_POLICIES:
-            validated = _StagingSettings.model_validate(cfg.get("staging", {}))
-            block_size = cfg.get("vllm", {}).get("serve_args", {}).get("block-size")
-            if block_size is not None and validated.reuse_align_tokens != block_size:
+            validated = _StagingSettings.model_validate(staging_settings)
+            self.block_size = _staging_block_size(vllm)
+            if validated.reuse_align_tokens is not None and validated.reuse_align_tokens != self.block_size:
                 raise ValueError("staging.reuse_align_tokens must match the worker block-size")
-            self.stage_config = StagingConfig(**validated.model_dump())
+            self.stage_config = StagingConfig(validated.mode, validated.p_inflight_cap)
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
             raise ValueError("kv_recompute_threshold must be a nonnegative integer")
@@ -275,38 +298,47 @@ class _Service:
 
         if session is None or turn is None:
             log.reason = Reason.UNKNOWN_SESSION
-        elif turn.idx != event.turn_idx or turn.event_at is not None:
+        elif turn.idx != event.turn_idx:
             log.reason = Reason.STALE_EVENT
+        elif rejected := await self._tool_event_rejection(session, turn, event.prefix_len):
+            log.reason = rejected
         else:
-            await self._stage_tool(session, turn, event, event_at, log)
+            matched = MatchedToolEvent(
+                event_at, tuple(categories), tuple((call.kind, call.name) for call in event.tool_calls)
+            )
+            turn.tool_event = matched
+            if self.staging is not None:
+                await self._stage_tool(self.staging, session, turn, event, matched, log)
 
         self.log.write(log, event.session_id)
         return JSONResponse({"ok": True})
 
+    async def _tool_event_rejection(self, session: SessionState, turn: Turn, prefix_len: int) -> Reason | None:
+        """Check the committed prefix and recheck turn ownership after waiting."""
+        if not turn.finalized.is_set():
+            try:
+                await asyncio.wait_for(turn.finalized.wait(), self.response_wait_s)
+            except TimeoutError:
+                return Reason.RESPONSE_NOT_READY
+
+        if session.ended or session.turn is not turn or turn.tool_event is not None:
+            return Reason.STALE_EVENT
+        if not turn.succeeded:
+            return Reason.RESPONSE_NOT_READY
+        if len(session.prefix) != prefix_len:
+            return Reason.PREFIX_MISMATCH
+        return None
+
     async def _stage_tool(
-        self, session: SessionState, turn: Turn, event: _ToolCall, event_at: float, log: ToolCallRecord
+        self,
+        stage: StagingManager,
+        session: SessionState,
+        turn: Turn,
+        event: _ToolCall,
+        matched: MatchedToolEvent,
+        log: ToolCallRecord,
     ) -> None:
-        stage = self.staging
-        if stage is None:
-            return
-
-        failed = await stage.ready(session, turn)
-        if failed is not None:
-            log.reason = failed
-            return
-        if turn.event_at is not None:
-            log.reason = Reason.STALE_EVENT
-            return
-        if len(session.prefix) != event.prefix_len:
-            log.reason = Reason.PREFIX_MISMATCH
-            return
-
-        turn.event_at = event_at
-        turn.event_prefix_len = event.prefix_len
-        turn.categories = log.categories
-        turn.observations = [(call.kind, call.name) for call in event.tool_calls]
-
-        if not any(log.categories):
+        if not any(matched.categories):
             log.reason = Reason.NON_TOOL
             stage.skip(session, turn)
             return
@@ -317,20 +349,21 @@ class _Service:
         truth = None
         if self.policy.name == "oracle" and event.oracle is not None:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
-        assert turn.event_at is not None
         inputs = ToolEvent(
             event.turn_idx,
             event.prefix_len,
-            tuple(log.categories),
+            matched.categories,
             self.executor.b,
             log.m_h,
             log.m_r,
             mode,
             truth,
-            monotonic() - turn.event_at,
+            monotonic() - matched.received_at_s,
         )
         decision = self.policy.decide_staging(inputs)
 
+        log.b = inputs.b
+        log.l_star_0 = decision.l_star_0
         log.category_source = decision.source
         log.history_n = decision.history_n
         log.p_long = decision.p_long
@@ -348,7 +381,7 @@ class _Service:
             log.mode = warmup.fields.mode
             if warmup.fields.t_send is None:
                 log.decision = False
-                log.reason = Reason.P_INFLIGHT_CAP if warmup.state == StageState.SKIPPED else Reason.STALE_EVENT
+                log.reason = Reason.P_INFLIGHT_CAP if warmup.progress == StageState.SKIPPED else Reason.STALE_EVENT
         else:
             stage.skip(session, turn, mode)
 
@@ -401,14 +434,9 @@ class _Service:
             else:
                 n = len(prompt)
 
-        matched_event = (
-            not mismatch
-            and current is not None
-            and previous is not None
-            and previous.event_prefix_len == len(current.prefix)
-        )
-        if matched_event and meta is not None and previous is not None:
-            if [(obs.kind, obs.name) for obs in meta.observations] != previous.observations:
+        matched_event = previous.tool_event if previous is not None and not mismatch else None
+        if matched_event is not None and meta is not None:
+            if tuple((obs.kind, obs.name) for obs in meta.observations) != matched_event.observations:
                 return _bad_request(ValueError("observations must match the previous tool_call by position"))
 
         if mismatch and current is not None:
@@ -428,7 +456,7 @@ class _Service:
         m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
         warmup = previous.staging if previous is not None else None
         snapshot = ValidatedRequest(
-            kind, n, m_h, m_r, self.executor.b, state, warmup.state if warmup else None, mismatch
+            kind, n, m_h, m_r, self.executor.b, state, warmup.progress if warmup else None, mismatch
         )
         plan = self.policy.route(snapshot)
         entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
@@ -454,8 +482,8 @@ class _Service:
 
             if current is not None and current.ended:
                 raise ValueError("session ended before the request was dispatched")
-            if matched_event and meta is not None and previous is not None:
-                self._update(meta, previous, recv_mono)
+            if matched_event is not None and meta is not None and previous is not None:
+                self._update(meta, previous.idx, matched_event, recv_mono)
 
             return await self._execute(body, request.url.path, plan, entry, current, turn)
         except asyncio.CancelledError:
@@ -485,9 +513,9 @@ class _Service:
             finally:
                 session.resuming_warmup = None
 
-            if warmup.state == StageState.FAILED:
+            if warmup.progress == StageState.FAILED:
                 plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
-            elif warmup.state == StageState.SKIPPED:
+            elif warmup.progress == StageState.SKIPPED:
                 refreshed = replace(snapshot, staging_state=StageState.SKIPPED)
                 plan = self.policy.route(refreshed)
 
@@ -502,7 +530,7 @@ class _Service:
                 disposition = StageState.FALLBACK
             self.staging.close(warmup, disposition)
 
-        entry.staging_state = warmup.state
+        entry.staging_state = warmup.fields.final_state
         return plan
 
     @staticmethod
@@ -527,6 +555,8 @@ class _Service:
                 raise ValueError(f"agentic requests require {field}=1")
         if body.get("return_token_ids") is not True or body.get("echo", False) is not False:
             raise ValueError("agentic requests require return_token_ids=true and echo=false")
+        if body.get("truncate_prompt_tokens") is not None:
+            raise ValueError("agentic requests do not support truncate_prompt_tokens")
         if type(body.get("stream", False)) is not bool:
             raise ValueError("stream must be a boolean")
 
@@ -538,13 +568,14 @@ class _Service:
         elif meta.turn_idx == 0:
             raise ValueError("resume and final requests must follow an initial turn")
 
-    def _update(self, meta: _Completion, previous: Turn, recv_mono: float) -> None:
-        assert previous.categories is not None and previous.event_at is not None
-        wait_s = max(0.0, recv_mono - previous.event_at)
+    def _update(self, meta: _Completion, previous_idx: int, event: MatchedToolEvent, recv_mono: float) -> None:
+        if self.predictor is None:
+            return
+
+        wait_s = max(0.0, recv_mono - event.received_at_s)
         lengths = [observation.output_len_tokens for observation in meta.observations]
-        if self.predictor is not None:
-            self.predictor.update(previous.categories, lengths, wait_s)
-            self.log.write(PredictorUpdate(previous.idx, previous.categories, lengths, wait_s), meta.session_id)
+        self.predictor.update(event.categories, lengths, wait_s)
+        self.log.write(PredictorUpdate(previous_idx, list(event.categories), lengths, wait_s), meta.session_id)
 
     @staticmethod
     def _headers(entry: RequestRecord) -> dict[str, str]:
@@ -575,9 +606,8 @@ class _Service:
 
         entry.phases.append(prefill)
         if session is not None:
-            if plan.label == "Pstaged>D" and self.stage_config is not None:
-                block = self.stage_config.reuse_align_tokens
-                entry.reuse_expected = len(session.prefix) // block * block
+            if plan.label == "Pstaged>D" and self.block_size is not None:
+                entry.reuse_expected = len(session.prefix) // self.block_size * self.block_size
                 entry.reuse_cached = prefill.cached_tokens
                 entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
             session.p_len = len(body["prompt"])
@@ -610,11 +640,15 @@ class _Service:
         async def chunks() -> AsyncGenerator[bytes, None]:
             needs_delimiter = False
             try:
-                relay = self.executor.relay(upstream, phase, capture, require_token_ids=agentic)
+                relay = self.executor.relay(
+                    upstream,
+                    phase,
+                    capture,
+                    require_token_ids=agentic,
+                    on_complete=partial(self._commit_decode, body, capture, entry, session, turn),
+                )
                 async with aclosing(relay) as lines:
                     async for chunk in lines:
-                        if chunk == b"data: [DONE]\n":
-                            self._commit_decode(body, capture, entry, session, turn)
                         needs_delimiter = chunk != b"\n"
                         yield chunk
             except WorkerError as exc:
@@ -714,23 +748,31 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        async with AsyncExitStack() as cleanup:
-            executor = Executor(
-                instance_url(cfg, p), instance_url(cfg, d), service.timeout_s, transport, p_name=p_name, d_name=d_name
-            )
-            cleanup.push_async_callback(executor.aclose)
-            log = DecisionLog(service.log_path, service.run_id, service.policy.name)
-            cleanup.callback(log.close)
-            service.start(executor, log)
-            cleanup.push_async_callback(service.stop)
+        with ExitStack() as logs:
+            async with AsyncExitStack() as cleanup:
+                executor = Executor(
+                    instance_url(cfg, p),
+                    instance_url(cfg, d),
+                    service.timeout_s,
+                    transport,
+                    p_name=p_name,
+                    d_name=d_name,
+                )
+                cleanup.push_async_callback(executor.aclose)
+                log = DecisionLog(service.log_path, service.run_id, service.policy.name)
+                logs.callback(log.close)
+                service.start(executor, log)
+                cleanup.push_async_callback(service.stop)
 
-            monitor = asyncio.create_task(service.sample_load())
-            try:
-                yield
-            finally:
-                monitor.cancel()
-                with suppress(asyncio.CancelledError):
-                    await monitor
+                monitor = asyncio.create_task(service.sample_load())
+                try:
+                    yield
+                finally:
+                    monitor.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await monitor
+
+            log.write(ProxyDrained())
 
     app = FastAPI(lifespan=lifespan)
     app.add_api_route("/v1/completions", service.complete, methods=["POST"], response_model=None)

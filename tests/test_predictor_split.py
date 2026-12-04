@@ -80,6 +80,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
     assert header["source_sha256"] == split["source_sha256"] == util.sha256_file(traces)
     assert header["benchmark"] == split["benchmark"] == benchmark
     assert split["history_sha256"] == util.sha256_file(output / "history.jsonl")
+    assert "eval_sha256" not in split
     assert split["planner"] == {
         "category_source": "session.source",
         "max_model_len": 64,
@@ -151,6 +152,8 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
 
     assert predictor_split.main([*args, str(filtered)]) == 0
     assert schema.load_sessions(filtered) == [first, second]
+    split = json.loads((output / "split.json").read_text(encoding="utf-8"))
+    assert split["eval_sha256"] == util.sha256_file(filtered)
 
     with pytest.raises(SystemExit) as exc:
         predictor_split.main([*args, str(traces)])

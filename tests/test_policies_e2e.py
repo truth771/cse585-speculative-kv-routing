@@ -154,7 +154,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         )
         cfg["model"]["tokenizer"] = "synthetic"
         cfg["cost"]["thresholds_file"] = str(thresholds)
-        cfg["staging"]["reuse_align_tokens"] = fabric.cache_align_tokens
+        cfg["vllm"]["serve_args"]["block-size"] = fabric.cache_align_tokens
         cfg["predictor"].update(min_history=0, history_file=str(history))
         planned = replay_module.build_plans(replay_module.ReplayOptions.from_config(cfg, "mock"))
         [session_plan] = planned[0]

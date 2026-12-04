@@ -122,6 +122,7 @@ class StageDecision:
         p_long: Estimated probability of a long append.
         wait_q50_s: Median estimated tool wait.
         wait_cover_prob: Estimated probability of covering the warm-up.
+        l_star_0: Staged cutoff used to classify appends, in tokens.
     """
 
     stage: bool
@@ -132,11 +133,12 @@ class StageDecision:
     p_long: float | None = None
     wait_q50_s: float | None = None
     wait_cover_prob: float | None = None
+    l_star_0: float | None = None
 
     @classmethod
-    def no(cls, reason: Reason = Reason.POLICY) -> StageDecision:
+    def no(cls, reason: Reason = Reason.POLICY, *, l_star_0: float | None = None) -> StageDecision:
         """Return a decision that does not request a warm-up."""
-        return cls(False, reason)
+        return cls(False, reason, l_star_0=l_star_0)
 
 
 class Policy(ABC):
@@ -166,11 +168,18 @@ class StagingPolicy(Policy):
 
 
 def estimated_decision(
-    cost: CostModel, event: ToolEvent, p_long: float, waits_s: tuple[float, ...], source: str, history_n: int
+    cost: CostModel,
+    event: ToolEvent,
+    p_long: float,
+    waits_s: tuple[float, ...],
+    source: str,
+    history_n: int,
+    *,
+    l_star_0: float,
 ) -> StageDecision:
     """Score empirical or oracle estimates using the same staging cost model."""
     if not waits_s:
-        return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long)
+        return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long, l_star_0=l_star_0)
     inputs = StageInputs(
         b=event.b,
         m_h=event.m_h,
@@ -183,7 +192,7 @@ def estimated_decision(
     stage, reason = cost.should_stage(inputs)
     stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
     cover = sum(wait_s >= event.t_pred_s + stage_s for wait_s in waits_s) / len(waits_s)
-    return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover)
+    return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover, l_star_0)
 
 
 def initial_route(req: ValidatedRequest) -> RoutePlan | None:

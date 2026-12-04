@@ -50,7 +50,7 @@ flowchart TB
 
     EV <-->|stage decision| POL
     EV <-->|event matching and session lifecycle| SS
-    EV -->|check readiness, admit and start warm-up| ST
+    EV -->|admit and start warm-up after event match| ST
     ST <-->|prefill and shared P load| EXE
     ST <-->|prefix snapshot and pull handle| SS
 
@@ -73,7 +73,7 @@ flowchart TB
 |---|---|---|---|
 | Upstream reference | `proxy/upstream/` | Unmodified copy of the upstream proxy, used only for parity tests | Source, license, provenance record |
 | Completion handler | [`proxy/server.py`](../proxy/server.py) | Validates the `agentic` field and the prompt against session state, strips metadata, and runs the policy's route plan through the executor. Commits the captured prefix and handle. | Completion boundary and route orchestration |
-| Event handlers | [`proxy/server.py`](../proxy/server.py) | Validate tool and session-end events. Match tool calls to turns and coordinate staging; only `oracle` receives ground truth as a policy input. | Event boundary and session lifecycle |
+| Event handlers | [`proxy/server.py`](../proxy/server.py) | Validate tool and session-end events, match tool calls to committed turns for every policy, and coordinate staging. Only `oracle` receives ground truth as a policy input. | Event boundary and session lifecycle |
 | Executor | `proxy/executor.py` | Performs worker calls for both the completion handler and staging manager. Relays D's stream and captures transfer params and generated token IDs. | Worker HTTP clients, P in-flight and D decode counters |
 | Session store | `proxy/session.py` | Per-session state and D handle ownership | `SessionState`, `DHandle` |
 | Policy | `proxy/policies/` | Pure decisions: the route for a request and whether to stage at a tool call | Nothing; it reads state and returns decisions |
@@ -110,9 +110,9 @@ If P omits `kv_transfer_params`, upstream forwards the original P-bound transfer
 
 ### Replay boundary
 
-[`proxy/server.py`](../proxy/server.py) owns validation for the `agentic` object and tool and session-end events. Stateful requests use token-ID prompts with one choice, no prompt echo, and returned token IDs. The server checks turn ordering and token counts and strips metadata before forwarding. Requests without `agentic`, including chat, are stateless. The extended proxy uses one P/D pair and adds `x-agentic-route` and `x-agentic-request-id` response headers.
+[`proxy/server.py`](../proxy/server.py) owns validation for the `agentic` object and tool and session-end events. Stateful requests use token-ID prompts with one choice, no prompt echo or worker-side truncation, and returned token IDs. The server checks turn ordering and token counts and strips metadata before forwarding. Requests without `agentic`, including chat, are stateless. The extended proxy uses one P/D pair and adds `x-agentic-route` and `x-agentic-request-id` response headers.
 
-An agentic decode must finish one logical choice before `[DONE]`. If the stream is malformed or incomplete after HTTP 200, the proxy sends an SSE event with an `error` field instead of `[DONE]` and does not commit the prefix.
+An agentic decode must finish one logical choice before a fully delimited `[DONE]` event. The executor validates the terminal frame and signals the server to commit before the frame reaches the client. A malformed or incomplete stream after HTTP 200 produces an SSE event with an `error` field and does not commit the prefix.
 
 Non-streaming agentic completions return token IDs for the next prompt. `upstream_offload` preserves the reference JSON shape without those IDs; clients that need them should stream.
 
@@ -180,6 +180,7 @@ Every policy routes the initial request as `P>D`.
 - `decode_inline` never uses D handles.
 - The other policies keep only the newest handle. A new handle from D overwrites the stored one.
 - Observations of kind `scaffold` or `user` never trigger staging. Their appends still route through `final_route`.
+- `oracle` is a ground-truth staging heuristic, not an optimal bound. Its gain is relative to unstaged offload, not to the cheaper of offload and inline decoding.
 
 ### Policy interface
 
@@ -242,12 +243,12 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 
 ### Train/eval split
 
-[`analysis/predictor_split.py`](../analysis/predictor_split.py) owns the deterministic session-ID hash split. It records both halves and binds the trace, planner inputs and training history in the manifest. It builds history only from replayable training turns. [`proxy/predictor.py`](../proxy/predictor.py) owns the history format and preload. Each replayable turn contributes one global wait; only single-observation turns contribute a category wait. Commit the generated split and history files once captured traces are available.
+[`analysis/predictor_split.py`](../analysis/predictor_split.py) owns the deterministic session-ID hash split. The manifest binds both halves, the trace, the planner inputs, the training history, and any held-out export. It builds history only from replayable training turns. [`proxy/predictor.py`](../proxy/predictor.py) owns the history format and preload. Each replayable turn contributes one global wait; only single-observation turns contribute a category wait. Commit generated artifacts once captured traces are available.
 
 Contract with [hardware benchmarking](04_benchmarking.md):
 
-- Every run replays the `eval` half from `split.json`, for every policy.
-- A `predictive` run sets `predictor.history_file` to the same benchmark's `history.jsonl`.
+- Every run must replay the `eval` half from `split.json`, for every policy. Benchmarking must verify the export against `eval_sha256`.
+- A preloaded `predictive` run uses the same manifest's `history.jsonl`. Benchmarking must verify `history_sha256` and record the applicable input digests with the run.
 - Preloaded waits are multiplied by `replay.latency_scale`, matching the replayer's wait scaling.
 - With `predictor.history_file` unset, the predictor starts empty and learns online.
 
@@ -256,7 +257,7 @@ Contract with [hardware benchmarking](04_benchmarking.md):
 `analysis/predictor_eval.py` replays the predictor over trace files in session and turn order, with the proxy's update timing.
 
 - **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file. `n` is the exact appended segment from `replayer.session.plan_session`.
-- **Decision.** A turn is predicted long if `p_long >= threshold`. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time.
+- **Decision.** A turn is predicted long if `p_long >= threshold`. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time. These are classifier metrics, not live staging outcomes.
 - **Staging scenarios.** Offline traces do not record P cache coverage or D handles. The evaluator reports the operating point for explicit pull and recompute scenarios with configurable missing-prefix counts. Non-tool turns update the global wait history but do not enter the classifier scores.
 - **Configurations.** Each evaluates online on the `eval` half:
   - in-domain: preload the same benchmark's `train` history;
@@ -265,7 +266,7 @@ Contract with [hardware benchmarking](04_benchmarking.md):
 - **Report.** Per benchmark, per category and overall, at each `L*_0(b)`:
   - precision and recall at the operating point;
   - the base rate of long turns;
-  - coverage, the fraction of turns decided by `category` or `global` rather than `default`;
+  - the number of replayable resume turns, scored tool turns, and scored turns with wait estimates, plus the fraction using `category` or `global` history rather than `default`;
   - a precision-recall curve over the threshold;
   - how often the predicted wait covers the transfer time for true long turns.
 
@@ -291,7 +292,7 @@ A `pull` warm-up consumes D's handle. Its returned P params go unread, so P hold
 
 Staging admission follows this sequence:
 
-1. The tool event must match the active turn and include a tool observation. The manager waits up to `staging.response_wait_s` for a successful response to commit the prefix and handle. The server checks the event's `prefix_len` against the committed prefix.
+1. For every policy, the server waits up to `staging.response_wait_s` for the turn to commit, then checks that the session still owns the turn, the event is not a duplicate, and `prefix_len` matches the committed prefix. Only an event with a tool observation can trigger staging.
 2. The server computes `m_h` and `m_r` and asks the policy whether to stage. A `pull` needs a valid handle with `m_h > 0` and `m_h >= kv_recompute_threshold`; otherwise the warm-up uses `recompute`.
 3. If the policy elects to stage, the manager requires `m_h + m_r > 0` and room under `staging.p_inflight_cap`. Both active P requests and pending warm-up reservations count toward admission. The manager rechecks capacity before dispatch.
 
@@ -309,50 +310,40 @@ A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), `t_issued`
 
 `deploy/config.yaml` sets `kv_load_failure_policy: fail`, so a pull with an invalid handle fails loudly instead of recomputing. The proxy never sends a handle it knows is invalid.
 
-### State machine
+### Warm-up lifecycle
 
-One staging record exists per session and turn. A long resume that finds the record `INFLIGHT` waits for the warm-up to finish and logs `late_wait_s`.
+One staging record exists per session and turn. Worker progress and the disposition of the warm-up are independent.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> SKIPPED: decision is no, or a check fails
-    [*] --> INFLIGHT: warm-up sent
+    [*] --> SKIPPED: no admission
+    [*] --> INFLIGHT: warm-up scheduled
+    INFLIGHT --> SKIPPED: dispatch cap reached
     INFLIGHT --> READY: P returns 200
     INFLIGHT --> FAILED: HTTP error or timeout
-    INFLIGHT --> UNUSED: resume is short
-    READY --> USED: resume is long
-    READY --> UNUSED: resume is short
-    FAILED --> FALLBACK: resume is long
-    FAILED --> UNUSED: resume is short
-    INFLIGHT --> ABANDONED: session ends
-    READY --> ABANDONED: session ends
-    USED --> [*]
-    UNUSED --> [*]
-    FALLBACK --> [*]
-    SKIPPED --> [*]
-    ABANDONED --> [*]
 ```
 
-| Case | Handling |
+| Disposition | Handling |
 |---|---|
-| Warm-up failed | Long resume routes `P>D`. A `pull` handle is consumed. Short resume routes `D`. |
-| Warm-up unused | Route `D`. The staged blocks on P stay evictable. The log records the wasted tokens and P time. |
-| Cancellation | An unsent warm-up is dropped. A sent warm-up is never aborted, because neither HTTP cancellation nor `POST /abort_requests` stops an in-flight NIXL read. |
-| Event arrives after its resume | Ignored and logged as `stale_event`. |
-| Session ends | Records close as `ABANDONED`. In-flight warm-ups finish in the background. |
-| Proxy shutdown | `aclose` awaits all background tasks before closing clients. |
+| `SKIPPED` | No warm-up was dispatched. |
+| `USED` | The resume routes `Pstaged>D`. If the warm-up was still running, the resume logs its `late_wait_s`. Cache reuse is measured separately. |
+| `FALLBACK` | A warm-up failed and the long resume routes `P>D`. A `pull` handle taken at dispatch remains consumed. |
+| `UNUSED` | A short resume routes `D`. Warmed blocks on P stay evictable; the log records wasted tokens and P time. |
+| `ABANDONED` | Ended sessions release waiting resumes; cancellation or invalidated prefixes can also close the record. An unsent warm-up is dropped. Sent warm-ups finish in the background because aborting HTTP does not stop an in-flight NIXL read. |
 
-**Reuse check.** On every `Pstaged>D` request, the completion handler compares the P cache hit count captured by the executor with `align_down(len(prefix), staging.reuse_align_tokens)`, since vLLM caches only full blocks. A shortfall logs `reuse_miss` with both values.
+Shutdown waits for sent warm-ups before closing the worker clients.
+
+**Reuse check.** On a `Pstaged>D` request, the completion handler compares P's reported cache hits with the stored prefix length rounded down to a full worker cache block. A shortfall logs `reuse_miss` with both values.
 
 ## Configuration
 
 [`deploy/config.yaml`](../deploy/config.yaml) owns the shipped configuration. `reactive`, `predictive`, `stage_always` and `oracle` need the thresholds file from the [cost model](01_math_model.md). [`proxy/cost.py`](../proxy/cost.py) evaluates the final-route and staging thresholds and rejects objectives other than `completion_time`. The table's `theta_r_tokens` must match the workers' `kv_recompute_threshold`. The three staging policies also need a complete `staging` section.
 
-`staging.reuse_align_tokens` must match the workers' `vllm.serve_args.block-size`; the shipped configuration uses 16 for both. If the worker block size changes, update the alignment with it so the reuse check counts only full cache blocks.
+Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The thresholds file must describe the pinned serving profile and define the desired low-load behavior; the proxy does not infer a missing idle row.
 
 ## Decision log schema
 
-[`proxy/records.py`](../proxy/records.py) defines the typed records and reason codes for `proxy.jsonl`. Tool-call records retain ground truth for evaluation even when the policy cannot see it. Use the log to trace routing, staging and predictor outcomes for a session.
+[`proxy/records.py`](../proxy/records.py) defines the typed records and reason codes for `proxy.jsonl`. Tool-call records retain ground truth for evaluation even when the policy cannot see it. They record the staging decision's decode load and the cutoff evaluated by `predictive` or `oracle`, which can differ from the resume's load and cutoff. The run-level `proxy_drained` event confirms shutdown drained warm-ups and closed worker I/O. Benchmarking must check it for the current run before accepting the final metrics snapshot; a process exit code alone is not confirmation.
 
 ## Test plan
 

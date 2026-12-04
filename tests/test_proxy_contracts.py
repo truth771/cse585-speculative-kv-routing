@@ -67,6 +67,10 @@ class _TrackingTransport(httpx.MockTransport):
     [
         (TOKEN, "ended without"),
         (DONE, "requires one completed choice"),
+        (TOKEN + FINISH + DONE.rstrip(b"\n"), "ended without"),
+        (TOKEN + FINISH + DONE[:-1], "must end with an SSE delimiter"),
+        (TOKEN + FINISH + "data: [DONE]\u2028\u2028".encode(), "ended without"),
+        (TOKEN + FINISH[:-1] + DONE, "one data line per SSE event"),
         (USAGE + DONE, "requires one completed choice"),
         (TOKEN + DONE, "requires one completed choice"),
         (TOKEN + b'data: {"choices":[{"index":0},{"index":1}]}\n\n' + FINISH + DONE, "one choice per chunk"),
@@ -172,7 +176,7 @@ async def test_completed_choice_accepts_usage_chunk_and_returns_ids_only_for_age
             assert resumed.headers[ROUTE_HEADER] == "D"
 
 
-@pytest.mark.parametrize("stream", [DONE, b'data: {"choices":[{},{}]}\n\n' + DONE])
+@pytest.mark.parametrize("stream", [DONE, b'data: {"choices":[{},{}]}\n\n' + DONE, FINISH + DONE[:-1]])
 async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: ConfigFactory, stream: bytes) -> None:
     cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="decode_inline")
 
@@ -196,6 +200,99 @@ async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: Con
 
         assert resumed.content == FINISH + DONE
         assert resumed.headers[ROUTE_HEADER] == "P>D"
+
+
+async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="predictive")
+    thresholds = tmp_path / "thresholds.yaml"
+    base = (REPO_ROOT / "tests/fixtures/staging_thresholds.yaml").read_text(encoding="utf-8")
+    thresholds.write_text(base + "  - {b: 1, l_star_tokens: [16, 26], c_w_x: 0.2, c_w_rc: 0.3}\n", encoding="utf-8")
+    cfg["cost"]["thresholds_file"] = str(thresholds)
+    decoding = asyncio.Event()
+    release = asyncio.Event()
+
+    class HeldDecode(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield TOKEN
+            decoding.set()
+            await release.wait()
+            yield FINISH + DONE
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        if json.loads(request.content)["prompt"] == "holds decode load":
+            return httpx.Response(200, stream=HeldDecode())
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    path = tmp_path / "proxy.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+        asyncio.timeout(2),
+        asyncio.TaskGroup() as tasks,
+    ):
+        initial = _initial()
+        assert (await client.post("/v1/completions", json=initial)).content == TOKEN + FINISH + DONE
+        other = tasks.create_task(client.post("/v1/completions", json={"prompt": "holds decode load", "stream": True}))
+        await decoding.wait()
+        tool = {"kind": "tool", "name": "search"}
+        response = await client.post(
+            "/agentic/tool_call",
+            json={"session_id": "test", "turn_idx": 0, "prefix_len": 2, "tool_calls": [tool]},
+        )
+        assert response.status_code == 200
+        release.set()
+        assert (await other).content == TOKEN + FINISH + DONE
+
+        meta = {
+            **initial["agentic"],
+            "turn_idx": 1,
+            "request_kind": "resume",
+            "prompt_len": 3,
+            "observations": [{**tool, "output_len_tokens": 1}],
+        }
+        response = await client.post("/v1/completions", json={**initial, "prompt": [1, 2, 42], "agentic": meta})
+        assert response.content == TOKEN + FINISH + DONE
+
+    rows = list(read_jsonl(path))
+    [decision] = [row for row in rows if row["event"] == "tool_call"]
+    [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
+    assert (decision["b"], decision["l_star_0"], decision["reason"]) == (1, 16, "cold_start")
+    assert (resume["b"], resume["l_star_0"]) == (0, 8)
+
+
+@pytest.mark.parametrize("truncate_tokens", [1, -1])
+async def test_prompt_truncation_is_rejected_only_for_agentic_requests(
+    cfg_factory: ConfigFactory, truncate_tokens: int
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200})
+    payloads = []
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    body = {**_initial(), "truncate_prompt_tokens": truncate_tokens}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=body)
+        assert response.status_code == 400
+        assert "truncate_prompt_tokens" in response.json()["error"]
+        assert not payloads
+
+        body.pop("agentic")
+        response = await client.post("/v1/completions", json=body)
+        assert response.content == TOKEN + FINISH + DONE
+        assert [payload["truncate_prompt_tokens"] for payload in payloads] == [truncate_tokens] * 2
 
 
 async def test_client_disconnect_during_worker_read_shields_transport_close(
@@ -432,3 +529,4 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
     [stage] = [row for row in read_jsonl(path) if row["event"] == "staging"]
     assert stage["staging_id"] == worker_id and stage["session_id"] == sid
     assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
+    assert not any(row["event"] == "proxy_drained" for row in read_jsonl(path))

@@ -1,8 +1,8 @@
 """Own the deterministic train/eval split and produce training-only history.
 
-The manifest identifies every source session and records the planner provenance
-and history digest. Only replayable training turns contribute to the history.
-Use ``--eval-jsonl PATH`` to export the held-out sessions for the replayer.
+The manifest identifies every source session and binds the planner inputs,
+training history, and optional held-out export by digest. Only replayable
+training turns contribute to the history.
 
 ``uv run python -m analysis.predictor_split TRACES.jsonl --benchmark swebench-verified``
 """
@@ -14,7 +14,7 @@ import hashlib
 import json
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from analysis import _predictor_traces
 from common import util
@@ -36,10 +36,11 @@ class Partition(TypedDict):
 
 
 class Split(Partition):
-    """Bind the training history to the partition and planner inputs."""
+    """Bind the training history and optional eval export to the partition."""
 
     planner: _predictor_traces.PlannerProvenance
     history_sha256: str
+    eval_sha256: NotRequired[str]
 
 
 def is_training_session(session_id: str) -> bool:
@@ -140,7 +141,7 @@ def write_split(
         eval_jsonl: Optional output for the full held-out sessions in source order.
 
     Returns:
-        The manifest with the partition, planner provenance, and history digest.
+        The manifest with the partition, planner provenance, and output digests.
 
     Raises:
         ValueError: If inputs are invalid or an output path conflicts.
@@ -172,6 +173,8 @@ def write_split(
     util.write_jsonl(history_file, [dict(header), *(dict(row) for row in tool_rows)])
     _predictor_traces.validate_output_paths([split_file], [history_file])
     split: Split = {**partition, "planner": planner, "history_sha256": util.sha256_file(history_file)}
+    if eval_jsonl is not None:
+        split["eval_sha256"] = util.sha256_file(eval_jsonl)
 
     split_file.write_text(json.dumps(split, indent=2) + "\n", encoding="utf-8")
     return split

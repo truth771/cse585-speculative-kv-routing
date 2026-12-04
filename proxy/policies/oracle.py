@@ -22,5 +22,5 @@ class Oracle(StagingPolicy):
             return StageDecision.no(Reason.NON_TOOL)
         threshold, _ = self.cost.final_thresholds(event.b, event.m_h, event.m_r)
         if event.oracle is None or event.oracle.new_tokens < threshold:
-            return StageDecision.no(Reason.BELOW_THRESHOLD)
-        return estimated_decision(self.cost, event, 1.0, (event.oracle.wait_s,), "oracle", 1)
+            return StageDecision.no(Reason.BELOW_THRESHOLD, l_star_0=threshold)
+        return estimated_decision(self.cost, event, 1.0, (event.oracle.wait_s,), "oracle", 1, l_star_0=threshold)

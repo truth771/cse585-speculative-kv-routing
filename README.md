@@ -112,7 +112,7 @@ The `pd` deployment supports six routing policies: `upstream_offload` (default),
 uv run python -m proxy.server --config deploy/config.yaml --policy upstream_offload --log proxy.jsonl --run-id local
 ```
 
-`reactive`, `stage_always`, `predictive`, and `oracle` require a completion-time thresholds file at `cost.thresholds_file`. `predictive` learns online and can preload the training split with `predictor.history_file`. For staging policies, set `staging.reuse_align_tokens` to the workers' cache block size.
+`reactive`, `stage_always`, `predictive`, and `oracle` require a completion-time thresholds file at `cost.thresholds_file`. `predictive` learns online and can preload the training split with `predictor.history_file`. `oracle` uses known append lengths and waits with the staging heuristic; it is not an optimal baseline. For staging policies, set the workers' cache block size in `vllm.serve_args.block-size`.
 
 See [`proxy/policies/base.py`](proxy/policies/base.py) for policy interfaces and route labels, and [`proxy/records.py`](proxy/records.py) for the decision log schema.
 
@@ -120,7 +120,7 @@ See [`proxy/policies/base.py`](proxy/policies/base.py) for policy interfaces and
 
 Use the original converted traces for both workloads. The offline planner uses the tokenizer declared in each trace, while live replay uses the selected profile's `model.tokenizer` (or `model.name` if unset). Use traces converted with the same tokenizer and chat template as live replay so token lengths and truncation agree.
 
-These commands support the current session schema and tokenizer interface. Traces that require a pinned tokenizer revision or per-session chat-template options are not supported by this checkout.
+These commands reject traces that require a tokenizer revision or template the replayer cannot honor. Before evaluating captured traces, verify that split, evaluation, and live replay use the same pinned tokenizer and template.
 
 Before running the evaluator, obtain the completion-time thresholds YAML for the live setup. The configured default, `analysis/model/thresholds.yaml`, is not shipped with this repository. Pass the file used by `cost.thresholds_file` to `--thresholds`. Its `theta_r_tokens` must match the workers' `kv_recompute_threshold`.
 
@@ -136,9 +136,9 @@ uv run python -m analysis.predictor_eval --name NAME \
 
 Set `--max-model-len` to the live model profile's `max_model_len`. Match `--margin-tokens`, `--latency-model`, `--seed`, `--filler-corpus`, and `--filler-seed` to the corresponding `replay.*` settings in both split commands and the evaluator. Match the evaluator's `--latency-scale` to `replay.latency_scale`.
 
-Each split command writes `history.jsonl` and `split.json` under `analysis/predictor/<benchmark>/`. The evaluator verifies those artifacts against the original traces and planner inputs, then writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Offline and live replay both categorize tools using `Session.source`. Regenerate older histories if their manifest lacks `planner.category_source: session.source` or if their source trace uses the legacy `swe-bench/swe-agent` label.
+Each split command writes `history.jsonl` and `split.json` under `analysis/predictor/<benchmark>/`. The evaluator verifies those artifacts against the original traces and planner inputs, then writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Precision and recall score length predictions; live staging also depends on wait, cost, and worker capacity. Offline evaluation and live replay categorize tools using `Session.source`.
 
-For live held-out replay, add `--eval-jsonl EVAL.jsonl` to the split command for the workload, then run with `--sessions EVAL.jsonl --set replay.num_sessions=null`. To preload the same workload's training history, use `--policy predictive --set predictor.history_file=analysis/predictor/<benchmark>/history.jsonl`. Leave `predictor.history_file` null for a cold start.
+For live held-out replay, add `--eval-jsonl EVAL.jsonl` to the split command for the workload, then run with `--sessions EVAL.jsonl --set replay.num_sessions=null`. To preload the same workload's training history, use `--policy predictive --set predictor.history_file=analysis/predictor/<benchmark>/history.jsonl`. Leave `predictor.history_file` null for a cold start. Match the replay export and any preload against `eval_sha256` and `history_sha256` from the same manifest. Regenerate artifacts when the trace or planner inputs change.
 
 ## Decisions (agreed 2026-11-30)
 

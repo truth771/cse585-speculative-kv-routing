@@ -160,6 +160,9 @@ class ToolCallRecord:
         decision: Whether the warm-up was dispatched.
         reason: Decision or rejection code.
         mode: Effective warm-up mode.
+        b: Active D requests past their first token at decision time.
+        l_star_0: Staged cutoff used by the policy, in tokens; none if not used.
+            An unreachable cutoff is infinity and is written as JSON null.
         m_h: Missing tokens covered by a handle.
         m_r: Remaining missing tokens.
         truth_new_tokens: Actual append length supplied for evaluation.
@@ -178,6 +181,8 @@ class ToolCallRecord:
     decision: bool = False
     reason: str = Reason.POLICY
     mode: str | None = None
+    b: int | None = None
+    l_star_0: float | None = None
     m_h: int = 0
     m_r: int = 0
     truth_new_tokens: int | None = None
@@ -289,6 +294,11 @@ class SessionEnd:
     open_staging: int
 
 
+@dataclass(frozen=True)
+class ProxyDrained:
+    """Confirm that proxy shutdown drained warm-ups and closed worker I/O."""
+
+
 class DecisionLog:
     """Write typed records with common run and session metadata."""
 
@@ -300,7 +310,14 @@ class DecisionLog:
 
     def write(
         self,
-        record: RequestRecord | ToolCallRecord | StagingLog | PredictorUpdate | PredictorPreload | Load | SessionEnd,
+        record: RequestRecord
+        | ToolCallRecord
+        | StagingLog
+        | PredictorUpdate
+        | PredictorPreload
+        | Load
+        | SessionEnd
+        | ProxyDrained,
         session_id: str | None = None,
     ) -> None:
         """Append one JSON object; represent an infinite threshold as null.
@@ -317,12 +334,12 @@ class DecisionLog:
             PredictorPreload: "predictor_preload",
             Load: "load",
             SessionEnd: "session_end",
+            ProxyDrained: "proxy_drained",
         }
         fields = asdict(record)
-        if isinstance(record, RequestRecord):
-            for key in ("l_star_0", "l_star_m"):
-                if fields[key] is not None and isinf(fields[key]):
-                    fields[key] = None
+        for key in ("l_star_0", "l_star_m"):
+            if (value := fields.get(key)) is not None and isinf(value):
+                fields[key] = None
         self._writer.write(
             {
                 "event": events[type(record)],

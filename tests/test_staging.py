@@ -14,11 +14,11 @@ from starlette.types import Message, Receive, Scope, Send
 
 from common.config import REPO_ROOT
 from common.util import read_jsonl
+from proxy import server
 from proxy.executor import Executor
 from proxy.policies.base import StageDecision, ToolEvent
 from proxy.policies.stage_always import StageAlways
 from proxy.records import DecisionLog, Reason, StageState
-from proxy.server import create_app
 from proxy.session import SessionState, Turn
 from proxy.staging import StagingConfig, StagingManager, Warmup
 from tests.mock_vllm import MockFabric, MockState, gen_tokens
@@ -47,7 +47,17 @@ async def test_proxy_rejects_incompatible_worker_settings(
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["proxy" if key == "d_handle_ttl_s" else "staging"][key] = value
     with pytest.raises(ValueError, match=error):
-        create_app(cfg)
+        server.create_app(cfg)
+
+
+@pytest.mark.parametrize("extra_args", [["--block-size", "32"], ["--block_size=32"]])
+async def test_staging_rejects_worker_block_size_overrides(cfg_factory: ConfigFactory, extra_args: list[str]) -> None:
+    cfg = cfg_factory("pd", {}, policy="stage_always")
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["vllm"]["extra_args"] = extra_args
+
+    with pytest.raises(ValueError, match="only in vllm.serve_args.block-size"):
+        server.create_app(cfg)
 
 
 @asynccontextmanager
@@ -66,7 +76,7 @@ async def _pair(
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy=policy)
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["proxy"]["d_handle_ttl_s"] = ttl
-    cfg["staging"].update({"mode": mode, "reuse_align_tokens": 16, **settings})
+    cfg["staging"].update({"mode": mode, **settings})
     fabric = MockFabric(direct_returns_handle=direct_handle)
     p = MockState("P", "producer", fabric=fabric)
     d = MockState("D", "consumer", fabric=fabric)
@@ -78,7 +88,7 @@ async def _pair(
         return await transport.handle_async_request(request)
 
     path = tmp_path / "proxy.jsonl"
-    app = create_app(cfg, path, transport=httpx.MockTransport(workers))
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
 
     async def observe(scope: Scope, receive: Receive, send: Send) -> None:
         async def send_and_observe(message: Message) -> None:
@@ -260,14 +270,54 @@ async def test_session_end_and_shutdown_drain_sent_warmup(
             await draining.wait()
             assert not shutdown.done()
             assert not _records(path, "staging")
+            assert not _records(path, "proxy_drained")
             gate.release.set()
+
+    [stage] = _records(path, "staging")
+    assert stage["final_state"] == "ABANDONED" and stage["status"] == "ready"
+    [drained] = _records(path, "proxy_drained")
+    assert drained["t"] >= stage["t_done"]
+    assert list(read_jsonl(path))[-1] == drained
+
+
+@pytest.mark.parametrize("mode", ["pull", "recompute"])
+async def test_session_end_releases_waiting_resume_without_cancelling_p(
+    cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    waiting = asyncio.Event()
+    original_wait = StagingManager.wait
+
+    async def observe_wait(manager: StagingManager, warmup: Warmup) -> float:
+        waiting.set()
+        return await original_wait(manager, warmup)
+
+    monkeypatch.setattr(StagingManager, "wait", observe_wait)
+    async with _pair(cfg_factory, tmp_path, mode=mode) as (client, fabric, p, d, path):
+        prefix = await _initial(client)
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
+                await _event(client, prefix)
+                await gate.wait_for_arrival()
+                resume = tasks.create_task(client.post("/v1/completions", json=_body(prefix + [6000] * 24, 1, 24)))
+                await waiting.wait()
+
+                ended = await client.post("/agentic/session_end", json={"session_id": "s", "status": "ok"})
+                assert ended.status_code == 200
+                response = await resume
+                assert response.status_code == 502
+                assert "session ended" in response.json()["error"]
+                assert len(p.requests) == 2 and len(d.requests) == 1
+                assert not _records(path, "staging")
 
     [stage] = _records(path, "staging")
     assert stage["final_state"] == "ABANDONED" and stage["status"] == "ready"
 
 
-async def test_stale_and_unknown_events_do_not_start_warmups(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path) as (client, _, p, _, path):
+@pytest.mark.parametrize("policy", ["reactive", "stage_always"])
+async def test_stale_and_unknown_events_do_not_start_warmups(
+    cfg_factory: ConfigFactory, tmp_path: Path, policy: str
+) -> None:
+    async with _pair(cfg_factory, tmp_path, policy=policy) as (client, _, p, _, path):
         prefix = await _initial(client)
         assert await _resume(client, prefix, 1) == "D"
         await _event(client, prefix)
@@ -285,13 +335,17 @@ async def test_wrong_event_prefix_does_not_train_predictor(cfg_factory: ConfigFa
         assert not _records(path, "predictor_update")
 
 
-async def test_corrected_tool_event_can_stage_after_wrong_prefix(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path) as (client, _, p, _, path):
+@pytest.mark.parametrize(("policy", "reason"), [("reactive", "policy"), ("stage_always", "staged")])
+async def test_tool_event_accepts_a_corrected_prefix_but_rejects_a_duplicate(
+    cfg_factory: ConfigFactory, tmp_path: Path, policy: str, reason: str
+) -> None:
+    async with _pair(cfg_factory, tmp_path, policy=policy) as (client, _, p, _, path):
         prefix = await _initial(client)
         await _event(client, prefix, prefix_delta=1)
         await _event(client, prefix)
-        assert [row["reason"] for row in _records(path, "tool_call")] == ["prefix_mismatch", "staged"]
-        assert len(p.requests) == 2
+        await _event(client, prefix)
+        assert [row["reason"] for row in _records(path, "tool_call")] == ["prefix_mismatch", reason, "stale_event"]
+        assert len(p.requests) == (2 if policy == "stage_always" else 1)
 
 
 async def test_turn_is_committed_before_sending_done(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
@@ -382,9 +436,7 @@ async def test_direct_d_handle_supersedes_older_coverage(cfg_factory: ConfigFact
 
 async def test_no_staging_work_when_p_has_every_prefix_token() -> None:
     executor = Executor("http://p", "http://d", 1)
-    manager = StagingManager(
-        executor, DecisionLog(None, "test", "stage_always"), StagingConfig("pull", 1, 1, 16), 1, 64
-    )
+    manager = StagingManager(executor, DecisionLog(None, "test", "stage_always"), StagingConfig("pull", 1), 1, 64)
     try:
         assert manager.admission_reason(0, 0) == Reason.M_ZERO
     finally:
@@ -396,7 +448,7 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     executor = Executor("http://p", "http://d", 1, transport)
     path = tmp_path / "staging.jsonl"
     log = DecisionLog(path, "test", "stage_always")
-    manager = StagingManager(executor, log, StagingConfig("pull", 1, 1, 16), 1, 64)
+    manager = StagingManager(executor, log, StagingConfig("pull", 1), 1, 64)
     turn = Turn(0)
     session = SessionState("s", "qwen", None, turn, prefix=list(range(128)))
     try:
@@ -411,8 +463,8 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     assert stage["t_send"] is None and not stage["handle_consumed"]
 
 
-async def test_warmup_wait_for_response_times_out(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path, response_wait_s=0.005) as (client, fabric, p, _, path):
+async def test_tool_event_times_out_waiting_for_commit(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    async with _pair(cfg_factory, tmp_path, policy="reactive", response_wait_s=0.005) as (client, fabric, p, _, path):
         async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
             with fabric.gate_next_prefill(lambda _: True) as gate:
                 initial = tasks.create_task(_initial(client))
@@ -423,32 +475,41 @@ async def test_warmup_wait_for_response_times_out(cfg_factory: ConfigFactory, tm
                 assert len(p.requests) == 1
 
 
-async def test_tool_event_waits_for_prefix_to_be_finalized(
-    cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("policy", ["reactive", "stage_always"])
+async def test_tool_events_racing_prefix_commit_match_only_once(
+    cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
 ) -> None:
-    waiting = asyncio.Event()
-    original_ready = StagingManager.ready
+    both_waiting = asyncio.Event()
+    waiting = 0
+    original_check = server._Service._tool_event_rejection
 
-    async def observe_ready(manager: StagingManager, session: SessionState, turn: Turn) -> Reason | None:
-        waiting.set()
-        return await original_ready(manager, session, turn)
+    async def observe_check(
+        service: server._Service, session: SessionState, turn: Turn, prefix_len: int
+    ) -> Reason | None:
+        nonlocal waiting
+        waiting += 1
+        if waiting == 2:
+            both_waiting.set()
+        return await original_check(service, session, turn, prefix_len)
 
-    monkeypatch.setattr(StagingManager, "ready", observe_ready)
-    async with _pair(cfg_factory, tmp_path) as (client, fabric, p, _, path):
+    monkeypatch.setattr(server._Service, "_tool_event_rejection", observe_check)
+    async with _pair(cfg_factory, tmp_path, policy=policy) as (client, fabric, p, _, path):
         prompt = list(range(32))
         prefix = prompt + gen_tokens(prompt, 96)
         async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
             with fabric.gate_next_prefill(lambda body: body["prompt"] == prompt) as gate:
                 initial = tasks.create_task(_initial(client))
                 await gate.wait_for_arrival()
-                event = tasks.create_task(_event(client, prefix))
-                await waiting.wait()
-                assert not event.done()
+                first = tasks.create_task(_event(client, prefix))
+                second = tasks.create_task(_event(client, prefix))
+                await both_waiting.wait()
+                assert not first.done() and not second.done()
                 assert not _records(path, "tool_call")
 
         assert initial.result() == prefix
-        assert _records(path, "tool_call")[-1]["decision"]
-        assert p.requests[-1]["prompt"] == prefix
+        reasons = {row["reason"] for row in _records(path, "tool_call")}
+        assert reasons == {"stale_event", "staged" if policy == "stage_always" else "policy"}
+        assert len(p.requests) == (2 if policy == "stage_always" else 1)
 
 
 async def test_proxy_never_sends_expired_handle(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

@@ -25,14 +25,10 @@ class StagingConfig:
     Attributes:
         mode: Requested pull or recompute mechanism.
         p_inflight_cap: Maximum outstanding P requests at admission.
-        response_wait_s: Maximum time to wait for response finalization.
-        reuse_align_tokens: Full P cache block length.
     """
 
     mode: str
     p_inflight_cap: int
-    response_wait_s: float
-    reuse_align_tokens: int
 
 
 @dataclass
@@ -42,20 +38,33 @@ class Warmup:
     Attributes:
         session_id: Owning session.
         fields: Outcome fields written once the warm-up closes.
-        state: Current lifecycle state.
         task: Worker task, if scheduled.
         dispatched: Signals when a task has started or skipped worker I/O.
+        settled: Signals when the worker is done or a resume no longer needs it.
         prefix_len_tokens: Number of prefix tokens in the dispatch snapshot.
         logged: Whether the terminal event has been written.
     """
 
     session_id: str
     fields: StagingLog
-    state: StageState
     task: asyncio.Task[None] | None = None
     dispatched: asyncio.Event = field(default_factory=asyncio.Event)
+    settled: asyncio.Event = field(default_factory=asyncio.Event)
     prefix_len_tokens: int = 0
     logged: bool = False
+
+    @property
+    def progress(self) -> StageState:
+        """Return the routing view of worker progress, independent of disposition."""
+        match self.fields.status:
+            case None:
+                return StageState.INFLIGHT
+            case "ready":
+                return StageState.READY
+            case "failed":
+                return StageState.FAILED
+            case _:
+                return StageState.SKIPPED
 
 
 class StagingManager:
@@ -72,25 +81,6 @@ class StagingManager:
         self.recompute_threshold_tokens = recompute_threshold_tokens
         self._tasks: set[asyncio.Task[None]] = set()
         self._reserved = 0
-
-    async def ready(self, session: SessionState, turn: Turn) -> Reason | None:
-        """Wait for the requested turn to commit a usable prefix.
-
-        Return no rejection only if the turn finalized successfully and still
-        owns the session after the wait. The caller checks that the event's
-        prefix length matches the committed prefix.
-        """
-        if not turn.finalized.is_set():
-            try:
-                await asyncio.wait_for(turn.finalized.wait(), self.config.response_wait_s)
-            except TimeoutError:
-                return Reason.RESPONSE_NOT_READY
-
-        if session.ended or session.turn is not turn:
-            return Reason.STALE_EVENT
-        if not turn.succeeded:
-            return Reason.RESPONSE_NOT_READY
-        return None
 
     def mode(self, m_h: int) -> str:
         """Select pull only when enabled and enough missing tokens are covered."""
@@ -112,7 +102,7 @@ class StagingManager:
 
     def skip(self, session: SessionState, turn: Turn, mode: str | None = None) -> None:
         """Close a skipped record without starting any worker operation."""
-        warmup = self._record(session, turn, mode or self.config.mode, StageState.SKIPPED)
+        warmup = self._record(session, turn, mode or self.config.mode)
         warmup.fields.status = "skipped"
         self.close(warmup, StageState.SKIPPED)
 
@@ -123,7 +113,7 @@ class StagingManager:
         without yielding to another request between the check and reservation.
         The task takes any D handle only when it is ready to send.
         """
-        warmup = self._record(session, turn, mode, StageState.INFLIGHT)
+        warmup = self._record(session, turn, mode)
         prefix = session.prefix.copy()
         warmup.prefix_len_tokens = len(prefix)
 
@@ -136,11 +126,12 @@ class StagingManager:
         warmup.task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(lambda _: warmup.settled.set())
         return warmup
 
-    def _record(self, session: SessionState, turn: Turn, mode: str, state: StageState) -> Warmup:
+    def _record(self, session: SessionState, turn: Turn, mode: str) -> Warmup:
         request_id = f"stage-{uuid4().hex}"
-        warmup = Warmup(session.session_id, StagingLog(request_id, turn.idx, mode, now()), state)
+        warmup = Warmup(session.session_id, StagingLog(request_id, turn.idx, mode, now()))
         turn.staging = warmup
         return warmup
 
@@ -177,8 +168,6 @@ class StagingManager:
             fields.http_status = exc.phase.status
             fields.error = str(exc)
             fields.status = "failed"
-            if fields.final_state is None:
-                warmup.state = StageState.FAILED
         else:
             fields.http_status = phase.status
             fields.prompt_tokens = phase.prompt_tokens
@@ -186,8 +175,6 @@ class StagingManager:
             fields.p_lease_unused = fields.mode == "pull" and bool(response.get("kv_transfer_params"))
             fields.status = "ready"
 
-            if fields.final_state is None:
-                warmup.state = StageState.READY
             if fields.final_state != StageState.ABANDONED:
                 session.record_warmed_prefix(payload["prompt"], cache_epoch)
         finally:
@@ -195,20 +182,30 @@ class StagingManager:
             self._write_closed(warmup)
 
     async def wait(self, warmup: Warmup) -> float:
-        """Wait for a sent warm-up without propagating caller cancellation."""
-        if warmup.task is None or warmup.task.done():
+        """Return elapsed wait in seconds until the worker finishes or the warm-up closes.
+
+        Cancelling the caller only stops the wait, not the worker operation.
+        """
+        task = warmup.task
+        if task is None:
             return 0.0
 
-        start = monotonic()
-        await asyncio.shield(warmup.task)
-        return monotonic() - start
+        start = None
+        if not task.done() and not warmup.settled.is_set():
+            start = monotonic()
+            await warmup.settled.wait()
 
-    def close(self, warmup: Warmup, state: StageState) -> None:
+        if task.done() and warmup.fields.final_state != StageState.ABANDONED:
+            task.result()
+        return monotonic() - start if start is not None else 0.0
+
+    def close(self, warmup: Warmup, disposition: StageState) -> None:
         """Close a warm-up without cancelling sent worker I/O."""
         if warmup.fields.final_state is not None:
             return
 
-        warmup.state = warmup.fields.final_state = state
+        warmup.fields.final_state = disposition
+        warmup.settled.set()
         self._write_closed(warmup)
 
     def _write_closed(self, warmup: Warmup) -> None:

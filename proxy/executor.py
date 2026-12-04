@@ -14,7 +14,8 @@ import asyncio
 import copy
 import json
 import os
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
@@ -24,6 +25,32 @@ from anyio import CancelScope
 
 from common.util import now
 from proxy.records import WorkerPhase
+
+_SSE_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+async def _sse_lines(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
+    """Yield only lines terminated by an SSE newline, not other Unicode breaks."""
+    pending = ""
+    after_cr = False
+
+    async for chunk in chunks:
+        if not chunk:
+            continue
+        if after_cr:
+            chunk = chunk.removeprefix("\n")
+        # A CRLF can straddle transport chunks. The CR has already ended its line.
+        after_cr = chunk.endswith("\r")
+
+        parts = _SSE_LINE_END.split(chunk)
+        if len(parts) == 1:
+            pending += chunk
+            continue
+
+        yield pending + parts[0]
+        for line in parts[1:-1]:
+            yield line
+        pending = parts[-1]
 
 
 def fresh_remote_decode_params() -> dict[str, Any]:
@@ -70,7 +97,7 @@ class DecodeCapture:
         token_ids: Generated IDs, excluding any echoed prompt IDs.
         params: D's transfer params with D's configured host, if issued.
         t_issued: Local monotonic clock when D's handle arrived.
-        success: Whether the relay accepted the SSE completion marker.
+        success: Whether the relay accepted a complete terminal SSE event.
         text_parts: Generated text for non-streaming response assembly.
         finish_reason: Last reported finish reason.
         response_id: First reported completion ID.
@@ -299,33 +326,58 @@ class Executor:
             raise WorkerError(phase) from exc
 
     async def relay(
-        self, response: httpx.Response, phase: WorkerPhase, capture: DecodeCapture, *, require_token_ids: bool = False
+        self,
+        response: httpx.Response,
+        phase: WorkerPhase,
+        capture: DecodeCapture,
+        *,
+        require_token_ids: bool = False,
+        on_complete: Callable[[], None] | None = None,
     ) -> AsyncIterator[bytes]:
-        """Yield SSE lines and close the worker response at the terminal event.
+        """Relay vLLM's single-data-line SSE events and close the response.
 
-        Preserve valid lines and mark ``capture`` successful before yielding
-        ``[DONE]``. ``require_token_ids`` selects the agentic contract: one
-        completed choice with IDs on the choice itself for any output.
+        Args:
+            response: Open worker response from ``open_decode``.
+            phase: Timings and outcomes for that response.
+            capture: Accumulator for generated output and KV parameters.
+            require_token_ids: Require one finished choice with IDs for any output.
+            on_complete: Synchronous callback after finalizing the capture and
+                timings, before yielding the validated terminal event.
+
+        Yields:
+            Validated lines with normalized SSE line endings.
 
         Raises:
             WorkerError: If an event is malformed or the stream ends without
-                a terminal marker.
+                a complete terminal event.
         """
         active = False
+        data_in_event = False
 
         try:
-            async for line in response.aiter_lines():
+            lines = _sse_lines(response.aiter_text())
+            async for line in lines:
+                if not line:
+                    data_in_event = False
+                elif line.startswith("data:"):
+                    if data_in_event:
+                        raise ValueError("expected one data line per SSE event")
+                    data_in_event = True
+
                 if line == "data: [DONE]":
+                    if await anext(lines, None) != "":
+                        raise ValueError("decode [DONE] must end with an SSE delimiter")
                     if require_token_ids and capture.finish_reason is None:
                         raise ValueError("agentic decode requires one completed choice before [DONE]")
+
                     phase.t_done = now()
                     if active:
                         self.b -= 1
                         active = False
                     capture.success = True
+                    if on_complete is not None:
+                        on_complete()
                     yield b"data: [DONE]\n"
-                    # The SSE delimiter is part of the terminal event. Do not
-                    # wait for worker EOF after D has completed the request.
                     yield b"\n"
                     return
 

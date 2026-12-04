@@ -96,6 +96,8 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
         )
         assert provenance["planner"] == manifest["planner"]
         assert provenance["planner"]["filler_corpus_sha256"] == util.sha256_file(settings.filler_corpus)
+        assert provenance["n_eval_sessions"] == 1
+        assert provenance["n_replayable_resume_turns"] == 3
 
     points = {(r["b"], r["mode"], r["configuration"]): r for r in report["results"]}
     assert len(points) == 3 * 2 * 3
@@ -120,6 +122,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert cold["coverage"] == pytest.approx(2 / 3)
     assert cold["recall"] == 0  # Predict before observing a turn's own output.
     assert cold["n_predicted_long"] == 1
+    assert cold["n_turns_with_wait_estimate"] == 2
     assert cold["n_long_with_wait_estimate"] == 1
     assert cold["wait_cover_probability_true_long"] == 0.5
 
