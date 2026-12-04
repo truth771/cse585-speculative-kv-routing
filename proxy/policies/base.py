@@ -89,11 +89,9 @@ class OracleTruth:
 
 @dataclass(frozen=True)
 class ToolEvent:
-    """Hold validated, turn-local staging inputs.
+    """Hold the inputs a policy needs to decide whether to stage.
 
     Attributes:
-        turn_idx: Response index that issued the tool call.
-        prefix_len: Expected total prefix length.
         categories: Position-matched tool categories.
         b: Decode batch at decision time.
         m_h: Missing prefix tokens covered by a valid D handle.
@@ -103,8 +101,6 @@ class ToolEvent:
         t_pred_s: Time elapsed since the tool call reached the proxy.
     """
 
-    turn_idx: int
-    prefix_len: int
     categories: tuple[str | None, ...]
     b: int
     m_h: int

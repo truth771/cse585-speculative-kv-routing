@@ -275,7 +275,7 @@ Contract with [hardware benchmarking](04_benchmarking.md):
   - how often the predicted wait covers the transfer time for true long turns.
 
 Report the number of replayable resume turns per workload, including non-tool turns.
-See [offline predictor evaluation](../README.md#offline-predictor-evaluation) for setup.
+Run `uv run python -m analysis.predictor_split --help` and `uv run python -m analysis.predictor_eval --help` for command options.
 
 ## KV staging
 
@@ -306,7 +306,7 @@ Each failed check logs a reason code.
 
 ### D handle ownership
 
-A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), `t_issued` on the proxy clock and the source turn.
+A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), and `t_issued` on the proxy clock.
 
 - **Single owner.** `SessionState.take_handle()` returns the handle and clears it. The completion handler takes it for `D>P>D`; the staging manager takes it for `pull`.
 - **Validity.** A handle is valid while `now - t_issued < proxy.d_handle_ttl_s`. The proxy TTL must be shorter than the worker TTL. D's `remote_blocks_expiry_time` is on D's monotonic clock, so the proxy does not use it.
@@ -364,7 +364,7 @@ Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware v
 ### Mock extensions
 
 - **`MockFabric`.** One object shared by the P and D mocks. It tracks D handles by `remote_request_id`. A P pull of an unknown, consumed or expired handle returns HTTP 500, as `kv_load_failure_policy: fail` does. A successful pull marks the handle consumed.
-- **Fault injection.** Fail, or delay by a set time, the next P request that matches a predicate.
+- **Fault injection.** Fail the next matching P request or pause it until the test releases it.
 - **Handle TTL.** A short configurable TTL that models `decoder_kv_blocks_ttl`.
 - **Direct-D handle switch.** `direct_returns_handle` (default `false`) makes D return params for a request without `kv_transfer_params`, for the G1g outcome.
 - **Prefix-hit alignment.** `cache_align_tokens` rounds cache hits down to a block size.

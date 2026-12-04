@@ -36,7 +36,6 @@ class Reason(StrEnum):
     NON_TOOL = "non_tool"
     INLINE = "inline"
     WARMUP_FAILED = "warmup_failed"
-    REUSE_MISS = "reuse_miss"
 
 
 class HandleState(StrEnum):

@@ -130,13 +130,10 @@ class _StagingSettings(_Metadata):
     Attributes:
         mode: Requested prefix pull or recompute.
         p_inflight_cap: Maximum outstanding P requests at warm-up admission.
-        reuse_align_tokens: Optional compatibility field; if present, it must
-            match the worker block size.
     """
 
     mode: Literal["pull", "recompute"]
     p_inflight_cap: Annotated[int, Field(gt=0)]
-    reuse_align_tokens: Annotated[int, Field(gt=0)] | None = None
 
 
 class _ProxySettings(_Metadata):
@@ -241,8 +238,6 @@ class _Service:
         if policy_name in STAGING_POLICIES:
             validated = _StagingSettings.model_validate(staging_settings)
             self.block_size = _staging_block_size(vllm)
-            if validated.reuse_align_tokens is not None and validated.reuse_align_tokens != self.block_size:
-                raise ValueError("staging.reuse_align_tokens must match the worker block-size")
             self.stage_config = StagingConfig(validated.mode, validated.p_inflight_cap)
 
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
@@ -393,15 +388,13 @@ class _Service:
         if self.policy.name == "oracle" and event.oracle is not None:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
         inputs = ToolEvent(
-            event.turn_idx,
-            event.prefix_len,
-            matched.categories,
-            self.executor.b,
-            log.m_h,
-            log.m_r,
-            mode,
-            truth,
-            monotonic() - matched.received_at_s,
+            categories=matched.categories,
+            b=self.executor.b,
+            m_h=log.m_h,
+            m_r=log.m_r,
+            mode=mode,
+            oracle=truth,
+            t_pred_s=monotonic() - matched.received_at_s,
         )
         decision = self.policy.decide_staging(inputs)
 
@@ -758,7 +751,7 @@ class _Service:
                 # The upstream lease can still be forwarded without a coverage
                 # count; it contributes no estimated tokens to the cost model.
                 session.d_handle = DHandle(
-                    capture.params, capture.params.get("remote_num_tokens") or 0, capture.t_issued, turn.idx
+                    capture.params, capture.params.get("remote_num_tokens") or 0, capture.t_issued
                 )
 
         self._finish(entry, session, turn)

@@ -114,8 +114,7 @@ async def test_decode_counter_and_stream_cleanup(finish: str) -> None:
         assert executor.b == 0
         assert stream.closed
         assert capture.token_ids == [2]
-        assert capture.success == (finish == "done")
-        assert (phase.error is None) == capture.success
+        assert (phase.error is None) == (finish == "done")
         assert phase.t_send <= phase.t_first_chunk <= phase.t_done
     finally:
         await executor.aclose()
@@ -133,7 +132,7 @@ async def test_mock_fabric_rejects_reused_or_expired_decode_handles() -> None:
         response = await executor.open_decode(body, request_id, phase)
         async for _ in executor.relay(response, phase, capture):
             pass
-        assert capture.success
+
         assert capture.token_ids == gen_tokens(body["prompt"], 2)
         assert capture.params is not None
         assert capture.params["remote_host"] == "decode.test"

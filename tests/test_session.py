@@ -19,7 +19,7 @@ def test_stale_warmup_cannot_restore_previous_cache_coverage() -> None:
 
 
 def test_handle_is_taken_at_most_once() -> None:
-    handle = DHandle({"remote_request_id": "request"}, covered_tokens=8, t_issued=0, turn_idx=0)
+    handle = DHandle({"remote_request_id": "request"}, covered_tokens=8, t_issued=0)
     session = SessionState("s", "qwen", None, Turn(0), d_handle=handle)
 
     assert session.take_handle(now_s=1, ttl_s=2) is handle
@@ -27,7 +27,7 @@ def test_handle_is_taken_at_most_once() -> None:
 
 
 def test_taking_an_expired_handle_clears_it_without_returning_it() -> None:
-    handle = DHandle({"remote_request_id": "request"}, covered_tokens=8, t_issued=0, turn_idx=0)
+    handle = DHandle({"remote_request_id": "request"}, covered_tokens=8, t_issued=0)
     session = SessionState("s", "qwen", None, Turn(0), d_handle=handle)
 
     assert session.handle_state(now_s=2, ttl_s=2) is HandleState.EXPIRED

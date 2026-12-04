@@ -133,14 +133,16 @@ def test_bad_sse_data_is_not_relayed_or_committed(data: dict[str, object]) -> No
         phase = WorkerPhase("D", "decode")
         capture = DecodeCapture()
 
+        def unexpected_commit() -> None:
+            pytest.fail("invalid worker data must not trigger the completion callback")
+
         try:
             response = await executor.open_decode({"prompt": [1]}, "test", phase)
-            relay = executor.relay(response, phase, capture)
+            relay = executor.relay(response, phase, capture, on_complete=unexpected_commit)
             with pytest.raises(WorkerError, match="invalid decode event:") as failure:
                 await anext(relay)
 
             assert failure.value.phase is phase
-            assert not capture.success
             assert capture.params is None
             assert response.is_closed and executor.b == 0
         finally:
@@ -161,7 +163,6 @@ def test_decode_accepts_missing_coverage_and_overrides_worker_host() -> None:
         try:
             response = await executor.open_decode({}, "test", phase)
             assert b"".join([chunk async for chunk in executor.relay(response, phase, capture)]) == stream
-            assert capture.success
             assert capture.params == {**export, "remote_host": "d.host"}
         finally:
             await executor.aclose()
@@ -197,7 +198,6 @@ def test_terminal_marker_does_not_wait_for_worker_eof(line_end: bytes) -> None:
             async with asyncio.timeout(1):
                 assert b"".join([line async for line in executor.relay(response, phase, capture)]) == event
 
-            assert capture.success
             assert stream.closed and executor.b == 0
         finally:
             await executor.aclose()

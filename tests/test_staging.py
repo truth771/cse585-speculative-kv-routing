@@ -33,20 +33,20 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-@pytest.mark.parametrize(
-    ("policy", "key", "value", "error"),
-    [
-        ("upstream_offload", "d_handle_ttl_s", 480, "shorter than"),
-        ("oracle", "reuse_align_tokens", 64, "match the worker block-size"),
-    ],
-)
-async def test_proxy_rejects_incompatible_worker_settings(
-    cfg_factory: ConfigFactory, policy: str, key: str, value: int, error: str
-) -> None:
-    cfg = cfg_factory("pd", {}, policy=policy)
+async def test_proxy_ttl_must_be_shorter_than_worker_ttl(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {}, policy="upstream_offload")
+    cfg["proxy"]["d_handle_ttl_s"] = cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["decoder_kv_blocks_ttl"]
+
+    with pytest.raises(ValueError, match="shorter than"):
+        server.create_app(cfg)
+
+
+async def test_staging_requires_explicit_worker_block_size(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {}, policy="oracle")
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
-    cfg["proxy" if key == "d_handle_ttl_s" else "staging"][key] = value
-    with pytest.raises(ValueError, match=error):
+    del cfg["vllm"]["serve_args"]["block-size"]
+
+    with pytest.raises(ValueError, match="requires a positive integer vllm.serve_args.block-size"):
         server.create_app(cfg)
 
 

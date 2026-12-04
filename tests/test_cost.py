@@ -153,7 +153,7 @@ def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) 
     assert staged == 540 < unstaged
     stage_s, _ = cost.staging_cost(4, m_h, 0)
     truth = OracleTruth(staged, stage_s / 2)
-    event = ToolEvent(0, m_h, ("cat",), 4, m_h, 0, "pull", truth)
+    event = ToolEvent(categories=("cat",), b=4, m_h=m_h, m_r=0, mode="pull", oracle=truth)
 
     # At the staged break-even length, exposed warm-up favors inline decode,
     # but the specified heuristic compares staging against unstaged offload.

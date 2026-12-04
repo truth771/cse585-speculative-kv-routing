@@ -50,13 +50,11 @@ class _PrefillFault:
 
     Attributes:
         predicate: Match on a request JSON object.
-        delay_s: Time to delay the response, if nonzero.
         status_code: Failure status to return, if set.
         gate: Test-controlled pause, if set.
     """
 
     predicate: Callable[[dict[str, Any]], bool]
-    delay_s: float = 0
     status_code: int | None = None
     gate: PrefillGate | None = None
 
@@ -109,11 +107,6 @@ class MockFabric:
         with self._lock:
             self._prefill_faults.append(_PrefillFault(predicate, status_code=status_code))
 
-    def delay_next_prefill(self, predicate: Callable[[dict[str, Any]], bool], delay_s: float) -> None:
-        """Delay the next P request whose body matches."""
-        with self._lock:
-            self._prefill_faults.append(_PrefillFault(predicate, delay_s=delay_s))
-
     @contextmanager
     def gate_next_prefill(self, predicate: Callable[[dict[str, Any]], bool]) -> Iterator[PrefillGate]:
         """Pause the next matching P request until released or the context exits."""
@@ -128,7 +121,6 @@ class MockFabric:
                 if fault in self._prefill_faults:
                     self._prefill_faults.remove(fault)
             gate.release.set()
-        return gate
 
     async def prefill_fault(self, body: dict[str, Any]) -> int | None:
         """Apply and remove the first queued fault whose predicate matches."""
@@ -143,8 +135,6 @@ class MockFabric:
         if fault.gate is not None:
             fault.gate.arrived.set()
             await fault.gate.release.wait()
-        if fault.delay_s:
-            await asyncio.sleep(fault.delay_s)
         return fault.status_code
 
     def expire_handles(self) -> None:

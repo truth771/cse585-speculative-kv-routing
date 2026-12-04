@@ -98,7 +98,6 @@ class DecodeCapture:
         token_ids: Generated IDs, excluding any echoed prompt IDs.
         params: D's transfer params with D's configured host, if issued.
         t_issued: Local monotonic clock when D's handle arrived.
-        success: Whether the relay accepted a complete terminal SSE event.
         text_parts: Generated text for non-streaming response assembly.
         finish_reason: Last reported finish reason.
         response_id: First reported completion ID.
@@ -109,7 +108,6 @@ class DecodeCapture:
     token_ids: list[int] = field(default_factory=list)
     params: dict[str, Any] | None = None
     t_issued: float | None = None
-    success: bool = False
     text_parts: list[str] = field(default_factory=list)
     finish_reason: str | None = None
     response_id: str | None = None
@@ -389,7 +387,6 @@ class Executor:
                     if active:
                         self.b -= 1
                         active = False
-                    capture.success = True
                     if on_complete is not None:
                         on_complete()
                     yield b"data: [DONE]\n"

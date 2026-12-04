@@ -20,7 +20,7 @@ from proxy.session import SessionState, Turn
 
 @dataclass(frozen=True)
 class StagingConfig:
-    """Configure warm-up admission and aligned reuse checks.
+    """Configure the warm-up mechanism and admission limit.
 
     Attributes:
         mode: Requested pull or recompute mechanism.

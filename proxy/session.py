@@ -25,13 +25,11 @@ class DHandle:
         params: Worker transfer parameters with D's host.
         covered_tokens: Prefix length covered by the worker lease.
         t_issued: Local monotonic clock when the handle was received.
-        turn_idx: Request index on which the handle was issued.
     """
 
     params: dict[str, Any]
     covered_tokens: int
     t_issued: float
-    turn_idx: int
 
 
 @dataclass(frozen=True)
