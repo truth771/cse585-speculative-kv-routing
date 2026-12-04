@@ -143,7 +143,16 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     sessions = load_sessions(opts.sessions_file)
     if not sessions:
         raise ValueError(f"{opts.sessions_file} has no sessions")
-    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed)
+    template_kwargs = sessions[0].chat_template_kwargs
+    if any(session.chat_template_kwargs != template_kwargs for session in sessions):
+        raise ValueError(f"{opts.sessions_file} mixes chat_template_kwargs")
+    revisions = {s.meta.get("tokenizer_revision") for s in sessions if s.tokenizer == opts.tokenizer}
+    if len(revisions) > 1:
+        raise ValueError(f"{opts.sessions_file} mixes revisions of {opts.tokenizer}")
+    tok = ChatTokenizer(
+        opts.tokenizer, opts.filler_corpus, opts.filler_seed,
+        revision=next(iter(revisions), None), chat_template_kwargs=template_kwargs,
+    )
     latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
     mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
     if mismatched:

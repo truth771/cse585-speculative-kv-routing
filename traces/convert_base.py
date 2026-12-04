@@ -5,8 +5,7 @@ that subclasses ``Converter`` and implements ``iter_raw`` and ``convert_one``.
 The base class handles token counting with the serving tokenizer, writing the
 JSONL file, and the conversion report.
 
-Not implemented yet (by request): the concrete SWE-bench, TraceLab and
-tau-bench converters. See the design notes in README.md for what each needs.
+The mini-SWE-agent converter uses this boundary for both capture benchmarks.
 """
 
 from __future__ import annotations
@@ -42,12 +41,18 @@ class Converter(ABC):
     #: Value written to Session.source, e.g. "swe-bench/swe-agent".
     source: str
 
-    def __init__(self, tokenizer_name: str):
+    def __init__(
+        self,
+        tokenizer_name: str,
+        revision: str | None = None,
+        *,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> None:
         # Imported lazily so schema-only tools don't pay for transformers.
         from replayer.tokens import ChatTokenizer
 
         self.tokenizer_name = tokenizer_name
-        self.tok = ChatTokenizer(tokenizer_name)
+        self.tok = ChatTokenizer(tokenizer_name, revision=revision, chat_template_kwargs=chat_template_kwargs)
 
     @abstractmethod
     def iter_raw(self, inputs: list[Path]) -> Iterator[Any]:

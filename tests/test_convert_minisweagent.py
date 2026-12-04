@@ -1,0 +1,118 @@
+"""Test conversion of synthetic raw attempts without Docker or vLLM."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from traces.convert_base import SkipSession
+from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
+
+
+class SyntheticTokenizer:
+    chat_template_kwargs = {"enable_thinking": False}
+
+    def count_text_tokens(self, text):
+        return len(text.split())
+
+    def initial_prompt_ids(self, session):
+        return [1] * session.initial_len_tokens
+
+    def observation_segment_ids(self, observations, _key):
+        return [1] * (observations[0].output_len_tokens + 5), [observations[0].output_len_tokens]
+
+
+@pytest.fixture
+def converter():
+    converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
+    converter.tok = SyntheticTokenizer()
+    converter.source = "swebench-verified/mini-swe-agent/linux-4090"
+    converter.tokenizer_name = "Qwen/Qwen3-1.7B"
+    converter.revision = "revision"
+    converter.eot_ids = {99}
+    converter.think_tokens = 4
+    converter.malformed_wrapper_tokens = 9
+    converter.manifest = {
+        "sampling": {"seed": 17},
+        "pins": {"chat_template_sha256": "hash", "vllm_version": "0.34.0", "harness": "2.4.6", "seed": 17},
+    }
+    return converter
+
+
+@pytest.fixture
+def attempt(tmp_path):
+    return RawAttempt(
+        path=tmp_path,
+        start={
+            "host_label": "linux-4090",
+            "benchmark": "swebench-verified",
+            "task_id": "task",
+            "attempt_id": "a0",
+            "run_id": "run",
+            "stage": "smoke",
+        },
+        requests=[
+            {
+                "content": "ls",
+                "error": None,
+                "call_index": 0,
+                "t_send": 0,
+                "t_done": 1_000_000_000,
+                "token_ids": [1, 99],
+                "prompt_token_ids": [1],
+                "usage": {"prompt_tokens": 10},
+                "finish_reason": "stop",
+            },
+            {
+                "content": "",
+                "error": None,
+                "call_index": 1,
+                "t_send": 4_000_000_000,
+                "t_done": 5_000_000_000,
+                "token_ids": [99],
+                "prompt_token_ids": [1],
+                "usage": {"prompt_tokens": 14},
+                "finish_reason": "stop",
+            },
+        ],
+        tools={
+            0: {
+                "command": "ls -l",
+                "t_start": 2_000_000_000,
+                "t_end": 3_000_000_000,
+                "returncode": 0,
+                "exception_info": None,
+            },
+            1: {"command": "echo done", "t_start": 6_000_000_000, "t_end": 7_000_000_000, "raw_output": "done"},
+        },
+        observations={0: {"kind": "tool", "content": "full tool output"}},
+        sandbox=[],
+        messages=[{"role": "system", "content": "system"}, {"role": "user", "content": "task"}],
+        result={"termination": "submitted", "submission": "done"},
+    )
+
+
+def test_uses_delivered_output_and_records_trailing_execution(converter, attempt):
+    session = converter.convert_one(attempt)
+    turn = session.turns[0]
+    observation = turn.observations[0]
+    assert (observation.role, observation.name, observation.output_len_tokens) == ("user", "ls", 3)
+    assert observation.latency_s == 1.0
+    assert turn.wait_s == 3.0
+    assert session.meta["trailing_observation"] == {"name": "echo", "output_len_tokens": 1, "latency_s": 1.0}
+    assert session.final_len_tokens == session.meta["n_clamped_empty_turns"] == 1
+
+
+def test_format_error_becomes_scaffold(converter, attempt):
+    attempt = replace(attempt, observations={0: {"kind": "format_error", "content": "format error"}})
+    session = converter.convert_one(attempt)
+    observation = session.turns[0].observations[0]
+    assert (observation.kind, observation.name, observation.latency_s) == ("scaffold", "format_error", 0.0)
+    assert session.meta["context_drift"]["format_errors"] == 10
+
+
+def test_skips_interrupted_attempt_without_trajectory(tmp_path):
+    (tmp_path / "result.json").write_text('{"termination":"interrupted"}')
+    with pytest.raises(SkipSession, match="interrupted"):
+        RawAttempt.read(tmp_path)

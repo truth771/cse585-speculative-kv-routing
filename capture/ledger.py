@@ -1,0 +1,142 @@
+"""Persist attempt state and serialize ownership of each capture run.
+
+An attempt ID is allocated before any attempt work starts. Only a complete,
+fsynced end record closes it. On resume, a torn final write is removed before
+open attempts are closed as interrupted.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from collections import defaultdict
+from pathlib import Path
+from threading import Lock
+from types import TracebackType
+from typing import Any
+
+
+def write_json(path: Path, value: Any) -> None:
+    """Atomically replace a JSON artifact with a flushed complete value."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as out:
+        json.dump(value, out, indent=2, ensure_ascii=False, sort_keys=True)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(path)
+
+
+class Ledger:
+    """Own a run directory while its advisory lock is held.
+
+    Starts and ends are serialized within the process. The ledger owns
+    attempt numbering and the retry budget for infrastructure failures.
+    """
+
+    def __init__(self, root: Path, *, resume: bool = False) -> None:
+        """Prepare a new ledger or request recovery of an existing run."""
+        self.root = root
+        self.path = root / "ledger.jsonl"
+        self.resume = resume
+        self._guard = Lock()
+        self._attempts: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    def __enter__(self) -> Ledger:
+        """Lock the run directory and recover open attempts on resume."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = (self.root / "run.lock").open("a")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if self.resume:
+                self._recover()
+            elif self.path.exists():
+                raise ValueError(f"{self.path} already exists; use --resume")
+        except BaseException:
+            self._lock.close()
+            raise
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Release ownership of the run directory."""
+        self._lock.close()
+
+    def _append(self, row: dict[str, Any]) -> None:
+        payload = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+        fd = os.open(self.path, os.O_APPEND | os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short ledger write")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._apply(row)
+
+    def _apply(self, row: dict[str, Any]) -> None:
+        history = self._attempts[row["benchmark"], row["task_id"]]
+        if row["event"] == "start":
+            if row["attempt_id"] != f"a{len(history)}" or (history and "termination" not in history[-1]):
+                raise ValueError("invalid attempt start order")
+            history.append(row)
+        elif row["event"] == "end":
+            if not history or history[-1]["attempt_id"] != row["attempt_id"] or "termination" in history[-1]:
+                raise ValueError("attempt end without a unique open start")
+            history[-1] = history[-1] | {k: v for k, v in row.items() if k != "event"}
+        else:
+            raise ValueError(f"unknown ledger event {row['event']!r}")
+
+    def _recover(self) -> None:
+        if self.path.exists():
+            with self.path.open("r+b") as stream:
+                while line := stream.readline():
+                    if not line.endswith(b"\n"):
+                        stream.truncate(stream.tell() - len(line))
+                        os.fsync(stream.fileno())
+                        break
+                    self._apply(json.loads(line))
+        for history in self._attempts.values():
+            attempt = history[-1]
+            if "termination" not in attempt:
+                write_json(self.attempt_path(attempt) / "result.json", {"termination": "interrupted"})
+                self.end(attempt, "interrupted")
+
+    def attempt_path(self, attempt: dict[str, Any]) -> Path:
+        """Return the artifact directory for a numbered attempt."""
+        return self.root / "attempts" / attempt["benchmark"] / attempt["task_id"] / attempt["attempt_id"]
+
+    def start(self, benchmark: str, task_id: str, stage: str) -> dict[str, Any] | None:
+        """Allocate and persist an attempt, or return None for a completed task."""
+        with self._guard:
+            history = self._attempts[benchmark, task_id]
+            reasons = [attempt.get("termination") for attempt in history]
+            if (
+                any(reason not in {"interrupted", "infra_failed"} for reason in reasons)
+                or reasons.count("infra_failed") >= 3
+            ):
+                return None
+            row = {
+                "event": "start",
+                "benchmark": benchmark,
+                "task_id": task_id,
+                "stage": stage,
+                "attempt_id": f"a{len(history)}",
+            }
+            self._append(row)
+            return row
+
+    def end(self, attempt: dict[str, Any], termination: str) -> None:
+        """Close an attempt after its result file has been written."""
+        with self._guard:
+            self._append(attempt | {"event": "end", "termination": termination})
+
+    def histories(self, benchmark: str) -> list[list[dict[str, Any]]]:
+        """Return a snapshot of each task's attempt records for a benchmark."""
+        with self._guard:
+            return [list(history) for (name, _), history in self._attempts.items() if name == benchmark and history]

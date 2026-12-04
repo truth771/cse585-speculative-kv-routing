@@ -112,3 +112,12 @@ def run_dir(tmp_path: Path) -> Iterator[Path]:
     d = tmp_path / "run"
     d.mkdir()
     yield d
+
+
+@pytest.fixture(scope="module")
+def qwen3_tokenizer():
+    from deploy.capture_env import read_model_pin
+    from replayer.tokens import ChatTokenizer
+
+    model, revision = read_model_pin()
+    return ChatTokenizer(model, revision=revision, chat_template_kwargs={"enable_thinking": False})

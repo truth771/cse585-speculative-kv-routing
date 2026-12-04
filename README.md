@@ -2,7 +2,7 @@
 
 CSE 585 (Fall 2026). This repo holds the trace replayer (Step 1) and the disaggregated baselines on vLLM (Step 2): `colocated`, `baseline_disagg` and `always_offload`, behind a router whose policy hooks Steps 4–5 plug into.
 
-**Status (2026-11-30):** built and tested on a laptop against a mock vLLM server (36 tests). Nothing has run on a GPU yet. The trace converters for SWE-bench, TraceLab and tau-bench are not written yet; see [Converters still to write](#converters-still-to-write).
+**Status (2026-11-30):** built and tested on a laptop against a mock vLLM server (36 tests). Nothing has run on a GPU yet. The agent trace pipeline captures SWE-bench Verified and BrowseComp-Plus sessions for replay.
 
 ## Layout
 
@@ -127,6 +127,30 @@ Subclass `router.policies.base.Policy` and register it in `router/policies/__ini
   - Source: vLLM's scheduler code plus the mock; confirm on hardware with P's `vllm:prompt_tokens_by_source`.
 - **D holds blocks.** After any request that arrived with `kv_transfer_params`, D keeps its blocks for `decoder_kv_blocks_ttl` (480 s by default) unless P reads them. Hence the release flag and the `metrics/poll.jsonl` KV-usage samples.
 - **Prompt echo.** `return_token_ids` echoes the prompt IDs once per streamed request, costing a few milliseconds of JSON. The router drops it on P's prefill-only calls.
+
+## Capture agent traces
+
+The [Workstream 02 plan](plan/02_agent_traces.md) defines the workload, trace
+contract, and acceptance checks. Prepare `agent-box` with Docker Engine, the
+GPU prerequisites in [tools and conventions](plan/05_tools_and_conventions.md),
+and `zstd` on `PATH` for archive creation.
+
+From the repository root on `agent-box`:
+
+```bash
+export CAPTURE_ROOT=/root/cse585-traces/runs
+export HF_HOME=/root/.cache/huggingface
+uv sync --group serve --group capture --frozen
+uv run --group serve --group capture --frozen python -m capture.pins fetch
+flock -n /var/lock/agent-box.lock uv run --group serve --group capture --frozen python -m capture.sandbox build
+uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
+```
+
+The runner acquires the host lock before checking Docker and GPU availability.
+Use `--until smoke` or `--until pilot` to set the final stage and `--resume ID`
+to continue a run with the same inputs, config, and code. Each run writes
+conversion, validation, and coverage reports under
+`$CAPTURE_ROOT/linux-4090/ID/`. Keep the raw traces and archives private.
 
 ## Converters still to write
 

@@ -1,0 +1,104 @@
+"""Run one stock mini-SWE-agent attempt and persist its terminal outcome.
+
+This module translates harness and infrastructure exits into capture
+termination reasons. The caller owns ledger allocation and retries.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+from litellm import ContextWindowExceededError
+from minisweagent.agents.default import DefaultAgent
+from minisweagent.config import builtin_config_dir
+from minisweagent.utils.serialize import recursive_merge
+
+from capture.instrumented import (
+    SAMPLING,
+    TEMPLATE_KWARGS,
+    AttemptEvents,
+    InstrumentedDockerEnvironment,
+    InstrumentedTextModel,
+)
+from capture.ledger import write_json
+from capture.sandbox import assert_isolated, docker, run_args
+from capture.tasks import BCP
+
+CONFIGS = Path(__file__).with_name("configs")
+_OUTCOMES = {"Submitted": "submitted", "LimitsExceeded": "step_limit", "RepeatedFormatError": "format_errors"}
+
+
+def merged_config(benchmark: str) -> dict[str, Any]:
+    """Return the effective mini-SWE-agent config before per-attempt fields."""
+    stock = yaml.safe_load((builtin_config_dir / "benchmarks/swebench_backticks.yaml").read_text())
+    common = yaml.safe_load((CONFIGS / "common.yaml").read_text())
+    overlay = yaml.safe_load((CONFIGS / f"{benchmark.replace('-', '_')}.yaml").read_text())
+    config = recursive_merge(stock, common, overlay)
+    config["model"]["model_kwargs"] = {
+        "temperature": SAMPLING["temperature"],
+        "top_p": SAMPLING["top_p"],
+        "seed": SAMPLING["seed"],
+        "extra_body": {"top_k": SAMPLING["top_k"], "min_p": SAMPLING["min_p"], "chat_template_kwargs": TEMPLATE_KWARGS},
+    }
+    return config
+
+
+def run_attempt(
+    path: Path,
+    identity: dict[str, Any],
+    config: dict[str, Any],
+    profile: dict[str, Any],
+    prompt: str,
+    image: str,
+    api_base: str,
+    owner: str,
+    retrieval: str | None = None,
+) -> str:
+    """Run a numbered attempt with a fresh container and write its result."""
+    benchmark = identity["benchmark"]
+    events = AttemptEvents(path / "events.jsonl")
+    events.record("attempt_start", **identity, wall_clock_ns=time.time_ns(), image_digest=image)
+    env = None
+    model = None
+    termination = "infra_failed"
+    result: dict[str, Any] = {}
+    try:
+        if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
+            raise RuntimeError("BrowseComp-Plus retrieval service is missing")
+        if benchmark != BCP and not docker("image", "inspect", "--format", "{{.Id}}", image, check=False):
+            docker("pull", image)
+
+        env_config = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
+        env_config.pop("environment_class")
+        env = InstrumentedDockerEnvironment(events=events, **env_config)
+        assert_isolated(env.inspect, benchmark, profile, env.image_env)
+        model_config = config["model"].copy()
+        model_config.pop("model_class")
+        model = InstrumentedTextModel(api_base=api_base, events=events, **model_config)
+
+        agent = DefaultAgent(model, env, **(config["agent"] | {"output_path": path / "traj.json"}))
+        result = agent.run(task=prompt)
+        termination = _OUTCOMES[result["exit_status"]]
+        if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
+            raise RuntimeError("BrowseComp-Plus retrieval service stopped during the attempt")
+        if not docker("ps", "-q", "--filter", f"id={env.container_id}").strip():
+            raise RuntimeError("task sandbox stopped during the attempt")
+    except ContextWindowExceededError as error:
+        termination = "context_exhausted"
+        result = {"exit_status": type(error).__name__, "submission": ""}
+    except Exception as error:
+        termination = "infra_failed"
+        result = {"exit_status": type(error).__name__, "error": str(error), "submission": ""}
+    finally:
+        if env is not None:
+            env.cleanup()
+        if model is not None:
+            model.client.close()
+        events.record("attempt_end", termination=termination, **result)
+        events.close()
+
+    write_json(path / "result.json", result | {"termination": termination})
+    return termination

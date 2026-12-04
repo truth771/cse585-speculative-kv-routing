@@ -36,6 +36,7 @@ class Observation(_Strict):
     """One thing appended to the context after an assistant turn."""
 
     kind: ObservationKind = "tool"
+    role: Literal["tool", "user"] | None = None
     # Tool name for kind="tool"; free-form label (or None) otherwise.
     name: str | None = None
     call_id: str | None = None
@@ -79,10 +80,13 @@ class Turn(_Strict):
 
 
 class Session(_Strict):
+    """Represent a replayable conversation with a final generation."""
+
     schema_version: int = SCHEMA_VERSION
     session_id: str
     source: str
     tokenizer: str
+    chat_template_kwargs: dict[str, Any] | None = None
     system_prompt: str | None = None
     initial_user: str | None = None
     # Tool schemas in OpenAI function format, rendered into the system prompt.
@@ -90,7 +94,7 @@ class Session(_Strict):
     # Tokens of the rendered initial prompt. Required when the text is missing.
     initial_len_tokens: int | None = Field(default=None, ge=1)
     turns: list[Turn]
-    final_len_tokens: int = Field(ge=1)
+    final_len_tokens: int = Field(ge=1, description="Final generation tokens excluding the end-of-turn token.")
     meta: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")

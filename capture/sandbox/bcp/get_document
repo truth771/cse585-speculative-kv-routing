@@ -1,0 +1,23 @@
+#!/usr/local/bin/python
+"""Print the upstream MCP document result."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+
+from fastmcp import Client
+
+
+async def main() -> None:
+    """Send a single document ID and preserve the server's text result."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("docid")
+    args = parser.parse_args()
+    async with Client("http://retrieval:8080/mcp") as client:
+        for item in await client.call_tool("get_document", {"docid": args.docid}):
+            print(item.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

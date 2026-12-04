@@ -1,0 +1,11 @@
+agent:
+  instance_template: |
+    {{task}}
+
+    Use `search "<query>"` to search the knowledge source. It returns the top 5 hits with docid, score, and snippet. The snippet can be truncated.
+    Use `get_document <docid>` to retrieve a full document by its docid.
+
+    Write your answer to answer.txt. Then run the following as its own command to submit:
+    echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat answer.txt
+environment:
+  cwd: /workspace

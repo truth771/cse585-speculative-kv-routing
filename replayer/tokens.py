@@ -78,11 +78,22 @@ class FillerSource:
 
 
 class ChatTokenizer:
-    def __init__(self, name_or_path: str, filler_corpus: str | Path | None = None, filler_seed: int = 0):
+    """Render prompts and incremental segments with one tokenizer and template configuration."""
+
+    def __init__(
+        self,
+        name_or_path: str,
+        filler_corpus: str | Path | None = None,
+        filler_seed: int = 0,
+        *,
+        revision: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> None:
         from transformers import AutoTokenizer
 
         self.name = name_or_path
-        self.hf = AutoTokenizer.from_pretrained(name_or_path)
+        self.hf = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         if not getattr(self.hf, "chat_template", None):
             raise ValueError(f"tokenizer {name_or_path} has no chat template")
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)
@@ -103,7 +114,8 @@ class ChatTokenizer:
 
     def _render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool) -> str:
         return self.hf.apply_chat_template(
-            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt
+            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt,
+            **self.chat_template_kwargs,
         )
 
     # ---- initial prompt ---------------------------------------------------
@@ -151,7 +163,7 @@ class ChatTokenizer:
         return tuple(pieces)
 
     def segment_pieces(self, observations: Sequence[Observation]) -> tuple[str, ...]:
-        roles = tuple(ROLE_FOR_KIND[o.kind] for o in observations)
+        roles = tuple(o.role or ROLE_FOR_KIND[o.kind] for o in observations)
         return self._segment_pieces(roles)
 
     def observation_segment_ids(self, observations: Sequence[Observation], key: Sequence[Any]) -> tuple[list[int], list[int]]:

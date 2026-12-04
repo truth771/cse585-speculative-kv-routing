@@ -1,0 +1,202 @@
+"""Resolve capture inputs and verify their local bytes before each run.
+
+The project's serving lock owns the model revision and serving versions.
+The capture pins own upstream dataset, searcher, and snippet tokenizer revisions.
+Fetched files and their inventory live under the host's private capture root.
+
+Run ``python -m capture.pins {resolve,fetch,verify}``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+import yaml
+from huggingface_hub import HfApi, snapshot_download
+
+from common.util import sha256_file
+from deploy.capture_env import read_lock, read_model_pin
+
+PIN_FILE = Path(__file__).with_name("pins.yaml")
+DEFAULT_ROOT = Path("/root/cse585-traces/runs")
+TOKENIZER_FILES = ["config.json", "tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json", "*.jinja"]
+
+
+def load_pins() -> dict[str, Any]:
+    """Return capture pins augmented with the model and serving version."""
+    pins = yaml.safe_load(PIN_FILE.read_text())
+    pins.pop("input_sha256", None)
+    model, revision = read_model_pin()
+    pins["model"] = {"repo": model, "revision": revision}
+    pins["vllm_version"] = read_lock()["vllm"]
+    return pins
+
+
+def input_root(capture_root: Path | None = None) -> Path:
+    """Return the host's private directory for pinned capture inputs."""
+    return (capture_root or Path(os.environ.get("CAPTURE_ROOT", DEFAULT_ROOT))) / "inputs"
+
+
+def _snapshot(pin: dict[str, str], kind: str, pattern: list[str]) -> Path:
+    return Path(
+        snapshot_download(
+            pin["repo"],
+            revision=pin["revision"],
+            repo_type=kind,
+            allow_patterns=pattern,
+            max_workers=3,
+        )
+    )
+
+
+def _inventory(path: Path) -> dict[str, str]:
+    return {str(file.relative_to(path)): sha256_file(file) for file in sorted(path.rglob("*")) if file.is_file()}
+
+
+def _verify_upstream(path: Path, pin: dict[str, str], inventory: dict[str, str]) -> None:
+    entries = HfApi().list_repo_tree(pin["repo"], repo_type="dataset", revision=pin["revision"], recursive=True)
+    for entry in entries:
+        if getattr(entry, "path", None) not in inventory:
+            continue
+        if entry.lfs:
+            valid = inventory[entry.path] == entry.lfs.sha256
+        else:
+            payload = (path / entry.path).read_bytes()
+            valid = hashlib.sha1(f"blob {len(payload)}\0".encode() + payload).hexdigest() == entry.blob_id
+        if not valid:
+            raise ValueError(f"upstream digest mismatch for {entry.path}")
+
+
+def fetch(root: Path) -> dict[str, Any]:
+    """Fetch pinned inputs, decrypt queries upstream, and record their digests.
+
+    Args:
+        root: Private host directory for the input inventory and decrypted data.
+
+    Returns:
+        Input locations, revisions and per-file hashes used by the runner.
+    """
+    _fetch(root, load_pins())
+    return verify(root)
+
+
+def _fetch(root: Path, pins: dict[str, Any]) -> dict[str, Any]:
+    from runpy import run_path
+
+    from datasets import load_dataset
+
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    code = root / "BrowseComp-Plus"
+    if not code.exists():
+        subprocess.run(["git", "clone", pins["browsecomp_code"]["repo"], str(code)], check=True)
+    subprocess.run(["git", "-C", str(code), "checkout", "--detach", pins["browsecomp_code"]["revision"]], check=True)
+    paths = {
+        "model": _snapshot(
+            pins["model"],
+            "model",
+            TOKENIZER_FILES + ["*.safetensors", "*.safetensors.index.json", "generation_config.json"],
+        ),
+        "snippet_tokenizer": _snapshot(pins["snippet_tokenizer"], "model", TOKENIZER_FILES),
+        "swebench": _snapshot(pins["swebench"], "dataset", ["data/test-*.parquet"]),
+        "browsecomp": _snapshot(pins["browsecomp"], "dataset", ["data/test-*.parquet"]),
+        "index": _snapshot(pins["index"], "dataset", ["bm25/*"]),
+    }
+    inventories = {name: _inventory(path) for name, path in paths.items()}
+    for name in ("swebench", "browsecomp", "index"):
+        _verify_upstream(paths[name], pins[name], inventories[name])
+
+    decrypt = run_path(str(code / "scripts_build_index/decrypt_dataset.py"))
+    queries = root / "queries.jsonl"
+    tmp = queries.with_suffix(".tmp")
+    shards = sorted(str(path) for path in paths["browsecomp"].glob("data/test-*.parquet"))
+    with tmp.open("w", encoding="utf-8") as out:
+        for row in load_dataset("parquet", data_files=shards, split="train"):
+            result = decrypt["transform_decrypt"](row, decrypt["DEFAULT_CANARY"], {"query_id"})
+            out.write(json.dumps(result, ensure_ascii=False) + "\n")
+    tmp.replace(queries)
+    inputs = {
+        "pins": pins,
+        "paths": {name: str(path) for name, path in paths.items()} | {"code": str(code), "queries": str(queries)},
+        "sha256": inventories | {"queries": sha256_file(queries)},
+    }
+    path = root / "inputs.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(inputs, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+    return inputs
+
+
+def verify(root: Path) -> dict[str, Any]:
+    """Verify the fetched inventory, package pins and loaded chat template.
+
+    Args:
+        root: Private host directory containing the fetched inventory.
+
+    Returns:
+        The verified inventory and input locations.
+
+    Raises:
+        ValueError: If any local artifact or installed version differs from its pin.
+    """
+    from transformers import AutoTokenizer
+
+    inputs = json.loads((root / "inputs.json").read_text())
+    pins = load_pins()
+    if inputs["pins"] != pins:
+        raise ValueError("capture pins changed since fetch")
+    expected = yaml.safe_load(PIN_FILE.read_text())["input_sha256"]
+    if any(inputs["sha256"][name] != digest for name, digest in expected.items()):
+        raise ValueError("capture input inventory differs from pinned dataset or index digests")
+    paths = {name: Path(value) for name, value in inputs["paths"].items()}
+    for name, inventory in inputs["sha256"].items():
+        actual = sha256_file(paths[name]) if name == "queries" else _inventory(paths[name])
+        if not actual or actual != inventory:
+            raise ValueError(f"capture input {name} failed digest verification")
+    revision = subprocess.check_output(["git", "-C", str(paths["code"]), "rev-parse", "HEAD"], text=True).strip()
+    dirty = subprocess.check_output(
+        ["git", "-C", str(paths["code"]), "status", "--porcelain"],
+        text=True,
+    ).strip()
+    if revision != pins["browsecomp_code"]["revision"] or dirty:
+        raise ValueError("BrowseComp-Plus checkout differs from the pin")
+    for package, version in {"mini-swe-agent": pins["harness"], "vllm": pins["vllm_version"]}.items():
+        if metadata.version(package) != version:
+            raise ValueError(f"{package} differs from its locked version {version}")
+    template = AutoTokenizer.from_pretrained(paths["model"], local_files_only=True).chat_template
+    if hashlib.sha256(template.encode()).hexdigest() != pins["chat_template_sha256"]:
+        raise ValueError("Qwen3 chat template hash differs from the pin")
+    return inputs
+
+
+def main() -> None:
+    """Resolve registry revisions or manage the local input inventory."""
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("resolve", "fetch", "verify"))
+    args = parser.parse_args()
+    if args.command == "resolve":
+        pins = load_pins()
+        api = HfApi()
+        for name in ("swebench", "browsecomp", "index"):
+            pins[name]["revision"] = api.dataset_info(pins[name]["repo"]).sha
+        pins["snippet_tokenizer"]["revision"] = api.model_info(pins["snippet_tokenizer"]["repo"]).sha
+        inputs = _fetch(input_root(), pins)
+        pins.pop("model")
+        pins.pop("vllm_version")
+        pins["input_sha256"] = {name: inputs["sha256"][name] for name in ("queries", "index")}
+        PIN_FILE.write_text(yaml.safe_dump(pins, sort_keys=False))
+        verify(input_root())
+    else:
+        inputs = fetch(input_root()) if args.command == "fetch" else verify(input_root())
+        print(json.dumps(inputs, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

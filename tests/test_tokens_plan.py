@@ -90,3 +90,92 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
     assert cut.truncated and len(cut.turns) == 2 and cut.total_tokens <= two
     with pytest.raises(DroppedSession):
         plan_session(s, tok, lm, max_model_len=len(full.initial_ids), margin=0)
+
+
+@pytest.fixture
+def qwen3_session(sessions):
+    return sessions["fixture:swe-like"].model_copy(
+        deep=True, update={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+
+
+def _qwen3_messages(session):
+    return [
+        {"role": "system", "content": session.system_prompt},
+        {"role": "user", "content": session.initial_user},
+    ]
+
+
+def _qwen3_render(tok, messages):
+    return tok.encode(tok.hf.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False,
+    ))
+
+
+@pytest.mark.tokenizer
+def test_qwen3_template_hash_pinned(qwen3_tokenizer):
+    from hashlib import sha256
+
+    from capture.pins import load_pins
+
+    assert sha256(qwen3_tokenizer.hf.chat_template.encode()).hexdigest() == load_pins()["chat_template_sha256"]
+
+
+@pytest.mark.tokenizer
+def test_qwen3_initial_prompt_nonthinking(qwen3_tokenizer, qwen3_session):
+    tok = qwen3_tokenizer
+    qwen3_session.tools = None
+    ids = tok.initial_prompt_ids(qwen3_session)
+    assert ids == _qwen3_render(tok, _qwen3_messages(qwen3_session))
+    tail = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert ids[-len(tail):] == tail
+
+
+@pytest.mark.tokenizer
+def test_qwen3_user_role_segment_matches_live_suffix(qwen3_tokenizer, qwen3_session):
+    from traces.schema import Observation
+
+    tok = qwen3_tokenizer
+    messages = _qwen3_messages(qwen3_session)
+    observation = Observation(role="user", name="ls", output_text="<output>\nfile\n</output>", output_len_tokens=10)
+    for _ in range(3):
+        messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": observation.output_text}]
+        segment, _ = tok.observation_segment_ids([observation], ("s",))
+        assert _qwen3_render(tok, messages)[-len(segment):] == segment
+
+
+@pytest.mark.tokenizer
+def test_qwen3_drift_is_think_blocks(qwen3_tokenizer, qwen3_session):
+    from traces.schema import Observation
+
+    tok = qwen3_tokenizer
+    messages = _qwen3_messages(qwen3_session)
+    incremental = _qwen3_render(tok, messages)
+    observation = Observation(role="user", name="ls", output_text="file", output_len_tokens=1)
+    for n in range(1, 4):
+        messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "file"}]
+        segment, _ = tok.observation_segment_ids([observation], ("s",))
+        incremental += tok.encode("ok") + segment
+        assert len(incremental) - len(_qwen3_render(tok, messages)) == 4 * n
+
+
+@pytest.mark.tokenizer
+def test_qwen3_format_error_drift(qwen3_tokenizer, qwen3_session):
+    from traces.schema import Observation
+
+    tok = qwen3_tokenizer
+    messages = _qwen3_messages(qwen3_session)
+    malformed = "No action."
+    observation = Observation(kind="scaffold", output_text="Format error", output_len_tokens=2)
+    segment, _ = tok.observation_segment_ids([observation], ("s",))
+    replay = _qwen3_render(tok, messages) + tok.encode(malformed) + segment
+    live = _qwen3_render(tok, [*messages, {"role": "user", "content": observation.output_text}])
+    wrapper = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n" + malformed + "<|im_end|>\n")
+    assert len(replay) - len(live) == len(wrapper)
+    assert live[-len(segment):] == segment
+
+
+@pytest.mark.tokenizer
+def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer):
+    tok = qwen3_tokenizer
+    assert tok.count_assistant_tokens("Hello there.") == len(tok.encode("Hello there."))
