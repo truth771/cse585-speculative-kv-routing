@@ -1,0 +1,194 @@
+"""Own the reference-only adapter for TraceLab v0.0.1 sanitized rounds.
+
+Bucket shares use raw append accounting as in TraceLab Figure 2. Replay uses
+only adjacent tool-return rounds with positive net growth and complete tool
+timings that fit the serving context. Neither view replaces project traces.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+APPEND_EDGES_TOKENS = (10, 100, 1_000, 10_000, 40_961)
+
+
+@dataclass(frozen=True)
+class ToolResume:
+    """Represent one adjacent tool-only resume observed in the reference trace.
+
+    Attributes:
+        prefix_tokens: Previous prompt plus the previous assistant output.
+        append_tokens: Current prompt growth beyond that prefix.
+        output_tokens: Current assistant output.
+        wait_s: Span from first tool emission to last tool result.
+        tools: Tool names, without arguments or identity metadata.
+    """
+
+    prefix_tokens: int
+    append_tokens: int
+    output_tokens: int
+    wait_s: float
+    tools: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReplayWindow:
+    """Represent a contiguous append-only portion of a TraceLab session.
+
+    Attributes:
+        provider: Trace provider.
+        start_s: Timestamp of the first tool call in Unix seconds.
+        resumes: Ordered, context-fitting resumes.
+    """
+
+    provider: str
+    start_s: float
+    resumes: tuple[ToolResume, ...]
+
+
+@dataclass(frozen=True)
+class TraceLab:
+    """Represent reference aggregates and replay windows from one input release.
+
+    Attributes:
+        bucket_counts: Round counts per append bucket, followed by out-of-range rounds.
+        bucket_tokens: Append-token sums in the same order as ``bucket_counts``.
+        windows: Context-fitting replay windows.
+    """
+
+    bucket_counts: tuple[int, ...]
+    bucket_tokens: tuple[int, ...]
+    windows: tuple[ReplayWindow, ...]
+
+
+@dataclass(frozen=True)
+class _Round:
+    index: int
+    prompt_tokens: int | None
+    output_tokens: int | None
+    tool_results: int | None
+    user_messages: int | None
+    calls: tuple[tuple[str, float, float], ...]
+
+
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _calls(tools: Any) -> tuple[tuple[str, float, float], ...]:
+    if not isinstance(tools, list):
+        return ()
+    calls = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("tool_name"), str) or not tool["tool_name"]:
+            return ()
+        try:
+            emitted = datetime.fromisoformat(tool["emitted_at"])
+            result = datetime.fromisoformat(tool["result_at"])
+        except (KeyError, TypeError, ValueError):
+            return ()
+        if emitted.tzinfo is None or result.tzinfo is None or result < emitted:
+            return ()
+        calls.append((tool["tool_name"], emitted.timestamp(), result.timestamp()))
+    return tuple(calls)
+
+
+def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> ToolResume | None:
+    if (
+        current.index != prev.index + 1
+        or current.user_messages != 0
+        or not current.tool_results
+        or current.tool_results != len(prev.calls)
+        or prev.prompt_tokens is None
+        or prev.output_tokens is None
+        or current.prompt_tokens is None
+        or current.output_tokens is None
+    ):
+        return None
+
+    prefix_tokens = prev.prompt_tokens + prev.output_tokens
+    append_tokens = current.prompt_tokens - prefix_tokens
+    if append_tokens <= 0 or current.prompt_tokens + current.output_tokens > context_limit_tokens:
+        return None
+
+    wait_s = max(c[2] for c in prev.calls) - min(c[1] for c in prev.calls)
+    return ToolResume(prefix_tokens, append_tokens, current.output_tokens, wait_s, tuple(c[0] for c in prev.calls))
+
+
+def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: bool = True) -> TraceLab:
+    """Read TraceLab v0.0.1 JSONL or JSONL.gz, validating records before modeling them.
+
+    Missing or inconsistent timing and token fields break a replay window but
+    do not discard a valid raw append count. A malformed JSON record fails
+    with its line number. No user or session metadata leaves this adapter.
+    """
+    if context_limit_tokens <= 0:
+        raise ValueError("context limit must be positive")
+    bucket_counts = [0] * len(APPEND_EDGES_TOKENS)
+    bucket_tokens = [0] * len(APPEND_EDGES_TOKENS)
+    groups: dict[tuple[str, str], list[_Round]] = defaultdict(list)
+
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as source:
+        for line_num, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{line_num}: invalid JSON") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{line_num}: expected a JSON object")
+
+            append = _count(row.get("newly_append_tokens"))
+            if append is not None:
+                index = bisect_right(APPEND_EDGES_TOKENS, append) - 1
+                bucket_counts[index] += 1
+                bucket_tokens[index] += append
+
+            if include_windows:
+                index = _count(row.get("round_index"))
+                provider, session = row.get("provider"), row.get("session_id")
+                if (
+                    index is not None
+                    and isinstance(provider, str)
+                    and isinstance(session, str)
+                    and provider
+                    and session
+                ):
+                    groups[provider, session].append(
+                        _Round(
+                            index,
+                            _count(row.get("input_tokens_total")),
+                            _count(row.get("output_tokens")),
+                            _count(row.get("current_tool_result_count")),
+                            _count(row.get("current_user_message_count")),
+                            _calls(row.get("tools")),
+                        )
+                    )
+
+    windows = []
+    for (provider, _), rounds in groups.items():
+        rounds.sort(key=lambda r: r.index)
+        resumes: list[ToolResume] = []
+        start_s = 0.0
+        for prev, current in zip(rounds, rounds[1:], strict=False):
+            resume = _resume(prev, current, context_limit_tokens)
+            if resume is None:
+                if resumes:
+                    windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+                    resumes = []
+            else:
+                if not resumes:
+                    start_s = min(c[1] for c in prev.calls)
+                resumes.append(resume)
+        if resumes:
+            windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+    return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), tuple(windows))

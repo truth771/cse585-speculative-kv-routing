@@ -6,8 +6,12 @@ This plan defines the per-resume cost model for resuming an agent session after 
 
 ```mermaid
 flowchart LR
-    HF[(Model config.json)] --> C[cost.py]
-    HW[(Spec sheets)] --> C
+    HF[(Pinned model config.json)] --> S[spec.py]
+    HW[(Spec sheets)] --> S
+    S --> C[cost.py]
+    TL[(TraceLab JSONL)] --> TA[tracelab.py]
+    TA --> TH
+    TA --> G
     MB[(A40 microbenchmarks, 04)] --> CAL[calibrate.py]
     C --- CAL
     C --- TH[thresholds.py]
@@ -23,7 +27,9 @@ flowchart LR
 
 | Component | Owns | Interacts with |
 |---|---|---|
-| `cost.py` | Model and hardware constants, and the equations in section 2 as pure functions of a parameter set. It has no I/O. | Imported by every other script |
+| `cost.py` | Parameter types and the equations in section 2 as pure functions of a parameter set. It has no I/O. | Imported by the spec and analysis modules |
+| `spec.py` | Pinned runtime model shape and uncalibrated hardware and serving assumptions | Loads the checked-in config subset and supplies parameters to the analysis scripts |
+| `tracelab.py` | Raw append buckets and context-fitting tool-return windows for the reference run | Reads the public TraceLab release for `thresholds.py` and `gap.py` |
 | `calibrate.py` | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
 | `thresholds.py` | Classification ratios, heatmaps, projections, the thresholds and the staging constants | Writes `thresholds.yaml` for plan 03 |
 | `gap.py` | Per-policy replay of sessions through the state in section 2.3, the oracle bound, per-policy gap, the win region and the predictor requirement | Reads project traces and plan 04's experiment results |
@@ -81,7 +87,7 @@ A resume is the request that follows a tool return.
 
 ### 1.2 Experiment point: Qwen3-1.7B on an A40
 
-The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with P and D joined by PCIe Gen4. `cost.py` reads the model's `config.json` at the revision pinned in `deploy/versions.lock`:
+The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with P and D joined by PCIe Gen4. `spec.py` loads the relevant fields from the model's `config.json` at the revision pinned in `deploy/versions.lock`:
 
 - 28 dense layers, all holding KV, so $N_{kv} = 28$.
 - 16 query heads, 8 KV heads, `head_dim` 128, BF16 weights ($s = 2$).
@@ -91,7 +97,7 @@ $$\kappa = 2 \cdot 28 \cdot 8 \cdot 128 \cdot 2 = 114{,}688\ \text{bytes/token} 
 
 $$a = 4 \cdot 28 \cdot 16 \cdot 128 = 229{,}376\ \text{FLOPs per query-key pair}$$
 
-**Parameters.** The 28 layers hold 1.409B parameters, and the tied 151,936 x 2,048 matrix adds 311M as the LM head. So $P_m \approx 1.72\text{B}$ and $S_w \approx 3.44$ GB.
+**Parameters.** The 28 layers hold 1.409B parameters, and the tied 151,936 x 2,048 matrix adds 311M as the LM head. So $P_m \approx 1.72\text{B}$ and $S_w \approx 3.44$ GB. The pinned checkpoint stores the embedding and LM head separately; subtracting the duplicate 311,164,928 elements from the stored 2,031,739,904 elements leaves 1,720,574,976 unique runtime weights.
 
 **Attention term.** At a 16k prefix, attention costs 3.76 GFLOPs per prefill token against 3.44 GFLOPs of dense compute. Every prefill and recompute time therefore includes the attention term.
 
@@ -271,8 +277,8 @@ These projections use the spec-sheet roofline with $\eta = 1$, $T_{ovh} = 3$ ms,
 | $T_{dec}$ | 21 ms | 54 ms |
 | One full chunk ($C - b$ tokens) | 105 ms | 104 ms |
 | $L_{free}$ | about 380 tokens | about 1,050 tokens |
-| Short-append saving over `upstream_offload`, $L = 128$ | 19 ms | 18 ms |
-| Short-append saving over `upstream_offload`, $L = 512$ | 5 ms | 36 ms |
+| Short-append saving in $J$ over ready offload, $L = 128$ | 19 ms | 18 ms |
+| Short-append saving in $J$ over ready offload, $L = 512$ | 5 ms | 36 ms |
 | Mean decode slowdown, 16k append (9 chunks) | 5.4x | 2.2x |
 | Stall per victim, $\Delta T(16\text{k})$ | 0.85 s | 0.58 s |
 | Victim delay $V^{in}(16\text{k})$ | 3.4 s | 9.3 s |
@@ -398,7 +404,7 @@ The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` so
 | 4 | about 540 | about 690 | about 2,690 |
 | 16 | about 1,120 | about 1,150 | about 1,560 |
 
-**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. Step 2 in section 10 writes it from spec parameters, and step 6 rewrites it from the calibrated A40 parameters.
+**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. Step 2 in section 10 writes it from spec parameters, and step 5 rewrites it from the calibrated A40 parameters.
 
 `thresholds.py` solves the exact equations above, so the file holds $L^*$ as a table over $b$ and $T_{miss}$. The proxy never applies the linear form. The format, with the spec-parameter values of the worked tables:
 
@@ -415,21 +421,22 @@ transfer:
 recompute:
   t_rc0_s_per_token: 2.45e-5
   t_rc1_s_per_token_per_context_token: 1.53e-9
-t_miss_grid_s: [0.0, 0.029, 0.252]
+t_miss_grid_s: [0.0, 0.02936, 0.35455]
 by_b:
   - b: 4
-    l_star_tokens: [540, 690, 2690]
+    l_star_tokens: [537, 690, 2691]
     c_w_x: 0.20
     c_w_rc: 0.31
   - b: 16
-    l_star_tokens: [1120, 1150, 1560]
+    l_star_tokens: [1115, 1152, 1559]
     c_w_x: 0.76
     c_w_rc: 0.31
 ```
 
 - `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$.
-- The published grid runs from 0 to the $T_{miss}$ of recomputing 40,960 tokens, so the proxy never extrapolates. The example shows only the worked points.
-- $c_{w,rc}$ is evaluated at $ho_P = 0.2$ (section 7.2).
+- The grid covers both the exact time to recompute 40,960 tokens and the proxy's linear approximation on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
+- $c_{w,rc}$ is evaluated at $
+ho_P = 0.2$ (section 7.2).
 
 The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$. It then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, clamping $b$ at the grid ends.
 
@@ -509,7 +516,7 @@ SWE-bench Verified and BrowseComp-Plus are analysed separately, on the evaluatio
 
 ### 8.2 TraceLab
 
-TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buckets of the $\Phi$ heatmap (section 3.2). Its numbers are reference points, not experiment-point inputs: its contexts far exceed 40,960 tokens, and its latencies include approval and network time.
+TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buckets of the $\Phi$ heatmap (section 3.2) and a reference replay for the spec model. Its numbers are not experiment-point inputs: many contexts exceed 40,960 tokens, and the tool wall waits include approval and network time. The [local run guide](../analysis/model/README.md) defines the reference filters and outputs.
 
 ## 9 Report figures and tables
 
@@ -533,14 +540,14 @@ Every script lives in `analysis/model/` and runs as `python -m analysis.model.<n
 
 | Script | Inputs | Outputs |
 |---|---|---|
-| `cost.py` | Qwen3-1.7B `config.json` at the pinned revision; comparison-model shapes and spec-sheet rows kept in the file with source links | Library: constants, $T_{it}$, $T_{res}$, $V$, $T_x$, $T^P_{rc}$, $T_{miss}$, $J$, $L_{free}$, $L^*_0$, $L^*$, $\Delta_{off}$, $C_{waste}$ |
+| `cost.py` | Model shapes and hardware parameters supplied by `spec.py` | Library: $T_{it}$, $T_{res}$, $V$, $T_x$, $T^P_{rc}$, $T_{miss}$, $J$, $L_{free}$, $\Delta_{off}$, $C_{waste}$ |
 | `calibrate.py` | Plan 04's CSVs under `runs/micro/a40/` | `runs/model/params_a40.yaml`, T-M3 |
 | `thresholds.py` | Parameters (spec or calibrated), $\rho_P$ and $X_{eval}$ from `gap.py` | F-M2, F-M3, T-M2, T-M4, section 3.3 projections, `analysis/model/thresholds.yaml` |
 | `gap.py` | Project traces, parameters, plan 03 predictor scores, plan 04 E1 results | `runs/model/gap_<benchmark>.csv`, F-M1, F-M4, F-M5, F-M6, T-M5 |
 
 | Step | Work | Exit check |
 |---|---|---|
-| 1 | `cost.py` and tests | $\kappa$ = 114,688 B and $a$ = 229,376 for Qwen3-1.7B. $P_m$ matches the safetensors parameter count within 1%. Limit cases hold: $B_x \to \infty$, $\tau_x = 0$ and $M_r = 0$ make `reactive` equal the bound; $b = 0$ with equal GPUs gives $L^*_0 = \infty$; $J$ is monotone in $L$, $M_h$ and $M_r$; $M_h < \theta_r$ moves $M_h$ into the recompute term. The section 3.3 and section 7 worked values are reproduced from spec parameters. |
+| 1 | `cost.py` and tests | $\kappa$ = 114,688 B and $a$ = 229,376 for Qwen3-1.7B. $P_m$ matches the unique safetensors parameter count within 1%. Limit cases hold: $B_x \to \infty$, $\tau_x = 0$ and $M_r = 0$ make `reactive` equal the bound; $b = 0$ with equal GPUs gives $L^*_0 = \infty$; $J$ is nondecreasing in $L$, $M_h$ and $M_r$ within each refresh branch; $M_h < \theta_r$ moves $M_h$ into the recompute term. The section 3.3 and section 7 worked values are reproduced from spec parameters. |
 | 2 | `thresholds.py` with spec parameters | F-M2, F-M3 and T-M2 drafted. A spec-parameter `thresholds.yaml` with $\rho_P = 0.2$ and $X_{eval} = 16\text{k}$ is committed so plan 03's functional runs can start. |
 | 3 | `gap.py` on the project traces with spec parameters | The bound is at most every policy's cost on every resume. F-M1 and F-M4 to F-M6 drafted. |
 | 4 | `calibrate.py` on plan 04's A40 microbenchmarks | The acceptance criteria in section 4.2 are met, or the misses are replaced by interpolation and documented. |
