@@ -125,11 +125,27 @@ python -m capture.job --profile "$PROFILE" --resume "$RUN_ID" --detach
 
 Run capture tests with `uv run --locked --group capture pytest tests/test_capture*.py`. On Linux, `tests/test_capture_job.py` tests supervisor disconnect, both stop modes, resume and stall/error reporting without a GPU, Docker, or a model server.
 
+### Capture a supplemental batch
+
+From the updated checkout on `agent-box`, with the same environment as above, use a new run ID and name the completed source run:
+
+```bash
+python -m capture.job --profile capture/profiles/linux-4090.yaml \
+  --run-id ws02-swe-extra-20 --supplement-from ws02-overnight-20261204 \
+  --benchmark swebench-verified --task-count 20 --detach
+```
+
+The runner takes the next 20 IDs in the source's frozen order. It skips every previously attempted task for that benchmark, including infrastructure failures. It reuses frozen SWE-bench image digests and resolves any missing ones for the selected tasks. The inputs must match the source's pins. Selection can go beyond the original cap but cannot exceed the remaining split.
+
+For another disjoint batch, use the most recent completed supplemental run for that benchmark as the source. It carries forward the prior exclusions. Using the same source twice selects overlapping tasks.
+
+The runner processes the full batch without stopping at the regular coverage targets. Only validated sessions are published, so the accepted count can be smaller than the task count. A batch with no accepted sessions fails. Its manifest records the source run, source manifest, task-list and ledger hashes, and the exclusions. The run has its own ledger, accepted JSONL and archive; it does not modify the source. `--resume NEW_RUN_ID --detach` continues an interrupted batch without reselecting tasks. Omit the selection flags and `--until` when resuming.
+
 ### Host and preflight
 
 The [linux-4090 profile](../capture/profiles/linux-4090.yaml) sets the capture root, port, networks, resource limits, concurrency and stage budgets on `agent-box`. At concurrency two, preflight requires at least 10 CPUs and 40 GiB: two task sandboxes at 2 CPUs and 8 GiB each, retrieval at 2 CPUs and 8 GiB, and a 4-CPU, 16-GiB reserve. Smoke samples peak sandbox and retrieval memory with Docker stats.
 
-The runner takes the [exclusive host lock](05_tools_and_conventions.md#exclusive-single-task-rule) before touching Docker or the GPU and holds it through capture, acceptance, cleanup and local archive packing. Host preflight requires responsive Docker, an idle host (no running containers or GPU compute processes), and one RTX 4090 on x86_64. Service preflight checks the context size, streamed token IDs and usage, the non-thinking prompt suffix, and same-seed response content against the stock model path. It inspects throwaway containers for both benchmarks and runs the retrieval checks described above.
+The runner takes the [exclusive host lock](05_tools_and_conventions.md#exclusive-single-task-rule) before touching Docker or the GPU and holds it through capture, acceptance, cleanup and local archive packing. Host preflight requires responsive Docker, an idle host (no running containers or GPU compute processes), and one RTX 4090 on x86_64. Service preflight checks the context size, streamed token IDs and usage, the non-thinking prompt suffix, and same-seed response content against the stock model path. It inspects throwaway containers for the selected benchmarks and runs the retrieval checks when BrowseComp-Plus is selected.
 
 ### Task selection
 

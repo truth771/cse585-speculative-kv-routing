@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from runpy import run_path
 from threading import Event, Lock, Thread
@@ -57,7 +57,18 @@ from capture.sandbox import (
     swe_image,
     swe_image_is_local,
 )
-from capture.tasks import BCP, BENCHMARKS, SWE, Task, freeze, load_prompts, serialize
+from capture.tasks import (
+    BCP,
+    BENCHMARKS,
+    SUPPLEMENT,
+    SWE,
+    SupplementRequest,
+    Task,
+    freeze,
+    load_prompts,
+    serialize,
+    supplemental_tasks,
+)
 from capture.validate import validate
 from common.util import sha256_file
 from traces.convert_minisweagent import MiniSweAgentConverter
@@ -248,39 +259,60 @@ def _probe_sandbox(
         events.close()
 
 
-def _freeze_tasks(
+def _pin_tasks(
+    run_dir: Path,
+    selection: dict[str, list[Task]],
+    images: dict[str, str],
+) -> dict[str, list[Task]]:
+    frozen = {}
+    for benchmark, tasks in selection.items():
+        selected = [task for task in tasks if task.stage]
+
+        if benchmark == SWE:
+            unpinned = [task for task in selected if task.image is None]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                resolved = pool.map(swe_image, [task.task_id for task in unpinned])
+                pins = {task.task_id: image for task, image in zip(unpinned, resolved, strict=True)}
+        else:
+            pins = {task.task_id: images[BCP] for task in selected}
+
+        frozen[benchmark] = [
+            replace(task, image=pins[task.task_id]) if task.task_id in pins else task for task in tasks
+        ]
+        write_json(run_dir / "tasks" / f"{benchmark}.json", serialize(frozen[benchmark]))
+    return frozen
+
+
+def _prepare_tasks(
     run_dir: Path,
     prompts: dict[str, dict[str, str]],
     inputs: dict[str, Any],
     images: dict[str, str],
-    resume: bool,
-) -> dict[str, list[Task]]:
-    frozen = {}
-    for benchmark in BENCHMARKS:
-        path = run_dir / "tasks" / f"{benchmark}.json"
-        if resume:
-            frozen[benchmark] = [Task(**row) for row in json.loads(path.read_text())]
-            continue
+    has_manifest: bool,
+    supplement: SupplementRequest | None,
+) -> tuple[dict[str, list[Task]], dict[str, Any] | None]:
+    provenance = None
+    if has_manifest:
+        tasks = {
+            benchmark: [Task(**row) for row in json.loads((run_dir / "tasks" / f"{benchmark}.json").read_text())]
+            for benchmark in prompts
+        }
+        if supplement:
+            previous_manifest = json.loads((run_dir / "manifest.json").read_text())
+            provenance = previous_manifest["supplement"] | asdict(supplement)
+        return tasks, provenance
 
-        tasks = freeze(benchmark, prompts[benchmark], inputs["pins"]["salt"])
-        selected = [task for task in tasks if task.stage]
-
-        if benchmark == SWE:
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                selected = [
-                    replace(task, image=image)
-                    for task, image in zip(
-                        selected,
-                        pool.map(swe_image, [task.task_id for task in selected]),
-                        strict=True,
-                    )
-                ]
-        else:
-            selected = [replace(task, image=images[BCP]) for task in selected]
-
-        frozen[benchmark] = selected + tasks[len(selected) :]
-        write_json(path, serialize(frozen[benchmark]))
-    return frozen
+    if supplement:
+        benchmark = supplement.benchmark
+        selected, source = supplemental_tasks(
+            run_dir.parent / supplement.source_run_id, benchmark, supplement.task_count, inputs, prompts[benchmark]
+        )
+        selection = {benchmark: selected}
+        provenance = source | asdict(supplement)
+    else:
+        salt = inputs["pins"]["salt"]
+        selection = {benchmark: freeze(benchmark, rows, salt) for benchmark, rows in prompts.items()}
+    return _pin_tasks(run_dir, selection, images), provenance
 
 
 def _capture_block(
@@ -451,6 +483,7 @@ def _summarize(
     coverage = coverage_report(run_dir, benchmark, plans)
 
     return identity | {
+        "accepted_sessions": len(plans),
         "replayable_sessions": coverage["replayable_sessions"],
         "long_outputs": coverage["long_outputs"],
         "expand": coverage["expand"],
@@ -476,9 +509,8 @@ def _handoff_matches_report(run_dir: Path, benchmark: str) -> bool:
 
     try:
         report = json.loads(validation.read_text())
-        return (
-            report["candidate_sha256"] == sha256_file(candidate)
-            and report["accepted_sha256"] == sha256_file(accepted)
+        return report["candidate_sha256"] == sha256_file(candidate) and report["accepted_sha256"] == sha256_file(
+            accepted
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -520,18 +552,21 @@ def _stages(
     decisions = json.loads(path.read_text()) if path.exists() else []
     completed = {(row["stage"], row["benchmark"], row["block"]): row for row in decisions if row["complete"]}
 
-    code = Path(inputs["paths"]["code"])
-    query_template = run_path(str(code / "search_agent" / "prompts.py"))["QUERY_TEMPLATE"]
-    prompts[BCP] = {key: query_template.format(Question=value) for key, value in prompts[BCP].items()}
+    if BCP in tasks:
+        code = Path(inputs["paths"]["code"])
+        query_template = run_path(str(code / "search_agent" / "prompts.py"))["QUERY_TEMPLATE"]
+        prompts[BCP] = {key: query_template.format(Question=value) for key, value in prompts[BCP].items()}
 
-    for stage in STAGES[: STAGES.index(until) + 1]:
+    stages = (SUPPLEMENT,) if until == SUPPLEMENT else STAGES[: STAGES.index(until) + 1]
+    for stage in stages:
         smoke_failures = []
         progress(f"{stage}: model warmup")
-        _probe_model(run_dir / "vllm" / f"warmup-{stage}.jsonl", api_base, configs[SWE], parity=False)
-        deadline = time.monotonic() + profile["stage_budget_s"][stage]
+        _probe_model(run_dir / "vllm" / f"warmup-{stage}.jsonl", api_base, next(iter(configs.values())), parity=False)
+        budget_stage = "expansion" if stage == SUPPLEMENT else stage
+        deadline = time.monotonic() + profile["stage_budget_s"][budget_stage]
 
         with _memory_probe(run_dir, owner, stage == "smoke"):
-            for benchmark in BENCHMARKS:
+            for benchmark in tasks:
                 previous = completed.get(("pilot", benchmark, 0))
                 if stage == "expansion" and previous and not previous["expand"]:
                     continue
@@ -607,9 +642,11 @@ def _stages(
     progress("checking replay handoff")
     latest = _refresh_handoff(ledger, profile, decisions)
     if until == "expansion":
-        failed = [name for name in BENCHMARKS if latest[name]["expand"]]
+        failed = [name for name in tasks if latest[name]["expand"]]
         if failed:
             raise RuntimeError(f"coverage gate failed for {', '.join(failed)}; see {path}")
+    elif until == SUPPLEMENT and not any(row["accepted_sessions"] for row in latest.values()):
+        raise RuntimeError(f"supplemental batch produced no accepted sessions; see {run_dir / 'validation'}")
 
 
 def _load_profile(path: Path) -> dict[str, Any]:
@@ -698,25 +735,29 @@ def _capture_on_host(
         progress("starting vLLM")
         with _server(run_dir, inputs, profile["vllm_port"]) as (api_base, stop_server):
             progress("checking model and sandbox parity")
-            _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
+            _probe_model(run_dir / "preflight" / "model.jsonl", api_base, next(iter(configs.values())), parity=True)
 
-            with retrieval(
-                profile,
-                Path(inputs["paths"]["index"]) / "bm25",
-                images["retrieval"],
-                owner,
-            ) as service:
-                ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner, profile)
-                _probe_sandbox(run_dir, configs[BCP], profile, BCP, images[BCP], owner)
+            if BCP in tasks:
+                with retrieval(
+                    profile,
+                    Path(inputs["paths"]["index"]) / "bm25",
+                    images["retrieval"],
+                    owner,
+                ) as service:
+                    ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner, profile)
+                    _probe_sandbox(run_dir, configs[BCP], profile, BCP, images[BCP], owner)
 
-            image = tasks[SWE][0].image
-            if image is None:
-                raise ValueError("SWE-bench preflight task has no image pin")
-            already_pulled = swe_image_is_local(image)
+            image = None
+            if SWE in tasks:
+                image = next((task.image for task in tasks[SWE] if task.stage), None)
+                if image is None:
+                    raise ValueError("SWE-bench preflight task has no image pin")
+            pull = image is not None and not swe_image_is_local(image)
             try:
-                if not already_pulled:
-                    docker("pull", image)
-                _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
+                if image is not None:
+                    if pull:
+                        docker("pull", image)
+                    _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
                 _stages(
                     ledger,
                     profile,
@@ -732,7 +773,7 @@ def _capture_on_host(
                     progress,
                 )
             finally:
-                if not already_pulled:
+                if image is not None and pull:
                     prune_swe_image(image)
     finally:
         progress("cleaning up host services")
@@ -746,7 +787,14 @@ def _capture_on_host(
             raise RuntimeError("capture cleanup did not leave agent-box idle")
 
 
-def execute(profile_path: Path, run_dir: Path, resume: bool, until: str, progress: Callable[[str], None]) -> None:
+def execute(
+    profile_path: Path,
+    run_dir: Path,
+    resume: bool,
+    until: str,
+    progress: Callable[[str], None],
+    supplement: SupplementRequest | None = None,
+) -> None:
     """Run capture and acceptance while the lifecycle owner holds the host lock."""
     for name in ("agent", "minisweagent.environment", "httpx"):
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -762,12 +810,18 @@ def execute(profile_path: Path, run_dir: Path, resume: bool, until: str, progres
     progress("checking host and pinned inputs")
     host = _host_preflight(profile)
     inputs = verify(input_root(Path(profile["capture_root"])))
-    images = image_ids(inputs)
-    prompts = load_prompts(inputs["paths"])
+    benchmarks = (supplement.benchmark,) if supplement else BENCHMARKS
+    images = image_ids(inputs) if BCP in benchmarks else {}
+    prompts = load_prompts(inputs["paths"], benchmarks)
     progress("loading frozen task lists" if has_manifest else "freezing task lists")
-    tasks = _freeze_tasks(run_dir, prompts, inputs, images, has_manifest)
-    configs = {name: merged_config(name, inputs["pins"]) for name in BENCHMARKS}
-    manifest = build_manifest(run_dir, profile_path, inputs, images, request_sampling(inputs["pins"]), TEMPLATE_KWARGS)
+
+    tasks, provenance = _prepare_tasks(run_dir, prompts, inputs, images, has_manifest, supplement)
+    configs = {name: merged_config(name, inputs["pins"]) for name in benchmarks}
+    manifest = build_manifest(
+        run_dir, profile_path, inputs, images, request_sampling(inputs["pins"]), TEMPLATE_KWARGS, benchmarks
+    )
+    if provenance is not None:
+        manifest["supplement"] = provenance
 
     with (
         Ledger(run_dir, resume=has_manifest, verify_resume=lambda: verify_resume(run_dir, manifest)) as ledger,

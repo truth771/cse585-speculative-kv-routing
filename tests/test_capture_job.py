@@ -29,7 +29,7 @@ from capture.job import cli
 from capture.ledger import Ledger, write_json
 from capture.process import OWNER_ENV, reap_owned_processes
 
-def run(profile, run_dir, resume, until, progress):
+def run(profile, run_dir, resume, until, progress, supplement):
     if os.environ.get("CAPTURE_TEST_FAIL"):
         raise RuntimeError("test preflight failed")
     owner = "test-owner-" + str(run_dir)

@@ -19,7 +19,6 @@ from typing import Any
 import yaml
 
 from capture.ledger import write_json
-from capture.tasks import BENCHMARKS
 from common.config import REPO_ROOT
 from common.util import git_commit, sha256_file
 from deploy.capture_env import capture as capture_environment
@@ -32,16 +31,18 @@ def build_manifest(
     images: dict[str, str],
     sampling: dict[str, float | int],
     template_kwargs: dict[str, Any],
+    benchmarks: tuple[str, ...],
 ) -> dict[str, Any]:
     """Fingerprint capture inputs and the implementation that consumes them.
 
     Args:
-        run_dir: Run directory containing both frozen benchmark task lists.
+        run_dir: Run directory containing the frozen task lists.
         profile_path: Capture profile used to configure the run.
         inputs: Verified input pins and file digests.
         images: Resolved sandbox image IDs.
         sampling: Effective generation settings.
         template_kwargs: Effective chat template options.
+        benchmarks: Benchmarks included in capture.
 
     Returns:
         The manifest to persist and compare on resume.
@@ -70,7 +71,7 @@ def build_manifest(
         "pins": inputs["pins"],
         "input_sha256": inputs["sha256"],
         "images": images,
-        "task_list_sha256": {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in BENCHMARKS},
+        "task_list_sha256": {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in benchmarks},
         "sampling": sampling,
         "chat_template_kwargs": template_kwargs,
         "uv_lock_sha256": sha256_file(REPO_ROOT / "uv.lock"),

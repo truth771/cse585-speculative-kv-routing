@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from capture import job
 from capture.ledger import Ledger, write_json
-from capture.tasks import BCP, SWE, Task
+from capture.tasks import BCP, SUPPLEMENT, SWE, SupplementRequest, Task
 from common.util import sha256_file
 
 
@@ -92,15 +97,14 @@ def test_resume_before_manifest_rebuilds_setup(
 ) -> None:
     profile = {"capture_root": str(tmp_path), "host_label": "test"}
     recovered = []
-    froze = []
     captured = []
     monkeypatch.setattr(run, "_load_profile", lambda _: profile)
     monkeypatch.setattr(run, "_recover_services", recovered.append)
     monkeypatch.setattr(run, "_host_preflight", lambda _: {})
-    monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17}, "paths": {}})
-    monkeypatch.setattr(run, "image_ids", lambda _: {})
-    monkeypatch.setattr(run, "load_prompts", lambda _: {})
-    monkeypatch.setattr(run, "_freeze_tasks", lambda _dir, _prompts, _inputs, _images, resume: froze.append(resume))
+    monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17, "salt": "test"}, "paths": {}})
+    monkeypatch.setattr(run, "image_ids", lambda _: {BCP: "bcp-image"})
+    monkeypatch.setattr(run, "load_prompts", lambda *_: {SWE: {"swe-task": "prompt"}, BCP: {"bcp-task": "prompt"}})
+    monkeypatch.setattr(run, "swe_image", lambda _: "swe-image")
     monkeypatch.setattr(run, "merged_config", lambda *_: {})
     monkeypatch.setattr(run, "build_manifest", lambda *_: {"identity": "test"})
     monkeypatch.setattr(
@@ -111,7 +115,9 @@ def test_resume_before_manifest_rebuilds_setup(
 
     run.execute(tmp_path / "profile.yaml", tmp_path, True, "smoke", lambda _: None)
     assert recovered == [tmp_path]
-    assert froze == [False]
+    assert json.loads((tmp_path / "tasks" / f"{SWE}.json").read_text()) == [
+        {"task_id": "swe-task", "stage": "smoke", "image": "swe-image"},
+    ]
     assert captured == [tmp_path]
     assert (tmp_path / "manifest.json").is_file()
 
@@ -227,8 +233,17 @@ def test_confirmed_retrieval_outage_closes_attempt_without_retrying(
     with Ledger(tmp_path) as ledger:
         with pytest.raises(RuntimeError, match="resume the run after host recovery"):
             run._capture_block(
-                ledger, BCP, tasks, {"failed": "prompt"}, {}, {"concurrency": 1, "host_label": "test"},
-                "api", "owner", float("inf"), "retrieval", stop_server.set,
+                ledger,
+                BCP,
+                tasks,
+                {"failed": "prompt"},
+                {},
+                {"concurrency": 1, "host_label": "test"},
+                "api",
+                "owner",
+                float("inf"),
+                "retrieval",
+                stop_server.set,
             )
         (history,) = ledger.histories(BCP)
         assert [(row["task_id"], row["termination"]) for row in history] == [("failed", "infra_failed")]
@@ -319,3 +334,193 @@ def test_missing_handoff_is_rebuilt_without_rerunning_completed_stages(
 
     assert rebuilt == [(SWE, "pilot"), (BCP, "pilot")]
     assert [row["long_outputs"] for row in json.loads((tmp_path / "stages.json").read_text())[-2:]] == [2, 2]
+
+
+def test_supplemental_resume_keeps_selection_without_reopening_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
+    directory = tmp_path / "host" / "supplement"
+    request = SupplementRequest("baseline", SWE, 2)
+    tasks = [
+        Task("used", None),
+        Task("new2", SUPPLEMENT, "original-image:new2"),
+        Task("new1", SUPPLEMENT),
+        Task("later", None, "original-image:later"),
+    ]
+    selections = []
+    image_requests = []
+    captures = []
+
+    def select(source: Path, benchmark: str, count: int, _inputs: dict, _ids: object) -> tuple:
+        selections.append((source, benchmark, count))
+        return tasks, {"excluded_task_ids": ["used"]}
+
+    def image_for(task_id: str) -> str:
+        image_requests.append(task_id)
+        return f"image:{task_id}"
+
+    def capture(ledger: Ledger, _profile: dict, _inputs: dict, _images: dict, tasks: dict, *args: object) -> None:
+        captures.append(tasks)
+        if attempt := ledger.start(SWE, "new2", SUPPLEMENT):
+            write_json(ledger.attempt_path(attempt) / "result.json", {"termination": "submitted"})
+            ledger.end(attempt, "submitted")
+
+    monkeypatch.setattr(run, "_load_profile", lambda _: {"capture_root": str(tmp_path), "host_label": "host"})
+    monkeypatch.setattr(run, "_recover_services", lambda _: None)
+    monkeypatch.setattr(run, "_host_preflight", lambda _: {})
+    monkeypatch.setattr(run, "verify", lambda _: {"pins": {"seed": 17}, "paths": {}, "sha256": {}})
+    monkeypatch.setattr(run, "load_prompts", lambda *_: {SWE: {task.task_id: "prompt" for task in tasks}})
+    monkeypatch.setattr(run, "supplemental_tasks", select)
+    monkeypatch.setattr(run, "swe_image", image_for)
+    monkeypatch.setattr(run, "merged_config", lambda *_: {})
+    monkeypatch.setattr(
+        run, "write_run_metadata", lambda path, manifest, *_: write_json(path / "manifest.json", manifest)
+    )
+    monkeypatch.setattr(run, "_capture_on_host", capture)
+    monkeypatch.setattr(run, "finish", lambda *_: None)
+    profile = tmp_path / "profile.yaml"
+    write_json(profile, {})
+
+    run.execute(profile, directory, False, SUPPLEMENT, lambda _: None, request)
+    run.execute(profile, directory, True, SUPPLEMENT, lambda _: None, request)
+
+    assert selections == [(directory.parent / "baseline", SWE, 2)]
+    assert image_requests == ["new1"]
+    expected = [replace(task, image="image:new1") if task.task_id == "new1" else task for task in tasks]
+    assert captures == [{SWE: expected}, {SWE: expected}]
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["supplement"] == {
+        "source_run_id": "baseline",
+        "benchmark": SWE,
+        "task_count": 2,
+        "excluded_task_ids": ["used"],
+    }
+    assert set(manifest["task_list_sha256"]) == {SWE}
+    assert list((directory / "tasks").iterdir()) == [directory / "tasks" / f"{SWE}.json"]
+
+    with pytest.raises(ValueError, match="changed since capture started"):
+        run.execute(profile, directory, True, SUPPLEMENT, lambda _: None, replace(request, task_count=3))
+
+
+@pytest.mark.parametrize("benchmark", [SWE, BCP])
+def test_supplement_runs_requested_batch_without_regular_coverage_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType, benchmark: str
+) -> None:
+    tasks = [Task(str(i), SUPPLEMENT, "image") for i in range(25)]
+    blocks = []
+
+    def capture(_ledger: Ledger, name: str, block: list[Task], *_args: object) -> bool:
+        blocks.append((name, block))
+        return True
+
+    monkeypatch.setattr(run, "_capture_block", capture)
+    monkeypatch.setattr(run, "_probe_model", lambda *_, **_options: None)
+    monkeypatch.setattr(run, "retrieval", lambda *_: nullcontext())
+    monkeypatch.setattr(run, "run_path", lambda _: {"QUERY_TEMPLATE": "{Question}"})
+    monkeypatch.setattr(run, "_summarize", lambda *args: args[-1] | {"accepted_sessions": 1, "expand": True})
+    monkeypatch.setattr(run, "_handoff_matches_report", lambda *_: True)
+
+    with Ledger(tmp_path) as ledger:
+        run._stages(
+            ledger,
+            profile={"stage_budget_s": {"expansion": 1}},
+            inputs={"paths": {"code": str(tmp_path), "index": str(tmp_path)}},
+            images={"retrieval": "retrieval-image"},
+            tasks={benchmark: tasks},
+            prompts={benchmark: {}},
+            configs={benchmark: {}},
+            api_base="api",
+            stop_server=lambda: None,
+            owner="owner",
+            until=SUPPLEMENT,
+        )
+
+    assert blocks == [(benchmark, tasks)]
+
+
+def test_supplement_cli_persists_request_and_resumes_with_same_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "profile.yaml"
+    write_json(profile, {"capture_root": str(tmp_path), "host_label": "host"})
+    monkeypatch.setenv("CAPTURE_ROOT", str(tmp_path))
+    run_dir = tmp_path / "host" / "extra"
+    launches = []
+
+    def execute(
+        _profile: Path,
+        path: Path,
+        resume: bool,
+        until: str,
+        _progress: Callable[[str], None],
+        request: SupplementRequest | None,
+    ) -> None:
+        assert path == run_dir
+        launches.append((resume, until, request))
+
+    monkeypatch.setattr(job, "process_identity", lambda pid: {"pid": pid})
+    monkeypatch.setattr(job.os, "umask", lambda _: None)
+    args = ["capture.job", "--profile", str(profile)]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*args, "--run-id", "extra", "--supplement-from", "baseline", "--benchmark", SWE, "--task-count", "20"],
+    )
+    job.cli(execute, tmp_path / "host.lock")
+    monkeypatch.setattr(sys, "argv", [*args, "--resume", run_dir.name])
+    job.cli(execute, tmp_path / "host.lock")
+
+    request = SupplementRequest("baseline", SWE, 20)
+    assert launches == [(False, SUPPLEMENT, request), (True, SUPPLEMENT, request)]
+    assert job.snapshot(run_dir, 30)["status"] == "complete"
+
+    monkeypatch.setattr(sys, "argv", [*args, "--resume", run_dir.name, "--until", "expansion"])
+    with pytest.raises(SystemExit) as error:
+        job.cli(execute, tmp_path / "host.lock")
+    assert error.value.code == 1
+
+
+def test_detached_worker_receives_supplemental_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    profile = tmp_path / "profile.yaml"
+    write_json(profile, {"capture_root": str(tmp_path), "host_label": "host"})
+    monkeypatch.setenv("CAPTURE_ROOT", str(tmp_path))
+    worker = """
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+from capture import job
+from capture.ledger import write_json
+
+job.process_identity = lambda pid: {"pid": pid}
+
+def capture(_profile, run_dir, resume, until, _progress, supplement):
+    write_json(run_dir / "received.json", {"until": until, "supplement": asdict(supplement), "resume": resume})
+
+job.cli(capture, Path(sys.argv.pop(1)))
+"""
+    command = [sys.executable, "-c", worker, str(tmp_path / "host.lock"), "--profile", str(profile)]
+    subprocess.run(
+        [
+            *command,
+            "--run-id",
+            "extra",
+            "--supplement-from",
+            "baseline",
+            "--benchmark",
+            SWE,
+            "--task-count",
+            "20",
+            "--detach",
+        ],
+        check=True,
+        timeout=5,
+    )
+    subprocess.run([*command, "--watch", "extra", "--interval", "1"], check=True, timeout=5)
+
+    receipt = tmp_path / "host" / "extra" / "received.json"
+    assert json.loads(receipt.read_text()) == {
+        "until": SUPPLEMENT,
+        "supplement": {"source_run_id": "baseline", "benchmark": SWE, "task_count": 20},
+        "resume": False,
+    }

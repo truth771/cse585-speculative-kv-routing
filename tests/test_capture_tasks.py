@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import sys
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from capture import tasks as task_module
-from capture.tasks import BCP, SWE, freeze, load_prompts
+from capture.ledger import write_json
+from capture.tasks import BCP, SUPPLEMENT, SWE, Task, freeze, load_prompts, serialize, supplemental_tasks
+from common.util import sha256_file, write_jsonl
 
 PROMPT_PATHS = {"swebench": "unused", "queries": "unused"}
 
@@ -90,3 +93,61 @@ def test_rejects_splits_below_capture_cap(prompt_rows: dict[str, list[dict[str, 
 
     with pytest.raises(ValueError, match=f"{benchmark} test split needs at least 102 tasks; got 101"):
         load_prompts(PROMPT_PATHS)
+
+
+@pytest.fixture
+def source_run(tmp_path: Path) -> tuple[Path, dict[str, Any], list[str]]:
+    source = tmp_path / "baseline"
+    ids = ["f", "b", "c", "a", "e", "d"]
+    tasks = source / "tasks" / f"{SWE}.json"
+    write_json(tasks, serialize([Task(task_id, None) for task_id in ids]))
+    write_json(source / "status.json", {"status": "complete"})
+    inputs = {"pins": {"seed": 17}, "sha256": {"fixture": "digest"}}
+    write_json(
+        source / "manifest.json",
+        {
+            "run_id": source.name,
+            "host_label": source.parent.name,
+            "pins": inputs["pins"],
+            "input_sha256": inputs["sha256"],
+            "task_list_sha256": {SWE: sha256_file(tasks)},
+            "supplement": {"benchmark": SWE, "excluded_task_ids": ["b"]},
+        },
+    )
+    write_jsonl(
+        source / "ledger.jsonl",
+        [
+            {"event": "start", "benchmark": SWE, "task_id": "f"},
+            {"event": "end", "benchmark": SWE, "task_id": "f", "termination": "infra_failed"},
+            {"event": "start", "benchmark": BCP, "task_id": "e"},
+        ],
+    )
+    return source, inputs, ids
+
+
+def test_supplement_follows_frozen_order_and_excludes_all_prior_attempts(
+    source_run: tuple[Path, dict[str, Any], list[str]],
+) -> None:
+    source, inputs, ids = source_run
+    before = {path: sha256_file(path) for path in source.rglob("*.json*")}
+
+    tasks, receipt = supplemental_tasks(source, SWE, 3, inputs, reversed(ids))
+
+    assert [task.task_id for task in tasks] == ids
+    assert [task.task_id for task in tasks if task.stage == SUPPLEMENT] == ["c", "a", "e"]
+    assert receipt["excluded_task_ids"] == ["b", "f"]
+    assert receipt["source_ledger_sha256"] == before[source / "ledger.jsonl"]
+    assert all(sha256_file(path) == digest for path, digest in before.items())
+
+
+def test_supplement_rejects_count_above_remaining(source_run: tuple[Path, dict[str, Any], list[str]]) -> None:
+    source, inputs, ids = source_run
+    with pytest.raises(ValueError, match="4 unused tasks"):
+        supplemental_tasks(source, SWE, 5, inputs, ids)
+
+
+def test_supplement_rejects_modified_frozen_order(source_run: tuple[Path, dict[str, Any], list[str]]) -> None:
+    source, inputs, ids = source_run
+    write_json(source / "tasks" / f"{SWE}.json", serialize([Task(task_id, None) for task_id in reversed(ids)]))
+    with pytest.raises(ValueError, match="task list does not match its manifest"):
+        supplemental_tasks(source, SWE, 1, inputs, ids)

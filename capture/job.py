@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -22,12 +23,14 @@ import yaml
 
 from capture.ledger import write_json
 from capture.process import process_identity, signal_process
+from capture.tasks import BENCHMARKS, SUPPLEMENT, SupplementRequest
 
 HOST_LOCK = Path("/var/lock/agent-box.lock")
 STAGES = ("smoke", "pilot", "expansion")
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _JOB_LOCK = "job.lock"
 _JOB_STATE = "job.json"
+RunCapture = Callable[[Path, Path, bool, str, Callable[[str], None], SupplementRequest | None], None]
 
 
 class JobError(RuntimeError):
@@ -137,7 +140,7 @@ class Job:
 
 def _execute(
     job: Job,
-    run: Callable[..., None],
+    run: RunCapture,
     profile: Path,
     run_dir: Path,
     resume: bool,
@@ -156,7 +159,9 @@ def _execute(
     signal.signal(signal.SIGINT, interrupt)
     try:
         job.update(status="running", process=process_identity(os.getpid()))
-        run(profile, run_dir, resume, job.state["until"], job.progress)
+        until = job.state["until"]
+        request = _supplement_request(job.state.get("supplement"), run_dir.name) if until == SUPPLEMENT else None
+        run(profile, run_dir, resume, until, job.progress, request)
     except KeyboardInterrupt:
         job.update(status="interrupted")
         raise SystemExit(130) from None
@@ -210,7 +215,18 @@ def _observe(run_dir: Path, args: argparse.Namespace) -> None:
         time.sleep(args.interval)
 
 
-def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
+def _supplement_request(value: object, run_id: str) -> SupplementRequest:
+    if not isinstance(value, dict):
+        raise JobError("missing supplemental launch settings")
+    source, benchmark, count = (value.get(key) for key in ("source_run_id", "benchmark", "task_count"))
+    if not isinstance(source, str) or not _COMPONENT.fullmatch(source) or source == run_id:
+        raise JobError("--supplement-from must be a safe run ID distinct from the new run ID")
+    if benchmark not in BENCHMARKS or type(count) is not int or count < 1:
+        raise JobError("--supplement-from requires --benchmark and a positive --task-count")
+    return SupplementRequest(source, benchmark, count)
+
+
+def cli(run: RunCapture, host_lock: Path = HOST_LOCK) -> None:
     """Run the lifecycle CLI with a callback that owns workload-specific recovery."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
@@ -220,6 +236,9 @@ def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
     parser.add_argument("--detach", action="store_true", help="run in a new session and log to the run directory")
     parser.add_argument("--force", action="store_true", help="with --stop, abandon graceful shutdown")
     parser.add_argument("--until", choices=STAGES)
+    parser.add_argument("--supplement-from", metavar="ID", help="take unused tasks from a completed capture")
+    parser.add_argument("--benchmark", choices=BENCHMARKS, help="benchmark for supplemental capture")
+    parser.add_argument("--task-count", type=int, help="number of new tasks for supplemental capture")
     parser.add_argument("--interval", type=int, default=60, help="seconds between watch snapshots")
     parser.add_argument("--stall-after", type=int, default=1800, help="seconds without progress to flag a stall")
     parser.add_argument("--_worker-locks", nargs=3, help=argparse.SUPPRESS)
@@ -228,6 +247,12 @@ def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
         parser.error("--interval and --stall-after must be positive")
     if args.force and not args.stop:
         parser.error("--force requires --stop")
+    new_supplement = args.supplement_from is not None
+    if new_supplement:
+        if args.resume or args.status or args.watch or args.stop or args.until:
+            parser.error("--supplement-from is only for a new run and cannot be combined with --until")
+    elif args.benchmark is not None or args.task_count is not None:
+        parser.error("--benchmark and --task-count require --supplement-from")
 
     try:
         parent = _profile_directory(args.profile)
@@ -258,6 +283,13 @@ def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
                 _execute(Job(path, _read(path)), run, args.profile, run_dir, bool(args.resume))
             return
 
+        request = None
+        if new_supplement:
+            request = _supplement_request(
+                {"source_run_id": args.supplement_from, "benchmark": args.benchmark, "task_count": args.task_count},
+                run_id,
+            )
+
         with _lock(host_lock) as host:
             if args.resume:
                 if not run_dir.is_dir():
@@ -268,11 +300,19 @@ def cli(run: Callable[..., None], host_lock: Path = HOST_LOCK) -> None:
                 except FileExistsError:
                     raise JobError(f"run directory already exists: {run_dir}; use --resume") from None
             with _lock(run_dir / _JOB_LOCK) as lock:
-                old_until = _read(path).get("until") or _read(run_dir / "status.json").get("until")
+                previous = _read(path)
+                old_until = previous.get("until") or _read(run_dir / "status.json").get("until")
+                if old_until == SUPPLEMENT:
+                    saved_request = previous.get("supplement") or _read(run_dir / "manifest.json").get("supplement")
+                    request = _supplement_request(saved_request, run_id)
+                if request and args.until:
+                    raise JobError("cannot change the endpoint of a supplemental run; resume without --until")
                 if args.until and old_until in STAGES and STAGES.index(args.until) < STAGES.index(old_until):
                     raise JobError(f"cannot resume to an earlier stage ({args.until}); use {old_until} or later")
                 job = Job(path, {})
-                job.update(status="launching", phase="startup", until=args.until or old_until or "expansion")
+                until = SUPPLEMENT if request else args.until or old_until or "expansion"
+                settings = {"supplement": asdict(request)} if request else {}
+                job.update(status="launching", phase="startup", until=until, **settings)
                 if args.detach:
                     fds = (host.fileno(), lock.fileno())
                     try:
