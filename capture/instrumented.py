@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -109,7 +109,7 @@ class InstrumentedTextModel(LitellmTextbasedModel):
             self._observe(error.messages, "format_error")
             raise
 
-    def _observe(self, messages: list[dict[str, Any]], kind: str) -> None:
+    def _observe(self, messages: Iterable[dict[str, Any]], kind: str) -> None:
         for message in messages:
             self.events.record(
                 "observation",
@@ -223,7 +223,10 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
     def _start_container(self) -> None:
         super()._start_container()
         try:
-            self.inspect = json.loads(docker("inspect", self.container_id))[0]
+            container_id = self.container_id
+            if container_id is None:
+                raise RuntimeError("Docker did not return a task container ID")
+            self.inspect = json.loads(docker("inspect", container_id))[0]
             self.image_env = (
                 json.loads(
                     docker(
@@ -239,7 +242,7 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
 
             self.events.record(
                 "sandbox",
-                container_id=self.container_id,
+                container_id=container_id,
                 inspect=self.inspect,
                 image_env=self.image_env,
             )

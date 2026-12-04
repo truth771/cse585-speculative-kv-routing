@@ -120,15 +120,15 @@ def _trajectory(attempt: RawAttempt, observation_template: Template) -> None:
             f"call {idx}: response does not match trajectory",
         )
         actions = extra["actions"]
-        _require(
-            len(actions) == 1
-            and tool is not None
-            and actions[0]["command"] == tool["command"]
-            and type(tool["returncode"]) is int
-            and isinstance(tool["raw_output"], str)
-            and isinstance(tool["submitted"], bool),
-            f"call {idx}: tool event does not match the action",
-        )
+        if (
+            tool is None
+            or len(actions) != 1
+            or actions[0]["command"] != tool["command"]
+            or type(tool["returncode"]) is not int
+            or not isinstance(tool["raw_output"], str)
+            or not isinstance(tool["submitted"], bool)
+        ):
+            raise ValueError(f"call {idx}: tool event does not match the action")
 
         if tool["submitted"]:
             lines = tool["raw_output"].lstrip().splitlines(keepends=True)
@@ -144,7 +144,8 @@ def _trajectory(attempt: RawAttempt, observation_template: Template) -> None:
             )
             continue
 
-        _require(observation is not None and observation["kind"] == "tool", f"call {idx}: missing observation")
+        if observation is None or observation["kind"] != "tool":
+            raise ValueError(f"call {idx}: missing observation")
         _tool_observation(idx, messages[cursor], observation, tool, observation_template)
         cursor += 1
 
@@ -389,7 +390,8 @@ def validate(
                 _require(len(raw.sandbox) == 1, "expected one sandbox inspection")
                 assert_isolated(raw.sandbox[0]["inspect"], benchmark, profile, raw.sandbox[0]["image_env"])
                 _requests(raw, converter.manifest)
-                _require(observation_template is not None, "missing observation template")
+                if observation_template is None:
+                    raise ValueError("missing observation template")
                 _trajectory(raw, observation_template)
                 _require(session_id in sessions, "replayable closed attempt has no converted session")
                 full_lengths[session_id] = _continuity(raw, sessions[session_id], converter)

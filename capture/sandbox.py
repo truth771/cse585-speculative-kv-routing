@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -314,7 +314,7 @@ def retrieval(
     index: Path,
     image: str,
     owner: str,
-) -> Iterator[str]:
+) -> Generator[str, None, None]:
     """Start the shared retrieval service and remove its container on exit.
 
     Args:

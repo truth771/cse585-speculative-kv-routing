@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, RepoFile, snapshot_download
 
 from common.util import sha256_file
 from deploy.capture_env import read_lock, read_model_pin
@@ -77,7 +77,7 @@ def _inventory(path: Path) -> dict[str, str]:
 def _verify_upstream(path: Path, pin: dict[str, str], inventory: dict[str, str]) -> None:
     entries = HfApi().list_repo_tree(pin["repo"], repo_type="dataset", revision=pin["revision"], recursive=True)
     for entry in entries:
-        if getattr(entry, "path", None) not in inventory:
+        if not isinstance(entry, RepoFile) or entry.path not in inventory:
             continue
         if entry.lfs:
             valid = inventory[entry.path] == entry.lfs.sha256
@@ -208,8 +208,9 @@ def verify(root: Path) -> dict[str, Any]:
     for package, version in {"mini-swe-agent": pins["harness"], "vllm": pins["vllm_version"]}.items():
         if metadata.version(package) != version:
             raise ValueError(f"{package} differs from its locked version {version}")
-    template = AutoTokenizer.from_pretrained(paths["model"], local_files_only=True).chat_template
-    if hashlib.sha256(template.encode()).hexdigest() != pins["chat_template_sha256"]:
+    tokenizer = AutoTokenizer.from_pretrained(paths["model"], local_files_only=True)
+    template = tokenizer.chat_template if tokenizer is not None else None
+    if not isinstance(template, str) or hashlib.sha256(template.encode()).hexdigest() != pins["chat_template_sha256"]:
         raise ValueError("Qwen3 chat template hash differs from the pin")
 
     return inputs

@@ -83,9 +83,10 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
     tool_latencies_s: list[float] = []
     long_outputs = dropped_long_outputs = 0
 
-    def describe_tool(session_id: str, name: str, tokens: int, latency_s: float) -> None:
-        output_tokens_by_command[name].append(tokens)
-        tool_latencies_s.append(latency_s)
+    def describe_tool(session_id: str, name: str | None, tokens: int, latency_s: float | None) -> None:
+        output_tokens_by_command[name or "?"].append(tokens)
+        if latency_s is not None:
+            tool_latencies_s.append(latency_s)
         for threshold, ids in contributing.items():
             if tokens >= threshold:
                 reached[threshold] += 1

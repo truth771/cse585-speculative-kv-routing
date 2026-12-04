@@ -118,21 +118,23 @@ def _qwen3_messages(session: Session) -> list[dict[str, str]]:
 
 
 def _qwen3_render(tok: ChatTokenizer, messages: list[dict[str, str]]) -> list[int]:
-    return tok.encode(
-        tok.hf.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
+    rendered = tok.hf.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
     )
+    assert isinstance(rendered, str)
+    return tok.encode(rendered)
 
 
 @pytest.mark.tokenizer
 def test_qwen3_template_hash_pinned(qwen3_tokenizer: ChatTokenizer) -> None:
     from capture.pins import load_pins
 
-    assert sha256(qwen3_tokenizer.hf.chat_template.encode()).hexdigest() == load_pins()["chat_template_sha256"]
+    template = qwen3_tokenizer.hf.chat_template
+    assert isinstance(template, str)
+    assert sha256(template.encode()).hexdigest() == load_pins()["chat_template_sha256"]
 
 
 @pytest.mark.tokenizer

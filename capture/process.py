@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,9 @@ def process_identity(pid: int) -> dict[str, Any]:
 
 def signal_process(identity: dict[str, Any], sig: signal.Signals) -> bool:
     """Signal the recorded process if it still exists, without a PID reuse race."""
+    if sys.platform != "linux":
+        raise NotImplementedError("capture process control requires Linux")
+
     pid = identity["pid"]
     try:
         fd = os.pidfd_open(pid)
@@ -57,6 +61,9 @@ def _owned_pids(owner: str) -> list[int]:
 
 
 def _signal_owned(pid: int, owner: str, sig: signal.Signals) -> None:
+    if sys.platform != "linux":
+        raise NotImplementedError("capture process control requires Linux")
+
     try:
         fd = os.pidfd_open(pid)
         try:

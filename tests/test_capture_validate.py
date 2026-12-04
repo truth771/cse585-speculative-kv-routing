@@ -38,7 +38,7 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
 
     tok = CaptureTokenizer()
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
-    converter.tok = tok
+    monkeypatch.setattr(converter, "tok", tok, raising=False)
     converter.benchmark = BENCHMARK
     converter.source = f"{BENCHMARK}/mini-swe-agent/{HOST}"
     converter.tokenizer_name = "synthetic"
@@ -80,6 +80,7 @@ def _record_attempt(
     from capture.instrumented import message_hash
 
     record = ledger.start(BENCHMARK, task, "pilot")
+    assert record is not None
     path = ledger.attempt_path(record)
     start = {key: value for key, value in record.items() if key != "event"} | {
         "host_label": HOST,
@@ -253,7 +254,11 @@ def test_full_render_allows_literal_elision_marker_but_rejects_an_extra_wrapper(
 
 @pytest.mark.parametrize("failure", ["empty", "malformed", "template"])
 def test_invalid_snapshot_clears_previous_accepted_file(
-    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter, failure: str
+    tmp_path: Path,
+    validator: ModuleType,
+    converter: MiniSweAgentConverter,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     candidate = _candidate_path(tmp_path)
     accepted = _accepted_path(tmp_path)
@@ -267,7 +272,7 @@ def test_invalid_snapshot_clears_previous_accepted_file(
         elif failure == "malformed":
             candidate.write_text("{\n")
         else:
-            converter.tok.hf.chat_template = "locally changed template"
+            monkeypatch.setattr(converter.tok.hf, "chat_template", "locally changed template")
         report, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
 
     assert not plans and accepted.read_bytes() == b""

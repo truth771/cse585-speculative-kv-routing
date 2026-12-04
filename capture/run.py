@@ -17,7 +17,7 @@ import re
 import signal
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -114,7 +114,7 @@ def _host_preflight(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 @contextmanager
-def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[str, Callable[[], None]]]:
+def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Generator[tuple[str, Callable[[], None]], None, None]:
     pin = inputs["pins"]["model"]
     argv = [
         "vllm",
@@ -215,6 +215,8 @@ def _probe_model(path: Path, api_base: str, config: dict[str, Any], *, parity: b
 
         pin = load_pins()["model"]
         tokenizer = AutoTokenizer.from_pretrained(pin["repo"], revision=pin["revision"], local_files_only=True)
+        if tokenizer is None:
+            raise ValueError(f"could not load the pinned tokenizer for {pin['repo']}")
         prompt_tail = tokenizer.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", add_special_tokens=False)
         row = json.loads(path.read_text().splitlines()[-1])
         if (
@@ -396,7 +398,7 @@ def _unavailable_service(api_base: str, retrieval_id: str | None) -> str | None:
 
 
 @contextmanager
-def _memory_probe(run_dir: Path, owner: str, enabled: bool) -> Iterator[None]:
+def _memory_probe(run_dir: Path, owner: str, enabled: bool) -> Generator[None, None, None]:
     stopped = Event()
     peaks: dict[str, float] = {}
 
@@ -662,7 +664,7 @@ def _recover_services(run_dir: Path) -> None:
 
 
 @contextmanager
-def _service_owner(run_dir: Path) -> Iterator[str]:
+def _service_owner(run_dir: Path) -> Generator[str, None, None]:
     owner = uuid4().hex
     # Persist ownership before spawning subprocesses or creating containers.
     write_json(run_dir / "services.json", {"owner": owner})

@@ -21,7 +21,7 @@ from typing import Any
 
 from common.util import read_jsonl
 from traces.convert_base import Converter, InvalidSession, SkipSession
-from traces.schema import Observation, Session, Turn
+from traces.schema import Observation, ObservationKind, Session, Turn
 
 
 @dataclass(frozen=True)
@@ -156,25 +156,30 @@ class MiniSweAgentConverter(Converter):
     def _observation(self, attempt: RawAttempt, idx: int) -> Observation:
         delivered = attempt.observations[idx]
         content = delivered["content"]
-        fields = {
-            "role": "user",
-            "output_text": content,
-            "output_chars": len(content),
-            "latency_source": "recorded",
-            "output_len_tokens": self.tok.count_text_tokens(content),
-        }
+        kind: ObservationKind
         if delivered["kind"] == "format_error":
-            return Observation(kind="scaffold", name="format_error", latency_s=0.0, **fields)
-        tool = attempt.tools[idx]
-        command = tool["command"]
+            kind = "scaffold"
+            name, command, latency, is_error = "format_error", None, 0.0, None
+        else:
+            tool = attempt.tools[idx]
+            command = tool["command"]
+            kind = "tool"
+            name = next(iter(command.split()), "(empty)")
+            latency = (tool["t_end"] - tool["t_start"]) / 1e9
+            is_error = bool(tool["returncode"] or tool["exception_info"])
+
         return Observation(
-            kind="tool",
-            name=next(iter(command.split()), "(empty)"),
-            args={"command": command},
+            kind=kind,
+            role="user",
+            name=name,
+            args={"command": command} if command is not None else None,
             args_raw=command,
-            latency_s=(tool["t_end"] - tool["t_start"]) / 1e9,
-            is_error=bool(tool["returncode"] or tool["exception_info"]),
-            **fields,
+            output_text=content,
+            output_chars=len(content),
+            output_len_tokens=self.tok.count_text_tokens(content),
+            latency_s=latency,
+            latency_source="recorded",
+            is_error=is_error,
         )
 
     def context_drift(self, session: Session, calls: list[dict[str, Any]]) -> list[dict[str, int]]:

@@ -105,11 +105,13 @@ class ChatTokenizer:
         """
         from transformers import AutoTokenizer
 
-        self.name = name_or_path
-        self.hf = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
-        self.chat_template_kwargs = dict(chat_template_kwargs or {})
-        if not getattr(self.hf, "chat_template", None):
+        tokenizer = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
+        if tokenizer is None or not getattr(tokenizer, "chat_template", None):
             raise ValueError(f"tokenizer {name_or_path} has no chat template")
+
+        self.name = name_or_path
+        self.hf = tokenizer
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)
         self._segment_pieces = lru_cache(maxsize=256)(self._segment_pieces_uncached)
 
