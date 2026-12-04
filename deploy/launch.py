@@ -4,10 +4,9 @@
     python -m deploy.launch up --deployment pd --dry-run        # print commands only
     python -m deploy.launch down --run-dir runs/debug
 
-Each instance gets one GPU from the job's allocation (the config's `gpu`
-indexes the job's CUDA_VISIBLE_DEVICES list). The GPUs on Great Lakes are in
-Exclusive Process mode, so nothing else may create a CUDA context on them:
-this module never imports torch and only uses nvidia-smi.
+Each instance's `gpu` indexes the GPUs visible to the launcher. Enumeration
+uses `CUDA_VISIBLE_DEVICES` when set and otherwise falls back to `nvidia-smi`,
+without creating a CUDA context.
 """
 
 from __future__ import annotations

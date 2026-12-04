@@ -4,9 +4,6 @@ Each source (SWE-agent trajectories, TraceLab, tau-bench) gets one module
 that subclasses ``Converter`` and implements ``iter_raw`` and ``convert_one``.
 The base class handles token counting with the serving tokenizer, writing the
 JSONL file, and the conversion report.
-
-Not implemented yet (by request): the concrete SWE-bench, TraceLab and
-tau-bench converters. See the design notes in README.md for what each needs.
 """
 
 from __future__ import annotations
