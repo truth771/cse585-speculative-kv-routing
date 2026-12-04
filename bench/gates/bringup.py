@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from bench.client import PDPair
+from bench.client import PDPair, WorkerError
 from bench.gates.deployment import block_size, clients, close_clients, gate_config, workers
 from bench.gates.pd_correctness import check_d_to_p, check_p_to_d, guarded, run_pd_correctness
 from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequences
@@ -165,9 +165,21 @@ def tokenizer_check() -> dict[str, Any]:
 
 
 async def _metric_presence(pd: dict[str, Any], seq: Sequence) -> dict[str, Any]:
+    """Check the reset endpoint on the fresh workers, then the metrics after one P-to-D transfer.
+
+    The reset runs first: after a transfer, D holds the handle's blocks until
+    ``decoder_kv_blocks_ttl`` expires and declines the reset until then.
+    """
     cs = clients(pd)
     pair = PDPair(cs["P"], cs["D"])
+    reset_error = None
     try:
+        try:
+            for client in cs.values():
+                await client.reset_prefix_cache(timeout_s=30.0)
+        except WorkerError as exc:
+            reset_error = str(exc)
+
         await pair.p_to_d(seq.prompt(0), GEN_TOKENS, cache_salt=seq.salt)
         names: set[str] = set()
         sources: set[str] = set()
@@ -179,14 +191,17 @@ async def _metric_presence(pd: dict[str, Any], seq: Sequence) -> dict[str, Any]:
                 for name, labels in samples
                 if name == "vllm:prompt_tokens_by_source_total"
             }
-        reset_ok = True
-        for client in cs.values():
-            await client.reset_prefix_cache()
     finally:
         await close_clients(cs)
+
     missing = [name for name in REQUIRED_METRICS if name not in names]
     missing_sources = sorted({"local_compute", "local_cache_hit", "external_kv_transfer"} - sources)
-    return {"missing": missing, "missing_sources": missing_sources, "reset_prefix_cache": reset_ok}
+    return {
+        "missing": missing,
+        "missing_sources": missing_sources,
+        "reset_prefix_cache": reset_error is None,
+        "reset_error": reset_error,
+    }
 
 
 def run_bringup(env: str | None, run_dir: Path, overrides: list[str], transfer_checks: bool) -> tuple[str, dict]:
