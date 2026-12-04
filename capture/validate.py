@@ -185,13 +185,17 @@ def validate(
     path = run_dir / "converted" / f"{benchmark}.jsonl"
     errors: list[dict[str, str]] = []
     plans: list[SessionPlan] = []
+
     candidates = load_sessions(path)
     sessions = {session.session_id: session for session in candidates}
     duplicate_ids = {key for key, count in Counter(s.session_id for s in candidates).items() if count > 1}
+
     if duplicate_ids:
         errors.append({"error": "converted file contains duplicate session IDs"})
+
     attempted_ids = set()
     accepted_ids = set()
+
     for history in ledger.histories(benchmark):
         for record in history:
             attempt_path = ledger.attempt_path(record)
@@ -200,11 +204,14 @@ def validate(
                     raise ValueError(error)
                 _require("termination" in record, "ledger start has no end")
                 raw = RawAttempt.read(attempt_path)
+
                 _require(raw.result["termination"] == record["termination"], "ledger and result termination differ")
                 for key in ("benchmark", "task_id", "attempt_id", "stage"):
                     _require(raw.start[key] == record[key], f"ledger and event identity differ for {key}")
+
                 session_id = ":".join(raw.start[key] for key in ("host_label", "benchmark", "task_id", "attempt_id"))
                 attempted_ids.add(session_id)
+
                 _require(len(raw.sandbox) == 1, "expected one sandbox inspection")
                 assert_isolated(raw.sandbox[0]["inspect"], benchmark, profile, raw.sandbox[0]["image_env"])
                 _trajectory(raw)
@@ -216,6 +223,7 @@ def validate(
                     errors.append({"attempt": str(attempt_path.relative_to(run_dir)), "error": str(skip)})
             except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
                 errors.append({"attempt": str(attempt_path.relative_to(run_dir)), "error": str(error)})
+
     replay: dict[str, Any] = {}
     if sessions:
         cfg = load_config(
@@ -228,9 +236,11 @@ def validate(
             ],
         )
         plans, replay = build_plans(ReplayOptions.from_config(cfg, run_dir.name))
+
         for session_id, error in replay["dropped"].items():
             accepted_ids.discard(session_id)
             errors.append({"session_id": session_id, "error": error})
+
         for plan in plans:
             if plan.truncated and plan.meta["termination"] != "context_exhausted":
                 accepted_ids.discard(plan.session_id)
@@ -240,8 +250,10 @@ def validate(
                 errors.append({"session_id": plan.session_id, "error": "missing recorded wait"})
     else:
         errors.append({"error": "converted file contains no sessions"})
+
     if sessions.keys() != attempted_ids:
         errors.append({"error": "converted sessions differ from replayable closed attempts"})
+
     accepted_ids.difference_update(duplicate_ids)
     accepted_plans = [plan for plan in plans if plan.session_id in accepted_ids]
     report = {

@@ -101,6 +101,7 @@ class Session(_Strict):
     def _check(self) -> "Session":
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"schema_version {self.schema_version} != {SCHEMA_VERSION}")
+
         if self.chat_template_kwargs is not None:
             reserved = {
                 "conversation",
@@ -120,18 +121,22 @@ class Session(_Strict):
             }
             if invalid := reserved.intersection(self.chat_template_kwargs):
                 raise ValueError(f"chat_template_kwargs cannot override replay options: {sorted(invalid)}")
+
             if "enable_thinking" in self.chat_template_kwargs and not isinstance(
                 self.chat_template_kwargs["enable_thinking"], bool
             ):
                 raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
+
         revision = self.meta.get("tokenizer_revision")
         if revision is not None and (not isinstance(revision, str) or not revision.strip()):
             raise ValueError("meta.tokenizer_revision must be a nonempty string")
+
         if self.system_prompt is None and self.initial_user is None and self.initial_len_tokens is None:
             raise ValueError("text-less sessions need initial_len_tokens")
         for i, turn in enumerate(self.turns):
             if turn.turn_idx != i:
                 raise ValueError(f"turn {i} has turn_idx {turn.turn_idx}; turns must be numbered 0..n-1")
+
         return self
 
     @property

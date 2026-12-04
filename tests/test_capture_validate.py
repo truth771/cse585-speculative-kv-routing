@@ -19,6 +19,7 @@ def test_unexpected_truncation_cannot_contribute_to_coverage(tmp_path: Path, mon
 
     benchmark = "swebench-verified"
     ids = {task: f"linux-4090:{benchmark}:{task}:a0" for task in ("accepted", "truncated")}
+
     sessions = [
         Session(
             session_id=session_id,
@@ -46,6 +47,7 @@ def test_unexpected_truncation_cannot_contribute_to_coverage(tmp_path: Path, mon
         )
         for session_id in ids.values()
     ]
+
     turn = TurnPlan(0, 1, [], [], [], 0.1, "recorded", None)
     plans = [
         SessionPlan(
@@ -81,6 +83,7 @@ def test_unexpected_truncation_cannot_contribute_to_coverage(tmp_path: Path, mon
     for check in ("assert_isolated", "_trajectory", "_requests", "_continuity"):
         monkeypatch.setattr(validator, check, lambda *_: None)
     monkeypatch.setattr(validator, "build_plans", lambda _: (plans, {"dropped": {}}))
+
     with Ledger(tmp_path) as ledger:
         for task in ids:
             ledger.end(ledger.start(benchmark, task, "pilot"), "step_limit")
@@ -89,6 +92,7 @@ def test_unexpected_truncation_cannot_contribute_to_coverage(tmp_path: Path, mon
 
     assert acceptance["accepted_session_ids"] == [ids["accepted"]]
     assert acceptance["n_invalid"] == 1
+
     coverage = coverage_report(tmp_path, benchmark, accepted_plans)
     assert coverage["replayable_sessions"] == 1
     assert coverage["long_outputs"] == 3

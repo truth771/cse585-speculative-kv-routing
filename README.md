@@ -140,17 +140,22 @@ From the repository root on `agent-box`:
 ```bash
 export CAPTURE_ROOT=/root/cse585-traces/runs
 export HF_HOME=/root/.cache/huggingface
+
 uv sync --group serve --group capture --frozen
 uv run --group serve --group capture --frozen python -m capture.pins fetch
 flock -n /var/lock/agent-box.lock uv run --group serve --group capture --frozen python -m capture.sandbox build
+
 uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
 ```
 
 The runner acquires the host lock before checking Docker and GPU availability.
 For a planned review stop, launch with `--until smoke` or `--until pilot`.
 Use `--resume ID` to continue only with the same inputs, configuration, and
-code. Each run writes conversion, validation, and coverage reports under
+code.
+
+Each run writes conversion, validation, and coverage reports under
 `$CAPTURE_ROOT/linux-4090/ID/`. Coverage counts only accepted replay plans.
+
 `status.json` records the capture outcome; `archive_status.json` separately
 records whether the archive was published. Keep the raw traces and archives private.
 

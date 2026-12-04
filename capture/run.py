@@ -383,6 +383,7 @@ def _summarize(
 ) -> dict[str, Any]:
     run_dir = ledger.root
     converter = MiniSweAgentConverter(run_dir, benchmark)
+
     conversion = converter.run([run_dir], run_dir / "converted" / f"{benchmark}.jsonl")
     acceptance, plans = validate(run_dir, benchmark, ledger, profile, converter, conversion.invalid)
     coverage = coverage_report(run_dir, benchmark, plans)
@@ -534,6 +535,7 @@ def _verify_resume(run_dir: Path, manifest: dict[str, Any]) -> None:
 def _write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[str, Any], host: dict[str, Any]) -> None:
     write_json(run_dir / "manifest.json", manifest)
     write_json(run_dir / "env.json", capture_environment() | host | {"git_commit": manifest["git_commit"]})
+
     for benchmark, config in configs.items():
         target = run_dir / "configs" / f"{benchmark}.yaml"
         target.parent.mkdir(exist_ok=True)
@@ -551,8 +553,10 @@ def _archive(run_dir: Path, host_label: str) -> Path:
         and not path.name.endswith(".tmp")
     )
     sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
+
     archive = run_dir.parent / f"cse585-traces-{host_label}-{run_dir.name}.tar.zst"
     tmp = archive.with_suffix(".tmp")
+
     try:
         subprocess.run(
             ["tar", "--zstd", "-cf", str(tmp), "-C", str(run_dir), "-T", "-"],
@@ -563,6 +567,7 @@ def _archive(run_dir: Path, host_label: str) -> Path:
         tmp.replace(archive)
     finally:
         tmp.unlink(missing_ok=True)
+
     return archive
 
 
@@ -572,6 +577,7 @@ def _finish(
     write_json(run_dir / "status.json", outcome)
     path = run_dir / "archive_status.json"
     write_json(path, {"status": "packing"})
+
     try:
         archive = _archive(run_dir, host_label)
     except (OSError, subprocess.SubprocessError) as error:
@@ -588,6 +594,7 @@ def _load_profile(path: Path) -> dict[str, Any]:
     profile = yaml.safe_load(path.read_text())
     if not isinstance(profile, dict):
         raise ValueError("capture profile must be a mapping")
+
     positive = (
         "vllm_port",
         "concurrency",
@@ -606,12 +613,14 @@ def _load_profile(path: Path) -> dict[str, Any]:
             raise ValueError(f"{key} must be a nonnegative integer")
     if profile["vllm_port"] > 65535:
         raise ValueError("vllm_port must be at most 65535")
+
     host = profile.get("host_label")
     if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
         raise ValueError("host_label must be a safe path component")
     root = profile.get("capture_root")
     if not isinstance(root, str) or not Path(root).is_absolute():
         raise ValueError("capture_root must be an absolute path")
+
     budgets = profile.get("stage_budget_s")
     if not isinstance(budgets, dict) or any(
         type(budgets.get(stage)) is not int or budgets[stage] < 1 for stage in STAGES
@@ -619,6 +628,7 @@ def _load_profile(path: Path) -> dict[str, Any]:
         raise ValueError("stage_budget_s must give each stage a positive integer budget")
     if profile.get("networks") != {SWE: "bridge", BCP: NETWORK}:
         raise ValueError("networks must use bridge for SWE-bench and the internal network for BrowseComp-Plus")
+
     return profile
 
 
@@ -633,6 +643,7 @@ def main() -> None:
     ids.add_argument("--resume")
     parser.add_argument("--until", choices=STAGES, default="expansion")
     args = parser.parse_args()
+
     try:
         profile = _load_profile(args.profile)
     except (OSError, ValueError, yaml.YAMLError) as error:
@@ -643,10 +654,12 @@ def main() -> None:
     root = Path(profile["capture_root"])
     if os.environ.get("CAPTURE_ROOT", str(root)) != str(root):
         parser.error("CAPTURE_ROOT must match the capture profile")
+
     os.umask(0o077)
     run_dir = root / profile["host_label"] / run_id
     if args.resume and not run_dir.is_dir():
         parser.error(f"run directory does not exist: {run_dir}")
+
     owner = f"{profile['host_label']}-{run_id}"
     with HOST_LOCK.open("a") as lock:
         try:
@@ -655,6 +668,7 @@ def main() -> None:
             raise SystemExit("agent-box lock is held by another task") from None
         if not args.resume and run_dir.exists():
             parser.error(f"run directory already exists: {run_dir}; use --resume")
+
         try:
             host = _host_preflight(profile)
             inputs = verify(input_root(root))
@@ -673,11 +687,13 @@ def main() -> None:
         ) as ledger:
             write_json(run_dir / "status.json", {"status": "running", "until": args.until})
             write_json(run_dir / "archive_status.json", {"status": "pending"})
+
             try:
                 _write_run_metadata(run_dir, manifest, configs, host)
                 try:
                     with _server(run_dir, inputs, profile["vllm_port"]) as api_base:
                         _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
+
                         with retrieval(
                             profile,
                             Path(inputs["paths"]["index"]) / "bm25",
@@ -702,6 +718,7 @@ def main() -> None:
                 finally:
                     for container in docker("ps", "-q", "--filter", f"label=cse585.capture={owner}").split():
                         docker("rm", "-f", container)
+
                     deadline = time.monotonic() + 30
                     while _compute_processes() and time.monotonic() < deadline:
                         time.sleep(1)

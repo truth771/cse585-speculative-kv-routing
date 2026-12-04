@@ -42,14 +42,20 @@ def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
     common = yaml.safe_load((CONFIGS / "common.yaml").read_text())
     overlay = yaml.safe_load((CONFIGS / f"{benchmark.replace('-', '_')}.yaml").read_text())
     config = recursive_merge(stock, common, overlay)
+
     sampling = request_sampling(pins)
     config["model"]["model_name"] = f"hosted_vllm/{pins['model']['repo']}"
     config["model"]["model_kwargs"] = {
         "temperature": sampling["temperature"],
         "top_p": sampling["top_p"],
         "seed": sampling["seed"],
-        "extra_body": {"top_k": sampling["top_k"], "min_p": sampling["min_p"], "chat_template_kwargs": TEMPLATE_KWARGS},
+        "extra_body": {
+            "top_k": sampling["top_k"],
+            "min_p": sampling["min_p"],
+            "chat_template_kwargs": TEMPLATE_KWARGS,
+        },
     }
+
     return config
 
 
@@ -68,11 +74,13 @@ def run_attempt(
     benchmark = identity["benchmark"]
     events = AttemptEvents(path / "events.jsonl")
     events.record("attempt_start", **identity, wall_clock_ns=time.time_ns(), image_digest=image)
+
     env = None
     model = None
     termination = "infra_failed"
     result: dict[str, Any] = {}
     phase = "retrieval_check" if benchmark == BCP else "image_pull"
+
     try:
         if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
             raise RuntimeError("BrowseComp-Plus retrieval service is missing")
@@ -84,6 +92,7 @@ def run_attempt(
         env_config.pop("environment_class")
         env = InstrumentedDockerEnvironment(events=events, **env_config)
         assert_isolated(env.inspect, benchmark, profile, env.image_env)
+
         phase = "agent"
         model_config = config["model"].copy()
         model_config.pop("model_class")
@@ -92,6 +101,7 @@ def run_attempt(
         agent = DefaultAgent(model, env, **(config["agent"] | {"output_path": path / "traj.json"}))
         result = agent.run(task=prompt)
         termination = _OUTCOMES[result["exit_status"]]
+
         if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
             raise RuntimeError("BrowseComp-Plus retrieval service stopped during the attempt")
         if not docker("ps", "-q", "--filter", f"id={env.container_id}").strip():
@@ -101,7 +111,13 @@ def run_attempt(
         result = {"exit_status": type(error).__name__, "submission": ""}
     except Exception as error:
         termination = "infra_failed"
-        result = {"exit_status": type(error).__name__, "error": str(error), "failure_phase": phase, "submission": ""}
+        result = {
+            "exit_status": type(error).__name__,
+            "error": str(error),
+            "failure_phase": phase,
+            "submission": "",
+        }
+
         if phase == "sandbox_start" and isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired):
             stderr = error.stderr
             if stderr:
@@ -113,6 +129,7 @@ def run_attempt(
             env.cleanup()
         if model is not None:
             model.client.close()
+
         events.record("attempt_end", termination=termination, **result)
         events.close()
 
