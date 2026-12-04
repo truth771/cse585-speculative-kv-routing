@@ -6,7 +6,7 @@ This document covers project conventions, the `uv` Python runtime, and access ru
 
 [`AGENTS.md`](../AGENTS.md) sets the principles for design, contracts, comments and writing. This section fixes the concrete Python style that applies them.
 
-### Formatting and linting
+### Formatting, linting and type checking
 
 - `ruff format` formats and `ruff check` lints. `ruff` is in the `dev` dependency group. The configuration lives in `pyproject.toml` under `[tool.ruff]`:
   - `line-length = 120`;
@@ -14,6 +14,7 @@ This document covers project conventions, the `uv` Python runtime, and access ru
   - lint rules `E`, `F`, `I`, `UP`, `B` and `D`;
   - `[tool.ruff.lint.pydocstyle] convention = "google"`.
 - Tests are exempt from the `D` rules.
+- Run `uv run --locked ty check` from the repository root to type-check the project. [ty](https://docs.astral.sh/ty/) is in the `dev` dependency group.
 - Every module starts with `from __future__ import annotations`.
 - Every public function, method and dataclass field has a type hint. Use built-in generics and unions: `list[int]`, `dict[str, Any]`, `X | None`.
 - Names carry their unit as a suffix: `_s`, `_ms`, `_tokens`, `_bytes`. Examples are `wait_s` and `prefix_tokens`.
