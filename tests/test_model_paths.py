@@ -8,7 +8,7 @@ from stat import S_IMODE
 
 import pytest
 
-from analysis.model.paths import publish_output, validate_output_paths
+from analysis.model.paths import publish_output, stage_outputs, validate_output_paths
 
 
 def test_rejects_an_existing_hard_link_to_the_trace(tmp_path: Path) -> None:
@@ -68,3 +68,14 @@ def test_publish_output_replaces_content_and_preserves_mode(tmp_path: Path) -> N
     assert not staged.exists()
     assert destination.read_bytes() == b"new"
     assert S_IMODE(destination.stat().st_mode) == 0o640
+
+
+def test_staging_failure_leaves_no_temporary_or_output_directory(tmp_path: Path) -> None:
+    output_dir = tmp_path / "new" / "reports"
+
+    with pytest.raises(OSError, match="render failed"), stage_outputs(output_dir) as staged:
+        assert staged.parent == tmp_path.resolve()
+        (staged / "report.csv").write_text("unfinished\n", encoding="utf-8")
+        raise OSError("render failed")
+
+    assert list(tmp_path.iterdir()) == []

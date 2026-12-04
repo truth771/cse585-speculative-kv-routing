@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from math import ceil
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 import yaml
 
 from analysis.model import cost, spec
-from analysis.model.paths import publish_output
+from analysis.model.paths import publish_output, stage_outputs
 from analysis.model.solver import exact_thresholds
 
 WORKED_PREFIX_CASES = ((0, 0), (8192, 0), (0, 8192))
@@ -155,7 +154,7 @@ def publish_table(destination: Path, table: RoutingTable) -> None:
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    with TemporaryDirectory(dir=destination.parent) as temp_dir:
-        staged = Path(temp_dir) / destination.name
+    with stage_outputs(destination.parent) as directory:
+        staged = directory / destination.name
         staged.write_text(table_yaml(table), encoding="utf-8", newline="\n")
         publish_output(staged, destination)

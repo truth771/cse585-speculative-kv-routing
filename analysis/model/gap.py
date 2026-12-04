@@ -22,7 +22,6 @@ from heapq import heappop, heappush
 from itertools import count
 from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 import numpy as np
@@ -576,12 +575,7 @@ def main() -> None:
     ):
         raise RuntimeError("replay violated the cost bound or gap decomposition")
 
-    # Stage on the destination filesystem without creating a report directory on writer failure.
-    staging_parent = args.output_dir.resolve()
-    while not staging_parent.is_dir():
-        staging_parent = staging_parent.parent
-    with TemporaryDirectory(dir=staging_parent) as directory:
-        staged = Path(directory)
+    with paths.stage_outputs(args.output_dir) as staged:
         gap_reports.write_reports(
             staged,
             frame,

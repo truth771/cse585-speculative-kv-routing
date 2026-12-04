@@ -46,7 +46,7 @@ calibration and project replay.
 | `thresholds.py` | The threshold CLI, classification heatmaps and projections | Publishes the routing table with or without TraceLab reports |
 | `gap.py` | The replay CLI, per-policy replay and free-staging bound | Passes validated replay rows to `gap_reports.py` |
 | `gap_reports.py` | Replay CSVs and figures | Aggregates replay results and computes fixed-state projections |
-| `paths.py` | File conflict checks for report commands | Checks the inputs and outputs of both CLIs before either writes |
+| `paths.py` | File conflict checks, temporary output storage, and atomic file replacement | Used by both CLIs and the routing-table writer |
 | `calibrate.py` (planned) | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
 
 ## 1 Key factors
@@ -565,15 +565,6 @@ growth, and context overflow break windows. Each window starts with its prefix
 on D and no P cache or transfer handle. Only the first call uses the observed
 timestamp; subsequent calls follow the modeled turn times.
 
-```text
-TraceLab -> normalized windows -> replay -> report rows -> CSVs and figures
-                                    ^
-pinned model config -> cost model ---+----------> threshold solver -> routing YAML
-```
-
-The adapter owns observed timing and window formation. The cost model prices
-routes without replay state. Replay owns the clock, cache, handles, and policy
-decisions. Reports consume completed rows without updating replay state.
 The [pinned model config](../analysis/model/qwen3_1_7b.json) supplies both the
 model dimensions and the revision published in the routing YAML.
 

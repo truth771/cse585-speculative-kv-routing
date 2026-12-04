@@ -1,10 +1,12 @@
-"""Protect report inputs and outputs from referring to the same file."""
+"""Validate output paths and stage files for atomic replacement."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISREG
+from tempfile import TemporaryDirectory
 
 
 def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> None:
@@ -60,6 +62,28 @@ def _output_mode(path: Path) -> int | None:
     if not S_ISREG(mode):
         raise ValueError(f"{path} is not a regular file")
     return S_IMODE(mode)
+
+
+@contextmanager
+def stage_outputs(output_dir: Path) -> Iterator[Path]:
+    """Provide temporary storage on the destination filesystem.
+
+    Args:
+        output_dir: Validated directory for the final files. It need not exist.
+
+    Yields:
+        Temporary directory that is removed on exit. The caller publishes
+        completed files and creates the final directory when ready.
+
+    Raises:
+        OSError: If the temporary directory cannot be created or removed.
+    """
+    parent = output_dir.resolve()
+    while not parent.is_dir():
+        parent = parent.parent
+
+    with TemporaryDirectory(dir=parent) as directory:
+        yield Path(directory)
 
 
 def publish_output(staged: Path, destination: Path) -> None:

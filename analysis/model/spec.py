@@ -111,7 +111,15 @@ def load_spec() -> tuple[Parameters, str]:
 
 
 def spec_parameters() -> Parameters:
-    """Load the reference serving parameters for cost calculations."""
+    """Load the reference serving parameters for cost calculations.
+
+    Returns:
+        Validated serving parameters with rates in SI units and context in tokens.
+
+    Raises:
+        OSError: If the checked-in snapshot cannot be read.
+        ValueError: If the snapshot is malformed or violates the model assumptions.
+    """
     parameters, _ = load_spec()
     return parameters
 

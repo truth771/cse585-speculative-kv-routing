@@ -44,7 +44,14 @@ class ToolResume:
     tool_emission_offsets_s: tuple[float, ...] = ()
 
     def tools_at(self, elapsed_s: float) -> tuple[str, ...]:
-        """Return names emitted by elapsed seconds into the wait, in tool order."""
+        """Return the tools visible at the given time.
+
+        Args:
+            elapsed_s: Time in seconds relative to the first emission.
+
+        Returns:
+            Names in trace order, including tools emitted exactly at that time.
+        """
         if not self.tool_emission_offsets_s:
             return self.tools if elapsed_s >= 0 else ()
         return tuple(

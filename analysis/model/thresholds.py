@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 from math import sqrt
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -20,7 +19,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from analysis.model import cost, routing_table, spec
-from analysis.model.paths import publish_output, validate_output_paths
+from analysis.model.paths import publish_output, stage_outputs, validate_output_paths
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
 
@@ -264,14 +263,12 @@ def main() -> None:
         parser.error("TraceLab input contains no positive raw append counts")
 
     points = spec.comparison_points(p)
-    stage_parent = out if out.is_dir() else out.parent
-    stage_parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=stage_parent) as temp:
-        staged = {name: Path(temp) / destination.name for name, destination in reports.items()}
+    with stage_outputs(out) as directory:
+        staged = {name: directory / destination.name for name, destination in reports.items()}
         _render_heatmaps(staged, points, trace)
         _write_projections(staged, p, points, table)
 
-        out.mkdir(exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True)
         routing_table.publish_table(args.thresholds, table)
         for name, destination in reports.items():
             publish_output(staged[name], destination)
