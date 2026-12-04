@@ -24,7 +24,8 @@ flowchart LR
     RUN --> PX["Proxy (03)"]
     RUN --> RP[replayer/]
     RP --> PX --> W
-    MI -->|runs/micro/a40/ CSVs| CAL["calibrate.py (01)"]
+    MI -->|A40 measurements| CAL["Calibration (01)"]
+    MX -->|confirmed baseline pilot rates| CAL
     CAL --> TH[(thresholds.yaml)]
     TH --> PX
     RUN --> RUNS[(runs/)]
@@ -33,9 +34,9 @@ flowchart LR
 
 | Component | Responsibility and owned state |
 |---|---|
-| Environment layer (`deploy/`) | Launches, health-checks and stops the workers, the proxy and the replayer. Owns server settings, pins, overlays and provenance. |
+| Environment layer (`deploy/`) | Owns serving configuration, worker lifecycle and provenance. Prepares fresh workers, starts the proxy and replay, then drains the proxy before final counters. |
 | Replayer (`replayer/`) | Turns session JSONL into timed token-ID requests and tool events. Owns arrivals, seeds, session reuse and client timestamps. |
-| Bench harness (`bench/`) | Gates, gate sessions, microbenchmarks, the link probe and the experiment runner. Owns the state reset between runs. |
+| Bench harness (`bench/`) | Owns gates, microbenchmarks, input bundle verification and matrix expansion. Invokes the deployment runner per cell. |
 | Analysis (`analysis/`) | Per-run metrics, paired comparisons, the SLO figure, the model comparison and report figures. |
 
 ## Environments
@@ -51,7 +52,7 @@ Both machines run the same `deploy/` code as host processes in the `uv` environm
 
 ### Environment overlays
 
-`common/config.py` gains `--env NAME`. It merges `deploy/env/NAME.yaml` over `deploy/config.yaml`, before `--set` overrides. Overlays hold only instance GPUs, ports, per-instance memory settings and paths.
+`common/config.py` gains `--env NAME`. It merges `deploy/env/NAME.yaml` over `deploy/config.yaml`, before `--set` overrides. Overlays hold machine-specific GPUs, ports, per-instance memory settings and paths. Keep shared serving settings such as block size in the base configuration.
 
 | Overlay | `pd` | `single` |
 |---|---|---|
@@ -101,7 +102,7 @@ flowchart LR
         P <-->|NIXL over UCX| D
         RP --> VOL
     end
-    VOL -->|rsync over SSH| WS[4090 host runs/runpod/]
+    VOL -->|rsync over SSH| WS[Team result storage]
 ```
 
 Pod and template:
@@ -130,23 +131,19 @@ Pod and template:
 Persistence:
 
 - Every run writes to `/workspace/repo/runs/` on the network volume, which survives pod termination.
-- The 4090 host pulls results with `deploy/runpod/sync_results.sh HOST` (`rsync -az --partial` over SSH) every 30 minutes during long batches and once before termination.
+- Pull results to team storage with rsync over SSH before terminating the pod. The network volume holds intermediate results during unattended batches.
 - Raw runs are archived to team storage as tarballs. The repo keeps only aggregated tables and figures under `results/`.
 
-Pod time:
-
-- Pod work runs in three sessions, each ending with termination: bring-up, gates and microbenchmarks; the pilot; E1.
-- Everything else runs on the 4090 host first, including `deploy.run --dry-run --env runpod` for every planned run.
-- The matrix runner runs unattended in `tmux`. It skips runs that already have a complete `analysis/summary.json`. It stops the pod with `runpodctl stop pod $RUNPOD_POD_ID` when its queue is empty.
+Follow the [measurement sequence](#ordered-steps). The pilot can share an allocation with the microbenchmarks when the trace handoff and correctness gates are ready. Dry-plan RunPod settings on a development machine before allocating the pod. Run long batches in `tmux` and verify the result sync before stopping the pod.
 
 ### Changes to existing `deploy/` code
 
 | Item | Change |
 |---|---|
-| `deploy/launch.py` | Apply per-instance `serve_args`. Start the instances of a deployment in order, each after the previous one is healthy. Add a restart helper and a GPU telemetry poller (`nvidia-smi dmon` to `metrics/gpu.csv`). |
+| `deploy/launch.py` | Apply per-instance `serve_args`. Start each worker after the previous one is healthy when they share a GPU. Reuse the worker lifecycle for fresh-run isolation. |
 | `deploy/config.yaml` | Apply [server settings](#server-settings) to the `pd` and `single` deployments. Keep machine-specific values in overlays. |
 | `common/config.py` | Add `--env NAME` and per-instance `serve_args`. |
-| `deploy/run.py` | Add `--env`, validate experiment inputs, and put experiment and workload tags in the run ID. Reuse the existing proxy shutdown and final metrics snapshot. |
+| `deploy/run.py` | Add `--env` and fresh-run preparation. Take the matrix runner's resolved settings and run ID. Keep replay validation, proxy shutdown and final counters in the existing runner. |
 | `deploy/capture_env.py` | Record the env name, `RUNPOD_POD_ID`, `BENCH_IMAGE` and the hardware facts above. Parse effective vLLM settings from worker logs including block size, KV capacity, maximum model length, prefix caching, extensible KV cache, `max-num-batched-tokens` and UCX transport. |
 
 ## Server settings
@@ -207,7 +204,7 @@ Each run directory holds:
 - the resolved `config.yaml`;
 - `env.json`: package versions, hardware facts and effective vLLM settings;
 - `logs/`;
-- `metrics/`: Prometheus snapshots, `poll.jsonl` and `gpu.csv`.
+- `metrics/`: Prometheus snapshots and `poll.jsonl`.
 
 A run with any `versions.lock` mismatch is excluded from analysis.
 
@@ -239,20 +236,20 @@ Run the checks in order at concurrency 1. Take Prometheus counter deltas around 
 |---|---|---|
 | G1a Prefix caching across turns | `single`. Send a 4k prefix with a 64-token generation, then the resume with a one-block append. | Resume `cached_tokens` >= (prompt_len - new_tokens) - B. |
 | G1b P-to-D transfer | P/D. The first request runs on P and D pulls it. | D's external count and bytes are non-zero. No failed transfers. Output equals the `single` reference. |
-| G1c D-to-P transfer | P/D. Run a session's turns on D. Reset P's prefix cache. Send the resume to P with D's `kv_transfer_params`. | P's external count >= (prompt_len - new_tokens) - B. P's bytes are non-zero. No failures. Output equals the reference. |
+| G1c D-to-P transfer | P/D. Seed a session via `P>D` and capture D's handle. Reset P's prefix cache and send the matching resume with that handle. | P's external count covers the handle's reusable full blocks, with one block of tolerance. P's bytes are non-zero. No failures. Output equals the reference. |
 | G1d Early-staged prefix reused | P/D. During the tool wait, send P plan 03's `pull` warm-up. After the wait, send the resume to P. | Warm-up external count >= prefix - B. On the resume, external count = 0 and local-hit count >= prefix - B. Output equals the reference. |
-| G1e Output equivalence | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`, through plan 03's proxy for every policy. `upstream_offload` runs twice to give the noise floor. | `python -m analysis.equivalence REF OTHERS...` reports no divergence within the first 8 tokens of any turn. Late divergences are no more frequent than between the two `upstream_offload` runs. |
+| G1e Output equivalence | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`, through plan 03's proxy for every policy. `upstream_offload` runs twice to give the noise floor. | `python -m analysis.equivalence REF OTHERS...` reports zero early first divergences. The session share whose first divergence is late stays at or below the same-policy comparison. |
 | G1f Functional runs | Each policy replays fixtures, then a small trace sample, through plan 03's proxy. | Zero failed requests. Every decision log record validates against plan 03's schema. `Pstaged>D` resumes show no `reuse_miss`. |
 | G1g Direct-D handle probe | P/D. Run a session's first turn as `P>D`. Send the next turn straight to D in each candidate form, one fresh session per form. Test each form that returns `kv_transfer_params` with a later pull, as in G1c. | A probe, not a pass/fail check. A form works when D's output equals the reference, its params cover the whole context, and the later pull meets G1c's criteria. |
 
 G1g's candidate forms:
 
-- A plain request. vLLM 0.34.0 returns `kv_transfer_params: None`.
+- A plain request. The expected result with the serving pin is `kv_transfer_params: None`.
 - A request with `do_remote_decode: true`, `do_remote_prefill: false` and null remote fields, like upstream's placeholder params.
 
 `results/gates/g1.json` records each form's response and pull result. The verdict goes to [03_policies.md](03_policies.md).
 
-The loaded [retention microbenchmark](#microbenchmarks) checks staged reuse under A40 concurrency. It passes when P's local-hit count is at least the prefix minus B at W = 1 s and 10 s. Misses at W = 60 s characterize retention for plan 01. Run this check before the dependent timed sweeps.
+The loaded [retention check](#microbenchmarks) runs with D decodes and competing P prefills during the wait. Record the competing workload and P cache occupancy. The check passes when local hits cover at least the prefix minus B at W = 1 s and 10 s. Report W = 60 s as a characterization point.
 
 **G1 failure.** Stop dependent timing work and report the failing check with its values. With the project team's sign-off:
 
@@ -261,10 +258,10 @@ The loaded [retention microbenchmark](#microbenchmarks) checks staged reuse unde
 
 ### G2: measurable interference
 
-Run the interference microbenchmark on the A40 at b = 16 and A = 8k and 16k, 5 repeats each. Pass when:
+Run the interference microbenchmark on the A40 at b = 16 and A = 8k and 16k, with five matched no-append controls per point. Compare equivalent steady-decode windows. Both points must meet these criteria:
 
 - the victim mean inter-token gap during the append's prefill is at least 1.2x the no-append gap; and
-- the difference exceeds 3 standard deviations of the repeat noise.
+- the mean paired difference exceeds 3 standard deviations of the repeated control gaps.
 
 On failure, report the inflation curve to plan 01 and the project team before E1.
 
@@ -273,13 +270,13 @@ On failure, report the inflation curve to plan 01 and the project team before E1
 1. `bench/link_probe.py` measures GPU 0 to GPU 1 copy bandwidth and latency from 64 KB to 1 GB with torch device-to-device copies, and checks peer access. It runs before vLLM starts.
 2. The transfer microbenchmark measures what NIXL achieves through vLLM in both directions.
 
-G4 passes when both measurements exist, the UCX transport is identified, and the coefficient of variation over 10 repeats is under 10%. There is no bandwidth threshold.
+G4 passes when the device-copy probe and both NIXL directions produce valid measurements, the UCX transport is identified, and transfer-time variation is below 10% of the mean over 10 repeats at each transfer point.
 
 If UCX picks `tcp` while peer access is available, rerun with `UCX_TLS=cuda_ipc,cuda_copy,tcp` and record both.
 
 ### G5: staging gain
 
-The `resume` microbenchmark measures staged offload and unstaged offload before calibration. It uses b = 16 victims on D and a wait longer than the staging time.
+The `resume` microbenchmark measures staged offload and unstaged offload before calibration. Use b = 16 victims on D and require the staged prefix to be ready before tool return at points used to score G5.
 
 After calibration, use points whose append length meets the calibrated unstaged threshold for the measured prefix state. At those points, the unstaged offload is the route `reactive` would choose. G5 passes when staged offload improves median resume TTFT by more than 3 standard deviations of repeat noise at any such point. Report pull and recompute points separately. If no measured point qualifies, report insufficient coverage.
 
@@ -293,7 +290,8 @@ Common rules:
 - Prefix and context lengths are multiples of B except at the points used to measure partial-block recompute.
 - Inputs are random non-special token IDs with a distinct `cache_salt` per repeat.
 - Each point runs 5 times. Transfer points run 10 times.
-- Batch points must fit D's KV capacity: b x (c + generated tokens) <= K_D.
+- Validate each worker's capacity and the prompt-plus-generation budget at each point. Include the appending session and held blocks in the capacity check. Report excluded points.
+- Keep the target victim count active during the measured interval. For long waits, replenish streams or time the victim measurement around the transfer or append. Record achieved load.
 - Output goes to `runs/micro/a40/<name>/` as CSV, with the standard provenance files.
 
 | Benchmark | Command | Procedure | Grid |
@@ -301,25 +299,25 @@ Common rules:
 | Decode | `bench.micro decode` | Start b streams with prompts of length c, `max_tokens=256` and `ignore_eos`. Record the median gap over tokens 32 to 224. | b in {1, 4, 16, 32, 64}; c in {2k, 8k, 32k} |
 | Interference | `bench.micro interference` | Bring b victims to steady decode. Warm the appending session's prefix X and send X + A. Record victim gaps during prefill, mixed-iteration time per chunk, and append TTFT. | G2 and long-append sweep: X = 1k, victim context 4k, A in {64, 256, 1k, 4k, 8k, 16k, 32k}, b in {0, 4, 16, 32, 64}. Mixed-fit points: add b = 1 and X in {2k, 8k, 32k}, with victim context equal to X, for A in {64, 256, 1k, 2048 - b}. |
 | Prefill | `bench.micro prefill` | Warm prefix c, then send c + L with `max_tokens=1`. Record server-side TTFT. | c in {0, 8k, 24k}; L in {256, 1k, 2k, 8k, 16k, 32k}, with c + L <= 39k |
-| Transfer | `bench.micro transfer` | P-to-D: P prefills with remote decode, then D pulls. D-to-P: build the context on D, reset P's prefix cache, then send P a request with D's params. Record `nixl_xfer_time_seconds` deltas, bytes per token, and phase time minus transfer time as handshake overhead. | n in {64, 1k, 4k, 8k, 16k, 32k, 39k} |
+| Transfer | `bench.micro transfer` | P-to-D: P prefills with remote decode, then D pulls. D-to-P: seed the context via `P>D`, reset P's cache, then send P a request using the D handle. Record `nixl_xfer_time_seconds` deltas, bytes per token, and phase time minus transfer time as handshake overhead. | n in {64, 1k, 4k, 8k, 16k, 32k, 39k} |
 | Transfer interference | `bench.micro transfer --victims` | Run b victims on D while a transfer runs in either direction. Record victim gaps in the transfer window. | b = 16; n in {8k, 32k} |
-| Resume by route | `bench.micro resume` | With b victims on D, resume one session after W by each route: inline on D, offload with no missing prefix, pull on return (`D>P>D`), and staged. Build `m_h` from P-routed turns only, so D's handle covers it. Build `m_r` from `D`-routed turns after the last P-routed turn, so P recomputes it. A 64-token offload gives the two-hop overhead. Record resume TTFT and victim gaps. | Append in {64, 1k, 4k, 16k}; b in {0, 16}; W = 10 s; `m_h` in {0, 8k, 32k}; `m_r` in {0, 4k, 16k} with `m_h` about 1k |
-| Retention | `bench.micro resume --retention` | Stage a 16k prefix on P, wait W, then resume on P. Record P's local-hit count and P's `kv_cache_usage_perc` during the wait. | W in {1, 10, 60} s; unloaded and with b = 16 victims on D |
+| Resume by route | `bench.micro resume` | With b victims on D, resume one session after W by each route: inline on D, offload with no missing prefix, pull on return (`D>P>D`), and staged. Seed the D handle via `P>D` and control cached or held coverage to vary `m_h`. Use later D-routed turns to vary `m_r` and verify token sources. Estimate two-hop overhead from matched tiny-append points after accounting for worker and transfer time. Record resume TTFT and victim gaps. | Append in {64, 1k, 4k, 16k}, b in {0, 16}, W = 10 s. Sweep `m_h` in {0, 8k, 32k} at `m_r = 0`, then sweep `m_r` in {4k, 16k} at `m_h` about 1k. Run only legal combinations. |
+| Retention | `bench.micro resume --retention` | Stage a 16k prefix on P, wait W, then resume on P. Record P's local-hit count and P's `kv_cache_usage_perc` during the wait. | W in {1, 10, 60} s, unloaded and with b = 16 victims on D plus concurrent prefills of unique prefixes on P under separate cache salts |
 | P queueing | `bench.micro queue` | Send a Poisson stream of prefill-only requests to P, with L from the traces' long-append distribution (log-uniform 1k to 16k before traces exist). Record queue time from per-request metrics. | Utilization 0.2 to 0.9 in steps of 0.1 |
 
-Plan 01's `calibrate.py` reads `runs/micro/a40/` and the effective block size, KV capacities and measured bytes per token from G1 and G4. Plan 01 owns the fit and the calibrated table.
+Each measurement row identifies its grid point and repeat, direction or route, actual token counts, achieved load and measured times in seconds. Include control identifiers for paired measurements. Plan 04 owns these CSVs and records block size, KV capacities and measured bytes per token with them. Plan 01 validates the measurement inputs, owns the fit and publishes the calibrated table.
 
 ## Replay
 
-Use the [accepted trace handoff](02_agent_traces.md#private-handoff) and [predictor split contract](03_policies.md#traineval-split) for workload runs. Generate `split.json`, `history.jsonl` and the held-out export from each verified accepted file. Keep all three artifacts in the private input bundle and name them in the experiment config.
+After G3 passes, use the [accepted trace handoff](02_agent_traces.md#private-handoff) and [predictor split contract](03_policies.md#traineval-split) for workload runs. Generate `split.json`, `history.jsonl` and the held-out export from each verified accepted file. Keep all three artifacts in the private input bundle and name them in the experiment config.
 
 - At matrix preflight, verify the held-out export against `eval_sha256` and any predictor preload against `history_sha256` in the same split manifest. Verify the source digest when preparing the bundle. Record the manifest, applied input files and thresholds table by SHA-256 in the run metadata.
 - Replay uses the tokenizer and template recorded in the trace, the 40,960-token context limit with zero margin, and recorded waits at scale 1. Use those same replay settings for the split, model replay, predictor evaluation, pilot, and E1. The experiment seed varies session selection, arrivals and generation. Waits come from the capture. With a fixed filler seed, the seed change leaves the planned append segments unchanged.
 - The [shared replay planner](../replayer/session.py) uses the recorded turn wait when present. Otherwise every observation needs a recorded latency. The planner takes the maximum for parallel observations and the sum for sequential observations. Synthetic sessions can set an explicit turn wait.
-- Dry-plan the held-out export before the pilot. Require at least one planned session, zero drops, and recorded waits for all kept turns. Report truncation and the held-out counts of kept turns and long outputs using [plan 02's coverage definitions](02_agent_traces.md#coverage-and-expansion). Confirm that both split halves contain replayable tool turns and that the eval half retains long tool outputs.
+- Dry-plan the held-out export before the pilot. Require at least one planned session, zero drops, and recorded waits for all kept turns. Report truncation and the held-out counts of kept turns and long outputs using [plan 02's coverage definitions](02_agent_traces.md#coverage-and-expansion). Confirm both halves contain replayable tool turns and the eval half retains long outputs by G3's definition. For E1, report the positive count at the calibrated cutoff and how many source sessions supply them. Flag empty or sparse buckets.
 - When a run needs more sessions than the held-out file supplies, set `replay.allow_repeat` and give each reused copy a distinct `cache_salt`. Record the count of distinct source sessions.
 
-Synthetic gates and fixture smoke use their own inputs. They can use the checked-in spec table. Pilot and E1 use the published calibrated table.
+Synthetic adaptive-policy checks can use the checked-in spec table. The `upstream_offload` workload pilot needs no routing table. Before E1, verify the calibrated table against the serving pins and effective settings. Record its digest and use it for all adaptive policies.
 
 ## Experiment E1
 
@@ -333,32 +331,32 @@ Synthetic gates and fixture smoke use their own inputs. They can use the checked
 The [core experiment](00_master_plan.md#priorities) has 5 policies, 2 workloads, the b = 16 load point and 3 seeds, for 30 runs. The full matrix adds `oracle` and b = 4, for 72 runs total.
 
 - `predictive` preloads plan 03's history file from the training half of the same workload. Other policies run without a history file.
-- All policies in a (workload, load point, seed) cell launch the same session copies on the same planned arrival schedule. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same sessions and turns.
+- Freeze the session count per workload before pilot rate confirmation. Within a workload, load point and seed, use the same session copies and planned arrival offsets for all policies. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same sessions and turns.
 - The runner varies the policy order across seeds, so slow drift does not bias one policy.
 
 ### Load points
 
 A load point is an arrival rate per workload, shared by every policy. The pilot sets the rates at which `upstream_offload`'s mean D decode batch reaches b = 16 for the core matrix and b = 4 for the full matrix.
 
-The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), between the first and last session arrival. Points are labeled by rate, and every run reports its measured mean b.
+The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), over the middle half of the planned arrival interval. Have replay record the planned arrival interval on the run clock so the pilot and E1 can apply the same window rule. Report the full-run mean separately. Points are labeled by rate, and every run reports its measured mean b.
 
-Every run checks D's capacity: peak `kv_cache_usage_perc` stays below 1.0 and D's log shows no preemptions. A run that fails the check is flagged in every figure and table.
+Every run checks D's capacity: peak `kv_cache_usage_perc` stays below 1.0 and D's log shows no preemptions. Flag failed capacity checks and exclude the affected runs from the primary paired comparison. Report lost pairs.
 
 ### Pilot
 
-The pilot runs on RunPod before E1 and replays the evaluation halves.
+The pilot runs on RunPod before E1 and replays the evaluation halves under the baseline to set rates. Plan 01 estimates staging waste from the training halves at those rates.
 
 | Step | Runs |
 |---|---|
-| Rate sweep: `upstream_offload`, seed 0, up to 6 rates per workload on a geometric grid, starting at the rate that Little's law gives for b = 4. Stop once b = 16 is passed. | Up to 12 |
+| Rate sweep: `upstream_offload`, seed 0, up to 6 rates per workload on a geometric grid, starting at the rate that Little's law estimates for b = 4 from D decode time per session. Stop once b = 16 is bracketed or the capacity check fails. | Up to 12 |
 | Rate confirmation: one `upstream_offload` run at each interpolated rate in scope | 2 core or 4 full |
 | Noise check: `upstream_offload` on `swe` at the b = 16 rate, seeds 1 and 2, with seed 0 from confirmation | 2 |
 
 Exit:
 
-- `bench/load_points.yaml` holds each confirmed rate per workload, with the measured mean b, peak D KV usage and preemption counts.
-- Each confirmation run's mean decode batch is within 10% of its target.
-- Over the three noise-check seeds, p90 resume TTFT at b = 16 has a coefficient of variation under 5%.
+- `bench/load_points.yaml` holds each confirmed rate per workload, with replay counts, measured mean b, peak D KV usage and preemption counts.
+- Each confirmed target requires mean decode load within 10% and a passing capacity check. If a workload cannot reach the target, record the highest verified rate and its actual load. Agree on any change to E1's target before running the matrix.
+- Report the coefficient of variation of p90 resume TTFT over the three noise-check seeds. Above 5%, check event-loop lag, worker load and topology before E1. Report residual variation across seeds.
 
 ## Metrics
 
@@ -366,21 +364,20 @@ Exit:
 
 - the replayer's `requests.jsonl` and `sessions.jsonl`;
 - the proxy's decision log;
-- Prometheus snapshots and polls;
-- `gpu.csv`.
+- Prometheus snapshots and polls.
 
-`analysis/compare.py` computes the paired comparisons and SLO attainment.
+`analysis/compare.py` computes paired comparisons. SLO attainment is a report extension.
 
 | Metric | Definition |
 |---|---|
-| Resume TTFT | `t_first_token - t_tool_return` for requests after an observation, including the final request. Report p50, p90 and p99 overall and by append bucket using `L*_0(b)` at the load point's target b. A fixed bucket definition preserves pairing across policies. |
+| Resume TTFT | `t_first_token - t_tool_return` for requests after an observation, including the final request. Report p50, p90 and p99 overall and in two buckets split at the calibrated `L*_0(b)` for the target load. A fixed bucket definition preserves pairing across policies. |
 | TPOT | `(t_last_token - t_first_token) / (output_len - 1)` per request with at least two output tokens. Report p50 and p99. |
-| Victim inter-token gaps | Gaps reconstructed from replayer token timestamps that overlap another request's D-side prefill of at least 256 tokens. Estimate the prefill from the D phase before its first token and the worker's prompt and cache usage. Report p50 and p99, and the ratio of mean overlapping to mean non-overlapping gap. Report missing attribution when cache usage is unavailable. |
+| Victim inter-token gaps | Join request and proxy records by run, replay session and turn. Compare observed client inter-chunk gaps overlapping an estimated D prefill of at least 256 uncached prompt tokens against other gaps from the same streams. Use distinct client timestamps when one chunk carries multiple tokens. Estimate the interval from D dispatch to the first generation-bearing chunk and report attribution coverage. The controlled interference sweep supplies the direct victim-gap measurement. |
 | Session completion time | `t_end - t_arrival` per completed session. p50 and p99. |
 | Bytes transferred | Measured `vllm:nixl_bytes_transferred_sum` deltas per worker. Report staging and critical-path subtotals only where measurements allow attribution. |
 | Wasted staging | Report unused compute tokens from staging records. Report the fraction of transferred staging bytes that went unused only when those bytes can be attributed. See [the proxy log contract](03_policies.md#decision-log-schema). |
-| Live predictor precision and recall | On tool events with a finite cutoff and known append length, use the dispatched warm-up as the positive decision. Label actual appends using the cutoff logged at tool time. Report counts and scores overall and per tool, with the fraction of long resumes that reused staging completed before tool return. The [offline evaluation](03_policies.md#offline-evaluation) reports classifier scores separately. |
-| Run checks | Mean b, D's KV usage (average and peak), expiries and preemptions. |
+| Live predictor precision and recall | On tool events with a finite cutoff and known append length, use a staging record with a worker dispatch timestamp as the positive decision. Label actual appends using the cutoff logged at tool time. Report counts and scores overall and per tool, with the fraction of long resumes that reused staging completed before tool return. The [offline evaluation](03_policies.md#offline-evaluation) reports classifier scores separately. |
+| Run checks | Mean b, the share of decisions above the table's maximum b, D's KV usage (average and peak), expiries and preemptions. |
 
 ### Paired comparison
 
@@ -401,11 +398,11 @@ Pairing:
 For per-resume and per-session metrics, `compare.py` reports the median, p90 and p99 of the paired differences and the geometric mean ratio.
 
 - Each statistic has a 95% interval from a cluster bootstrap that resamples source sessions, so all copies and turns of a session move together.
-- The three seeds are pooled.
+- Pool seeds within each workload and keep copies, turns and seeds of a source session in one cluster. Report per-seed results alongside pooled intervals.
 - Log ratios require positive values. Report the number of eligible pairs for each statistic.
 - Statistics that a reference does not produce, such as wasted staging under `reactive`, are reported as absolute values.
 
-### SLO attainment
+### SLO attainment extension
 
 For each (workload, load point, seed), the SLOs are k x the `upstream_offload` run's p50 resume TTFT per append bucket and k x its p50 TPOT, for k in {1.5, 2, 3}. Report the fraction of resumes with both thresholds and measurements that meet both SLOs, along with the eligible count.
 
@@ -414,9 +411,9 @@ For each (workload, load point, seed), the SLOs are k x the `upstream_offload` r
 `analysis/model_compare.py` calls plan 01's `analysis.model.cost` with the A40 parameters and each run's observed routes, appends, waits and staging outcomes. It reports:
 
 - per resume, predicted versus measured resume TTFT, with median absolute percentage error per policy;
-- per run, predicted versus measured victim inflation;
-- per load point, the predicted versus measured ordering of policies by session completion time;
-- the win region over tool wait x append length: whether `predictive` and `oracle` beat `reactive`, predicted versus measured.
+- predicted versus measured victim inflation on controlled interference points, with the E1 overlap metric reported separately;
+- modeled resume costs and measured session completion by policy as separate outcomes;
+- predicted staging savings over tool wait and append length, with paired measured resume TTFT changes in the same buckets where E1 has coverage.
 
 ## Report figures
 
@@ -432,7 +429,7 @@ For each (workload, load point, seed), the SLOs are k x the `upstream_offload` r
 | F6 | Resume-TTFT CDF per policy at b = 16, per workload | E1 |
 | F7 | Live predictor precision and recall, unused compute, and attributable wasted transfer per workload | E1 |
 | F8 | Predicted vs measured resume TTFT | Model comparison |
-| F9 | SLO attainment vs load point per policy at each k | E1 |
+| F9 (extension) | SLO attainment vs load point per policy at each k | Full E1 |
 
 ## Run automation
 
@@ -445,19 +442,15 @@ uv run python -m bench.matrix run E1 --env runpod
 uv run python -m analysis.report E1
 ```
 
-`bench/experiments.yaml` defines each experiment as its dimensions, sessions and history files, and fixed `--set` overrides. `bench.matrix` expands it into runs, calls `deploy.run` once per run, and writes under `runs/<experiment>/<run_id>/`.
+`bench/experiments.yaml` defines the matrix and names the input bundles, pilot rates and overrides. `bench.matrix` validates these inputs and calls `deploy.run` per cell. Reuse a result only when its settings and input digests match, replay completed with zero failures, the drain and required checks passed, and the expected outputs exist. Preserve failed attempts and give retries fresh run IDs under `runs/<experiment>/`.
 
 `smoke` runs every policy on fixtures, against the mock workers or on the 4090 host.
 
 ### State reset between runs
 
-Every run starts from the same state:
+Each timed run launches fresh workers through `deploy.run`, clearing held D blocks and P leases. Once healthy, send the same fixed warm-up requests directly to the workers with a separate cache salt and no transfer params. Wait for idle, reset prefix caches, verify empty cache usage and take initial counters before replay.
 
-1. The replayer finishes. Use `deploy.run` to drain the proxy with the workers still running. Require the current run's `proxy_drained` event before accepting the final metrics snapshot.
-2. The runner waits until P and D report no running or waiting requests. A failed drain or failure to reach idle fails the run.
-3. The runner restarts both workers. A restart clears D's held blocks and P's leases, which a prefix-cache reset does not.
-4. Once both are healthy, the runner sends three fixed warm-up requests directly to the workers without transfer params, using a unique `cache_salt`. It calls `/reset_prefix_cache` and checks that `kv_cache_usage_perc` is 0 on both.
-5. A fresh proxy starts with the run's policy, and the replay starts.
+After replay, require the current run's `proxy_drained` event and wait for both workers to report idle. Collect final counters and shut down. A failed drain or idle timeout fails the run. Reserve server reuse for functional work.
 
 ## Files to create or modify
 
@@ -467,16 +460,16 @@ Every run starts from the same state:
 | `bench/gate_sessions.py` | Create | Generated sessions for the gates |
 | `bench/micro.py` | Create | Microbenchmark drivers |
 | `bench/link_probe.py` | Create | GPU peer access, bandwidth and latency |
-| `bench/matrix.py`, `bench/experiments.yaml` | Create | Experiment expansion, resumable execution, auto-stop, the pilot sweep |
+| `bench/matrix.py`, `bench/experiments.yaml` | Create | Experiment expansion, verified result reuse and pilot sweep |
 | `bench/load_points.yaml` | Generated by the pilot | Rates per workload and load point, with measured b and capacity checks |
 | `deploy/env/4090.yaml`, `deploy/env/runpod.yaml` | Create | Environment overlays |
-| `deploy/runpod/bootstrap.sh`, `deploy/runpod/sync_results.sh` | Create | Pod setup and result pull |
-| `analysis/compare.py` | Create | Pairing, cluster-bootstrap intervals, SLO attainment |
+| `deploy/runpod/bootstrap.sh` | Create | Repeatable pod setup |
+| `analysis/compare.py` | Create | Pairing and cluster-bootstrap intervals |
 | `analysis/model_compare.py`, `analysis/report.py` | Create | Model comparison and report figures |
 | `deploy/config.yaml`, `deploy/launch.py`, `deploy/run.py`, `deploy/capture_env.py`, `common/config.py` | Modify | See [Changes to existing `deploy/` code](#changes-to-existing-deploy-code) |
+| `replayer/replay.py` | Modify | Record the planned arrival interval on the run clock for the middle-half load window |
 | `analysis/metrics.py` | Modify | Victim gaps, append buckets, bytes, wasted staging, precision and recall, run checks |
-| `analysis/plots.py` | Modify | Shared figure styles |
-| `analysis/equivalence.py` | Modify | Noise-floor mode comparing two runs of the same policy |
+| `analysis/equivalence.py` | Reuse | First-divergence counts for G1e, including the two baseline runs |
 | `tests/bench/test_matrix.py`, `tests/analysis/test_metrics_ext.py` | Create | Matrix expansion, history-file selection, gate-session validity, overlay merging, metrics, pairing and intervals on mock runs |
 | `README.md` | Create | 4090 host and RunPod setup |
 
@@ -484,16 +477,15 @@ Every run starts from the same state:
 
 | Step | Where | Work | Exit check |
 |---|---|---|---|
-| 1 | Any | Environment overlays, per-instance `serve_args`, `capture_env` fields and `--env`. | `uv run pytest` passes. `deploy.run --dry-run` prints the expected commands for both environments. |
-| 2 | Any | Gates, gate sessions, microbenchmark drivers, link probe. | Gate and microbenchmark request flows run against the mock workers. The link probe runs on the A40 pod in step 4. |
-| 3 | 4090 | Bring-up, same-GPU NIXL probe, G1a to G1d, G1g. | Verdicts in `results/gates/`. G1g verdict sent to plan 03. |
-| 4 | RunPod session 1 | Bootstrap, bring-up with G1b and G1c, G4, G2, loaded staged reuse, and all microbenchmarks including the raw G5 comparison. | Blocking gate verdicts recorded and `runs/micro/a40/` synced. Pod terminated. |
-| 5 | Any | Verify the accepted workload handoff and prepare the split before project calibration. Hand the CSVs, B, KV capacities and bytes per token to plan 01. Score G5 from its recorded points using the calibrated table. | Calibration checks pass, the table is published, and the G5 verdict is recorded. |
-| 6 | Any | Metrics, `bench.matrix`, `analysis.report`, `model_compare`. Run `smoke` on the mock workers. | `analysis.report smoke` produces the figures supported by the smoke outputs. |
-| 7 | 4090, or RunPod before the pilot if the same-GPU probe failed | G1e and G1f with all policies. | No equivalence failures beyond the noise floor. Zero failed requests. |
-| 8 | RunPod session 2 | Pilot. | Pilot exit criteria hold. `bench/load_points.yaml` is committed. |
-| 9 | RunPod session 3 | E1, syncing every 30 minutes. | All runs in scope complete with zero failed requests, valid input digests and no version mismatches. |
-| 10 | Any | Figures and model comparison. | `analysis.report E1` regenerates the report for the completed matrix. |
+| 1 | Local | Add environment overlays, worker preparation, gate and microbenchmark drivers, and experiment input validation. | Dry runs show both profiles. Mock tests cover request flows, run isolation and invalid inputs. |
+| 2 | 4090 | Bring up the host. Run the same-GPU probe, G1a through G1d and G1g, then fixture-based G1e and G1f. | Record the applicable verdicts. If the same-GPU probe fails, move P/D correctness checks to RunPod before dependent work. |
+| 3 | A40 | Verify bidirectional transfer and loaded reuse, then run G4, G2 and the microbenchmarks, including raw G5 points. | Record blocking verdicts and save the measured inputs for plan 01. |
+| 4 | Local | Verify G3 and accepted trace bundles, produce the split and dry-plan the evaluation exports. | Input digests match and both workloads meet the replay contract. |
+| 5 | 4090 or A40 | Complete the G1f workload sample on the available P/D host. | The sample replays without failure and logs validate. |
+| 6 | A40 | Run the baseline pilot. | Save confirmed rates, session counts, achieved load and capacity checks. |
+| 7 | Local | Calibrate and validate the table using plan 01. Score G5 using its recorded sweep. Verify report generation on mock runs. | Publish the table and calibration report. Record G5 regardless of outcome. |
+| 8 | A40 | Run the core E1 matrix. | All 30 cells have valid results for the planned settings and input digests. Sync before stopping the pod. |
+| 9 | Local | Generate the paired report and model comparison. | The report regenerates from saved inputs and records eligibility and variation. |
 
 ## Risks
 

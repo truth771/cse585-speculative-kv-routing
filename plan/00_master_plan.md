@@ -16,11 +16,11 @@ The [original proposal](proposal/proposal.md) records the initial scope. The wor
 
 An agent session alternates model turns with tool calls, and each tool result is appended to the context. Tool results range from a few tokens to tens of thousands.
 
-- **Static policies lose.**
-  - vLLM's multi-turn disaggregation proxy prefills every new turn on the prefill instance (P), then moves the KV cache to the decode instance (D). A short append pays a P round trip and a KV transfer for nothing.
+- **Static policies have different costs.**
+  - vLLM's multi-turn disaggregation proxy prefills every new turn on the prefill instance (P), then moves the KV cache to the decode instance (D). A short append can pay more in offload overhead than it would cost to prefill on D.
   - Keeping every resume on D makes a long append prefill on D, which stalls the other decodes there.
-- **Reactive routing still waits.** Routing on the actual length at tool return picks the right instance. A long append then waits while P catches up on the session's prefix.
-- **Prediction hides the wait.** The proxy predicts each turn's append length while the tool runs, and brings P's prefix up to date during the wait for turns predicted long. The route at tool return still uses the actual length, so a misprediction costs efficiency, never correctness.
+- **Reactive routing still waits.** Routing at tool return uses the actual append length and estimated prefix costs. A long append then waits while P catches up on the session's prefix.
+- **Prediction hides the wait.** The proxy predicts each turn's append length while the tool runs, and brings P's prefix up to date during the wait for turns predicted long. The final route uses the actual length and staging outcome. Output equivalence is checked separately on hardware.
 
 ## System overview
 
@@ -38,6 +38,7 @@ flowchart LR
     J --> SP["Train/eval split (03)"]
     SP --> E[(Held-out sessions)]
     SP -->|training history| PO
+    J -->|coverage verdict| G3[G3 capture gate]
 
     subgraph experiment["Replay benchmarks on 2xA40 (04)"]
         RP[Replayer] --> PX
@@ -54,7 +55,7 @@ flowchart LR
     E --> M["Cost model (01)"]
     M -->|thresholds and staging condition| PO
     MIC["A40 microbenchmarks (04)"] -->|calibration measurements| M
-    L -->|observed routes and timing| M
+    L -->|pilot load and observed outcomes| M
 ```
 
 Tools run only during capture. Experiments replay recorded token lengths and tool waits.
@@ -73,7 +74,7 @@ Tools run only during capture. Experiments replay recorded token lengths and too
 
 ## Workstreams and interfaces
 
-The model, trace capture, proxy, and synthetic benchmarks can be developed in parallel. Project replay uses accepted traces and the policy split. Timed E1 runs use calibrated thresholds from the A40 microbenchmarks.
+Synthetic checks can run independently of capture and calibration. The workload pilot uses the upstream baseline and the verified evaluation exports. E1 uses a routing table informed by the A40 microbenchmarks and the confirmed pilot rates.
 
 | Plan | Goal |
 |---|---|
@@ -94,13 +95,14 @@ Each artifact has one owner, whose plan or code defines its format.
 
 ## Gates
 
-A gate failure stops dependent work. A fallback that changes a global decision needs sign-off from the project team.
+Each blocking gate stops its dependent work. A fallback that changes a global decision needs sign-off from the project team.
 
 | Gate | Owner |
 |---|---|
-| P/D transfer in both directions, prefix caching across turns, and early-staged reuse under load on the A40s | [04](04_benchmarking.md) |
-| Decode interference from long appends is measurable on the A40s | [04](04_benchmarking.md), predicted in [01](01_math_model.md) |
-| G3: Captured traces contain enough replayable long tool outputs | [02](02_agent_traces.md#coverage-and-expansion) |
+| G1 · P/D correctness, output equivalence and staged reuse | [04](04_benchmarking.md#hardware-gates) |
+| G2 · Measurable decode interference on the A40s | [04](04_benchmarking.md#g2-measurable-interference) |
+| G3 · Capture coverage and replayable long tool outputs | [02](02_agent_traces.md#coverage-and-expansion) |
+| G4 · Repeatable link and NIXL measurements on the A40s | [04](04_benchmarking.md#g4-link-bandwidth-and-latency) |
 
 The [staging-gain check](04_benchmarking.md#g5-staging-gain) tests a model prediction. Its verdict is reported either way and E1 proceeds when the blocking gates pass.
 
@@ -110,7 +112,7 @@ The [staging-gain check](04_benchmarking.md#g5-staging-gain) tests a model predi
    - the cost model calibrated on the A40 ([01](01_math_model.md));
    - traces that meet their coverage targets ([02](02_agent_traces.md));
    - the proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md));
-   - E1 at the b = 16 load point ([04](04_benchmarking.md)).
-2. **Full experiment.** `oracle` and the b = 4 load point.
+   - the 30-run E1 matrix at the b = 16 load point with paired results and the model comparison ([04](04_benchmarking.md)).
+2. **Extensions.** The b = 4 load point, timed `oracle` runs, and additional report panels follow the core result. The `oracle` policy remains available for functional staging tests.
 
 Argument-derived predictor features are deferred. The predictor uses tool-category history only.

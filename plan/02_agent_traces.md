@@ -135,9 +135,9 @@ Before finalizing a completed run, the runner regenerates missing handoff output
 
 Verify a fresh download against the archive digest and its internal `SHA256SUMS`. Check each accepted JSONL against its validation report's `accepted_sha256`. Record the run ID, private location, retrieval command, size, archive SHA-256, and each converted and accepted JSONL digest in the [archive registry](../capture/artifacts.yaml). Report the coverage verdict separately from archive verification.
 
-The split tool consumes an accepted JSONL for each benchmark. Use the coverage report to qualify the main capture. A supplemental run adds accepted sessions but has no standalone coverage verdict. If multiple runs supply one workload, record their source digests and check that task IDs and session IDs are disjoint before creating the split.
+The split tool consumes an accepted JSONL for each benchmark. Use the main capture's coverage report for the G3 verdict. A supplemental run adds accepted sessions and carries its own verification record. If multiple runs supply one workload, record their source digests and check for duplicate task and session IDs across runs before combining their accepted exports. Record the combined digest and pass one export per workload to the split tool.
 
-For each benchmark, retain the smallest complete accepted attempt with at least two tool turns as a private raw/converted fixture pair. Include the tokenizer manifest fields needed to reproduce conversion. Keep the full archive outside git; BrowseComp-Plus data is not for public release.
+For each benchmark, retain the smallest complete accepted attempt with at least two tool turns as a private raw and converted sample. Include the tokenizer manifest fields needed to reproduce conversion. Keep the full archive and restricted samples outside git. Local tests use repository fixtures or generate their inputs.
 
 ## Capture contract
 
@@ -190,7 +190,7 @@ The coverage gate uses accepted plans at the capture budget. After the pilot and
 - `replayable_sessions >= 40`: accepted plans with at least three kept turns.
 - `long_outputs >= 30`: tool observations of at least 2,048 delivered-text tokens in kept turns, counting at most five per session. A trailing tool call with no successful resume does not count.
 
-The runner records the numbers and expansion decision in `stages.json`. If a benchmark is below either target, it takes another block up to the task cap. Reaching the cap below a target fails the [long-output gate](00_master_plan.md#gates). Acceptance is independent of coverage; sessions are not rejected to improve these counts.
+The runner records the numbers and expansion decision in `stages.json`. If a benchmark is below either target, it takes another block up to the task cap. Reaching the cap below a target fails G3 for workload benchmarking. The gate counts delivered-text tokens for capture coverage. Routing and predictor evaluation classify the full replay append using plan 01's cutoffs. Acceptance is based on the checks above.
 
 The report uses two populations. All converted candidates contribute descriptive statistics, latency and wait distributions, and outcome counts. Command output-length CDFs cover the 15 most frequent first words and group the rest as `other`. Threshold counts and contributing sessions are reported at 512, 2,048 and 8,192 tokens. The command CDFs, thresholds and tool latency distribution include trailing tool executions.
 

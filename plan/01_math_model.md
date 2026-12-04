@@ -155,7 +155,7 @@ An engine iteration runs $n$ new prefill tokens over a prefix of $X$ tokens, plu
 
 $$T_{it}(n, X, b) = T_{ovh} + \max\left(\frac{2P_m(n+b) + a\,n\,(X + n/2)}{\eta F},\ \frac{S_w + b\,\kappa \bar X + \kappa(X+n)}{B_{mem}}\right)$$
 
-- The decode baseline is $T_{dec} = T_{it}(0, X, b)$. It covers the $b$ victims plus the resuming session, which joins D's decode batch under every route.
+- The decode baseline is $T_{dec} = T_{it}(0, X, b)$. It counts the victims' decode compute and KV reads, plus the resuming session's KV read as a common first-order memory cost. Fit decode-only sweep points with $X = 0$ and $b$ equal to the measured stream count.
 - $L_{free}$ is the number of prefill tokens a memory-bound decode iteration absorbs before compute time reaches memory time:
 
 $$L_{free}(b, X) \approx \frac{\eta F\, (T_{dec} - T_{ovh}) - 2P_m b}{2P_m + a X}$$
@@ -174,7 +174,7 @@ $V^{in}$ is the total delay the inline prefill adds to the victims. The decode s
 
 P keeps its own prefix cache, so an offloaded resume needs only the tokens P lacks:
 
-- **Pulled ($M_h$).** At vLLM 0.34.0, D returns a transfer handle only for requests that P initiated (`P>D`, `D>P>D`, `Pstaged>D`). A handle covers the context up to the end of the last P-initiated request's response. P pulls the covered tokens it lacks.
+- **Pulled ($M_h$).** The model assumes P-initiated requests export a D handle and plain direct-D requests leave its coverage unchanged. P can pull missing tokens within the handle's reported coverage. [Handle ownership](03_policies.md#d-handle-ownership) and [hardware probe](04_benchmarking.md#g1-standard-pd)
 - **Recomputed ($M_r$).** P recomputes missing tokens not covered by a
   valid handle. These can come from later `D`-routed turns, a cold start,
   or handle expiry.
@@ -186,7 +186,7 @@ coverage, the proxy can underestimate missing tokens when P has evicted blocks.
 
 | Event | Update to $H$ | Update to $G$ |
 |---|---|---|
-| Offload of resume $i$ (`P>D`, `D>P>D`, `Pstaged>D`) | $\beta \lfloor (X_i + L_i)/\beta \rfloor$ | $X_{i+1}$ |
+| Offload of resume $i$ (`P>D`, `D>P>D`, `Pstaged>D`) | $\beta \lfloor (X_i + L_i)/\beta \rfloor$ | $X_{i+1}$ in simulation. Use reported handle coverage when analyzing hardware logs. |
 | Warm-up launches and pulls from D | Unchanged | 0: the pull consumes the handle |
 | Warm-up launches without a pull | Unchanged | Unchanged |
 | Valid warm-up completes | $\beta \lfloor X_i/\beta \rfloor$ | Unchanged |
@@ -365,7 +365,7 @@ Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validat
 
 ### 4.2 Comparisons
 
-`calibrate.py` is the only place parameters are fitted. It reads plan 04's CSVs under `runs/micro/a40/`. It fits $\eta_P$, $\eta_D$, $T_{ovh}$, $B_{mem}$, $t_{rc,0}$, $t_{rc,1}$, $B_x$, $\tau_x$, $T_{rt}$, $\epsilon_x$ and $v_S$ by least squares on half of the points, and predicts the other half.
+`calibrate.py` is the only place parameters are fitted. It reads plan 04's CSVs under `runs/micro/a40/`. It groups repeats by measurement point and fixes a train/validation partition before fitting, with coverage across relevant loads, lengths and transfer directions. Fit the iteration, recompute and transfer coefficients using the corresponding sweeps. Estimate round-trip overhead, transfer interference and service-time variation from their dedicated measurements. Keep all repeats of a point in the same partition. Report transfer fit errors separately by direction, even when the serving table uses one effective transfer curve.
 
 The validation table follows NanoFlow Table 2:
 
@@ -381,9 +381,9 @@ The validation table follows NanoFlow Table 2:
 | Inline, offload, reactive and staged resume TTFT | | | | |
 | Victim inter-token gap during the overlap | | | | |
 
-**Acceptance.** The calibrated model reaches a median absolute error of at most 15% on held-out iteration and transfer points, and at most 20% on resume TTFT. A term that misses is replaced in `cost.py` by piecewise-linear interpolation of the measured curve, and the fit and error are reported.
+**Acceptance.** Report median absolute percentage error on positive held-out measurements. The targets are at most 15% for decode, mixed and P-prefill iteration times and for each transfer direction, and at most 20% for resume TTFT. If a target is missed, report the affected range and diagnose the cause before publishing the E1 table. Any change to the model or serving table needs its own validation on points withheld from the revised fit.
 
-**End-to-end check.** After plan 04's E1 runs, `gap.py` predicts each policy's mean $J$ and its gap to `oracle` on the same traces and load. It compares the predicted and measured policy rankings and gap sizes against plan 04's intervals.
+**End-to-end check.** Use `gap.py` for modeled policy gaps to the free-staging bound. Use plan 04's [model comparison](04_benchmarking.md#comparison-with-the-cost-model) for predictions evaluated against E1 measurements.
 
 ## 5 Optimal bound
 
@@ -391,9 +391,7 @@ The bound is per-resume oracle routing with free staging. Every resume takes the
 
 $$J^{opt} = \sum_i \min\left(J^{in}_i(L_i),\ J^{off}_i(L_i, e{=}0)\right)$$
 
-The spec bound sets $Q_P$ to zero. A calibrated bound will include the queue
-of its own offload set. Neither bound is plan 03's `oracle` policy, which
-stages for real and still pays exposure when $W < t_{pred} + T_{stage}$.
+The free-staging lower bound sets $Q_P$ to zero. A projection with policy-dependent queueing can be reported separately as a modeled policy cost. Plan 03's `oracle` pays any exposed warm-up time.
 
 ## 6 Gap to optimal for each policy
 
@@ -403,7 +401,7 @@ state update in section 2.3 so $M_h$ and $M_r$ reflect each policy's routing.
 
 - Eviction uses an LRU model of P's cache with capacity $K_P$.
 - Sessions are interleaved by timestamps built from $W$ and the modeled turn times.
-- The deferred evaluation uses the project traces' evaluation halves at the experiment point, at $b = 4$ and $b = 16$.
+- The project evaluation uses the held-out workloads and the load points in the [E1 scope](00_master_plan.md#priorities).
 
 Each policy's gap $J^{\pi} - J^{opt}$ splits into four loss terms:
 
@@ -435,7 +433,7 @@ When the prefix is already on P:
 
 $$L^*_0(b) \approx L_{free}(b) + \frac{F_{off} - T_{dec} + s_{off}\,L_{free}(b)}{\text{slope}(b)}, \qquad \text{slope}(b) = (1+b)\,t_D - s_{off}$$
 
-When $\text{slope}(b) \le 0$, $L^*_0 = \infty$ and offload never pays. When the missing prefix is on the critical path:
+When $\text{slope}(b) \le 0$, this linear approximation gives no finite crossover. When the missing prefix is on the critical path:
 
 $$L^*(b, m_h, m_r) \approx L^*_0(b) + \frac{T_{miss}(m_h, m_r)}{\text{slope}(b)}$$
 
@@ -498,9 +496,9 @@ The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in se
 
 ### 7.2 Staging condition
 
-At the tool call, $L$ is unknown. Staging lowers expected cost exactly when:
+At the tool call, $L$ is unknown. In the two-outcome approximation, let $p$ be the probability of a long append and average the saving over long appends and their waits:
 
-$$p\; \mathbb{E}_W\!\left[\Delta_{off}(L, M_h, M_r, W)\right] > (1-p)\; C_{waste}(M_h, M_r)$$
+$$p\; \mathbb{E}\!\left[\Delta_{off}(L, M_h, M_r, W) \mid L \ge L^*_0\right] > (1-p)\; C_{waste}(M_h, M_r)$$
 
 The gain from staging a long append is the reactive cost minus the staged cost:
 
@@ -521,7 +519,9 @@ When the wait covers the staging time, it reduces to $p > \bar c_w/(1 + \bar c_w
 
 At $\rho_P = 0.5$, $c_{w,rc} = 2.0$ and the recompute bound rises to $p > 0.67$.
 
-The spec table uses $\rho_P = 0.2$ for the staging waste coefficient in every row. For calibration, use the measured parameters and provisional coefficients to replay `reactive` on the project workload. Replace the provisional staging waste coefficients using the resulting $\rho_P$. The reactive route uses the routing thresholds alone, so it can run before the staging coefficients are finalized.
+The live rule estimates its gain against unstaged offload because the append length and reactive route are unknown at tool time. It subtracts any extra time of the chosen warm-up mode and averages over the empirical wait history. [Serving implementation](../proxy/cost.py)
+
+The spec table uses $\rho_P = 0.2$ for the staging waste coefficient in every row. Build provisional routing thresholds from the measured parameters. Replay `reactive` on the training half of each workload at its confirmed baseline pilot arrival rate. Use the mean of the two workload utilization estimates at each target load to set the shared table's waste coefficients. Report both estimates and the shared value as a model assumption. Reactive uses the offload cutoffs independently of the staging waste coefficients.
 
 ### 7.3 Required precision and recall
 
@@ -562,8 +562,9 @@ differ from $t_{pred} + T_{miss}$ in recompute mode. The spec panels show the
 TraceLab reference density. The planned project panels are:
 
 - the calibrated A40 point at the project traces' median $(M_h, M_r)$ of long resumes under `reactive`;
-- the calibrated A40 point with pulled tokens only;
-- the Llama-3.1-8B point over 400G RDMA, where $T_x$ is large relative to prefill.
+- the calibrated A40 point with pulled tokens only, if it helps explain the project result.
+
+The hardware comparison points in section 1.3 are reference projections.
 
 ## 8 Workload data
 
@@ -685,7 +686,7 @@ later prefix costs without a separate retention penalty.
 | F-M4 | Win region over $W$ x $L$ (section 7.4) | `gap.py` |
 | F-M5 | Gap to optimal for each policy, stacked by loss term (section 6) | `gap.py` |
 | F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |
-| T-M5 | Predicted versus measured policy gaps from E1 (deferred) | `gap.py` |
+| T-M5 | Predicted versus measured results from E1 | [Plan 04 model comparison](04_benchmarking.md#comparison-with-the-cost-model) |
 
 ## 10 Verification and remaining work
 
@@ -702,9 +703,10 @@ The project evaluation still needs:
 
 1. Fit `runs/model/params_a40.yaml` using the A40 microbenchmarks. Check the
    fit against section 4.2 and document any interpolation used.
-2. Replay the held-out traces under `reactive` and publish the calibrated
-   routing table with the resulting $\rho_P$. Evaluate the serving predictor
-   against the published table and restate the gate predictions with calibrated values.
+2. Use the confirmed baseline pilot rates to replay the training traces under
+   `reactive` and publish the calibrated routing table. Record its parameter
+   and measurement digests, serving settings and modeled load range. Evaluate
+   the predictor against that table and score G5 from the recorded sweep.
 3. Use E1 results to compare predicted and measured policy costs and rankings.
 
 ## Open questions
