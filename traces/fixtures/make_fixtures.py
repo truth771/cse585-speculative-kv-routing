@@ -7,7 +7,7 @@ sessions for tests and smoke runs (not real traces).
 
 Lengths are computed with the serving tokenizer, as a real converter would.
 
-    python -m traces.fixtures.make_fixtures [--tokenizer Qwen/Qwen2.5-0.5B-Instruct]
+    python -m traces.fixtures.make_fixtures
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import argparse
 import json
 from pathlib import Path
 
+from common.config import read_model_pin
 from replayer.tokens import ChatTokenizer
 from traces.schema import Observation, Session, Turn, write_sessions
 
@@ -146,10 +147,10 @@ def build(tok: ChatTokenizer) -> list[Session]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--tokenizer", default="Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("-o", "--output", default=str(OUT))
     args = p.parse_args()
-    tok = ChatTokenizer(args.tokenizer)
+    name, revision = read_model_pin()
+    tok = ChatTokenizer(name, revision=revision)
     n = write_sessions(args.output, build(tok))
     print(f"wrote {n} sessions to {args.output}")
 

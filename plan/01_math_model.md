@@ -6,27 +6,48 @@ This plan defines the per-resume cost model for resuming an agent session after 
 
 ```mermaid
 flowchart LR
-    HF[(Model config.json)] --> C[cost.py]
-    HW[(Spec sheets)] --> C
-    MB[(A40 microbenchmarks, 04)] --> CAL[calibrate.py]
-    C --- CAL
-    C --- TH[thresholds.py]
-    C --- G[gap.py]
-    CAL -->|params| TH
-    CAL -->|params| G
-    PT[(Project traces, 02)] --> G
-    G -->|reactive replay| TH
-    TH --> TY[(thresholds.yaml)]
-    TY --> P03[Policies, 03]
-    EX[(Experiment results, 04)] --> G
+    HF[(Pinned model config)] --> S[spec.py]
+    HW[(Hardware specs)] --> S
+    S -->|spec parameters| RT[routing_table.py]
+    S -->|spec parameters| G[gap.py]
+    TL[(TraceLab JSONL)] --> TA[tracelab.py]
+    TA -->|optional bucket shares| TH
+    TA -->|replay windows| G
+    C[cost.py] --> N[solver.py]
+    C --> TH
+    C --> G
+    N --> RT
+    N --> G
+    RT --> TY[(thresholds.yaml)]
+    RT --> TH[thresholds.py]
+    TH --> TR[(Heatmaps and projections)]
+    G --> RP[gap_reports.py]
+    RP --> GR[(Reference replay reports)]
+    TY -.-> P03[Policies, 03]
+    MB[(A40 microbenchmarks, 04)] -.-> CAL[calibrate.py]
+    C -.-> CAL
+    CAL -.->|fitted parameters| TH
+    CAL -.->|fitted parameters| G
+    PT[(Project traces, 02)] -.-> G
+    G -.->|project reactive replay| TH
+    EX[(Experiment results, 04)] -.-> G
 ```
+
+Solid lines show the spec implementation. Dotted lines show downstream use,
+calibration and project replay.
 
 | Component | Owns | Interacts with |
 |---|---|---|
-| `cost.py` | Model and hardware constants, and the equations in section 2 as pure functions of a parameter set. It has no I/O. | Imported by every other script |
-| `calibrate.py` | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
-| `thresholds.py` | Classification ratios, heatmaps, projections, the thresholds and the staging constants | Writes `thresholds.yaml` for plan 03 |
-| `gap.py` | Per-policy replay of sessions through the state in section 2.3, the oracle bound, per-policy gap, the win region and the predictor requirement | Reads project traces and plan 04's experiment results |
+| `cost.py` | Parameter types and pure cost equations | Imported by the spec, solver and analysis modules |
+| `spec.py` | Pinned runtime model shape and uncalibrated hardware and serving assumptions | Loads the checked-in config subset and supplies parameters to the analysis scripts |
+| `solver.py` | Exact offload thresholds for a single context and load | Uses the chunked costs without loading trace or reporting dependencies |
+| `tracelab.py` | Raw append buckets and context-fitting tool-return windows for the reference run | Reads the public TraceLab release for `thresholds.py` and `gap.py` |
+| `routing_table.py` | The routing-table schema, construction and atomic publication | Uses the solver and spec parameters without trace or plotting dependencies |
+| `thresholds.py` | The threshold CLI, classification heatmaps and projections | Publishes the routing table with or without TraceLab reports |
+| `gap.py` | The replay CLI, per-policy replay and free-staging bound | Passes validated replay rows to `gap_reports.py` |
+| `gap_reports.py` | Replay CSVs and figures | Aggregates replay results and computes fixed-state projections |
+| `paths.py` | File conflict checks, temporary output storage, and atomic file replacement | Used by both CLIs and the routing-table writer |
+| `calibrate.py` (planned) | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
 
 ## 1 Key factors
 
@@ -81,7 +102,11 @@ A resume is the request that follows a tool return.
 
 ### 1.2 Experiment point: Qwen3-1.7B on an A40
 
-The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with P and D joined by PCIe Gen4. `cost.py` reads the model's `config.json` at the revision pinned in `deploy/versions.lock`:
+The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with
+P and D joined by PCIe Gen4. `spec.py` reads the
+[pinned config](../analysis/model/qwen3_1_7b.json), which contains the model
+dimensions and the checkpoint revision published in the routing YAML.
+The revision matches `deploy/versions.lock`.
 
 - 28 dense layers, all holding KV, so $N_{kv} = 28$.
 - 16 query heads, 8 KV heads, `head_dim` 128, BF16 weights ($s = 2$).
@@ -91,7 +116,7 @@ $$\kappa = 2 \cdot 28 \cdot 8 \cdot 128 \cdot 2 = 114{,}688\ \text{bytes/token} 
 
 $$a = 4 \cdot 28 \cdot 16 \cdot 128 = 229{,}376\ \text{FLOPs per query-key pair}$$
 
-**Parameters.** The 28 layers hold 1.409B parameters, and the tied 151,936 x 2,048 matrix adds 311M as the LM head. So $P_m \approx 1.72\text{B}$ and $S_w \approx 3.44$ GB.
+**Parameters.** The 28 layers hold 1.409B parameters, and the tied 151,936 x 2,048 matrix adds 311M as the LM head. So $P_m \approx 1.72\text{B}$ and $S_w \approx 3.44$ GB. The pinned checkpoint stores the embedding and LM head separately; subtracting the duplicate 311,164,928 elements from the stored 2,031,739,904 elements leaves 1,720,574,976 unique runtime weights.
 
 **Attention term.** At a 16k prefix, attention costs 3.76 GFLOPs per prefill token against 3.44 GFLOPs of dense compute. Every prefill and recompute time therefore includes the attention term.
 
@@ -115,7 +140,10 @@ Sources:
 
 - A40: NVIDIA A40 datasheet. 696 GB/s, 149.7 dense BF16 TFLOPS, PCIe Gen4 32 GB/s per direction.
 - H100: NanoFlow Table 1, with one 400 Gb/s NIC per GPU (50 GB/s).
-- Model shapes: each model's Hugging Face `config.json`.
+- Model shapes: Hugging Face configs for [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json),
+  [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B/blob/main/config.json),
+  [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json), and
+  [Llama-3.1-8B](https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json).
 
 ## 2 Cost model
 
@@ -147,17 +175,21 @@ $V^{in}$ is the total delay the inline prefill adds to the victims. The decode s
 P keeps its own prefix cache, so an offloaded resume needs only the tokens P lacks:
 
 - **Pulled ($M_h$).** At vLLM 0.34.0, D returns a transfer handle only for requests that P initiated (`P>D`, `D>P>D`, `Pstaged>D`). A handle covers the context up to the end of the last P-initiated request's response. P pulls the covered tokens it lacks.
-- **Recomputed ($M_r$).** Tokens appended during later `D`-routed turns have no handle, so P recomputes them.
+- **Recomputed ($M_r$).** P recomputes missing tokens not covered by a
+  valid handle. These can come from later `D`-routed turns, a cold start,
+  or handle expiry.
 
-These are plan 03's `m_h` and `m_r`. The proxy's values are upper bounds, because the proxy does not see P's evictions.
+These are [plan 03's](03_policies.md) `m_h` and `m_r`. For the same handle
+coverage, the proxy can underestimate missing tokens when P has evicted blocks.
 
 **State.** Per session, the model tracks $H$ and $G$. P reuses only whole blocks, so $H$ is a multiple of $\beta$.
 
 | Event | Update to $H$ | Update to $G$ |
 |---|---|---|
 | Offload of resume $i$ (`P>D`, `D>P>D`, `Pstaged>D`) | $\beta \lfloor (X_i + L_i)/\beta \rfloor$ | $X_{i+1}$ |
-| `pull` warm-up during wait $i$ | $\beta \lfloor X_i/\beta \rfloor$ | 0: the warm-up consumes the handle |
-| `recompute` warm-up during wait $i$ | $\beta \lfloor X_i/\beta \rfloor$ | Unchanged |
+| Warm-up launches and pulls from D | Unchanged | 0: the pull consumes the handle |
+| Warm-up launches without a pull | Unchanged | Unchanged |
+| Valid warm-up completes | $\beta \lfloor X_i/\beta \rfloor$ | Unchanged |
 | Inline resume (`D`) | Unchanged | Unchanged |
 | The handle passes `proxy.d_handle_ttl_s` | Unchanged | 0 |
 | P evicts the session's blocks | 0 | Unchanged |
@@ -168,13 +200,18 @@ $$M_{h,i} = (G_i - H_i)^+, \qquad M_{r,i} = X_i - \max(H_i, G_i)$$
 
 Under `upstream_offload`, $M_h$ is about the last assistant output and $M_r$ is only template tokens. Under `reactive`, each inline turn adds its $L_i + d_i$ to $M_r$.
 
-**Transfer.** A transfer of $n$ tokens costs $T_x(n) = \tau_x + \kappa n / B_x$.
+**Transfer.** A transfer of $n > 0$ tokens costs $T_x(n) = \tau_x + \kappa n / B_x$. With no transfer, $T_x(0) = 0$.
 
-**Recompute.** P recomputes the $M_r$ tokens at their place in the context, from prefix $X - M_r$ to $X$. Its time is P's chunked prefill with $b = 0$ and $\eta_P$, as in section 2.2. Thresholds and staging decisions use a linear per-token fit:
+**Recompute.** P recomputes the $M_r$ tokens at their place in the context, from prefix $X - M_r$ to $X$. Its time is P's chunked prefill with $b = 0$ and $\eta_P$, as in section 2.2. The model uses that exact cost; the [proxy lookup](#71-offload-thresholds) uses a linear per-token fit:
 
 $$T^P_{rc}(m) \approx m\,(t_{rc,0} + t_{rc,1} X)$$
 
 The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$: 24.5 us and 1.53 ns per token of prefix at the experiment point.
+
+At a fixed ending context, increasing the recomputed suffix can shift chunk
+boundaries and slightly lower the roofline estimate. The replay keeps that
+chunking, but floors staged append prefill at the fully cached cost to
+preserve the free-staging bound.
 
 **Missing-prefix cost.** P's pull completes before P schedules the prefill, so the two parts add on the critical path:
 
@@ -198,9 +235,10 @@ $T^P_{pf}(L, X)$ is P's chunked prefill of the $L$ new tokens at prefix $X$. The
 
 $T_{stage}$ is $T_{miss}(M_h, M_r)$ for a `pull` warm-up and $T^P_{rc}(M_h + M_r)$ for a `recompute` warm-up (plan 03's staging modes).
 
-Transfers slow D's iterations. Recompute runs on P and does not touch D:
+Transfers slow D's iterations. Let $n_{\mathrm{pull}}$ be the prefix tokens
+actually pulled, zero for recompute-only refreshes and warm-ups:
 
-$$V^{off} = b\,\epsilon_x \left[T_x(M_h) + T_x(L)\right]$$
+$$V^{off} = b\,\epsilon_x \left[T_x(n_{\mathrm{pull}}) + T_x(L)\right]$$
 
 ### 2.5 Staging waste
 
@@ -216,7 +254,9 @@ $$c_{w,rc} = \frac{\rho_P\,(1 + v_S^2)}{2\,(1 - \rho_P)^2}$$
   $v_S$ is the coefficient of variation of P's service time. A `recompute` warm-up puts $M_h$ into this term as well.
 - **P cache pressure.** $q_{ev}$ is the probability that the staged blocks evict another session's prefix before that session reuses it, leaving it a missing prefix $(M_h', M_r')$.
 
-`gap.py` treats a staged prefix as evicted with the probability measured by plan 04's retention microbenchmark. A wasted staging still updates P's copy through the state update in section 2.3.
+The [spec replay](#82-tracelab) models eviction directly. The plan 04 retention
+measurements will inform calibrated replay. An unused warm-up can still
+update P's cache if the warm-up remains valid.
 
 ### 2.6 Cost of a resume
 
@@ -257,8 +297,8 @@ $\Gamma$ is a constant per model and hardware pair. It compares moving one token
 
 `thresholds.py` draws two heatmaps, with panels $b \in \{4, 16\}$ at $\bar X = 16\text{k}$:
 
-- **$\Phi$ heatmap.** Rows are the comparison points plus the calibrated A40 point. Columns are TraceLab Figure 2's append buckets: 10-100, 100-1k, 1k-10k and 10k-40,960. Each column is annotated with its step and token share from the project traces.
-- **$R_x$ heatmap.** The same rows. Columns are $(L; M_h, M_r)$ points: (1k; 8k, 0), (1k; 0, 8k), (4k; 8k, 0), (4k; 0, 8k), (4k; 32k, 0) and (4k; 0, 32k), plus each benchmark's median long resume under `reactive` from `gap.py`'s replay. Cells above 0.1 are marked.
+- **$\Phi$ heatmap.** Rows are the comparison points. Columns use TraceLab Figure 2's lower bucket edges (10, 100, 1k and 10k), with the last bucket capped at 40,960. Step and token shares pool providers. The project version will add the calibrated A40 point and use project-trace shares.
+- **$R_x$ heatmap.** The same rows. Columns are $(L; M_h, M_r)$ points: (1k; 8k, 0), (1k; 0, 8k), (4k; 8k, 0), (4k; 0, 8k), (4k; 32k, 0) and (4k; 0, 32k). Cells above 0.1 are marked. The project version will also show each benchmark's median long resume under `reactive`.
 
 ### 3.3 Projected benefits at the experiment point
 
@@ -271,15 +311,20 @@ These projections use the spec-sheet roofline with $\eta = 1$, $T_{ovh} = 3$ ms,
 | $T_{dec}$ | 21 ms | 54 ms |
 | One full chunk ($C - b$ tokens) | 105 ms | 104 ms |
 | $L_{free}$ | about 380 tokens | about 1,050 tokens |
-| Short-append saving over `upstream_offload`, $L = 128$ | 19 ms | 18 ms |
-| Short-append saving over `upstream_offload`, $L = 512$ | 5 ms | 36 ms |
+| Short-append saving in $J$ over ready offload, $L = 128$ | 19 ms | 18 ms |
+| Short-append saving in $J$ over ready offload, $L = 512$ | 5 ms | 36 ms |
 | Mean decode slowdown, 16k append (9 chunks) | 5.4x | 2.2x |
 | Stall per victim, $\Delta T(16\text{k})$ | 0.85 s | 0.58 s |
 | Victim delay $V^{in}(16\text{k})$ | 3.4 s | 9.3 s |
 
-**Staging gain over `reactive`.** Take a 4k-token long resume where P holds nothing of the session, so $X = M_h + M_r$. `reactive` TTFT is $T^{off}_{res}(L, T_{miss})$, staged TTFT is $T^{off}_{res}(L, 0)$, and the share removed is $T_{miss} / T^{off}_{res}(L, T_{miss})$.
+**Staged versus unstaged offload.** Take a 4k-token resume where P holds
+nothing of the session, so $X = M_h + M_r$. If the unstaged route offloads,
+the fully hidden share of its TTFT is $T_{miss} / T^{off}_{res}(L, T_{miss})$.
+This comparison isolates refresh work. The projection CSV also reports the
+route that minimizes the reactive objective and the signed TTFT difference
+against that route.
 
-| $M_h$ | $M_r$ | $T_{miss}$ | `reactive` / staged TTFT, $b = 4$ | Share, $b = 4$ | `reactive` / staged TTFT, $b = 16$ | Share, $b = 16$ |
+| $M_h$ | $M_r$ | $T_{miss}$ | Unstaged / staged offload TTFT, $b = 4$ | Share, $b = 4$ | Unstaged / staged offload TTFT, $b = 16$ | Share, $b = 16$ |
 |---|---|---|---|---|---|---|
 | 8k | 0 | 29 ms | 236 / 207 ms | 12% | 268 / 239 ms | 11% |
 | 32k | 0 | 117 ms | 482 / 365 ms | 24% | 515 / 397 ms | 23% |
@@ -290,10 +335,13 @@ These projections use the spec-sheet roofline with $\eta = 1$, $T_{ovh} = 3$ ms,
 
 **Interference is measurable.** Each chunk of a long append raises the victims' inter-token gap from 54 ms to about 104 ms at $b = 16$, and from 21 ms to about 105 ms at $b = 4$. Appends below $L_{free}$ show no measurable interference. The gate passes for appends of 2k tokens or more at either load point.
 
-**Staging gains are measurable over `reactive`.** The gain per long resume is $\min\left(T_{miss}(M_h, M_r), (W - t_{pred})^+\right)$. This is 11% to 24% of TTFT for pulled tokens and 51% to 82% for recomputed tokens.
-
-- In the controlled `resume` microbenchmark, the gain is measurable when TTFT varies across repeats by less than 5%. The pulled-only 8k point is the hardest case. Every point with $M_r \ge 4\text{k}$ passes by a wide margin.
-- $M_r$ is nonzero only for a session with `D`-routed turns since its last P turn.
+**Staging can reduce TTFT when reactive offloads.** In the matched-pull
+case, staging hides $\min(T_{miss}, (W - t_{pred})^+)$ of the refresh.
+The table gives the fully hidden limit for the controlled offload comparison.
+When reactive instead chooses inline, TTFT and the completion objective can
+move in opposite directions: at $b=4$, $M_r=32\text{k}$, inline takes 343 ms
+and staged offload takes 365 ms, but staged offload avoids victim delay.
+The hardware gate must measure the actual route comparison.
 
 ## 4 Validation against measurements
 
@@ -345,15 +393,19 @@ The bound is per-resume oracle routing with free staging. Every resume takes the
 
 $$J^{opt} = \sum_i \min\left(J^{in}_i(L_i),\ J^{off}_i(L_i, e{=}0)\right)$$
 
-The bound includes the $Q_P$ of its own offload set. It is not plan 03's `oracle` policy, which stages for real: `oracle` still pays exposure when $W < t_{pred} + T_{stage}$ and pays P's real queueing.
+The spec bound sets $Q_P$ to zero. A calibrated bound will include the queue
+of its own offload set. Neither bound is plan 03's `oracle` policy, which
+stages for real and still pays exposure when $W < t_{pred} + T_{stage}$.
 
 ## 6 Gap to optimal for each policy
 
-`gap.py` runs each session's resumes in order and applies the state update in section 2.3 under each policy's routing, so $M_h$ and $M_r$ accumulate as that policy produces them.
+The TraceLab spec replay is described in section 8. The project-trace replay
+is deferred until the trace and experiment inputs are available. Both use the
+state update in section 2.3 so $M_h$ and $M_r$ reflect each policy's routing.
 
 - Eviction uses an LRU model of P's cache with capacity $K_P$.
 - Sessions are interleaved by timestamps built from $W$ and the modeled turn times.
-- `gap.py` runs on the project traces' evaluation halves at the experiment point, at $b = 4$ and $b = 16$.
+- The deferred evaluation uses the project traces' evaluation halves at the experiment point, at $b = 4$ and $b = 16$.
 
 Each policy's gap $J^{\pi} - J^{opt}$ splits into four loss terms:
 
@@ -364,7 +416,7 @@ Each policy's gap $J^{\pi} - J^{opt}$ splits into four loss terms:
 | `reactive` | $L^*_0 \le L < L^*(b, M_h, M_r)$, kept inline | $T_{miss}(M_h, M_r)$ on each offload | None | `oracle`'s offload set, plus each $M_r$ recompute |
 | `stage_always` | As `oracle` | $(t_{pred}+T_{stage}-W)^+$ | $C_{waste}$ for every short output | Its offloads plus a warm-up at every tool call |
 | `predictive` | Missed long appends, routed as in `reactive` | $(t_{pred}+T_{stage}-W)^+$ on caught long appends, $T_{miss}$ on missed ones | $C_{waste}$ per false positive | `oracle`'s, plus wasted recomputes |
-| `oracle` | None | $(t_{pred}+T_{stage}-W)^+$ | None | Its offloads and warm-ups |
+| `oracle` | Can stay inline when offload would win with free staging | Exposed staging or unstaged refresh | Unused warm-up if state changes after launch | Its offloads and warm-ups |
 
 ## 7 What the model motivates
 
@@ -389,7 +441,8 @@ When $\text{slope}(b) \le 0$, $L^*_0 = \infty$ and offload never pays. When the 
 
 $$L^*(b, m_h, m_r) \approx L^*_0(b) + \frac{T_{miss}(m_h, m_r)}{\text{slope}(b)}$$
 
-The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` solves the exact piecewise equations numerically.
+The linear form is a one-chunk approximation. The published table uses the
+exact chunked equations at all append sizes.
 
 **Worked values.** With the section 3.3 assumptions at 16k context, the exact equations give:
 
@@ -398,40 +451,47 @@ The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` so
 | 4 | about 540 | about 690 | about 2,690 |
 | 16 | about 1,120 | about 1,150 | about 1,560 |
 
-**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. Step 2 in section 10 writes it from spec parameters, and step 6 rewrites it from the calibrated A40 parameters.
+**Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`
+from spec parameters. The serving design uses `final_thresholds(b, m_h, m_r)`
+and `should_stage` to consume it. Section 10 lists the work needed before
+publishing calibrated parameters.
 
-`thresholds.py` solves the exact equations above, so the file holds $L^*$ as a table over $b$ and $T_{miss}$. The proxy never applies the linear form. The format, with the spec-parameter values of the worked tables:
+`solver.py` finds the first integer append at or above which offload is never
+more expensive than inline over the legal range. Checking for a sustained
+crossing matters because P and D can start new chunks at different lengths.
+`thresholds.py` tabulates these crossings over $b$ and $T_{miss}$; the proxy
+never applies the linear threshold formula. The spec file uses this format:
 
 ```yaml
 objective: completion_time      # lambda = 1. The proxy rejects any other value.
 params: spec                    # spec, or a40 after calibration.
 model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
-x_eval_tokens: 16384            # Median context at resumes in the project traces.
+x_eval_tokens: 16384            # Fixed reference context for the spec file.
 transfer:
   tau_x_s: 0.0
-  b_x_bytes_per_s: 3.2e10
+  b_x_bytes_per_s: 32000000000.0
   kappa_bytes_per_token: 114688
   theta_r_tokens: 64
 recompute:
   t_rc0_s_per_token: 2.45e-5
   t_rc1_s_per_token_per_context_token: 1.53e-9
-t_miss_grid_s: [0.0, 0.029, 0.252]
+t_miss_grid_s: [0.0, 0.02936, 0.35455]
 by_b:
   - b: 4
-    l_star_tokens: [540, 690, 2690]
+    l_star_tokens: [537, 690, 2691]
     c_w_x: 0.20
     c_w_rc: 0.31
   - b: 16
-    l_star_tokens: [1120, 1150, 1560]
+    l_star_tokens: [1115, 1152, 1559]
     c_w_x: 0.76
     c_w_rc: 0.31
 ```
 
-- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$.
-- The published grid runs from 0 to the $T_{miss}$ of recomputing 40,960 tokens, so the proxy never extrapolates. The example shows only the worked points.
-- $c_{w,rc}$ is evaluated at $ho_P = 0.2$ (section 7.2).
+- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as the context limit, which lies outside the legal append range at the evaluation context.
+- The grid covers both the exact time to recompute 40,960 tokens and the proxy's linear approximation on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
+- The spec table uses $\rho_P = 0.2$ for the recompute waste coefficient (section 7.2).
 
-The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$. It then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, clamping $b$ at the grid ends.
+The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$. It then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, clamping $b$ at the grid ends. The sustained-crossing guarantee applies to exact grid entries at their modeled load and exposure. Interpolation and the linear recompute fit are approximations; in particular, interpolating across a chunk boundary can underestimate the exact threshold.
 
 ### 7.2 Staging condition
 
@@ -458,7 +518,7 @@ When the wait covers the staging time, it reduces to $p > \bar c_w/(1 + \bar c_w
 
 At $\rho_P = 0.5$, $c_{w,rc} = 2.0$ and the recompute bound rises to $p > 0.67$.
 
-$\rho_P$ at each $b$ in `thresholds.yaml` comes from `gap.py`'s replay of the project traces under `reactive`.
+The spec table uses $\rho_P = 0.2$ for the staging waste coefficient at both load points. The calibrated table will use $\rho_P$ from `gap.py`'s project replay under `reactive`.
 
 ### 7.3 Required precision and recall
 
@@ -470,19 +530,33 @@ The predictor breaks even at $\pi_{min} = \bar C_w/(\bar\Delta + \bar C_w)$. The
 
 $$f = \rho\left[1 - \frac{1-\pi}{\pi}\cdot\frac{\bar C_w}{\bar\Delta}\right]$$
 
-**When a predictor is needed.** `stage_always` is a predictor with precision $p_L$ and recall 1. `predictive` beats it only when:
+**Comparison with always staging.** An always-positive classifier has precision
+$p_L$ and recall 1. Under the same per-resume assumptions, a predictor beats it
+when $G(\pi,\rho) > G(p_L,1)$. Always staging loses to reactive when:
 
 $$\frac{\bar C_w}{\bar\Delta} > \frac{p_L}{1 - p_L}$$
 
-When waits cover the staging time, $\bar C_w / \bar\Delta \approx \bar c_w$. By section 7.2, a learned predictor is needed when $p_L$ is below 0.17 to 0.24 at $b = 4$, and below 0.24 to 0.43 at $b = 16$. For `stage_always`, $\bar c_w$ is higher than these values assume: its warm-ups raise $\rho_P$, and keeping every live prefix on P raises $q_{ev}$. `gap.py` captures both through the replay.
+When waits cover the staging time, $\bar C_w / \bar\Delta \approx \bar c_w$. In
+the section 7.2 cases, always staging loses to reactive when $p_L$ falls below
+the corresponding break-even probability. Staging on every tool call can
+also raise P utilization and increase cache pressure. The spec replay models
+the latter with LRU; policy-dependent queueing awaits calibration.
 
-[04_benchmarking.md](04_benchmarking.md) measures the verdict directly by pairing `predictive` against `stage_always`. `gap.py` plots contours of $f$ over $(\pi, \rho)$ with the line $\pi = \pi_{min}$, marking `stage_always` and plan 03's offline predictor accuracy.
+[04_benchmarking.md](04_benchmarking.md) measures the verdict directly by
+pairing `predictive` against `stage_always`. The TraceLab F-M6 uses
+the fixed-state comparison described in section 8.
 
 ### 7.4 Win region
 
-`gap.py` plots the predictive gain over the tool wait $W$ and the append length $L$. The gain is the cost of the best of `reactive`, `upstream_offload` and `decode_inline`, minus the cost of `oracle`. $M_h$, $M_r$ and $b$ are fixed per panel.
+F-M4 plots the positive difference between the cheapest unstaged route and
+hypothetical staged offload. It holds $M_h$, $M_r$ and $b$ fixed in each panel
+and varies tool wait $W$ and append length $L$. It does not replay the oracle.
 
-The region is bounded below by $L^*_0$ and on the left by $W = t_{pred}$. The gain saturates at $W = t_{pred} + T_{miss}(M_h, M_r)$. The project traces' density of $(W, L)$ is overlaid. Panels:
+The per-prefix ready-route crossover bounds the region from below. The
+projection treats the prefix as ready at the first emission and stages only
+when $W > t_{pred}$. Gain saturates at $W = t_{pred} + T_{stage}$, which can
+differ from $t_{pred} + T_{miss}$ in recompute mode. The spec panels show the
+TraceLab reference density. The planned project panels are:
 
 - the calibrated A40 point at the project traces' median $(M_h, M_r)$ of long resumes under `reactive`;
 - the calibrated A40 point with pulled tokens only;
@@ -509,7 +583,90 @@ SWE-bench Verified and BrowseComp-Plus are analysed separately, on the evaluatio
 
 ### 8.2 TraceLab
 
-TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buckets of the $\Phi$ heatmap (section 3.2). Its numbers are reference points, not experiment-point inputs: its contexts far exceed 40,960 tokens, and its latencies include approval and network time.
+The [TraceLab release](tracelab/tracelab.md) supplies the raw append
+distribution and a reference replay. Many contexts exceed 40,960 tokens.
+Tool wall waits can include approval and network time. Neither input
+represents the experiment workload.
+
+#### Append buckets and replay eligibility
+
+F-M2 uses raw append counts and token sums across the full release. Each
+cell uses the geometric midpoint of the part of its bucket that fits the
+modeled prefix. Share denominators include rounds outside the plotted range.
+
+Replay uses consecutive tool-only rounds whose call and result IDs match.
+The preceding prompt plus assistant output estimates the prefix; subtracting
+that prefix from the current prompt estimates the append. Missing timing,
+overlapping waits, unmatched tool results, user messages, nonpositive growth,
+and context overflow break windows without altering the raw append buckets.
+Replay requires room for a first output token.
+
+#### Replay clock
+
+The observed wait spans the first emission to the last result. The latest
+tool emission or timestamped assistant text or reasoning event gives a lower
+bound on when the full response prefix is ready. Staging starts no earlier
+than that bound and the configured prediction delay.
+
+Subsequent turns anchor prefix readiness at modeled response completion and
+use only the remaining observed wait. The replay approximates post-first-token
+decode time using the final context length.
+
+Trace timestamps retain their integer microseconds. The replay uses finer
+integer ticks for modeled durations so Unix timestamp rounding does not
+reorder events. When already queued events share a tick, replay applies cache
+updates and turn transitions before tool returns, then launches warm-ups. A
+return can therefore inform a prediction made at the same time. Within a
+kind, ties use source window order, independent of turn outcomes. Events
+cannot precede their own causes.
+
+#### Routing, prediction, and F-M6
+
+Replay routes using the per-resume cost at the actual prefix. The
+fixed-context threshold labels history and evaluates classifier performance;
+it does not choose the route.
+
+The reference predictor uses past observations from the same provider and
+falls back to provider-wide history when a tool has too few observations or
+the fixed-context threshold is unreachable.
+It uses only tools emitted by launch and does not see the current append or
+result time. It scores past append and wait pairs against the launch state:
+the gain over the cheaper unstaged route, or negative waste if unused.
+
+The replay oracle uses the actual append and wait, but only the cache and
+handle state available at launch.
+
+F-M6 prices hypothetical staging on the reactive timeline. It assumes the
+launch state survives and does not model changes to other resumes. It prices
+the reactive route at tool return, after any handle expiry or cache eviction.
+The projection uses the mean signed cost change in each target class. If
+both classes are present but the positive-class mean cannot normalize the
+gain, F-M6 shows signed gain in seconds.
+
+In the CSV, `mean_waste_s` is the negative of the mean gain for the negative
+class, so it can be negative. If staging hurts positives and helps negatives,
+gain requires precision below the reported break-even point. The overlay
+measures executed stages against the same target. It is not a measurement of
+the serving predictor.
+
+#### Staging and cache assumptions
+
+No window starts with its own cached P blocks or a D transfer handle.
+An unfinished warm-up depends on the cached blocks present at launch.
+Eviction invalidates that dependency even if a later request refills the cache.
+
+A long resume joins a reusable stage even if it is still running and holds
+the blocks until completion. A completed, unjoined warm-up is reusable only
+while its aligned prefix remains cached.
+
+Warm-up prepares only whole blocks. A staged offload prefills the
+partial-block tail together with the append, but transfers only the append
+to D. The bound assumes a fully ready prefix.
+
+The reference uses fixed victim load, 16-token blocks, and a 450 s handle
+TTL. Route costs use zero P queueing and zero D transfer slowdown. Unused
+stages use the waste coefficients from section 7.2. LRU eviction changes
+later prefix costs without a separate retention penalty.
 
 ## 9 Report figures and tables
 
@@ -517,35 +674,35 @@ TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buck
 |---|---|---|
 | T-M1 | Notation (section 1.1) | Written by hand |
 | T-M2 | Constants: $\kappa$, $P_m$, $\Gamma$, $T_{dec}$, $L_{free}$, $t_{rc}$ and $L^*_0$ for each point | `thresholds.py` |
-| F-M1 | CDFs of $L$ and $W$ per benchmark with token shares, marking $L^*_0$ and $t_{pred} + T_{miss}$ | `gap.py` |
+| F-M1 | CDFs of $L$ and $W$ by TraceLab provider, with token shares and reference thresholds | `gap.py` |
 | F-M2 | $\Phi$ heatmap (section 3.2) | `thresholds.py` |
 | F-M3 | $R_x$ heatmap (section 3.2) | `thresholds.py` |
-| T-M3 | Projected, calibrated and measured costs (section 4.2) | `calibrate.py` |
-| T-M4 | Values handed to plan 03 in `thresholds.yaml` (section 7.1) | `thresholds.py` |
+| T-M3 | Projected, calibrated and measured costs (section 4.2; deferred) | `calibrate.py` |
+| T-M4 | Routing grid and exact-model worked thresholds (section 7.1) | `thresholds.py` |
 | F-M4 | Win region over $W$ x $L$ (section 7.4) | `gap.py` |
 | F-M5 | Gap to optimal for each policy, stacked by loss term (section 6) | `gap.py` |
-| F-M6 | Fraction of the gap closed over precision and recall, with $\pi_{min}$ and `stage_always` (section 7.3) | `gap.py` |
-| T-M5 | Predicted versus measured policy gaps from E1 | `gap.py` |
+| F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |
+| T-M5 | Predicted versus measured policy gaps from E1 (deferred) | `gap.py` |
 
-## 10 Scripts and steps
+## 10 Verification and remaining work
 
-Every script lives in `analysis/model/` and runs as `python -m analysis.model.<name>`. Outputs go to the gitignored `runs/model/`. The exception is `analysis/model/thresholds.yaml`, which is committed so the proxy finds it on every machine. Unit tests live in `tests/test_model_cost.py`.
+The [run guide](../analysis/model/README.md) lists the spec commands.
+The spec checks cover:
 
-| Script | Inputs | Outputs |
-|---|---|---|
-| `cost.py` | Qwen3-1.7B `config.json` at the pinned revision; comparison-model shapes and spec-sheet rows kept in the file with source links | Library: constants, $T_{it}$, $T_{res}$, $V$, $T_x$, $T^P_{rc}$, $T_{miss}$, $J$, $L_{free}$, $L^*_0$, $L^*$, $\Delta_{off}$, $C_{waste}$ |
-| `calibrate.py` | Plan 04's CSVs under `runs/micro/a40/` | `runs/model/params_a40.yaml`, T-M3 |
-| `thresholds.py` | Parameters (spec or calibrated), $\rho_P$ and $X_{eval}$ from `gap.py` | F-M2, F-M3, T-M2, T-M4, section 3.3 projections, `analysis/model/thresholds.yaml` |
-| `gap.py` | Project traces, parameters, plan 03 predictor scores, plan 04 E1 results | `runs/model/gap_<benchmark>.csv`, F-M1, F-M4, F-M5, F-M6, T-M5 |
+- The model shape and unique checkpoint parameters in section 1.2.
+- The worked projections, chunk boundaries, and subthreshold pulls.
+- The free-staging limit when transfer is free and P needs no recompute.
+- The absence of an offload crossing on equal GPUs without decode victims.
+- The cost bound and loss decomposition for every replayed resume.
 
-| Step | Work | Exit check |
-|---|---|---|
-| 1 | `cost.py` and tests | $\kappa$ = 114,688 B and $a$ = 229,376 for Qwen3-1.7B. $P_m$ matches the safetensors parameter count within 1%. Limit cases hold: $B_x \to \infty$, $\tau_x = 0$ and $M_r = 0$ make `reactive` equal the bound; $b = 0$ with equal GPUs gives $L^*_0 = \infty$; $J$ is monotone in $L$, $M_h$ and $M_r$; $M_h < \theta_r$ moves $M_h$ into the recompute term. The section 3.3 and section 7 worked values are reproduced from spec parameters. |
-| 2 | `thresholds.py` with spec parameters | F-M2, F-M3 and T-M2 drafted. A spec-parameter `thresholds.yaml` with $\rho_P = 0.2$ and $X_{eval} = 16\text{k}$ is committed so plan 03's functional runs can start. |
-| 3 | `gap.py` on the project traces with spec parameters | The bound is at most every policy's cost on every resume. F-M1 and F-M4 to F-M6 drafted. |
-| 4 | `calibrate.py` on plan 04's A40 microbenchmarks | The acceptance criteria in section 4.2 are met, or the misses are replaced by interpolation and documented. |
-| 5 | Rerun steps 2 and 3 with calibrated parameters | `thresholds.yaml` is committed from the calibrated parameters and the replayed $\rho_P$. The predictions in section 3.4 are restated with calibrated values. |
-| 6 | End-to-end check against E1 | T-M5 is filled in, and predicted and measured policy rankings are compared. |
+The project evaluation still needs:
+
+1. Fit `runs/model/params_a40.yaml` using the A40 microbenchmarks. Check the
+   fit against section 4.2 and document any interpolation used.
+2. Replay project traces, including the serving predictor scores. Regenerate
+   the routing YAML with the calibrated parameters and the replayed $\rho_P$.
+   Restate the gate predictions with calibrated values.
+3. Use E1 results to compare predicted and measured policy costs and rankings.
 
 ## Open questions
 
