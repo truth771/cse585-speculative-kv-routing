@@ -19,6 +19,21 @@ This document covers project conventions, the `uv` Python runtime, and access ru
 - Every public function, method and dataclass field has a type hint. Use built-in generics and unions: `list[int]`, `dict[str, Any]`, `X | None`.
 - Names carry their unit as a suffix: `_s`, `_ms`, `_tokens`, `_bytes`. Examples are `wait_s` and `prefix_tokens`.
 
+### Repository style review
+
+Run `uv run --locked python -m scripts.check_style` from the repository root.
+The command checks tracked and non-ignored new files. It skips vendored upstream code, extracted reference papers, binary assets, and the generated `uv.lock`.
+Pass repository-relative paths to narrow the review. Repeat `--only` to select multiple checks.
+
+| Check | What it reports |
+|---|---|
+| `--only format` | Ruff lint and formatting diagnostics for Python, including the sandbox's extensionless Python tools. Trailing whitespace and missing final newlines in other maintained text files. |
+| `--only layout` | Python blocks with more than seven adjacent statements at the same level. Configuration and shell blocks with more than 30 consecutive nonblank lines. |
+| `--only writing` | Unowned TODOs, possible commented-out Python, overlong inline Python comments, standalone comments missing sentence punctuation, and Google docstring section order. Also reports prose paragraphs over 100 words and estimated sentences over 35 words in Markdown, comments, and docstrings. |
+
+The command exits with status 1 when it reports findings. Layout and readability findings are prompts for review.
+Check whether a blank line marks a real change in purpose and whether a comment explains a reason or a constraint.
+
 ### Docstrings
 
 Docstrings use the Google style. Code inside a docstring uses double backticks, as in ``` ``kv_transfer_params`` ```.
