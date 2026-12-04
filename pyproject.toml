@@ -25,6 +25,7 @@ capture = [
 dev = [
     "pytest>=8.3",
     "ruff>=0.17.6",
+    "ty>=1.1.0",
 ]
 # Installed only on the GPU nodes: `uv sync --group serve`.
 # Pins must match deploy/versions.lock.
