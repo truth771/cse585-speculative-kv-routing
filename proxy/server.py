@@ -417,7 +417,9 @@ class _Service:
             log.mode = warmup.fields.mode
             if warmup.fields.t_send is None:
                 log.decision = False
-                log.reason = Reason.P_INFLIGHT_CAP if warmup.progress == StageState.SKIPPED else Reason.STALE_EVENT
+                log.reason = (
+                    Reason.P_INFLIGHT_CAP if warmup.fields.status == Reason.P_INFLIGHT_CAP else Reason.STALE_EVENT
+                )
         else:
             stage.skip(session, turn, mode)
 

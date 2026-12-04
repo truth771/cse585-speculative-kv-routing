@@ -152,7 +152,7 @@ Pod time:
 | `deploy/slurm/run.sbatch`, `deploy/launch_colocated.sh` | Delete. |
 | `deploy/launch_pd.sh` | Remove the `srun` instructions from the header comment. |
 | `deploy/launch.py` | Stop passing `--max-model-len`. Apply per-instance `serve_args`. Start the instances of a deployment in order, each after the previous one is healthy. Add a `restart` helper. Add a GPU telemetry poller (`nvidia-smi dmon` to `metrics/gpu.csv`). Point `start_router` at plan 03's proxy. Remove the Exclusive Process mode text. |
-| `deploy/config.yaml` | One `Qwen/Qwen3-1.7B` model entry, replacing the Qwen2.5 profiles. Keep `max_model_len: 40960` only as the replayer's truncation budget. Deployments `pd` and `single`. Apply [Server settings](#server-settings). Move machine-specific values into overlays. |
+| `deploy/config.yaml` | One pinned `Qwen/Qwen3-1.7B` model entry. Keep `max_model_len: 40960` only as the replayer's truncation budget. Deployments `pd` and `single`. Apply [Server settings](#server-settings). Move machine-specific values into overlays. |
 | `common/config.py` | Add `--env NAME` and per-instance `serve_args`. |
 | `deploy/run.py` | Add `--env`, the state reset and the experiment and workload tags in the run ID. |
 | `deploy/capture_env.py` | Replace `slurm_job_id` with the env name, `RUNPOD_POD_ID`, `BENCH_IMAGE` and the hardware facts above. Parse effective vLLM settings from worker logs: block size, KV capacity, maximum model length, prefix caching, extensible KV cache, `max-num-batched-tokens` and UCX transport. |

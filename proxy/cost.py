@@ -12,11 +12,16 @@ from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
 from proxy.records import Reason
+
+
+def effective_stage_mode(requested: str, m_h: int, cutoff: int) -> Literal["pull", "recompute"]:
+    """Return pull only when enough nonzero missing coverage can be read."""
+    return "pull" if requested == "pull" and m_h > 0 and m_h >= cutoff else "recompute"
 
 
 @dataclass(frozen=True)
@@ -203,7 +208,7 @@ class CostModel:
             raise ValueError("mode must be pull or recompute")
 
         # A pull pays a fixed transfer cost; below the worker cutoff, all missing tokens are recomputed.
-        if mode == "recompute" or not m_h or m_h < self.theta_r_tokens:
+        if effective_stage_mode(mode, m_h, self.theta_r_tokens) == "recompute":
             return 0.0, (m_h + m_r) * self._t_rc_s_per_token
         return self._tau_x_s + m_h * self._t_x_s_per_token, m_r * self._t_rc_s_per_token
 

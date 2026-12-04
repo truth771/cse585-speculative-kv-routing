@@ -389,7 +389,7 @@ def create_app(state: MockState) -> FastAPI:
             "prompt_tokens": len(prompt),
             "completion_tokens": len(out),
             "total_tokens": len(prompt) + len(out),
-            "prompt_tokens_details": {"cached_tokens": cached},
+            "prompt_tokens_details": {"cached_tokens": cached + rec["pulled_tokens"]},
         }
         rid = f"cmpl-{req_id}"
 

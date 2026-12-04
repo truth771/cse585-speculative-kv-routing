@@ -117,8 +117,10 @@ def _assert_worker_traffic(
 def test_real_replayer_routes_and_equivalent_outputs(
     cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def tokenizer(name: str, filler_corpus: Path | None, filler_seed: int) -> FixtureTokenizer:
-        assert name == "synthetic"
+    def tokenizer(
+        name: str, filler_corpus: Path | None, filler_seed: int, *, revision: str | None = None
+    ) -> FixtureTokenizer:
+        assert name == "synthetic" and revision is None
         return FixtureTokenizer()
 
     monkeypatch.setattr(replay_module, "ChatTokenizer", tokenizer)

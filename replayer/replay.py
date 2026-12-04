@@ -80,6 +80,7 @@ class ReplayOptions:
     policy_label: str
     run_id: str
     metrics_servers: dict[str, str] = field(default_factory=dict)
+    tokenizer_revision: str | None = None
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> "ReplayOptions":
@@ -89,13 +90,15 @@ class ReplayOptions:
         sessions_file = resolve_path(r.get("sessions_file"))
         if sessions_file is None:
             raise ValueError("replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...)")
+        model = cfg["model"]
+        tokenizer = model.get("tokenizer") or model["name"]
         return cls(
             sessions_file=sessions_file,
             target=target,
             target_url=target_url.rstrip("/"),
-            served_model=cfg["model"]["served_name"],
-            tokenizer=cfg["model"].get("tokenizer") or cfg["model"]["name"],
-            max_model_len=int(cfg["model"]["max_model_len"]),
+            served_model=model["served_name"],
+            tokenizer=tokenizer,
+            max_model_len=int(model["max_model_len"]),
             margin_tokens=int(r.get("margin_tokens", 512)),
             mode=r.get("mode", "open"),
             rate=float(r.get("rate") or 0.0),
@@ -115,6 +118,7 @@ class ReplayOptions:
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),
+            tokenizer_revision=model.get("revision") if tokenizer == model["name"] else None,
         )
 
 
@@ -143,7 +147,7 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     sessions = load_sessions(opts.sessions_file)
     if not sessions:
         raise ValueError(f"{opts.sessions_file} has no sessions")
-    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed)
+    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed, revision=opts.tokenizer_revision)
     latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
     mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
     if mismatched:
@@ -398,6 +402,9 @@ class Replayer:
                 status, error = "failed", row["error"]
                 break
             details = (res.usage or {}).get("prompt_tokens_details") or {}
+            length_error = None
+            if opts.ignore_eos and len(res.token_ids) != max_tokens:
+                length_error = f"length_mismatch: expected {max_tokens}, got {len(res.token_ids)}"
             row.update(
                 t_send=res.t_send,
                 t_first_token=res.t_first_token,
@@ -409,12 +416,16 @@ class Replayer:
                 cached_tokens=details.get("cached_tokens"),
                 usage_prompt_tokens=(res.usage or {}).get("prompt_tokens"),
                 server_metrics=res.server_metrics,
-                error=(None if len(res.token_ids) == max_tokens or not opts.ignore_eos
-                       else f"length_mismatch: got {len(res.token_ids)}"),
+                error=length_error,
             )
             if opts.log_token_ids:
                 row["output_token_ids"] = res.token_ids
             self.req_log.write(row)
+
+            if length_error is not None:
+                status, error = "failed", length_error
+                break
+
             tokens.extend(res.token_ids)
 
             if kind == "final" or (kind == "initial" and not plan.turns):

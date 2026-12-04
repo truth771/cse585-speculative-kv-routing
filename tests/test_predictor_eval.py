@@ -38,7 +38,7 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
         sessions = []
 
         for is_train, lengths in ((True, train_lengths), (False, eval_lengths)):
-            args = {"command": "/bin/grep pattern file"} if benchmark == SWE else None
+            args = {"command": '"/bin/grep" pattern file'} if benchmark == SWE else None
             turns = [
                 schema.Turn(
                     turn_idx=i,
@@ -106,6 +106,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     cross = points[4, "pull", "cross_workload"]
     assert cross["by_benchmark"][SWE]["preload_benchmark"] == BROWSE
     assert cross["by_benchmark"][BROWSE]["preload_benchmark"] == SWE
+    assert cross["effective_mode"] == "pull"
     assert cross["p_threshold"] == pytest.approx(0.2)
     assert cross["overall"]["n_turns"] == 6
     assert cross["overall"]["n_long"] == 3
@@ -129,6 +130,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert cold["wait_cover_probability_true_long"] == 0.5
 
     recompute = points[4, "recompute", "cross_workload"]
+    assert recompute["effective_mode"] == "recompute"
     assert recompute["t_stage_s"] == 0.5
     assert recompute["p_threshold"] == pytest.approx(1 / 3)
     assert recompute["by_benchmark"][SWE]["overall"]["wait_cover_rate_true_long"] == 0.5
@@ -142,6 +144,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
         for row in rows
         if (row["b"], row["mode"], row["configuration"], row["benchmark"]) == ("4", "pull", "cross_workload", SWE)
     )
+    assert swe_cross_row["effective_mode"] == "pull"
     assert float(swe_cross_row["l_star_0_tokens"]) == cross["l_star_0_tokens"]
     assert float(swe_cross_row["t_stage_s"]) == cross["t_stage_s"]
     assert float(swe_cross_row["wait_cover_rate_true_long"]) == swe_cross["wait_cover_rate_true_long"]
@@ -160,11 +163,41 @@ def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: E
 
     results = [r for r in report["results"] if r["b"] == 4 and r["configuration"] == "in_domain"]
     pull, recompute = results
+    assert (pull["mode"], pull["effective_mode"]) == ("pull", "recompute")
     assert pull["t_stage_s"] == 0.32  # Below the minimum transfer, so use recompute cost.
     assert pull["p_threshold"] == pytest.approx(1 / 3)
+    assert (recompute["mode"], recompute["effective_mode"]) == ("recompute", "recompute")
     assert recompute["t_stage_s"] == 1.0
     assert recompute["t_miss_s"] == 0.1
     assert recompute["p_threshold"] == pytest.approx(5 / 6)
+
+
+@pytest.mark.parametrize(
+    ("m_h", "m_r", "cutoff", "effective_mode"),
+    [(0, 64, 0, "recompute"), (63, 1, 64, "recompute"), (64, 1, 64, "pull")],
+)
+def test_reports_effective_pull_mode_at_cutoff(
+    eval_inputs: EvalInputs, tmp_path: Path, m_h: int, m_r: int, cutoff: int, effective_mode: str
+) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    table = thresholds.read_text(encoding="utf-8").replace("theta_r_tokens: 64", f"theta_r_tokens: {cutoff}")
+    thresholds.write_text(table, encoding="utf-8")
+    output = tmp_path / "report"
+    predictor_eval.evaluate(
+        traces,
+        thresholds,
+        split_root,
+        output,
+        settings=settings,
+        scenarios=(predictor_eval.Scenario("pull", m_h, m_r),),
+    )
+
+    results = json.loads((output / "report.json").read_text(encoding="utf-8"))["results"]
+    with (output / "per_category.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    for records in (results, rows):
+        assert records
+        assert {(r["mode"], r["effective_mode"]) for r in records} == {("pull", effective_mode)}
 
 
 def test_rejects_split_with_wrong_source_hash(eval_inputs: EvalInputs, tmp_path: Path) -> None:

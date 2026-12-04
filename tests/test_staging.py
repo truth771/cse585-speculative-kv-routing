@@ -243,7 +243,14 @@ async def test_short_resume_never_waits_for_sent_warmup(cfg_factory: ConfigFacto
             assert _records(path, "request")[-1]["late_wait_s"] == 0
             assert not _records(path, "staging")
     [stage] = _records(path, "staging")
-    assert stage["final_state"] == "UNUSED" and stage["wasted_tokens"] > 0
+    assert stage["final_state"] == "UNUSED"
+    if mode == "pull":
+        assert stage["cached_tokens"] == 127
+        assert stage["wasted_compute_tokens"] == 1
+        assert stage["wasted_transfer_tokens"] is None
+    else:
+        assert stage["wasted_compute_tokens"] == 96
+        assert stage["wasted_transfer_tokens"] == 0
     assert stage["t_done"] > stage["t_send"]
 
 
@@ -458,12 +465,14 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
         warmup = manager.start(session, turn, "pull")
         manager.close(warmup, StageState.ABANDONED)
         await manager.aclose()
+        assert warmup.dispatched.is_set() and warmup.progress == StageState.SKIPPED
     finally:
         log.close()
         await executor.aclose()
     [stage] = _records(path, "staging")
-    assert stage["final_state"] == "ABANDONED"
+    assert stage["final_state"] == "ABANDONED" and stage["status"] == "not_dispatched"
     assert stage["t_send"] is None and not stage["handle_consumed"]
+    assert stage["wasted_compute_tokens"] == stage["wasted_transfer_tokens"] == 0
 
 
 async def test_tool_event_times_out_waiting_for_commit(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

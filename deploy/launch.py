@@ -82,6 +82,8 @@ def serve_command(cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: li
         "--served-model-name", model["served_name"],
         "--max-model-len", str(model["max_model_len"]),
     ]
+    if revision := model.get("revision"):
+        argv += ["--revision", revision]
     for key, value in (cfg["vllm"].get("serve_args") or {}).items():
         if value is None:
             continue

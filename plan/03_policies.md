@@ -141,6 +141,15 @@ Allowed differences: the `X-Request-Id` header, the metadata field name and the 
 
 Real-worker validation belongs to [benchmarking](04_benchmarking.md).
 
+### Local smoke test
+
+From the repository root, run `uv run pytest -q tests/test_parity.py tests/test_policies_e2e.py`.
+These tests use mock P and D workers and checked-in fixtures. They do not need GPUs, captured traces, or calibrated thresholds.
+
+Workload evaluation needs the verified accepted traces from [capture](02_agent_traces.md) and a thresholds table from the [cost model](01_math_model.md).
+Use the same tokenizer, context budget, and replay settings for the split, offline evaluation, and benchmark replay.
+Keep restricted captures in the private storage described by the capture guide.
+
 ## Policies
 
 ### Shared definitions
@@ -334,7 +343,7 @@ stateDiagram-v2
 | `SKIPPED` | No warm-up was dispatched. |
 | `USED` | The resume routes `Pstaged>D`. If the warm-up was still running, the resume logs its `late_wait_s`. Cache reuse is measured separately. |
 | `FALLBACK` | A warm-up failed and the long resume routes `P>D`. A `pull` handle taken at dispatch remains consumed. |
-| `UNUSED` | A short resume routes `D`. Warmed blocks on P stay evictable; the log records wasted tokens and P time. |
+| `UNUSED` | A short resume routes `D`. Warmed blocks on P stay evictable; the log records local compute and P time. |
 | `ABANDONED` | Ended sessions release waiting resumes; cancellation or invalidated prefixes can also close the record. An unsent warm-up is dropped. Sent warm-ups finish in the background because aborting HTTP does not stop an in-flight NIXL read. |
 
 Shutdown waits for sent warm-ups before closing the worker clients.
@@ -352,6 +361,8 @@ Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that s
 [`proxy/records.py`](../proxy/records.py) defines the `proxy.jsonl` schema and reason codes.
 Tool-call records keep ground truth for evaluation and record the load and cutoff at the staging decision.
 The load and cutoff can differ from the resume's.
+Staging records report unused local compute separately from unused transfer. Worker cache-hit usage combines local hits
+and external KV transfers, so it cannot attribute waste to a specific pull.
 
 The run-level `proxy_drained` event confirms shutdown finished warm-ups and closed worker I/O.
 Benchmarking must check it for the current run before accepting final metrics.

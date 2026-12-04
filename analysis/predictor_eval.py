@@ -5,6 +5,8 @@ A multi-tool turn contributes once to each distinct category on that turn.
 The wait-cover rate uses the empirical median; the report also gives the mean
 empirical probability of covering the warm-up. No wait estimate counts as
 uncovered. Undefined ratios and infinite append thresholds are JSON null.
+Both reports keep the requested ``mode`` and show the actual staging method
+as ``effective_mode``.
 
 Pass the original, unfiltered traces and use the same planner settings and
 resource contents used to create the training histories.
@@ -39,7 +41,7 @@ class Scenario:
     """Specify a fixed missing prefix for the offline operating point.
 
     Attributes:
-        mode: How P stages the prefix.
+        mode: Requested method for staging the prefix.
         m_h: Missing tokens covered by the D handle.
         m_r: Missing tokens not covered by the D handle.
     """
@@ -64,6 +66,7 @@ class _Point:
     """Represent one cost-model operating point in the report.
 
     Attributes:
+        effective_mode: Staging method after applying the pull eligibility rules.
         l_star_0_tokens: Inclusive cutoff for long appends.
         t_stage_s: Time to stage the missing prefix.
         c_waste_s: Cost of a wasted warm-up, in equivalent seconds.
@@ -71,6 +74,7 @@ class _Point:
         p_threshold: Break-even probability when the wait covers staging.
     """
 
+    effective_mode: Literal["pull", "recompute"]
     l_star_0_tokens: float
     t_stage_s: float
     c_waste_s: float
@@ -107,7 +111,8 @@ def _point(model: cost.CostModel, b: int, scenario: Scenario) -> _Point:
 
     if t_miss_s <= 0 or t_stage_s <= 0:
         raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
-    return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, p_threshold)
+    effective_mode = cost.effective_stage_mode(scenario.mode, m_h, model.theta_r_tokens)
+    return _Point(effective_mode, l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, p_threshold)
 
 
 def _ratio(numerator: float, denominator: int) -> float | None:
@@ -398,7 +403,7 @@ def _write_category_report(category_file: Path, results: list[dict[str, Any]]) -
         )
         metric_fields = [key for key in _metrics([], 0) if key != "precision_recall_curve"]
         category_fields = ["benchmark", "preload_benchmark", "category"]
-        writer = csv.DictWriter(stream, fieldnames=[*fields, *category_fields, *metric_fields])
+        writer = csv.DictWriter(stream, fieldnames=[*fields, *category_fields, *metric_fields, "effective_mode"])
         writer.writeheader()
 
         for result in results:
@@ -412,6 +417,7 @@ def _write_category_report(category_file: Path, results: list[dict[str, Any]]) -
                             "preload_benchmark": groups["preload_benchmark"],
                             "category": category,
                             **{key: metrics[key] for key in metric_fields},
+                            "effective_mode": result["effective_mode"],
                         }
                     )
 

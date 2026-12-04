@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from common.util import now
+from proxy.cost import effective_stage_mode
 from proxy.executor import Executor, WorkerError, pull_from_d_params
 from proxy.records import DecisionLog, Reason, StageState, StagingLog
 from proxy.session import SessionState, Turn
@@ -84,9 +85,7 @@ class StagingManager:
 
     def mode(self, m_h: int) -> str:
         """Select pull only when enabled and enough missing tokens are covered."""
-        if self.config.mode == "pull" and m_h >= self.recompute_threshold_tokens and m_h > 0:
-            return "pull"
-        return "recompute"
+        return effective_stage_mode(self.config.mode, m_h, self.recompute_threshold_tokens)
 
     def admission_reason(self, m_h: int, m_r: int) -> Reason | None:
         """Return a rejection if there is no work or no available warm-up slot.
@@ -141,7 +140,6 @@ class StagingManager:
 
         if fields.final_state is not None:
             warmup.dispatched.set()
-            self._write_closed(warmup)
             return
 
         if self.executor.p_inflight >= self.config.p_inflight_cap:
@@ -204,6 +202,8 @@ class StagingManager:
         if warmup.fields.final_state is not None:
             return
 
+        if warmup.fields.t_send is None and warmup.fields.status is None:
+            warmup.fields.status = "not_dispatched"
         warmup.fields.final_state = disposition
         warmup.settled.set()
         self._write_closed(warmup)
@@ -213,8 +213,15 @@ class StagingManager:
         if warmup.logged or fields.final_state is None or (fields.t_send is not None and fields.t_done is None):
             return
 
-        if fields.status == "ready" and fields.final_state in (StageState.UNUSED, StageState.ABANDONED):
-            fields.wasted_tokens = max(0, warmup.prefix_len_tokens - (fields.cached_tokens or 0))
+        if fields.t_send is not None and fields.final_state in (StageState.UNUSED, StageState.ABANDONED):
+            fields.wasted_compute_tokens = (
+                max(0, warmup.prefix_len_tokens - fields.cached_tokens)
+                if fields.cached_tokens is not None
+                else None
+            )
+            # Worker usage combines local hits and external transfers.
+            if fields.mode == "pull":
+                fields.wasted_transfer_tokens = None
 
         warmup.logged = True
         self.log.write(fields, warmup.session_id)

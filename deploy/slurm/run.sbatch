@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One run (deploy -> replay -> analysis) as a batch job on Great Lakes.
-#   sbatch deploy/slurm/run.sbatch --deployment pd --policy baseline_disagg \
-#       --sessions data/traces/swe.jsonl --set profile=prod --set replay.rate=0.2
+#   sbatch deploy/slurm/run.sbatch --deployment pd --policy upstream_offload \
+#       --sessions data/traces/swe.jsonl --set replay.rate=0.2
 # All arguments go to `python -m deploy.run`.
 #SBATCH --job-name=agentic-pd
 #SBATCH --account=engin1

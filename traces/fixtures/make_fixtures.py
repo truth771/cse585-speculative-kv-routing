@@ -7,7 +7,7 @@ sessions for tests and smoke runs (not real traces).
 
 Lengths are computed with the serving tokenizer, as a real converter would.
 
-    python -m traces.fixtures.make_fixtures [--tokenizer Qwen/Qwen2.5-0.5B-Instruct]
+    python -m traces.fixtures.make_fixtures [--tokenizer TOKENIZER]
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import argparse
 import json
 from pathlib import Path
 
+from common.config import load_config
 from replayer.tokens import ChatTokenizer
 from traces.schema import Observation, Session, Turn, write_sessions
 
@@ -141,15 +142,22 @@ def build(tok: ChatTokenizer) -> list[Session]:
         final_len_tokens=120,
         meta={"note": "lengths only, like sanitized TraceLab"},
     )
-    return [swe, parallel, textless]
+    sessions = [swe, parallel, textless]
+    if tok.revision is not None:
+        for session in sessions:
+            session.meta["tokenizer_revision"] = tok.revision
+    return sessions
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--tokenizer", default="Qwen/Qwen2.5-0.5B-Instruct")
+    p.add_argument("--tokenizer")
     p.add_argument("-o", "--output", default=str(OUT))
     args = p.parse_args()
-    tok = ChatTokenizer(args.tokenizer)
+    model = load_config()["model"]
+    tokenizer = args.tokenizer or model.get("tokenizer") or model["name"]
+    revision = model.get("revision") if tokenizer == model["name"] else None
+    tok = ChatTokenizer(tokenizer, revision=revision)
     n = write_sessions(args.output, build(tok))
     print(f"wrote {n} sessions to {args.output}")
 

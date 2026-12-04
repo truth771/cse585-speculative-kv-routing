@@ -23,7 +23,7 @@ from typing import Any
 
 import yaml
 
-from analysis.metrics import summarize_run
+from analysis.metrics import load_proxy_events, summarize_run
 from common.config import load_config, resolve_path
 from common.util import git_commit, now
 from deploy import launch
@@ -131,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
             # Uvicorn can re-raise SIGTERM even after a clean lifespan shutdown.
             if proxy_proc.proc is None or proxy_proc.proc.returncode not in (0, -signal.SIGTERM):
                 raise RuntimeError(f"proxy did not exit gracefully; see {proxy_proc.log_path}")
+            if not any(
+                row["event"] == "proxy_drained" and row.get("run_id") == run_id
+                for row in load_proxy_events(run_dir)
+            ):
+                raise RuntimeError(f"proxy did not confirm drain for {run_id}; see {proxy_proc.log_path}")
             asyncio.run(snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after"))
     finally:
         if servers and not args.keep_up:

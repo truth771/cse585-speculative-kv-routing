@@ -211,7 +211,10 @@ class StagingLog:
         cached_tokens: Worker-reported cache hits.
         handle_consumed: Whether dispatch took a D handle.
         p_lease_unused: Whether a P lease was returned but not read.
-        wasted_tokens: Prefix tokens warmed but not used by a resume.
+        wasted_compute_tokens: Locally computed tokens from unused or
+            abandoned warm-ups, or none if worker usage is unavailable.
+        wasted_transfer_tokens: Zero when no unused transfer is possible,
+            otherwise none because worker usage does not attribute transfers.
     """
 
     staging_id: str
@@ -228,7 +231,8 @@ class StagingLog:
     cached_tokens: int | None = None
     handle_consumed: bool = False
     p_lease_unused: bool = False
-    wasted_tokens: int = 0
+    wasted_compute_tokens: int | None = 0
+    wasted_transfer_tokens: int | None = 0
 
 
 @dataclass(frozen=True)

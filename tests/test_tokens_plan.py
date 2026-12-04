@@ -7,15 +7,17 @@ import pytest
 from replayer.latency import LatencyModel
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
-from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER
+from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import load_sessions
 
 pytestmark = pytest.mark.usefixtures("needs_tokenizer")
+GENERATION_HEADER = "<|im_start|>assistant\n"
+EMPTY_REASONING = "<think>\n\n</think>\n\n"
 
 
 @pytest.fixture(scope="module")
 def tok() -> ChatTokenizer:
-    return ChatTokenizer(TOKENIZER)
+    return ChatTokenizer(TOKENIZER, revision=TOKENIZER_REVISION)
 
 
 @pytest.fixture(scope="module")
@@ -23,11 +25,23 @@ def sessions():
     return {s.session_id: s for s in load_sessions(FIXTURES)}
 
 
-def test_incremental_ids_equal_full_template_render(tok, sessions):
-    """Initial prompt + assistant tokens + observation segments, built
-    incrementally, must equal tokenizing the whole conversation rendered by the
-    chat template: the exact-prefix property prefix caching and NIXL
-    bidirectional transfer depend on."""
+def _without_historical_reasoning(text: str) -> str:
+    # Qwen3's full render drops the empty reasoning block for some past
+    # assistants. Append-only replay must keep the bytes it already sent.
+    history, header, tail = text.rpartition(GENERATION_HEADER)
+    return history.replace(GENERATION_HEADER + EMPTY_REASONING, GENERATION_HEADER) + header + tail
+
+
+def _assert_matches_template(tok, ids, messages, tools):
+    template = tok.hf.apply_chat_template(
+        messages, tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False
+    )
+    incremental = tok.hf.decode(ids)
+    assert incremental.endswith(GENERATION_HEADER + EMPTY_REASONING)
+    assert _without_historical_reasoning(incremental) == _without_historical_reasoning(template)
+
+
+def test_incremental_ids_preserve_generation_prefixes(tok, sessions):
     s = sessions["fixture:swe-like"]
     ids = tok.initial_prompt_ids(s)
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
@@ -37,8 +51,8 @@ def test_incremental_ids_equal_full_template_render(tok, sessions):
         ids += seg
         messages.append({"role": "assistant", "content": turn.assistant_text})
         messages += [{"role": "tool", "content": o.output_text} for o in turn.observations]
-    full = tok.encode(tok.hf.apply_chat_template(messages, tools=s.tools, tokenize=False, add_generation_prompt=True))
-    assert ids == full
+    assert tok.hf.decode(ids).count(GENERATION_HEADER + EMPTY_REASONING) == len(s.turns) + 1
+    _assert_matches_template(tok, ids, messages, s.tools)
 
 
 def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
@@ -50,8 +64,7 @@ def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
         ids += tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))[0]
         messages.append({"role": "assistant", "content": "ok"})
         messages += [{"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations]
-    full = tok.encode(tok.hf.apply_chat_template(messages, tools=s.tools, tokenize=False, add_generation_prompt=True))
-    assert ids == full
+    _assert_matches_template(tok, ids, messages, s.tools)
 
 
 def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessions):
