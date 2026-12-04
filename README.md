@@ -2,7 +2,7 @@
 
 CSE 585 (Fall 2026). This repo contains a trace replayer and an extension of vLLM's multi-turn disaggregation proxy. The proxy routes each turn between a prefill worker (P) and a decode worker (D). Staging policies warm P's prefix cache during the tool wait; the resume route still uses the actual append length.
 
-Use the [local mock tests](#local-development) to verify routing and staging without GPUs. The [master plan](plan/00_master_plan.md) tracks captured traces and hardware validation separately.
+Use the [local mock tests](#local-development) to verify routing and staging without GPUs.
 
 ## Layout
 
@@ -62,7 +62,7 @@ uv sync --group serve                            # vllm 0.34.0, nixl 1.5.2, torc
      --sessions traces/fixtures/sample_sessions.jsonl --set replay.num_sessions=3 --set replay.mode=closed \
      --set replay.latency_model=traces/fixtures/latency_smoke.yaml
    ```
-4. Correctness checks before any timing run (handoff §6.3):
+4. Correctness checks before any timing run:
    - **Output equivalence:** run the policies on the same 5 sessions with `--set replay.ignore_eos=false --set replay.log_token_ids=true`, then `uv run python -m analysis.equivalence RUN_UPSTREAM RUN_DECODE_INLINE [OTHER_RUNS ...]`. Divergence in the first tokens of a resume is a signal to check KV placement.
    - **Prefix hits:** `analysis/summary.json` → `prefix_hit_ratio_resume` near 1. On P under `upstream_offload`, `vllm:prompt_tokens_by_source` in `prometheus_deltas` shows how much P computed locally versus loaded.
    - **TTL and failures:** `kv_load_failure_policy` is `fail`, so expired or failed pulls show up as errors in `requests.jsonl` and in `vllm:nixl_num_kv_expired_reqs`, never as silent recomputes.
@@ -86,7 +86,7 @@ uv run python -m deploy.run --reuse-servers --deployment pd --policy upstream_of
 uv run python -m replayer.replay --sessions traces/fixtures/sample_sessions.jsonl --plan-only \
   --set replay.num_sessions=3 --set replay.latency_model=traces/fixtures/latency_smoke.yaml
 
-# Compare runs; the last row is the coefficient of variation (Step 2 exit: < 5%)
+# Compare runs; the last row is the coefficient of variation
 python -m analysis.metrics RUN1 RUN2 RUN3 --compare
 python -m analysis.plots RUN1 RUN2 --compare -o runs/compare
 ```
@@ -104,7 +104,7 @@ Sweeps use `--set`: `replay.rate`, `replay.latency_scale`, `replay.seed`, `repla
 
 ## Proxy policies
 
-The `pd` deployment supports six [routing policies](plan/03_policies.md#per-policy-behavior): `upstream_offload` (default), `decode_inline`, `reactive`, `stage_always`, `predictive`, and `oracle`.
+The `pd` deployment supports six routing policies: `upstream_offload` (default), `decode_inline`, `reactive`, `stage_always`, `predictive`, and `oracle`.
 
 `deploy.run` starts the proxy automatically for `replay.target: proxy`. With workers already running, the standalone entry point is:
 
@@ -112,9 +112,9 @@ The `pd` deployment supports six [routing policies](plan/03_policies.md#per-poli
 uv run python -m proxy.server --config deploy/config.yaml --policy upstream_offload --log proxy.jsonl --run-id local
 ```
 
-The four threshold-based policies need `cost.thresholds_file` from the [cost model](plan/01_math_model.md). `predictive` learns online and can preload the training split with `predictor.history_file`. See the [staging configuration contract](plan/03_policies.md#configuration) before changing the workers' block size.
+`reactive`, `stage_always`, `predictive`, and `oracle` require a completion-time thresholds file at `cost.thresholds_file`. `predictive` learns online and can preload the training split with `predictor.history_file`. For staging policies, set `staging.reuse_align_tokens` to the workers' cache block size.
 
-See the [policy design](plan/03_policies.md) for policy interfaces and route labels, and [`proxy/records.py`](proxy/records.py) for the decision log schema.
+See [`proxy/policies/base.py`](proxy/policies/base.py) for policy interfaces and route labels, and [`proxy/records.py`](proxy/records.py) for the decision log schema.
 
 ### Offline predictor evaluation
 

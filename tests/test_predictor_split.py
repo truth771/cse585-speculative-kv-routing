@@ -177,7 +177,7 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
     assert load_sessions(traces) == [first, train, second]
 
 
-def test_cli_reports_ws02_requirement_for_revised_trace(
+def test_cli_reports_unsupported_tokenizer_revision(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     class LegacyTokenizer:
@@ -195,11 +195,11 @@ def test_cli_reports_ws02_requirement_for_revised_trace(
         split_main([str(traces), "--benchmark", benchmark, "--output-dir", str(tmp_path / "split")])
     assert exc.value.code == 2
     message = capsys.readouterr().err
-    assert "revision" in message and "WS02" in message
+    assert "revision" in message and "does not support these options" in message
     assert not (tmp_path / "split").exists()
 
 
-def test_replay_forwards_ws02_options_when_supported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_replay_forwards_tokenizer_options_when_supported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     class FutureSession(Session):
         chat_template_kwargs: dict[str, bool]
 

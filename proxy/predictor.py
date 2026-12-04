@@ -120,7 +120,6 @@ class Predictor:
         best_p = -1.0
         best_history = self._global
         best_source: Source = "global"
-        # 03_policies.md: use the empirical survival function at L*_0.
         for category in dict.fromkeys(categories):
             if category is None:
                 continue

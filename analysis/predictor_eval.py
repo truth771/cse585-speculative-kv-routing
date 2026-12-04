@@ -98,8 +98,8 @@ def _point(cost: CostModel, b: int, scenario: Scenario) -> _Point:
     t_miss_s, _ = cost.staging_cost(b, m_h, m_r, mode="pull")
     if t_miss_s <= 0 or t_stage_s <= 0:
         raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
-    # 01_math_model.md section 7.2: a full wait hides reactive's missing-prefix
-    # time. For a recompute warm-up this may differ from the warm-up duration.
+    # A full wait hides the unstaged missing-prefix time, which can differ
+    # from the warm-up duration when staging recomputes the prefix.
     return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, c_waste_s / (c_waste_s + t_miss_s))
 
 

@@ -1,4 +1,4 @@
-"""Read WS01's published cost table and evaluate WS03's routing and staging costs."""
+"""Load routing thresholds and estimate the cost of staging."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class CostModel:
 
     @classmethod
     def load(cls, path: str | Path) -> CostModel:
-        """Load and validate a WS01 thresholds file.
+        """Load and validate a completion-time thresholds file.
 
         Args:
             path: Path to the published YAML table.
@@ -176,7 +176,6 @@ class CostModel:
         if mode not in ("pull", "recompute"):
             raise ValueError("mode must be pull or recompute")
 
-        # 01_math_model.md section 2.3: below theta_r, recompute the covered tokens too.
         if mode == "recompute" or not m_h or m_h < self.theta_r_tokens:
             return 0.0, (m_h + m_r) * self._t_rc_s_per_token
         return self._tau_x_s + m_h * self._t_x_s_per_token, m_r * self._t_rc_s_per_token
@@ -198,7 +197,6 @@ class CostModel:
         """
         t_miss_s = sum(self._prefix_times(m_h, m_r))
 
-        # 01_math_model.md section 7.1: interpolate the exact offline solutions.
         b_lo, b_hi, b_fraction = _bracket(self.batch_sizes, _number(b, "b"))
         t_lo, t_hi, t_fraction = _bracket(self._t_miss_grid_s, t_miss_s)
         left, right = self._rows[b_lo].l_star_tokens, self._rows[b_hi].l_star_tokens
@@ -234,7 +232,6 @@ class CostModel:
         lo, hi, fraction = _bracket(self.batch_sizes, _number(b, "b"))
         left, right = self._rows[lo], self._rows[hi]
 
-        # 01_math_model.md section 2.5: the published table supplies transfer and recompute waste.
         c_w_x = _lerp(left.c_w_x, right.c_w_x, fraction)
         c_w_rc = _lerp(left.c_w_rc, right.c_w_rc, fraction)
         return t_x_s + t_rc_s, c_w_x * t_x_s + c_w_rc * t_rc_s
@@ -264,8 +261,8 @@ class CostModel:
         if math.isinf(self.final_thresholds(inputs.b, 0, 0)[0]):
             return False, "below_threshold"
 
-        # 01_math_model.md section 7.2: L is unknown, so approximate the long
-        # case by reactive offload and subtract the expected staged exposure.
+        # The append length is not known yet. Estimate gain against an
+        # unstaged offload, counting only warm-up time hidden by the tool wait.
         t_miss_s = sum(self._prefix_times(inputs.m_h, inputs.m_r))
         hidden_s = fmean(min(t_stage_s, max(0.0, _number(wait_s, "waits_s") - t_pred_s)) for wait_s in inputs.waits_s)
         gain_s = hidden_s - (t_stage_s - t_miss_s)

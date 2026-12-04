@@ -102,7 +102,7 @@ def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
         if unsupported:
             raise ValueError(
                 f"trace requires ChatTokenizer option(s) {', '.join(unsupported)}; "
-                "this replayer is incompatible until WS02 tokenizer support is merged"
+                "the installed replayer does not support these options"
             )
 
     return options
