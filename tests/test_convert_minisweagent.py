@@ -53,9 +53,8 @@ def converter(monkeypatch: pytest.MonkeyPatch) -> MiniSweAgentConverter:
 
 
 @pytest.fixture
-def attempt(tmp_path: Path) -> RawAttempt:
+def attempt() -> RawAttempt:
     return RawAttempt(
-        path=tmp_path,
         start={
             "host_label": "linux-4090",
             "benchmark": "swebench-verified",

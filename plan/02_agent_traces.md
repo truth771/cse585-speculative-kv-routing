@@ -1,6 +1,6 @@
 # 02 Agent traces
 
-The capture pipeline records model calls and tool executions from `Qwen/Qwen3-1.7B` running SWE-bench Verified and BrowseComp-Plus under mini-SWE-agent. It converts the recordings to [session JSONL](../traces/schema.py) for replay. See the [master plan](00_master_plan.md) for cross-workstream decisions and the [README](../README.md#capture-agent-traces) for host setup and commands.
+The capture pipeline records model calls and tool executions from `Qwen/Qwen3-1.7B` running SWE-bench Verified and BrowseComp-Plus under mini-SWE-agent. It converts the recordings to [session JSONL](../traces/schema.py) for replay. See the [master plan](00_master_plan.md) for cross-workstream decisions.
 
 Capture does not evaluate patches or judge answers. Acceptance measures the integrity and replayability of a trace, so a wrong answer or bad patch can yield a valid trace.
 
@@ -70,6 +70,26 @@ The task commands `search` and `get_document` call `http://retrieval:8080/mcp` a
 Preflight compares both commands with direct MCP calls and checks that one outbound TCP probe fails from the task network. Each BrowseComp-Plus stage starts its own shared service and runs 20 fixed warm-up searches before its blocks. Preflight and warm-up calls are excluded from the dataset.
 
 ## Protocol
+
+### Set up and run capture
+
+Follow the [host prerequisites](05_tools_and_conventions.md#host-profile-and-prerequisites) and [exclusive-use rules](05_tools_and_conventions.md#exclusive-single-task-rule). Archive packing needs `tar` with `--zstd` support and `zstd` on `PATH`.
+
+Keep the cache and run directories on persistent storage. Set `CAPTURE_ROOT` to the root in the capture profile, then run these commands from the repository root on `agent-box`:
+
+```bash
+export CAPTURE_ROOT=/root/cse585-traces/runs
+export HF_HOME=/root/.cache/huggingface
+
+uv sync --group serve --group capture --frozen
+uv run --group serve --group capture --frozen python -m capture.pins fetch
+flock -n /var/lock/agent-box.lock uv run --group serve --group capture --frozen python -m capture.sandbox build
+uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
+```
+
+The runner takes the host lock itself. It generates a timestamp run ID unless given `--run-id ID` and proceeds through expansion if needed. Use `--until smoke` or `--until pilot` for a planned stop, and follow [ledger and resume](#ledger-and-resume) before restarting a run.
+
+Run local capture tests with `uv run --locked --group capture pytest`.
 
 ### Host and preflight
 

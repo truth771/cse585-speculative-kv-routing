@@ -29,7 +29,6 @@ class RawAttempt:
     """Hold the closed result, versioned events and stock trajectory.
 
     Attributes:
-        path: Directory identifying a numbered attempt.
         start: Recorded attempt identity.
         requests: Model transport events in journal order.
         tools: Tool events indexed by logical model call.
@@ -39,7 +38,6 @@ class RawAttempt:
         result: Terminal outcome persisted before the ledger end.
     """
 
-    path: Path
     start: dict[str, Any]
     requests: list[dict[str, Any]]
     tools: dict[int, dict[str, Any]]
@@ -93,7 +91,6 @@ class RawAttempt:
             return index
 
         attempt = cls(
-            path=path,
             start=events[0],
             requests=[row for row in events if row["event"] == "model_request"],
             tools=indexed("tool_exec"),

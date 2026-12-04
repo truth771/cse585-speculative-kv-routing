@@ -105,10 +105,7 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
 
 @pytest.fixture
 def qwen3_session(sessions: dict[str, Session]) -> Session:
-    return sessions["fixture:swe-like"].model_copy(
-        deep=True,
-        update={"chat_template_kwargs": {"enable_thinking": False}, "tools": None},
-    )
+    return sessions["fixture:swe-like"].model_copy(deep=True, update={"tools": None})
 
 
 def _qwen3_messages(session: Session) -> list[dict[str, str]]:

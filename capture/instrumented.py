@@ -135,7 +135,7 @@ class InstrumentedTextModel(LitellmTextbasedModel):
 
         options = self.config.model_kwargs | kwargs
         extra_body = options.pop("extra_body", {})
-        options.pop("drop_params", None)
+
         body = (
             options
             | extra_body

@@ -35,8 +35,6 @@ import numpy as np
 from common.config import ROUTE_HEADER, get_dotted, load_config, resolve_path
 from common.util import JsonlWriter, now, stable_hash
 from replayer.options import ReplayOptions
-from replayer.options import default_target_url as default_target_url
-from replayer.options import metrics_servers as metrics_servers
 from replayer.planning import build_plans
 from replayer.session import SessionPlan, TurnPlan
 

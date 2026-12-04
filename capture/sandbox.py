@@ -32,7 +32,6 @@ from common.util import sha256_file
 NETWORK = "cse585-bcp"
 BCP_IMAGE = "cse585-bcp-sandbox"
 RETRIEVAL_IMAGE = "cse585-bcp-retrieval"
-RETRIEVAL = "cse585-bcp-retrieval"
 SANDBOX_FILES = Path(__file__).with_suffix("")
 _BUILD_LABEL = "cse585.capture.build-inputs"
 _DIRECT_RETRIEVAL_PROBE = """
