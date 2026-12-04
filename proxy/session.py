@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from proxy.records import HandleState
 
 if TYPE_CHECKING:
+    # Staging uses session state at runtime; the reverse dependency is only a type annotation.
     from proxy.staging import Warmup
 
 

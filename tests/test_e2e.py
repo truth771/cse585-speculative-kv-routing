@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 import yaml
 
+from analysis.equivalence import compare
 from analysis.metrics import load_requests, summarize_run
 from analysis.plots import plot_run
 from common.util import read_jsonl
+from proxy.server import create_app
 from replayer.replay import replay
 from tests.conftest import ServerThread, free_port
 from tests.mock_vllm import MockFabric, MockState, gen_tokens
@@ -50,8 +52,6 @@ def run_with_proxy(
     p_cache_enabled: bool = True,
     **cfg_kw: Any,
 ) -> tuple[dict[str, Any], dict[str, MockState]]:
-    from proxy.server import create_app
-
     fabric = MockFabric()
     states = {
         "P": MockState("P", "producer", fabric=fabric, cache_enabled=p_cache_enabled),
@@ -189,8 +189,6 @@ def test_analysis_on_a_run(cfg_factory, run_dir):
 
 
 def test_equivalence_check_across_policies(cfg_factory, tmp_path):
-    from analysis.equivalence import compare
-
     dirs = {}
     for policy in ("decode_inline", "upstream_offload"):
         d = tmp_path / policy

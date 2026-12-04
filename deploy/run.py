@@ -22,17 +22,20 @@ from typing import Any
 
 import yaml
 
+from analysis.metrics import summarize_run
 from common.config import deployment_instances, load_config, resolve_path
 from common.util import git_commit, now
 from deploy import launch
 from deploy.capture_env import capture
+from proxy.policies import POLICIES
+from proxy.server import create_app
+from replayer.replay import ReplayOptions, build_plans, replay
 
 
 def check_policy_deployment(cfg: dict[str, Any]) -> None:
     """Require a registered policy and a P/D pair for proxy replay."""
     if cfg["replay"].get("target", "proxy") != "proxy":
         return
-    from proxy.policies import POLICIES
 
     policy = cfg["proxy"]["policy"]
     if policy not in POLICIES:
@@ -73,8 +76,6 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config, overrides)
     check_policy_deployment(cfg)
     if cfg["replay"].get("target", "proxy") == "proxy":
-        from proxy.server import create_app
-
         # App construction validates policy inputs without opening worker clients.
         try:
             create_app(cfg)
@@ -85,8 +86,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # Plan first: a bad trace or an unfilled latency placeholder fails here,
     # before any GPU time is spent.
-    from replayer.replay import ReplayOptions, build_plans, replay
-
     planned = build_plans(ReplayOptions.from_config(cfg, run_id))
     print(f"[run] {run_id}: {planned[1]['n_planned']} sessions planned "
           f"({planned[1]['n_truncated']} truncated, {planned[1]['n_dropped']} dropped)", flush=True)
@@ -128,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.keep_up:
             (run_dir / "pids.json").unlink(missing_ok=True)
 
-    from analysis.metrics import summarize_run
+    # Plotting selects a process-wide Matplotlib backend; dry runs do not need it.
     from analysis.plots import plot_run
 
     summary_path = run_dir / "analysis" / "summary.json"

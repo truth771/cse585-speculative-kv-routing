@@ -12,6 +12,9 @@ import yaml
 from common.config import apply_overrides, load_config
 from deploy import launch
 from deploy.capture_env import capture, read_lock, read_model_pin
+from deploy.run import check_policy_deployment, main
+from replayer.latency import PlaceholderError
+from tests.conftest import FIXTURES
 
 
 def _args_after(argv: list[str], flag: str) -> str:
@@ -95,18 +98,12 @@ def test_capture_env_never_needs_a_gpu(tmp_path):
 def test_run_dry_run_fails_fast_on_latency_placeholders(capsys):
     """The parallel fixture has no recorded latency; the shipped latency.yaml
     is all placeholders, so planning must fail before anything launches."""
-    from deploy.run import main
-    from replayer.latency import PlaceholderError
-    from tests.conftest import FIXTURES
-
     with pytest.raises(PlaceholderError):
         main(["--deployment", "pd", "--policy", "upstream_offload", "--sessions", str(FIXTURES),
               "--set", "replay.num_sessions=3", "--dry-run"])
 
 
 def test_policy_deployment_mismatch_is_rejected():
-    from deploy.run import check_policy_deployment
-
     with pytest.raises(SystemExit, match="needs the pd deployment"):
         check_policy_deployment(load_config(overrides=["deployment=single", "proxy.policy=upstream_offload"]))
     with pytest.raises(SystemExit, match="unknown policy"):
@@ -114,8 +111,6 @@ def test_policy_deployment_mismatch_is_rejected():
 
 
 def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from deploy.run import main
-
     missing = tmp_path / "missing.yaml"
     with pytest.raises(SystemExit) as exc:
         main(["--dry-run", "--policy", "reactive", "--set", f"cost.thresholds_file={missing}"])
@@ -127,8 +122,6 @@ def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys:
     "policy", ["upstream_offload", "decode_inline", "reactive", "predictive", "stage_always", "oracle"]
 )
 def test_proxy_policies_use_pd(policy: str) -> None:
-    from deploy.run import check_policy_deployment
-
     check_policy_deployment(load_config(overrides=["deployment=pd", f"proxy.policy={policy}"]))
 
 

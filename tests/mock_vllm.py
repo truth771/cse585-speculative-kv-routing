@@ -35,6 +35,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
@@ -383,7 +384,6 @@ def main() -> None:
     p.add_argument("--name", default="mock")
     p.add_argument("--token-delay", type=float, default=0.002)
     args = p.parse_args()
-    import uvicorn
 
     uvicorn.run(
         create_app(MockState(args.name, args.role, args.token_delay)),

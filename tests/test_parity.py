@@ -17,6 +17,7 @@ from fastapi import FastAPI
 
 from common.config import load_config
 from proxy.executor import DecodeCapture, Executor, WorkerError, WorkerPhase, pull_from_d_params
+from proxy.server import create_app
 from proxy.upstream import disagg_proxy_multiturn as upstream
 from tests.mock_vllm import MockFabric, MockState, gen_tokens
 from tests.mock_vllm import create_app as mock_worker
@@ -165,8 +166,6 @@ def test_reference_pulls_decode_handle_on_resume(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize("report_decode_coverage", [True, False])
 def test_upstream_offload_parity(monkeypatch: pytest.MonkeyPatch, report_decode_coverage: bool) -> None:
-    from proxy.server import create_app
-
     async def run() -> None:
         reference_fabric, reference_responses = await _reference_case(monkeypatch, report_decode_coverage)
         cfg = load_config(
