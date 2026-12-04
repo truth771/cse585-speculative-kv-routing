@@ -175,6 +175,63 @@ def test_prefix_transfers_charge_victim_delay_even_when_hidden(p: cost.Parameter
     assert staged.victim_s - ready.victim_s == pytest.approx(r.victims * p.transfer_slowdown * pull_s)
 
 
+def test_offload_prefills_tail_and_append_across_chunk_boundary(p: cost.Parameters) -> None:
+    p = replace(p, transfer_overhead_s=0.001, transfer_slowdown=0.046)
+    append_tokens = p.budget_tokens
+    r = cost.Resume(append_tokens, p.context_limit_tokens - append_tokens, 16, spec.X_EVAL_TOKENS)
+    tail_tokens = 13
+    exposed_s = 0.1
+    pull_s = cost.transfer_s(p, 8192)
+    common_s = p.round_trip_s + p.queue_s + exposed_s + cost.transfer_s(p, append_tokens) + cost.decode_s(p, r)
+
+    first = cost.Resume(append_tokens, r.prefix_tokens - tail_tokens, 0, 0)
+    second = cost.Resume(tail_tokens, first.prefix_tokens + first.append_tokens, 0, 0)
+    prefill_s = cost.iteration_s(p, first, on_prefill=True) + cost.iteration_s(p, second, on_prefill=True)
+    without_tail = cost.offload_cost(p, r, exposed_s, prefix_transfer_s=pull_s)
+    offloaded = cost.offload_cost(p, r, exposed_s, prefix_transfer_s=pull_s, prefill_tail_tokens=tail_tokens)
+
+    assert without_tail.resume_s == pytest.approx(common_s + cost.prefill_s(p, append_tokens, r.prefix_tokens))
+    assert offloaded.resume_s == pytest.approx(common_s + prefill_s)
+    assert offloaded.resume_s > without_tail.resume_s
+    expected_victim_s = r.victims * p.transfer_slowdown * (pull_s + cost.transfer_s(p, append_tokens))
+    assert offloaded.victim_s == without_tail.victim_s == expected_victim_s
+
+
+def test_offload_can_prefill_entire_prefix_without_transferring_any_tokens(p: cost.Parameters) -> None:
+    p = replace(p, transfer_overhead_s=0.001, transfer_slowdown=0.046)
+    r = cost.Resume(0, 13, 16, spec.X_EVAL_TOKENS)
+    offloaded = cost.offload_cost(p, r, prefill_tail_tokens=r.prefix_tokens)
+
+    assert offloaded.resume_s - cost.offload_cost(p, r).resume_s == pytest.approx(cost.prefill_s(p, r.prefix_tokens, 0))
+    assert offloaded.victim_s == 0
+
+
+def test_offload_tail_never_costs_less_than_a_fully_cached_prefix(p: cost.Parameters) -> None:
+    r = cost.Resume(28_709, 6_844, 4, spec.X_EVAL_TOKENS)
+    tail_tokens = r.prefix_tokens % p.block_tokens
+    ready_prefill_s = cost.prefill_s(p, r.append_tokens, r.prefix_tokens)
+    rechunked_s = cost.prefill_s(p, r.append_tokens + tail_tokens, r.prefix_tokens - tail_tokens)
+
+    assert rechunked_s < ready_prefill_s
+    assert cost.offload_cost(p, r, prefill_tail_tokens=tail_tokens) == cost.offload_cost(p, r)
+
+
+@pytest.mark.parametrize("tail_tokens", [-1, 1.5, True, 14])
+def test_offload_rejects_invalid_prefix_tail(p: cost.Parameters, tail_tokens: int | float) -> None:
+    r = cost.Resume(1, 13, 16, spec.X_EVAL_TOKENS)
+    with pytest.raises(ValueError, match="prefill_tail_tokens"):
+        cost.offload_cost(p, r, prefill_tail_tokens=tail_tokens)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("duration", [True, False, nan, inf, -inf, -0.5, 10**400])
+def test_offload_rejects_invalid_durations(p: cost.Parameters, duration: float) -> None:
+    r = _at_spec_context(512, 4)
+    with pytest.raises(ValueError, match="exposure and prefix transfer"):
+        cost.offload_cost(p, r, duration)
+    with pytest.raises(ValueError, match="exposure and prefix transfer"):
+        cost.offload_cost(p, r, prefix_transfer_s=duration)
+
+
 @pytest.mark.parametrize("transfer_slowdown", [0.0, 0.046])
 def test_accumulated_chunks_match_scalar_costs(p: cost.Parameters, transfer_slowdown: float) -> None:
     p = replace(p, transfer_slowdown=transfer_slowdown)

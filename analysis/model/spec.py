@@ -9,12 +9,13 @@ the other serving settings constant.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
 from analysis.model.cost import Model, Parameters, waste_coefficients
 
-MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+MODEL_SNAPSHOT = Path(__file__).with_name("qwen3_1_7b.json")
 X_EVAL_TOKENS = 16_384
 LOADS = (4, 16)
 SPEC_UTILIZATION = 0.2
@@ -46,11 +47,7 @@ def _positive_dimension(config: dict[str, object], name: str) -> int:
     return value
 
 
-def _read_model_shape(path: Path) -> tuple[Model, int]:
-    config = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(config, dict):
-        raise ValueError("the Qwen snapshot must be a JSON object")
-
+def _model_shape(config: dict[str, object]) -> tuple[Model, int]:
     if (
         config.get("tie_word_embeddings") is not True
         or config.get("attention_bias") is not False
@@ -76,19 +73,27 @@ def _read_model_shape(path: Path) -> tuple[Model, int]:
     return Model(parameters, layers, heads, kv_heads, head_dim), context_limit_tokens
 
 
-def spec_parameters() -> Parameters:
+def load_spec() -> tuple[Parameters, str]:
     """Load the pinned Qwen3-1.7B snapshot for the uncalibrated A40 serving point.
 
     Returns:
-        Validated serving parameters with rates in SI units and context in tokens.
+        Validated serving parameters (rates in SI units, context in tokens) and
+        their model snapshot revision.
 
     Raises:
         OSError: If the checked-in snapshot cannot be read.
         ValueError: If the snapshot is malformed or violates the model assumptions.
     """
-    model, context_limit_tokens = _read_model_shape(Path(__file__).with_name("qwen3_1_7b.json"))
+    config = json.loads(MODEL_SNAPSHOT.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("the Qwen snapshot must be a JSON object")
+    revision = config.get("model_revision")
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("model_revision must be a full lowercase Git commit hash in the Qwen snapshot")
+    model, context_limit_tokens = _model_shape(config)
+
     # Use dense BF16 throughput and per-direction PCIe bandwidth from the A40 specs.
-    return Parameters(
+    parameters = Parameters(
         model=model,
         peak_flops_per_s=149.7e12,
         memory_bytes_per_s=696e9,
@@ -102,6 +107,13 @@ def spec_parameters() -> Parameters:
         p_capacity_tokens=350_000,
         transfer_slowdown=0.0,
     )
+    return parameters, revision
+
+
+def spec_parameters() -> Parameters:
+    """Load the reference serving parameters for cost calculations."""
+    parameters, _ = load_spec()
+    return parameters
 
 
 def llama_h100_parameters(base: Parameters) -> Parameters:
@@ -124,22 +136,20 @@ def llama_h100_parameters(base: Parameters) -> Parameters:
     )
 
 
-def comparison_points() -> dict[str, Parameters]:
+def comparison_points(base: Parameters) -> dict[str, Parameters]:
     """Return the five uncalibrated model and hardware comparison points.
+
+    Args:
+        base: Validated reference serving parameters.
 
     Returns:
         Serving parameters keyed by model and hardware display name.
-
-    Raises:
-        OSError: If the checked-in snapshot cannot be read.
-        ValueError: If the snapshot is malformed or violates the model assumptions.
     """
-    p = spec_parameters()
     # https://huggingface.co/Qwen/Qwen3-{0.6B,4B,8B}/tree/main
     return {
-        "Qwen3-0.6B / A40": replace(p, model=Model(600_000_000, 28, 16, 8, 128)),
-        "Qwen3-1.7B / A40": p,
-        "Qwen3-4B / A40": replace(p, model=Model(4_020_000_000, 36, 32, 8, 128)),
-        "Qwen3-8B / A40": replace(p, model=Model(7_570_000_000, 36, 32, 8, 128)),
-        "Llama-3.1-8B / H100": llama_h100_parameters(p),
+        "Qwen3-0.6B / A40": replace(base, model=Model(600_000_000, 28, 16, 8, 128)),
+        "Qwen3-1.7B / A40": base,
+        "Qwen3-4B / A40": replace(base, model=Model(4_020_000_000, 36, 32, 8, 128)),
+        "Qwen3-8B / A40": replace(base, model=Model(7_570_000_000, 36, 32, 8, 128)),
+        "Llama-3.1-8B / H100": llama_h100_parameters(base),
     }

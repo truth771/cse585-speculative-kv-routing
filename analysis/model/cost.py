@@ -28,6 +28,18 @@ def _is_real_number(value: object, *, allow_positive_infinity: bool = False) -> 
         return False
 
 
+def is_nonnegative_seconds(value: float) -> bool:
+    """Check that a duration or objective cost is finite and nonnegative.
+
+    Args:
+        value: Candidate value in seconds.
+
+    Returns:
+        Whether the value is a real number in the valid range, excluding booleans.
+    """
+    return _is_real_number(value) and value >= 0
+
+
 @dataclass(frozen=True)
 class Model:
     """Represent a dense decoder-only transformer with positive integer dimensions.
@@ -454,7 +466,14 @@ def prefix_work(
     return PrefixWork(pulled, _transfer_s(p, pulled), _prefill_s(p, recomputed, prefix_tokens - recomputed))
 
 
-def offload_cost(p: Parameters, r: Resume, exposed_s: float = 0.0, *, prefix_transfer_s: float = 0.0) -> Cost:
+def offload_cost(
+    p: Parameters,
+    r: Resume,
+    exposed_s: float = 0.0,
+    *,
+    prefix_transfer_s: float = 0.0,
+    prefill_tail_tokens: int = 0,
+) -> Cost:
     """Return offload TTFT and the summed transfer delay to the victims.
 
     Prefix transfers affect victims even if they finished during the tool wait.
@@ -464,19 +483,34 @@ def offload_cost(p: Parameters, r: Resume, exposed_s: float = 0.0, *, prefix_tra
         r: Resume whose append runs on P and whose first decode step runs on D.
         exposed_s: Finite nonnegative prefix refresh time on the critical path, in seconds.
         prefix_transfer_s: Finite nonnegative total duration of the prefix transfer, in seconds.
+        prefill_tail_tokens: Number of trailing prefix tokens recomputed with the append on P.
+            Only the append is transferred back to D. Prefill costs at least as much
+            as with a fully cached prefix.
 
     Returns:
         TTFT and total victim delay in seconds.
 
     Raises:
         ValueError: If context or decode budget is exceeded, or either duration
-            is negative or nonfinite.
+            is not a finite nonnegative real number, or the tail is not a
+            nonnegative integer within the prefix.
     """
-    if any(not isfinite(t) or t < 0 for t in (exposed_s, prefix_transfer_s)):
+    if not (is_nonnegative_seconds(exposed_s) and is_nonnegative_seconds(prefix_transfer_s)):
         raise ValueError("exposure and prefix transfer must be finite and nonnegative")
+    _require_counts(0, prefill_tail_tokens=prefill_tail_tokens)
+    if prefill_tail_tokens > r.prefix_tokens:
+        raise ValueError("prefill_tail_tokens must fit inside the prefix")
+
     baseline = decode_s(p, r)
     xfer = _transfer_s(p, r.append_tokens)
-    ttft = p.round_trip_s + p.queue_s + exposed_s + _prefill_s(p, r.append_tokens, r.prefix_tokens) + xfer + baseline
+    prefill_time_s = _prefill_s(p, r.append_tokens, r.prefix_tokens)
+    if prefill_tail_tokens:
+        # Rechunking can shift attention work into a memory-bound iteration.
+        # A cache miss must not receive that saving over the fully cached baseline.
+        with_tail_s = _prefill_s(p, r.append_tokens + prefill_tail_tokens, r.prefix_tokens - prefill_tail_tokens)
+        prefill_time_s = max(prefill_time_s, with_tail_s)
+
+    ttft = p.round_trip_s + p.queue_s + exposed_s + prefill_time_s + xfer + baseline
     return Cost(ttft, r.victims * p.transfer_slowdown * (prefix_transfer_s + xfer))
 
 
@@ -495,7 +529,7 @@ def staging_exposure_s(work: PrefixWork, wait_s: float, prediction_s: float = 0.
         ValueError: If the wait or prediction delay is negative or nonfinite.
     """
     # With no staging work, prediction cannot delay the resume.
-    if any(not isfinite(t) or t < 0 for t in (wait_s, prediction_s)):
+    if not (is_nonnegative_seconds(wait_s) and is_nonnegative_seconds(prediction_s)):
         raise ValueError("wait and prediction time must be finite and nonnegative")
     return max(0.0, prediction_s + work.total_s - wait_s) if work.total_s else 0.0
 

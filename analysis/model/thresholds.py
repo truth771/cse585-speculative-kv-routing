@@ -12,16 +12,15 @@ from __future__ import annotations
 import argparse
 from math import sqrt
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from analysis.model import cost, spec
-from analysis.model.paths import validate_output_paths
-from analysis.model.routing_table import RoutingTable, publish_table, table_yaml
-from analysis.model.routing_table import build_routing_table as routing_table
+from analysis.model import cost, routing_table, spec
+from analysis.model.paths import publish_output, validate_output_paths
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
 
@@ -120,7 +119,10 @@ def _render_heatmaps(reports: dict[str, Path], points: dict[str, cost.Parameters
 
 
 def _write_projections(
-    reports: dict[str, Path], p: cost.Parameters, points: dict[str, cost.Parameters], table: RoutingTable
+    reports: dict[str, Path],
+    p: cost.Parameters,
+    points: dict[str, cost.Parameters],
+    table: routing_table.RoutingTable,
 ) -> None:
     x = spec.X_EVAL_TOKENS
     constants, decode, staging, worked = [], [], [], []
@@ -150,6 +152,7 @@ def _write_projections(
                 }
             )
 
+    worked_exposures_s = [cost.prefix_work(p, x, h, m).total_s for h, m in routing_table.WORKED_PREFIX_CASES]
     for b in spec.LOADS:
         long = cost.Resume(x, x, b, x)
         inline = cost.inline_cost(p, long)
@@ -191,16 +194,17 @@ def _write_projections(
             )
 
         row = next(row for row in table["by_b"] if row["b"] == b)
-        for h, m in ((0, 0), (8192, 0), (0, 8192)):
-            miss = cost.prefix_work(p, x, h, m).total_s
-            index = table["t_miss_grid_s"].index(miss)
+        worked_thresholds = exact_thresholds(p, b, x, x, worked_exposures_s)
+        for (h, m), miss, l_star in zip(
+            routing_table.WORKED_PREFIX_CASES, worked_exposures_s, worked_thresholds, strict=True
+        ):
             worked.append(
                 {
                     "b": b,
                     "handle_tokens": h,
                     "recompute_tokens": m,
                     "t_miss_s": miss,
-                    "l_star_tokens": row["l_star_tokens"][index],
+                    "l_star_tokens": l_star if l_star is not None else p.context_limit_tokens,
                     "c_w_x": row["c_w_x"],
                     "c_w_rc": row["c_w_rc"],
                     "p_min_pull": row["c_w_x"] / (1 + row["c_w_x"]),
@@ -216,7 +220,7 @@ def _write_projections(
     ):
         pd.DataFrame(rows).to_csv(reports[name], index=False)
 
-    reports["grid"].write_text(table_yaml(table), encoding="utf-8", newline="\n")
+    reports["grid"].write_text(routing_table.table_yaml(table), encoding="utf-8", newline="\n")
 
 
 def main() -> None:
@@ -230,8 +234,10 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.output_dir
+    sources = [spec.MODEL_SNAPSHOT]
     reports: dict[str, Path] = {}
     if args.tracelab is not None:
+        sources.append(args.tracelab)
         reports = {
             "phi": out / "F-M2_phi.png",
             "exposure": out / "F-M3_exposure.png",
@@ -243,23 +249,32 @@ def main() -> None:
             "grid": out / "T-M4_grid.yaml",
         }
     try:
-        validate_output_paths(args.tracelab, (args.thresholds, *reports.values()))
+        validate_output_paths(sources, (args.thresholds, *reports.values()))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    table = routing_table()
-    if args.tracelab is not None:
-        p = spec.spec_parameters()
-        trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
-        if not sum(trace.bucket_tokens):
-            parser.error("TraceLab input contains no positive raw append counts")
+    p, revision = spec.load_spec()
+    table = routing_table.build_routing_table(p, revision)
+    if args.tracelab is None:
+        routing_table.publish_table(args.thresholds, table)
+        return
 
-        points = spec.comparison_points()
-        out.mkdir(parents=True, exist_ok=True)
-        _render_heatmaps(reports, points, trace)
-        _write_projections(reports, p, points, table)
+    trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
+    if not sum(trace.bucket_tokens):
+        parser.error("TraceLab input contains no positive raw append counts")
 
-    publish_table(args.thresholds, table)
+    points = spec.comparison_points(p)
+    stage_parent = out if out.is_dir() else out.parent
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=stage_parent) as temp:
+        staged = {name: Path(temp) / destination.name for name, destination in reports.items()}
+        _render_heatmaps(staged, points, trace)
+        _write_projections(staged, p, points, table)
+
+        out.mkdir(exist_ok=True)
+        routing_table.publish_table(args.thresholds, table)
+        for name, destination in reports.items():
+            publish_output(staged[name], destination)
 
 
 if __name__ == "__main__":

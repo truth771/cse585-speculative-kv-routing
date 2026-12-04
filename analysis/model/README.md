@@ -32,6 +32,9 @@ uv run python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.json
 
 Both commands accept `--output-dir PATH` for reports, which default to
 `runs/model/`. `thresholds --tracelab` also writes the routing YAML.
+Each command finishes rendering before replacing any outputs. Files are
+replaced individually, so publication is not a transaction across the report set.
+
 Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
 (default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not
 reactive prefix refreshes.
@@ -40,10 +43,11 @@ reactive prefix refreshes.
   and missing-prefix exposure (F-M3), model constants and worked thresholds
   (T-M2 and T-M4), append bucket shares, and decode and staging projections.
 - `gap` writes the append and wait distributions (F-M1), staging win region
-  (F-M4), policy gaps (F-M5), and predictor requirement (F-M6). The last
-  figure projects gain assuming the launch-time prefix remains usable;
-  it does not simulate eviction caused by staging. For replayed costs, use
-  the per-resume and aggregate CSVs.
+  (F-M4), policy gaps (F-M5), and predictor requirement (F-M6). The win
+  region labels the share of resumes within each panel's plotted range.
+  The predictor requirement is a fixed-state estimate; its red marker
+  shows executed stages. Use the per-resume and aggregate CSVs for replayed
+  policy costs.
 
 Replay uses consecutive tool-only rounds whose prompt and output fit the
 context limit. The wait spans the first tool call to the last result and may

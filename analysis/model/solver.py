@@ -10,8 +10,6 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Sequence
 from itertools import accumulate
-from math import isfinite
-from numbers import Real
 
 from analysis.model import cost
 
@@ -45,12 +43,7 @@ def exact_thresholds(
             stated range, or positive inline work cannot fit the iteration budget.
     """
     for exposure_s in exposures_s:
-        if (
-            not isinstance(exposure_s, Real)
-            or isinstance(exposure_s, bool)
-            or not isfinite(exposure_s)
-            or exposure_s < 0
-        ):
+        if not cost.is_nonnegative_seconds(exposure_s):
             raise ValueError("exposures must be a sequence of finite nonnegative objective seconds")
 
     advantages = cost.offload_advantages(p, prefix_tokens, b, victim_context_tokens)

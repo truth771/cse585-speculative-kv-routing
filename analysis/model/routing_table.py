@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from math import ceil
 from pathlib import Path
-from stat import S_IMODE
 from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 import yaml
 
 from analysis.model import cost, spec
+from analysis.model.paths import publish_output
 from analysis.model.solver import exact_thresholds
+
+WORKED_PREFIX_CASES = ((0, 0), (8192, 0), (0, 8192))
 
 
 class _TransferRow(TypedDict):
@@ -52,12 +54,16 @@ class RoutingTable(TypedDict):
     by_b: list[_LoadRow]
 
 
-def build_routing_table() -> RoutingTable:
+def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable:
     """Build the routing table for the pinned, uncalibrated serving setup.
 
     The spec cost assumes zero D transfer slowdown, so exposed prefix time in
     seconds is also the added objective cost. Staging waste uses separate load
     assumptions about P and link utilization.
+
+    Args:
+        p: Validated parameters for the pinned serving point.
+        model_revision: Revision from the same model snapshot.
 
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
@@ -65,10 +71,8 @@ def build_routing_table() -> RoutingTable:
         is above every legal append at the fixed evaluation prefix.
 
     Raises:
-        OSError: If the pinned model snapshot cannot be read.
         ValueError: If the pinned inputs are invalid or cannot encode the sentinel.
     """
-    p = spec.spec_parameters()
     x = spec.X_EVAL_TOKENS
     limit = p.context_limit_tokens
     if not 0 < x < limit:
@@ -86,7 +90,7 @@ def build_routing_table() -> RoutingTable:
         set(
             [i / 1000 for i in range(0, ceil(max_miss * 1000), 5)]
             + [max_miss]
-            + [cost.prefix_work(p, x, h, m).total_s for h, m in ((8192, 0), (0, 8192))]
+            + [cost.prefix_work(p, x, h, m).total_s for h, m in WORKED_PREFIX_CASES]
         )
     )
     by_b: list[_LoadRow] = []
@@ -104,7 +108,7 @@ def build_routing_table() -> RoutingTable:
     return {
         "objective": "completion_time",
         "params": "spec",
-        "model_revision": spec.MODEL_REVISION,
+        "model_revision": model_revision,
         "x_eval_tokens": x,
         "transfer": {
             "tau_x_s": p.transfer_overhead_s,
@@ -147,18 +151,11 @@ def publish_table(destination: Path, table: RoutingTable) -> None:
 
     Raises:
         OSError: If the table cannot be written or replaced.
+        ValueError: If the destination exists and is not a regular file.
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     with TemporaryDirectory(dir=destination.parent) as temp_dir:
         staged = Path(temp_dir) / destination.name
         staged.write_text(table_yaml(table), encoding="utf-8", newline="\n")
-
-        try:
-            mode = S_IMODE(destination.stat().st_mode)
-        except FileNotFoundError:
-            pass
-        else:
-            staged.chmod(mode)
-
-        staged.replace(destination)
+        publish_output(staged, destination)

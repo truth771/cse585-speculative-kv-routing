@@ -1,5 +1,6 @@
 """Verify routing tables, snapshot publication, and the thresholds CLI."""
 
+import csv
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -33,7 +34,9 @@ def p() -> cost.Parameters:
 
 
 def test_published_yaml_matches_spec() -> None:
-    assert yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8")) == thresholds.routing_table()
+    assert yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8")) == routing_table.build_routing_table(
+        *spec.load_spec()
+    )
 
 
 def test_published_yaml_labels_the_pinned_spec_point() -> None:
@@ -83,15 +86,15 @@ def test_routing_table_encodes_unreachable_as_context_limit(
     p: cost.Parameters, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(routing_table, "exact_thresholds", lambda *args: [None] * len(args[-1]))
-    table = thresholds.routing_table()
+    table = routing_table.build_routing_table(*spec.load_spec())
     assert table["x_eval_tokens"] > 0
     assert all(tokens == p.context_limit_tokens for row in table["by_b"] for tokens in row["l_star_tokens"])
 
 
-def test_routing_table_rejects_nonzero_transfer_slowdown(p: cost.Parameters, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(spec, "spec_parameters", lambda: replace(p, transfer_slowdown=0.5))
+def test_routing_table_rejects_nonzero_transfer_slowdown() -> None:
+    p, revision = spec.load_spec()
     with pytest.raises(ValueError, match="zero transfer slowdown"):
-        thresholds.routing_table()
+        routing_table.build_routing_table(replace(p, transfer_slowdown=0.5), revision)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
@@ -99,7 +102,7 @@ def test_snapshot_publication_preserves_existing_permissions(tmp_path: Path) -> 
     destination = tmp_path / "thresholds.yaml"
     destination.write_text("old")
     destination.chmod(0o640)
-    routing_table.publish_table(destination, thresholds.routing_table())
+    routing_table.publish_table(destination, routing_table.build_routing_table(*spec.load_spec()))
     assert S_IMODE(destination.stat().st_mode) == 0o640
 
 
@@ -120,29 +123,51 @@ def test_cli_publishes_identical_yaml_with_or_without_reports(
 
     assert destination.read_bytes() == PUBLISHED_TABLE.read_bytes()
     if with_trace:
-        assert {file.name for file in out.iterdir()} == {
-            "F-M2_phi.png",
-            "F-M3_exposure.png",
-            "T-M2_constants.csv",
-            "T-M4_grid.yaml",
-            "T-M4_thresholds.csv",
-            "projected_decode.csv",
-            "projected_staging.csv",
-            "tracelab_append_buckets.csv",
-        }
+        assert {file.name for file in out.iterdir()} == set(REPORT_NAMES)
+        assert (out / "T-M4_grid.yaml").read_bytes() == PUBLISHED_TABLE.read_bytes()
     else:
         assert not out.exists()
 
 
-def _run_cli(monkeypatch: pytest.MonkeyPatch, source: Path, destination: Path, out: Path) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["thresholds", "--tracelab", str(source), "--thresholds", str(destination), "--output-dir", str(out)],
-    )
+def _set_cli(monkeypatch: pytest.MonkeyPatch, source: Path | None, destination: Path, out: Path) -> None:
+    argv = ["thresholds", "--thresholds", str(destination), "--output-dir", str(out)]
+    if source is not None:
+        argv.extend(("--tracelab", str(source)))
+    monkeypatch.setattr(sys, "argv", argv)
+
+
+def _run_cli(monkeypatch: pytest.MonkeyPatch, source: Path | None, destination: Path, out: Path) -> None:
+    _set_cli(monkeypatch, source, destination, out)
     with pytest.raises(SystemExit) as exc_info:
         thresholds.main()
     assert exc_info.value.code == 2
+
+
+def test_cli_worked_report_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "trace.jsonl"
+    source.write_bytes(TRACE)
+    out = tmp_path / "reports"
+    _set_cli(monkeypatch, source, tmp_path / "thresholds.yaml", out)
+
+    thresholds.main()
+
+    with (out / "T-M4_thresholds.csv").open(newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+    assert [
+        tuple(int(row[key]) for key in ("b", "handle_tokens", "recompute_tokens", "l_star_tokens")) for row in rows
+    ] == [
+        (4, 0, 0, 537),
+        (4, 8192, 0, 690),
+        (4, 0, 8192, 2691),
+        (16, 0, 0, 1115),
+        (16, 8192, 0, 1152),
+        (16, 0, 8192, 1559),
+    ]
+    assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.029360128, 0.3545493960593187] * 2)
+    assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
+    assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
+    assert [float(row["p_min_pull"]) for row in rows] == pytest.approx([0.16943521595] * 3 + [0.4305239180] * 3)
+    assert [float(row["p_min_recompute"]) for row in rows] == pytest.approx([0.2380952381] * 6)
 
 
 @pytest.mark.parametrize("filename", REPORT_NAMES)
@@ -208,3 +233,68 @@ def test_cli_rejects_two_reports_aliasing_each_other_before_writing(
     assert existing_report.read_bytes() == b"existing report"
     assert set(out.iterdir()) == {existing_report, alias}
     assert not destination.exists()
+
+
+def test_cli_rejects_snapshot_yaml_destination_without_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = tmp_path / "model.json"
+    config = spec.MODEL_SNAPSHOT.read_bytes()
+    snapshot.write_bytes(config)
+    monkeypatch.setattr(spec, "MODEL_SNAPSHOT", snapshot)
+
+    _run_cli(monkeypatch, None, snapshot, tmp_path / "reports")
+
+    assert snapshot.read_bytes() == config
+    assert not (tmp_path / "reports").exists()
+
+
+def test_cli_rejects_report_hard_link_to_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = tmp_path / "model.json"
+    config = spec.MODEL_SNAPSHOT.read_bytes()
+    snapshot.write_bytes(config)
+    monkeypatch.setattr(spec, "MODEL_SNAPSHOT", snapshot)
+    out = tmp_path / "reports"
+    out.mkdir()
+    alias = out / "T-M4_grid.yaml"
+    alias.hardlink_to(snapshot)
+    source = tmp_path / "trace.jsonl"
+    source.write_bytes(TRACE)
+    destination = tmp_path / "thresholds.yaml"
+
+    _run_cli(monkeypatch, source, destination, out)
+
+    assert snapshot.read_bytes() == alias.read_bytes() == config
+    assert set(out.iterdir()) == {alias}
+    assert not destination.exists()
+
+
+def test_cli_render_failure_preserves_previous_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "trace.jsonl"
+    source.write_bytes(TRACE)
+    out = tmp_path / "reports"
+    out.mkdir()
+    previous_reports = {
+        out / "F-M2_phi.png": b"old image",
+        out / "T-M4_thresholds.csv": b"old worked cases",
+    }
+    for path, content in previous_reports.items():
+        path.write_bytes(content)
+    destination = tmp_path / "thresholds.yaml"
+    destination.write_bytes(b"old routing table")
+    _set_cli(monkeypatch, source, destination, out)
+    write_projections = thresholds._write_projections
+
+    def fail_after_writing(
+        reports: dict[str, Path],
+        p: cost.Parameters,
+        points: dict[str, cost.Parameters],
+        table: routing_table.RoutingTable,
+    ) -> None:
+        write_projections(reports, p, points, table)
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(thresholds, "_write_projections", fail_after_writing)
+    with pytest.raises(RuntimeError, match="render failed"):
+        thresholds.main()
+
+    assert {path: path.read_bytes() for path in out.iterdir()} == previous_reports
+    assert destination.read_bytes() == b"old routing table"

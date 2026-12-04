@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from stat import S_IMODE
 
 import pytest
 
-from analysis.model.paths import validate_output_paths
+from analysis.model.paths import publish_output, validate_output_paths
 
 
 def test_rejects_an_existing_hard_link_to_the_trace(tmp_path: Path) -> None:
@@ -17,7 +18,7 @@ def test_rejects_an_existing_hard_link_to_the_trace(tmp_path: Path) -> None:
     os.link(source, destination)
 
     with pytest.raises(ValueError, match="same file"):
-        validate_output_paths(source, (destination,))
+        validate_output_paths((tmp_path / "model.json", source), (destination,))
 
 
 def test_rejects_an_output_needed_as_a_directory(tmp_path: Path) -> None:
@@ -25,12 +26,45 @@ def test_rejects_an_output_needed_as_a_directory(tmp_path: Path) -> None:
     report = destination / "report.csv"
 
     with pytest.raises(ValueError, match="directory needed"):
-        validate_output_paths(None, (destination, report))
+        validate_output_paths((), (destination, report))
 
 
 def test_allows_distinct_reports_in_the_same_directory(tmp_path: Path) -> None:
     out = tmp_path / "output"
 
-    validate_output_paths(tmp_path / "trace.jsonl", (out / "a.csv", out / "b.csv"))
+    validate_output_paths((tmp_path / "trace.jsonl",), (out / "a.csv", out / "b.csv"))
 
     assert not out.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+def test_rejects_nonregular_output(tmp_path: Path) -> None:
+    output = tmp_path / "report.csv"
+    os.mkfifo(output)
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        validate_output_paths((), (output,))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation may require elevated privileges")
+def test_rejects_dangling_output_symlink(tmp_path: Path) -> None:
+    output = tmp_path / "report.csv"
+    output.symlink_to(tmp_path / "missing.csv")
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        validate_output_paths((), (output,))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_publish_output_replaces_content_and_preserves_mode(tmp_path: Path) -> None:
+    destination = tmp_path / "report.csv"
+    destination.write_bytes(b"old")
+    destination.chmod(0o640)
+    staged = tmp_path / "staged.csv"
+    staged.write_bytes(b"new")
+
+    publish_output(staged, destination)
+
+    assert not staged.exists()
+    assert destination.read_bytes() == b"new"
+    assert S_IMODE(destination.stat().st_mode) == 0o640

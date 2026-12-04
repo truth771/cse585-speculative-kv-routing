@@ -97,33 +97,51 @@ def _win_region(
         ):
             ax = axes[i, j]
             prefix_tokens = max(spec.X_EVAL_TOKENS, handle_tokens + recompute_tokens)
-            append_tokens = np.geomspace(10, point.context_limit_tokens - prefix_tokens, 120).astype(int)
+            tail_tokens = prefix_tokens % point.block_tokens
+            max_append_tokens = point.context_limit_tokens - prefix_tokens
+            title = f"{name}, b={b}\nmissing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered"
+            ax.set(xscale="log", yscale="log", xlabel="Wait (s)", ylabel="Append (tokens)", title=title)
+            if max_append_tokens < 1:
+                ax.text(0.5, 0.5, "No feasible append", ha="center", transform=ax.transAxes)
+                continue
+
+            min_append_tokens = 10 if max_append_tokens >= 10 else 1
+            append_tokens = np.unique(np.geomspace(min_append_tokens, max_append_tokens, 120).round().astype(int))
             waits_s = np.geomspace(0.001, max(30.0, prediction_s * 2), 100)
             miss = cost.prefix_work(point, prefix_tokens, handle_tokens, recompute_tokens)
+            # Remove the partial block from the missing suffix, uncovered tokens first.
             warmup = cost.prefix_work(
-                point, prefix_tokens, handle_tokens, recompute_tokens, force_recompute=force_recompute
+                point,
+                prefix_tokens - tail_tokens,
+                max(0, handle_tokens - max(0, tail_tokens - recompute_tokens)),
+                max(0, recompute_tokens - tail_tokens),
+                force_recompute=force_recompute,
             )
 
-            advantage_s = []
+            advantage_s: list[float] = []
             for n_tokens in append_tokens:
                 r = cost.Resume(int(n_tokens), prefix_tokens, b, spec.X_EVAL_TOKENS)
                 unstaged_s = cost.offload_cost(point, r, miss.total_s, prefix_transfer_s=miss.transfer_s).total_s
                 reactive_s = min(cost.inline_cost(point, r).total_s, unstaged_s)
-                staged_ready_s = cost.offload_cost(point, r, prefix_transfer_s=warmup.transfer_s).total_s
+                staged_ready_s = cost.offload_cost(
+                    point, r, prefix_transfer_s=warmup.transfer_s, prefill_tail_tokens=tail_tokens
+                ).total_s
                 advantage_s.append(reactive_s - staged_ready_s)
 
-            exposed_s = (
-                np.maximum(0, prediction_s + warmup.total_s - waits_s) if warmup.total_s else np.zeros_like(waits_s)
-            )
+            exposed_s = np.maximum(0, prediction_s + warmup.total_s - waits_s)
             gain_s = np.maximum(0, np.asarray(advantage_s)[:, None] - exposed_s[None, :])
             gain_s[:, waits_s <= prediction_s] = 0.0
+            if not warmup.total_s or prefix_tokens - tail_tokens > point.p_capacity_tokens:
+                gain_s.fill(0)
             image = ax.pcolormesh(waits_s, append_tokens, gain_s * 1000, cmap="Blues", shading="auto")
             fig.colorbar(image, ax=ax, label="Gain (ms)")
 
-            append_edges_tokens = np.unique(append_tokens)
+            # Half-token edges include the endpoints even when only one append size fits.
+            append_edges_tokens = np.r_[append_tokens - 0.5, append_tokens[-1] + 0.5]
             hist, _, _ = np.histogram2d(
                 load_rows["wait_s"], load_rows["append_tokens"], bins=(waits_s, append_edges_tokens)
             )
+            covered_share = hist.sum() / len(load_rows)
             if hist.max() > 0:
                 ax.pcolormesh(
                     waits_s,
@@ -133,13 +151,7 @@ def _win_region(
                     cmap="Oranges",
                     norm=LogNorm(vmin=1, vmax=max(2, hist.max())),
                 )
-            ax.set(
-                xscale="log",
-                yscale="log",
-                xlabel="Wait (s)",
-                ylabel="Append (tokens)",
-                title=f"{name}, b={b}\nmissing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered",
-            )
+            ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)
 
     mode = "recompute" if force_recompute else "pull when eligible"
     fig.suptitle(f"F-M4: Best unstaged route versus staged offload ({mode}); orange = TraceLab density")
@@ -164,7 +176,7 @@ def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losse
 
 
 def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) -> None:
-    """Plot fixed-work projections and overlay the separately replayed predictor."""
+    """Plot fixed-state gains and overlay the stages executed by replay."""
     fig = Figure(figsize=(11, 5), layout="constrained")
     FigureCanvasAgg(fig)
     rows = []
@@ -174,23 +186,29 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         target = frame["predictor_target"]
         base_rate = target.mean()
 
-        # Both expectations use the reactive timeline. Neither substitutes predictive policy state.
-        benefit_s = frame.loc[target, "counterfactual_gain_s"].mean()
-        waste_s = frame.loc[~target, "counterfactual_waste_s"].mean()
+        # A classifier label does not determine the route or the sign of the gain.
+        effect_s = frame["counterfactual_effect_s"]
+        benefit_s = effect_s[target].mean()
+        waste_s = -effect_s[~target].mean()
         pi_min = None
         if isfinite(benefit_s) and benefit_s > 0 and isfinite(waste_s):
-            pi_min = waste_s / (benefit_s + waste_s)
+            pi_min = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
             precision = np.linspace(0.01, 1, 100)
             recall = np.linspace(0, 1, 101)
-            closed = recall[:, None] * (1 - (1 - precision) / precision * waste_s / benefit_s)[None, :]
-            image = ax.contourf(precision, recall, np.maximum(closed, 0), np.linspace(0, 1, 11), cmap="Blues")
-            fig.colorbar(image, ax=ax, label="Projected net gain / long-resume staging gain")
+            false_per_true = (1 - precision) / precision
+            gain = recall[:, None] * (1 - false_per_true * waste_s / benefit_s)[None, :]
+            # The available negatives limit the feasible precision at each recall.
+            false_share = base_rate * recall[:, None] * false_per_true[None, :]
+            feasible_gain = np.ma.masked_where(false_share > 1 - base_rate + 1e-12, np.maximum(gain, 0))
+            levels = np.linspace(0, max(1.0, float(feasible_gain.max())), 11)
+            image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
+            fig.colorbar(image, ax=ax, label="Projected net gain / positive-class staging gain")
             ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
         else:
             reason = (
                 "No positive mean staging gain"
                 if isfinite(benefit_s) and isfinite(waste_s)
-                else "Insufficient long/short reference data"
+                else "Both target classes are required"
             )
             ax.text(0.5, 0.5, reason, ha="center", transform=ax.transAxes)
         ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
@@ -199,7 +217,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         caught = (pred["predictor_target"] & pred["staged"]).sum()
         pi = caught / pred["staged"].sum() if pred["staged"].any() else 0.0
         rho = caught / pred["predictor_target"].sum() if pred["predictor_target"].any() else 0.0
-        ax.scatter([pi], [rho], label="Replayed predictor", color="red", clip_on=False)
+        ax.scatter([pi], [rho], label="Executed stages", color="red", clip_on=False)
         ax.legend(loc="lower right", fontsize=8)
         ax.set(title=f"b = {b}", xlabel="Precision", ylabel="Recall", xlim=(0, 1), ylim=(0, 1))
 
@@ -217,8 +235,8 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
 
     pd.DataFrame(rows).to_csv(out / _REQUIREMENT, index=False)
     fig.suptitle(
-        "F-M6: Fixed-work predictor projection (negative gains shown as zero)\n"
-        "Assumes the launch snapshot survives; ignores eviction and handle loss caused by staging."
+        "F-M6: Fixed-state predictor projection (negative gains shown as zero)\n"
+        "Uses the mean effect for each label class and assumes the launch snapshot survives."
     )
     fig.savefig(out / _REQUIREMENT_FIGURE, dpi=150)
 

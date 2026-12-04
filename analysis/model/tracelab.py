@@ -2,8 +2,9 @@
 
 Bucket shares use raw append accounting as in TraceLab Figure 2. Replay uses
 only adjacent tool-return rounds with positive net growth and complete tool
-timings that fit the serving context. Duplicate round indices break replay
-windows without affecting raw counts. Neither view replaces project traces.
+timings that fit the serving context. Duplicate round indices and overlapping
+tool waits break replay windows without affecting raw counts. Neither view
+replaces project traces.
 """
 
 from __future__ import annotations
@@ -30,6 +31,9 @@ class ToolResume:
         output_tokens: Current assistant output.
         wait_s: Span from first tool emission to last tool result.
         tools: Tool names, without arguments or identity metadata.
+        tool_emission_offsets_s: Emission times in seconds relative to the start
+            of the wait, aligned with ``tools``. Empty means all names are known
+            at the start of the wait.
     """
 
     prefix_tokens: int
@@ -37,6 +41,17 @@ class ToolResume:
     output_tokens: int
     wait_s: float
     tools: tuple[str, ...]
+    tool_emission_offsets_s: tuple[float, ...] = ()
+
+    def tools_at(self, elapsed_s: float) -> tuple[str, ...]:
+        """Return names emitted by elapsed seconds into the wait, in tool order."""
+        if not self.tool_emission_offsets_s:
+            return self.tools if elapsed_s >= 0 else ()
+        return tuple(
+            name
+            for name, offset_s in zip(self.tools, self.tool_emission_offsets_s, strict=True)
+            if offset_s <= elapsed_s
+        )
 
 
 @dataclass(frozen=True)
@@ -108,7 +123,7 @@ def _calls(tools: object) -> tuple[_ToolTiming, ...]:
     return tuple(calls)
 
 
-def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> ToolResume | None:
+def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> tuple[float, float, ToolResume] | None:
     if (
         current.index != prev.index + 1
         or current.user_messages != 0
@@ -126,34 +141,43 @@ def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> ToolRes
     if append_tokens <= 0 or current.prompt_tokens + current.output_tokens > context_limit_tokens:
         return None
 
-    wait_s = max(call.result_s for call in prev.calls) - min(call.emitted_s for call in prev.calls)
-    return ToolResume(
-        prefix_tokens, append_tokens, current.output_tokens, wait_s, tuple(call.name for call in prev.calls)
+    emitted_s = min(call.emitted_s for call in prev.calls)
+    result_s = max(call.result_s for call in prev.calls)
+    resume = ToolResume(
+        prefix_tokens,
+        append_tokens,
+        current.output_tokens,
+        result_s - emitted_s,
+        tuple(call.name for call in prev.calls),
+        tuple(call.emitted_s - emitted_s for call in prev.calls),
     )
+    return emitted_s, result_s, resume
 
 
 def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_tokens: int) -> tuple[ReplayWindow, ...]:
     windows = []
 
-    for (provider, _), rounds in groups.items():
+    for (provider, _), rounds in sorted(groups.items()):
         rounds.sort(key=lambda row: row.index)
         index_counts = Counter(row.index for row in rounds)
         resumes: list[ToolResume] = []
         start_s = 0.0
+        last_result_s = 0.0
 
         for prev, current in pairwise(rounds):
             # A duplicate index makes both neighboring pairs ambiguous.
             unambiguous = index_counts[prev.index] == index_counts[current.index] == 1
-            resume = _resume(prev, current, context_limit_tokens) if unambiguous else None
+            observed = _resume(prev, current, context_limit_tokens) if unambiguous else None
 
-            if resume is None:
-                if resumes:
-                    windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
-                    resumes = []
+            if resumes and (observed is None or observed[0] < last_result_s):
+                windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+                resumes = []
+            if observed is None:
                 continue
 
+            emitted_s, last_result_s, resume = observed
             if not resumes:
-                start_s = min(call.emitted_s for call in prev.calls)
+                start_s = emitted_s
             resumes.append(resume)
 
         if resumes:

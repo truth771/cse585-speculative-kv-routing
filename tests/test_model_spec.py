@@ -7,9 +7,6 @@ import pytest
 
 from analysis.model import cost, spec
 
-ROOT = Path(__file__).parents[1]
-MODEL_SNAPSHOT = ROOT / "analysis/model/qwen3_1_7b.json"
-
 
 @pytest.fixture(scope="module")
 def p() -> cost.Parameters:
@@ -35,21 +32,39 @@ def test_pinned_runtime_shape_matches_unique_checkpoint_weights(p: cost.Paramete
         ("tie_word_embeddings", "true"),
         ("attention_bias", 0),
         ("torch_dtype", "float32"),
+        ("model_revision", None),
+        ("model_revision", 123),
+        ("model_revision", "70d244c"),
+        ("model_revision", "z" * 40),
     ],
 )
 def test_spec_rejects_malformed_snapshot_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, invalid_value: object
 ) -> None:
-    snapshot = json.loads(MODEL_SNAPSHOT.read_text(encoding="utf-8"))
+    snapshot = json.loads(spec.MODEL_SNAPSHOT.read_text(encoding="utf-8"))
     if invalid_value is None:
         del snapshot[field]
     else:
         snapshot[field] = invalid_value
-    (tmp_path / MODEL_SNAPSHOT.name).write_text(json.dumps(snapshot), encoding="utf-8")
-    monkeypatch.setattr(spec, "__file__", str(tmp_path / "spec.py"))
+    path = tmp_path / spec.MODEL_SNAPSHOT.name
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(spec, "MODEL_SNAPSHOT", path)
 
     with pytest.raises(
         ValueError,
         match=field if field not in {"tie_word_embeddings", "attention_bias", "torch_dtype"} else "tied BF16",
     ):
         spec.spec_parameters()
+
+
+def test_load_spec_gets_revision_from_the_same_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = json.loads(spec.MODEL_SNAPSHOT.read_text(encoding="utf-8"))
+    config.update(model_revision="a" * 40, max_position_embeddings=32_768)
+    path = tmp_path / spec.MODEL_SNAPSHOT.name
+    path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(spec, "MODEL_SNAPSHOT", path)
+
+    p, revision = spec.load_spec()
+
+    assert revision == config["model_revision"]
+    assert p.context_limit_tokens == config["max_position_embeddings"]

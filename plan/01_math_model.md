@@ -377,11 +377,13 @@ stages for real and still pays exposure when $W < t_{pred} + T_{stage}$.
 
 ## 6 Gap to optimal for each policy
 
-`gap.py` runs each session's resumes in order and applies the state update in section 2.3 under each policy's routing, so $M_h$ and $M_r$ accumulate as that policy produces them.
+The TraceLab spec replay is described in section 8. The project-trace replay
+is deferred until the trace and experiment inputs are available. Both use the
+state update in section 2.3 so $M_h$ and $M_r$ reflect each policy's routing.
 
 - Eviction uses an LRU model of P's cache with capacity $K_P$.
 - Sessions are interleaved by timestamps built from $W$ and the modeled turn times.
-- `gap.py` runs on the project traces' evaluation halves at the experiment point, at $b = 4$ and $b = 16$.
+- The deferred evaluation uses the project traces' evaluation halves at the experiment point, at $b = 4$ and $b = 16$.
 
 Each policy's gap $J^{\pi} - J^{opt}$ splits into four loss terms:
 
@@ -558,31 +560,53 @@ Replay uses unambiguous consecutive tool-only rounds whose prompt and output
 fit the context limit. The preceding prompt plus assistant output estimates the
 prefix; subtracting that prefix from the current prompt estimates the append.
 The wait spans the first tool emission to the last result. Missing timing,
-unequal tool and result counts, user messages, nonpositive growth and context
-overflow break windows. Each window starts with its prefix on D and no P cache
-or transfer handle. Only the first call uses the observed timestamp; subsequent
-calls follow the modeled turn times.
+overlapping waits, unequal tool and result counts, user messages, nonpositive
+growth, and context overflow break windows. Each window starts with its prefix
+on D and no P cache or transfer handle. Only the first call uses the observed
+timestamp; subsequent calls follow the modeled turn times.
+
+```text
+TraceLab -> normalized windows -> replay -> report rows -> CSVs and figures
+                                    ^
+pinned model config -> cost model ---+----------> threshold solver -> routing YAML
+```
+
+The adapter owns observed timing and window formation. The cost model prices
+routes without replay state. Replay owns the clock, cache, handles, and policy
+decisions. Reports consume completed rows without updating replay state.
+The [pinned model config](../analysis/model/qwen3_1_7b.json) supplies both the
+model dimensions and the revision published in the routing YAML.
+
+When already queued events share a timestamp, replay applies cache updates and
+turn transitions before tool returns, then launches warm-ups. A return can
+therefore inform a prediction made at the same time. Events cannot precede
+their own causes.
 
 The reference replay uses the exact per-resume cost to route rather than the
 fixed-context proxy table. The reference predictor uses earlier observations
 from the same provider, with global fallback when a tool has too little
-history, and labels historical appends against the fixed-context threshold.
-F-M6 uses that same target for its projected staging gain and reported
-precision and recall. Its contours use counterfactual costs, not the
-observed gap between replayed policies. The route decision still uses the
-actual prefix cost. These results are not Workstream 03 predictor measurements.
+history. Predictions use only the tools emitted by launch time and label
+historical appends against the fixed-context threshold.
 
 The replay oracle uses the actual append and wait, but only the cache and
-handle state available when the warm-up would start. The predictor report
-prices hypothetical staging from that same launch point on the reactive
-timeline. It prices the unstaged alternative at tool return, when an earlier
-handle may have expired or a prefix may have been evicted.
+handle state available when the warm-up would start. F-M6 prices hypothetical
+staging from that same launch point on the reactive timeline. It prices the
+unstaged alternative at tool return, when an earlier handle may have expired
+or a prefix may have been evicted. The projection uses the mean signed cost
+change in each target class, including unused warm-up cost when the route
+stays inline. It assumes launch state survives and does not model changes to
+other resumes. In the CSV, `mean_waste_s` is the negative of the mean gain for
+the negative class, so it can be negative. The overlay measures executed
+stages against the same target; it is not a measurement of the serving predictor.
 
 An unfinished warm-up must retain its launch-time cache hit until a resume
 joins it or it finishes. A joined request owns those blocks through
 completion; a completed, unjoined warm-up is reusable only while its aligned
 prefix remains cached. The spec replay follows plan 03's staged-route rule:
 an eligible long resume joins a reusable stage even if it is still running.
+Warm-up prepares only whole reusable blocks. A staged offload prefills the
+partial-block tail together with the append, but transfers only the append
+to D. The ideal bound still assumes a fully ready prefix.
 
 The spec replay sets mean P queueing to zero for the policies and the
 free-staging bound. It uses section 3.3's zero D transfer slowdown for route
@@ -603,7 +627,7 @@ changes later prefix costs; no fitted retention penalty is added. See the
 | T-M4 | Values handed to plan 03 in `thresholds.yaml` (section 7.1) | `thresholds.py` |
 | F-M4 | Win region over $W$ x $L$ (section 7.4) | `gap.py` |
 | F-M5 | Gap to optimal for each policy, stacked by loss term (section 6) | `gap.py` |
-| F-M6 | Fraction of the gap closed over precision and recall, with $\pi_{min}$ and `stage_always` (section 7.3) | `gap.py` |
+| F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |
 | T-M5 | Predicted versus measured policy gaps from E1 | `gap.py` |
 
 ## 10 Scripts and steps

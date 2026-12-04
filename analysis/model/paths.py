@@ -4,46 +4,76 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_IMODE, S_ISDIR, S_ISREG
 
 
-def validate_output_paths(source: Path | None, outputs: Iterable[Path]) -> None:
+def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> None:
     """Reject conflicting file paths before a report command writes anything.
 
     Args:
-        source: Trace input, or ``None`` for a trace-free command.
+        sources: Input paths the command must not overwrite.
         outputs: Paths the command intends to write.
 
     Raises:
-        ValueError: If paths alias or any file path is also a directory.
+        ValueError: If an output is nonregular or conflicts with another path.
         OSError: If a path cannot be resolved or inspected.
     """
     seen: dict[Path, Path] = {}
     existing: dict[tuple[int, int], Path] = {}
-    paths = tuple(outputs)
-    if source is not None:
-        paths = (source, *paths)
+    protected = tuple(sources)
 
-    for path in paths:
+    for index, path in enumerate((*protected, *outputs)):
+        output = index >= len(protected)
         try:
             resolved = path.resolve()
         except RuntimeError as exc:
             raise ValueError(f"{path} cannot be resolved") from exc
-        if resolved in seen:
-            raise ValueError(f"{path} and {seen[resolved]} refer to the same file")
-        if any(previous in resolved.parents or resolved in previous.parents for previous in seen):
-            raise ValueError(f"{path} conflicts with a directory needed by another file")
+        if output:
+            if resolved in seen:
+                raise ValueError(f"{path} and {seen[resolved]} refer to the same file")
+            if any(previous in resolved.parents or resolved in previous.parents for previous in seen):
+                raise ValueError(f"{path} conflicts with a directory needed by another file")
         seen[resolved] = path
 
         try:
             info = resolved.stat()
         except FileNotFoundError:
-            continue
+            pass
+        else:
+            if S_ISDIR(info.st_mode):
+                raise ValueError(f"{path} is a directory, not a file")
 
-        if S_ISDIR(info.st_mode):
-            raise ValueError(f"{path} is a directory, not a file")
+            identity = (info.st_dev, info.st_ino)
+            if output and identity in existing:
+                raise ValueError(f"{path} and {existing[identity]} refer to the same file")
+            existing[identity] = path
 
-        identity = (info.st_dev, info.st_ino)
-        if identity in existing:
-            raise ValueError(f"{path} and {existing[identity]} refer to the same file")
-        existing[identity] = path
+        if output:
+            _output_mode(path)
+
+
+def _output_mode(path: Path) -> int | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not S_ISREG(mode):
+        raise ValueError(f"{path} is not a regular file")
+    return S_IMODE(mode)
+
+
+def publish_output(staged: Path, destination: Path) -> None:
+    """Atomically replace one output with a staged file on the same filesystem.
+
+    Args:
+        staged: Fully written temporary file.
+        destination: Validated output path in an existing directory.
+
+    Raises:
+        OSError: If permissions cannot be preserved or the file cannot be moved.
+        ValueError: If the destination exists and is not a regular file.
+    """
+    mode = _output_mode(destination)
+    if mode is not None:
+        staged.chmod(mode)
+    staged.replace(destination)
