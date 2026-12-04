@@ -1,23 +1,13 @@
-"""Verify the spec model, its limit cases, and the published routing contract."""
+"""Verify serving costs, worked projections, and limit cases."""
 
 from __future__ import annotations
 
-import json
-import sys
 from dataclasses import replace
 from math import inf, nan
-from pathlib import Path
-from stat import S_IMODE
 
 import pytest
-import yaml
 
-from analysis.model import cost, solver, spec, thresholds
-from deploy.capture_env import read_model_pin
-
-ROOT = Path(__file__).parents[1]
-PUBLISHED_TABLE = ROOT / "analysis/model/thresholds.yaml"
-MODEL_SNAPSHOT = ROOT / "analysis/model/qwen3_1_7b.json"
+from analysis.model import cost, spec
 
 
 @pytest.fixture(scope="module")
@@ -25,42 +15,42 @@ def p() -> cost.Parameters:
     return spec.spec_parameters()
 
 
-def test_pinned_runtime_shape_matches_unique_checkpoint_weights(p: cost.Parameters) -> None:
-    stored_elements = 4_063_479_808 // 2
-    duplicate_tied_head_elements = 151_936 * 2_048
-
-    assert p.model.parameters == stored_elements - duplicate_tied_head_elements
-    assert p.model.kv_bytes_per_token == 114_688
-    assert p.model.attention_flops_per_pair == 229_376
+def _at_spec_context(append_tokens: int, victims: int) -> cost.Resume:
+    return cost.Resume(append_tokens, spec.X_EVAL_TOKENS, victims, spec.X_EVAL_TOKENS)
 
 
-@pytest.mark.parametrize(
-    ("victims", "decode_ms", "chunk_ms", "free_tokens", "slowdown", "stall_s", "saving_ms"),
-    [(4, 21, 105, 380, 5.4, 0.85, 5), (16, 54, 104, 1050, 2.2, 0.58, 36)],
-)
-def test_spec_decode_projection(
-    p: cost.Parameters,
-    victims: int,
-    decode_ms: float,
-    chunk_ms: float,
-    free_tokens: int,
-    slowdown: float,
-    stall_s: float,
-    saving_ms: float,
-) -> None:
-    prefix_tokens = spec.X_EVAL_TOKENS
-    long = cost.Resume(prefix_tokens, prefix_tokens, victims, prefix_tokens)
-    short = replace(long, append_tokens=512)
+@pytest.mark.parametrize(("victims", "expected_ms"), [(4, 21), (16, 54)])
+def test_spec_decode_baseline(p: cost.Parameters, victims: int, expected_ms: float) -> None:
+    assert cost.decode_s(p, _at_spec_context(0, victims)) * 1000 == pytest.approx(expected_ms, abs=0.5)
 
-    assert cost.decode_s(p, long) * 1000 == pytest.approx(decode_ms, abs=0.5)
-    assert cost.iteration_s(p, replace(long, append_tokens=p.budget_tokens - victims)) * 1000 == pytest.approx(
-        chunk_ms, abs=0.5
-    )
-    assert cost.free_tokens(p, long) == pytest.approx(free_tokens, abs=2)
-    assert cost.decode_slowdown(p, long) == pytest.approx(slowdown, abs=0.05)
-    assert cost.inline_cost(p, long).victim_s / victims == pytest.approx(stall_s, abs=0.005)
 
-    saving_s = cost.offload_cost(p, short).total_s - cost.inline_cost(p, short).total_s
+@pytest.mark.parametrize(("victims", "expected_ms"), [(4, 105), (16, 104)])
+def test_spec_full_chunk_iteration(p: cost.Parameters, victims: int, expected_ms: float) -> None:
+    r = _at_spec_context(p.budget_tokens - victims, victims)
+    assert cost.iteration_s(p, r) * 1000 == pytest.approx(expected_ms, abs=0.5)
+
+
+@pytest.mark.parametrize(("victims", "expected_tokens"), [(4, 380), (16, 1050)])
+def test_spec_free_prefill_budget(p: cost.Parameters, victims: int, expected_tokens: int) -> None:
+    assert cost.free_tokens(p, _at_spec_context(0, victims)) == pytest.approx(expected_tokens, abs=2)
+
+
+@pytest.mark.parametrize(("victims", "expected_slowdown"), [(4, 5.4), (16, 2.2)])
+def test_spec_decode_slowdown(p: cost.Parameters, victims: int, expected_slowdown: float) -> None:
+    r = _at_spec_context(spec.X_EVAL_TOKENS, victims)
+    assert cost.decode_slowdown(p, r) == pytest.approx(expected_slowdown, abs=0.05)
+
+
+@pytest.mark.parametrize(("victims", "expected_s"), [(4, 0.85), (16, 0.58)])
+def test_spec_stall_per_victim(p: cost.Parameters, victims: int, expected_s: float) -> None:
+    r = _at_spec_context(spec.X_EVAL_TOKENS, victims)
+    assert cost.inline_cost(p, r).victim_s / victims == pytest.approx(expected_s, abs=0.005)
+
+
+@pytest.mark.parametrize(("victims", "saving_ms"), [(4, 5), (16, 36)])
+def test_spec_short_append_saving(p: cost.Parameters, victims: int, saving_ms: float) -> None:
+    r = _at_spec_context(512, victims)
+    saving_s = cost.offload_cost(p, r).total_s - cost.inline_cost(p, r).total_s
     assert saving_s * 1000 == pytest.approx(saving_ms, abs=0.5)
 
 
@@ -79,22 +69,6 @@ def test_spec_staging_projection(
     assert work.total_s * 1000 == pytest.approx(miss_ms, abs=0.5)
     assert ready.resume_s * 1000 == pytest.approx(staged_ms, abs=0.5)
     assert reactive.resume_s - ready.resume_s == pytest.approx(work.total_s)
-
-
-@pytest.mark.parametrize(("victims", "worked_tokens"), [(4, [537, 690, 2691]), (16, [1115, 1152, 1559])])
-def test_spec_exact_thresholds(p: cost.Parameters, victims: int, worked_tokens: list[int]) -> None:
-    prefix_tokens = spec.X_EVAL_TOKENS
-    exposures_s = [
-        0.0,
-        cost.prefix_work(p, prefix_tokens, 8192, 0).total_s,
-        cost.prefix_work(p, prefix_tokens, 0, 8192).total_s,
-    ]
-    assert solver.exact_thresholds(p, victims, prefix_tokens, prefix_tokens, exposures_s) == worked_tokens
-    for crossing_tokens, t_miss_s in zip(worked_tokens, exposures_s, strict=True):
-        r = cost.Resume(crossing_tokens, prefix_tokens, victims, prefix_tokens)
-        assert cost.inline_cost(p, r).total_s >= cost.offload_cost(p, r, t_miss_s).total_s
-        r = replace(r, append_tokens=crossing_tokens - 1)
-        assert cost.inline_cost(p, r).total_s < cost.offload_cost(p, r, t_miss_s).total_s
 
 
 def test_stage_waste_worked_values() -> None:
@@ -136,8 +110,10 @@ def test_free_link_makes_reactive_equal_bound(p: cost.Parameters) -> None:
         )
 
 
-def test_zero_victims_equal_gpus_have_no_crossing_at_zero_prefix(p: cost.Parameters) -> None:
-    assert solver.exact_thresholds(p, 0, 0, 0, [0.0]) == [None]
+def test_infinite_link_bandwidth_keeps_fixed_transfer_overhead(p: cost.Parameters) -> None:
+    p = replace(p, link_bytes_per_s=inf, transfer_overhead_s=0.001)
+    assert cost.transfer_s(p, 0) == 0
+    assert cost.transfer_s(p, 8192) == p.transfer_overhead_s
 
 
 def test_chunked_cost_is_nondecreasing_in_append_at_fixed_prefix(p: cost.Parameters) -> None:
@@ -161,17 +137,20 @@ def test_prefix_cost_is_nondecreasing_within_each_refresh_branch(p: cost.Paramet
         assert times_s == sorted(times_s)
 
 
-def test_subthreshold_handle_is_recomputed_and_not_transferred(p: cost.Parameters) -> None:
+@pytest.mark.parametrize(
+    ("handle_tokens", "force_recompute", "expected_pulled_tokens"),
+    [(63, False, 0), (64, False, 64), (64, True, 0)],
+)
+def test_prefix_refresh_splits_pull_and_recompute(
+    p: cost.Parameters, handle_tokens: int, force_recompute: bool, expected_pulled_tokens: int
+) -> None:
     p = replace(p, transfer_overhead_s=0.001)
-    short = cost.prefix_work(p, 8192, 63, 512)
-    assert short.pulled_tokens == 0
-    assert short.transfer_s == 0
-    assert short.recompute_s == cost.prefill_s(p, 575, 8192 - 575)
-    pull = cost.prefix_work(p, 8192, 64, 512)
-    assert pull.pulled_tokens == 64
-    assert pull.transfer_s == cost.transfer_s(p, 64)
-    assert pull.recompute_s == cost.prefill_s(p, 512, 8192 - 512)
-    assert cost.prefix_work(p, 8192, 64, 512, force_recompute=True).transfer_s == 0
+    expected_recompute_tokens = 512 + handle_tokens - expected_pulled_tokens
+    work = cost.prefix_work(p, 8192, handle_tokens, 512, force_recompute=force_recompute)
+
+    assert work.pulled_tokens == expected_pulled_tokens
+    assert work.transfer_s == cost.transfer_s(p, expected_pulled_tokens)
+    assert work.recompute_s == cost.prefill_s(p, expected_recompute_tokens, 8192 - expected_recompute_tokens)
 
 
 def test_staging_exposure_hides_only_time_available_after_prediction(p: cost.Parameters) -> None:
@@ -208,156 +187,6 @@ def test_accumulated_chunks_match_scalar_costs(p: cost.Parameters, transfer_slow
         )
 
 
-def test_threshold_does_not_precede_a_cheaper_inline_region(
-    monkeypatch: pytest.MonkeyPatch, p: cost.Parameters
-) -> None:
-    p = replace(p, context_limit_tokens=6)
-    monkeypatch.setattr(cost, "offload_advantages", lambda *_: [-1.0, 1.0, 2.0, -1.0, 1.0, 2.0])
-    assert solver.exact_thresholds(p, 4, 0, 0, [0.0, 1.5, 3.0, 2.0]) == [5, 6, None, 6]
-
-
-def test_threshold_has_no_crossing_when_prefix_fills_context(p: cost.Parameters) -> None:
-    assert solver.exact_thresholds(p, 4, p.context_limit_tokens, 0, [0.0]) == [None]
-
-
-@pytest.mark.parametrize("exposure_s", [nan, inf, -0.5, True, [0.0], "0.5"])
-def test_threshold_rejects_invalid_exposures(p: cost.Parameters, exposure_s: float | list[float] | str) -> None:
-    with pytest.raises(ValueError, match="exposures"):
-        solver.exact_thresholds(p, 4, 0, 0, [exposure_s])  # type: ignore[list-item]
-
-
-def test_published_yaml_matches_spec() -> None:
-    assert yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8")) == thresholds.routing_table()
-
-
-def test_published_yaml_labels_the_pinned_spec_point() -> None:
-    published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    assert set(published) == {
-        "objective",
-        "params",
-        "model_revision",
-        "x_eval_tokens",
-        "transfer",
-        "recompute",
-        "t_miss_grid_s",
-        "by_b",
-    }
-    assert published["objective"] == "completion_time"
-    assert published["params"] == "spec"
-    assert ("Qwen/Qwen3-1.7B", published["model_revision"]) == read_model_pin(ROOT / "deploy/versions.lock")
-
-
-def test_published_yaml_exposure_grid_covers_legal_proxy_inputs(p: cost.Parameters) -> None:
-    published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    grid_s = published["t_miss_grid_s"]
-    transfer, recompute = published["transfer"], published["recompute"]
-    assert grid_s[0] == 0
-    assert all(upper_s > lower_s for lower_s, upper_s in zip(grid_s, grid_s[1:], strict=False))
-    recompute_s_per_token = (
-        recompute["t_rc0_s_per_token"] + recompute["t_rc1_s_per_token_per_context_token"] * published["x_eval_tokens"]
-    )
-    transfer_s_per_token = transfer["kappa_bytes_per_token"] / transfer["b_x_bytes_per_s"]
-    assert grid_s[-1] >= max(
-        cost.prefill_s(p, p.context_limit_tokens, 0),
-        p.context_limit_tokens * max(recompute_s_per_token, transfer_s_per_token) + transfer["tau_x_s"],
-    )
-
-
-def test_published_yaml_threshold_rows_align_with_the_exposure_grid() -> None:
-    published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    assert [row["b"] for row in published["by_b"]] == sorted(set(spec.LOADS))
-    for row in published["by_b"]:
-        assert set(row) == {"b", "l_star_tokens", "c_w_x", "c_w_rc"}
-        assert len(row["l_star_tokens"]) == len(published["t_miss_grid_s"])
-        assert row["l_star_tokens"] == sorted(row["l_star_tokens"])
-        assert all(type(tokens) is int and tokens > 0 for tokens in row["l_star_tokens"])
-
-
-def test_routing_table_encodes_unreachable_as_context_limit(
-    p: cost.Parameters, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(thresholds, "exact_thresholds", lambda *args: [None] * len(args[-1]))
-    table = thresholds.routing_table()
-    assert table["x_eval_tokens"] > 0
-    assert all(tokens == p.context_limit_tokens for row in table["by_b"] for tokens in row["l_star_tokens"])
-
-
-def test_routing_table_rejects_nonzero_transfer_slowdown(p: cost.Parameters, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(spec, "spec_parameters", lambda: replace(p, transfer_slowdown=0.5))
-    with pytest.raises(ValueError, match="zero transfer slowdown"):
-        thresholds.routing_table()
-
-
-@pytest.mark.parametrize("with_trace", [False, True])
-def test_cli_publishes_identical_yaml_with_or_without_reports(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_trace: bool
-) -> None:
-    out = tmp_path / "reports"
-    destination = tmp_path / "routing" / "thresholds.yaml"
-    argv = ["thresholds", "--thresholds", str(destination), "--output-dir", str(out)]
-    if with_trace:
-        trace = tmp_path / "reference.jsonl"
-        trace.write_text('{"newly_append_tokens": 128}\n', encoding="utf-8")
-        argv.extend(("--tracelab", str(trace)))
-    monkeypatch.setattr(sys, "argv", argv)
-
-    thresholds.main()
-
-    assert destination.read_bytes() == PUBLISHED_TABLE.read_bytes()
-    if with_trace:
-        assert {file.name for file in out.iterdir()} == {
-            "F-M2_phi.png",
-            "F-M3_exposure.png",
-            "T-M2_constants.csv",
-            "T-M4_grid.yaml",
-            "T-M4_thresholds.csv",
-            "projected_decode.csv",
-            "projected_staging.csv",
-            "tracelab_append_buckets.csv",
-        }
-    else:
-        assert not out.exists()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
-def test_snapshot_publication_preserves_existing_permissions(tmp_path: Path) -> None:
-    destination = tmp_path / "thresholds.yaml"
-    destination.write_text("old")
-    destination.chmod(0o640)
-    thresholds._publish_table(destination, thresholds.routing_table())
-    assert S_IMODE(destination.stat().st_mode) == 0o640
-
-
-@pytest.mark.parametrize(
-    ("field", "invalid_value"),
-    [
-        ("hidden_size", None),
-        ("intermediate_size", -1),
-        ("vocab_size", 32.5),
-        ("max_position_embeddings", True),
-        ("tie_word_embeddings", "true"),
-        ("attention_bias", 0),
-        ("torch_dtype", "float32"),
-    ],
-)
-def test_spec_rejects_malformed_snapshot_fields(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, invalid_value: object
-) -> None:
-    snapshot = json.loads(MODEL_SNAPSHOT.read_text(encoding="utf-8"))
-    if invalid_value is None:
-        del snapshot[field]
-    else:
-        snapshot[field] = invalid_value
-    (tmp_path / MODEL_SNAPSHOT.name).write_text(json.dumps(snapshot), encoding="utf-8")
-    monkeypatch.setattr(spec, "__file__", str(tmp_path / "spec.py"))
-
-    with pytest.raises(
-        ValueError,
-        match=field if field not in {"tie_word_embeddings", "attention_bias", "torch_dtype"} else "tied BF16",
-    ):
-        spec.spec_parameters()
-
-
 @pytest.mark.parametrize("r", [cost.Resume(2, 40959, 4, 16384), cost.Resume(2, 0, 2048, 16384)])
 def test_inline_rejects_work_outside_serving_limits(p: cost.Parameters, r: cost.Resume) -> None:
     with pytest.raises(ValueError):
@@ -388,12 +217,77 @@ def test_model_rejects_nonfinite_layer_count(p: cost.Parameters) -> None:
         replace(p.model, layers=nan)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("query_heads", [3, 10])
+def test_model_requires_whole_query_head_groups(p: cost.Parameters, query_heads: int) -> None:
+    with pytest.raises(ValueError, match="query_heads must be a multiple of kv_heads"):
+        replace(p.model, query_heads=query_heads)
+
+
+def test_serving_point_requires_a_model(p: cost.Parameters) -> None:
+    with pytest.raises(ValueError, match="model must be a Model"):
+        replace(p, model=None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "peak_flops_per_s",
+        "memory_bytes_per_s",
+        "link_bytes_per_s",
+        "eta_p",
+        "eta_d",
+        "overhead_s",
+        "round_trip_s",
+        "transfer_overhead_s",
+        "queue_s",
+        "transfer_slowdown",
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, nan, -inf])
+def test_serving_point_rejects_invalid_numeric_fields(p: cost.Parameters, field: str, value: float) -> None:
+    with pytest.raises(ValueError, match=field):
+        replace(p, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "peak_flops_per_s",
+        "memory_bytes_per_s",
+        "eta_p",
+        "eta_d",
+        "overhead_s",
+        "round_trip_s",
+        "transfer_overhead_s",
+        "queue_s",
+        "transfer_slowdown",
+    ],
+)
+def test_only_link_bandwidth_accepts_positive_infinity(p: cost.Parameters, field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        replace(p, **{field: inf})
+
+
 def test_serving_point_rejects_fractional_budget(p: cost.Parameters) -> None:
     with pytest.raises(ValueError, match="budget_tokens"):
         replace(p, budget_tokens=64.5)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("transfer_s", [nan, inf, -0.1])
+@pytest.mark.parametrize("victim_context_tokens", [True, False, nan, inf, -inf])
+def test_resume_rejects_invalid_victim_context(victim_context_tokens: float) -> None:
+    with pytest.raises(ValueError, match="victim context"):
+        cost.Resume(0, 0, 4, victim_context_tokens)
+
+
+@pytest.mark.parametrize("value", [True, False, nan, inf, -inf])
+def test_cost_rejects_invalid_objective_components(value: float) -> None:
+    with pytest.raises(ValueError, match="cost components"):
+        cost.Cost(0, value)
+    with pytest.raises(ValueError, match="cost components"):
+        cost.Cost(value, 0)
+
+
+@pytest.mark.parametrize("transfer_s", [True, False, nan, inf, -inf, -0.1])
 def test_prefix_work_rejects_invalid_duration(transfer_s: float) -> None:
     with pytest.raises(ValueError, match="durations"):
         cost.PrefixWork(0, transfer_s, 0)

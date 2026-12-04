@@ -10,12 +10,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import inf, isclose, isfinite
+from numbers import Real
 
 
 def _require_counts(minimum: int, **counts: int) -> None:
     for name, count in counts.items():
         if not isinstance(count, int) or isinstance(count, bool) or count < minimum:
             raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def _is_real_number(value: object, *, allow_positive_infinity: bool = False) -> bool:
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return False
+    try:
+        return isfinite(value) or (allow_positive_infinity and value == inf)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -26,7 +36,7 @@ class Model:
         parameters: Unique runtime weight elements, including the LM head.
         layers: Layers containing KV.
         query_heads: Query heads per layer.
-        kv_heads: KV heads per layer.
+        kv_heads: KV heads per layer; must divide the number of query heads.
         head_dim: Elements per head.
         element_bytes: Bytes per weight or KV element.
     """
@@ -39,7 +49,7 @@ class Model:
     element_bytes: int = 2
 
     def __post_init__(self) -> None:
-        """Validate the positive integer dimensions."""
+        """Validate the positive integer dimensions and attention head grouping."""
         _require_counts(
             1,
             parameters=self.parameters,
@@ -49,6 +59,8 @@ class Model:
             head_dim=self.head_dim,
             element_bytes=self.element_bytes,
         )
+        if self.query_heads % self.kv_heads:
+            raise ValueError("query_heads must be a multiple of kv_heads")
 
     @property
     def weight_bytes(self) -> int:
@@ -74,7 +86,8 @@ class Parameters:
         model: Runtime shape.
         peak_flops_per_s: Peak dense BF16 FLOP/s of one GPU.
         memory_bytes_per_s: GPU memory bandwidth.
-        link_bytes_per_s: Per-direction link bandwidth; infinity models a free link.
+        link_bytes_per_s: Per-direction link bandwidth; positive infinity removes
+            the per-byte cost but leaves transfer overhead in place.
         eta_p: P's fraction of peak compute throughput, in (0, 1].
         eta_d: D's fraction of peak compute throughput, in (0, 1].
         overhead_s: Finite nonnegative engine iteration overhead in seconds.
@@ -108,14 +121,27 @@ class Parameters:
 
     def __post_init__(self) -> None:
         """Validate rates, durations, fractions and token limits."""
-        rates = (self.peak_flops_per_s, self.memory_bytes_per_s)
-        if any(not isfinite(rate) or rate <= 0 for rate in rates) or not self.link_bytes_per_s > 0:
-            raise ValueError("hardware rates must be positive; only the link may be infinite")
-        if not (0 < self.eta_p <= 1 and 0 < self.eta_d <= 1):
-            raise ValueError("compute efficiencies must be in (0, 1]")
-        times = (self.overhead_s, self.round_trip_s, self.transfer_overhead_s, self.queue_s)
-        if any(not isfinite(value) or value < 0 for value in times) or not 0 <= self.transfer_slowdown <= 1:
-            raise ValueError("times must be finite and nonnegative; transfer slowdown must be in [0, 1]")
+        if not isinstance(self.model, Model):
+            raise ValueError("model must be a Model")
+
+        for name in ("peak_flops_per_s", "memory_bytes_per_s", "link_bytes_per_s"):
+            rate = getattr(self, name)
+            if not _is_real_number(rate, allow_positive_infinity=name == "link_bytes_per_s") or rate <= 0:
+                raise ValueError(f"{name} must be positive; only link_bytes_per_s may be infinite")
+
+        for name in ("eta_p", "eta_d"):
+            efficiency = getattr(self, name)
+            if not _is_real_number(efficiency) or not 0 < efficiency <= 1:
+                raise ValueError(f"{name} must be in (0, 1]")
+
+        if not _is_real_number(self.transfer_slowdown) or not 0 <= self.transfer_slowdown <= 1:
+            raise ValueError("transfer_slowdown must be in [0, 1]")
+
+        for name in ("overhead_s", "round_trip_s", "transfer_overhead_s", "queue_s"):
+            duration = getattr(self, name)
+            if not _is_real_number(duration) or duration < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+
         _require_counts(
             1,
             budget_tokens=self.budget_tokens,
@@ -148,13 +174,13 @@ class Resume:
     def __post_init__(self) -> None:
         """Validate counts and mean victim context before checking serving limits."""
         _require_counts(0, append_tokens=self.append_tokens, prefix_tokens=self.prefix_tokens, victims=self.victims)
-        if not isfinite(self.victim_context_tokens) or self.victim_context_tokens < 0:
+        if not _is_real_number(self.victim_context_tokens) or self.victim_context_tokens < 0:
             raise ValueError("victim context must be finite and nonnegative")
 
 
 @dataclass(frozen=True)
 class Cost:
-    """Represent the two additive parts of the completion-time objective.
+    """Represent the two finite additive parts of the completion-time objective.
 
     Attributes:
         resume_s: TTFT after tool return.
@@ -163,6 +189,11 @@ class Cost:
 
     resume_s: float
     victim_s: float
+
+    def __post_init__(self) -> None:
+        """Validate the two objective components in seconds."""
+        if not all(_is_real_number(value) for value in (self.resume_s, self.victim_s)):
+            raise ValueError("cost components must be finite real numbers")
 
     @property
     def total_s(self) -> float:
@@ -187,7 +218,7 @@ class PrefixWork:
     def __post_init__(self) -> None:
         """Validate prefix work before it can enter the staging calculations."""
         _require_counts(0, pulled_tokens=self.pulled_tokens)
-        if any(not isfinite(value) or value < 0 for value in (self.transfer_s, self.recompute_s)):
+        if any(not _is_real_number(value) or value < 0 for value in (self.transfer_s, self.recompute_s)):
             raise ValueError("prefix work durations must be finite and nonnegative")
 
     @property
@@ -211,10 +242,12 @@ def _require_prefill_room(p: Parameters, victims: int) -> None:
 
 
 def _iteration(p: Parameters, n: int, x: int, b: int, mean_x: float, eta: float) -> float:
-    # The decode baseline still reads the resuming session's KV cache.
     m = p.model
     compute = (2 * m.parameters * (n + b) + m.attention_flops_per_pair * n * (x + n / 2)) / (eta * p.peak_flops_per_s)
+
+    # The decode baseline still reads the resuming session's KV cache.
     memory = (m.weight_bytes + m.kv_bytes_per_token * (b * mean_x + x + n)) / p.memory_bytes_per_s
+
     return p.overhead_s + max(compute, memory)
 
 

@@ -8,7 +8,7 @@ This plan defines the per-resume cost model for resuming an agent session after 
 flowchart LR
     HF[(Pinned model config)] --> S[spec.py]
     HW[(Hardware specs)] --> S
-    S -->|spec parameters| TH[thresholds.py]
+    S -->|spec parameters| RT[routing_table.py]
     S -->|spec parameters| G[gap.py]
     TL[(TraceLab JSONL)] --> TA[tracelab.py]
     TA -->|optional bucket shares| TH
@@ -16,11 +16,13 @@ flowchart LR
     C[cost.py] --> N[solver.py]
     C --> TH
     C --> G
-    N --> TH
+    N --> RT
     N --> G
-    TH --> TY[(thresholds.yaml)]
+    RT --> TY[(thresholds.yaml)]
+    RT --> TH[thresholds.py]
     TH --> TR[(Heatmaps and projections)]
-    G --> GR[(Reference replay reports)]
+    G --> RP[gap_reports.py]
+    RP --> GR[(Reference replay reports)]
     TY -.-> P03[Policies, 03]
     MB[(A40 microbenchmarks, 04)] -.-> CAL[calibrate.py]
     C -.-> CAL
@@ -40,8 +42,11 @@ calibration and project replay.
 | `spec.py` | Pinned runtime model shape and uncalibrated hardware and serving assumptions | Loads the checked-in config subset and supplies parameters to the analysis scripts |
 | `solver.py` | Exact offload thresholds for a single context and load | Uses the chunked costs without loading trace or reporting dependencies |
 | `tracelab.py` | Raw append buckets and context-fitting tool-return windows for the reference run | Reads the public TraceLab release for `thresholds.py` and `gap.py` |
-| `thresholds.py` | Routing-table publication, classification heatmaps and projections | Writes `thresholds.yaml` for plan 03 independently of report inputs |
-| `gap.py` | Per-policy replay, the free-staging bound and policy-gap reports | Replays TraceLab before project traces and plan 04 results are available |
+| `routing_table.py` | The routing-table schema, construction and atomic publication | Uses the solver and spec parameters without trace or plotting dependencies |
+| `thresholds.py` | The threshold CLI, classification heatmaps and projections | Publishes the routing table with or without TraceLab reports |
+| `gap.py` | The replay CLI, per-policy replay and free-staging bound | Passes validated replay rows to `gap_reports.py` |
+| `gap_reports.py` | Replay CSVs and figures | Aggregates replay results and computes fixed-state projections |
+| `paths.py` | File conflict checks for report commands | Checks the inputs and outputs of both CLIs before either writes |
 | `calibrate.py` (planned) | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
 
 ## 1 Key factors

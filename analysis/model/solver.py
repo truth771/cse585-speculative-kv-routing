@@ -21,6 +21,9 @@ def exact_thresholds(
 ) -> list[int | None]:
     """Return the first sustained offload crossing for each exposure.
 
+    The search is exact on the accumulated floating-point cost curve. Scalar
+    pricing sums terms in a different order and can differ by roundoff at a tie.
+
     Args:
         p: Serving point that sets the context and iteration limits.
         b: Nonnegative count of other D decodes, below the iteration budget

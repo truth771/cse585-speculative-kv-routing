@@ -12,7 +12,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from analysis.model.cost import Model, Parameters
+from analysis.model.cost import Model, Parameters, waste_coefficients
 
 MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 X_EVAL_TOKENS = 16_384
@@ -22,6 +22,21 @@ SPEC_WASTE_SLOWDOWN = 0.046
 SPEC_LINK_UTILIZATION = 0.02
 SPEC_SERVICE_CV = 1.0
 SPEC_HANDLE_TTL_S = 450.0
+
+
+def staging_waste_coefficients(victims: int) -> tuple[float, float]:
+    """Price wasted staging under the reference load assumptions.
+
+    Args:
+        victims: Nonnegative integer count of other decodes on D.
+
+    Returns:
+        Transfer and recompute weights, in objective seconds per second of work.
+
+    Raises:
+        ValueError: If the victim count is not a nonnegative integer.
+    """
+    return waste_coefficients(victims, SPEC_WASTE_SLOWDOWN, SPEC_LINK_UTILIZATION, SPEC_UTILIZATION, SPEC_SERVICE_CV)
 
 
 def _positive_dimension(config: dict[str, object], name: str) -> int:
@@ -89,6 +104,26 @@ def spec_parameters() -> Parameters:
     )
 
 
+def llama_h100_parameters(base: Parameters) -> Parameters:
+    """Use the Llama-3.1-8B shape and H100 rates at the base serving settings.
+
+    Args:
+        base: Serving point supplying settings such as the chunk and context limits.
+
+    Returns:
+        The comparison point with H100 compute, memory and link rates.
+    """
+    # Use NanoFlow Table 1 for the H100 and one 400 Gbit/s NIC per GPU.
+    # https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
+    return replace(
+        base,
+        model=Model(7_500_000_000, 32, 32, 8, 128),
+        peak_flops_per_s=989e12,
+        memory_bytes_per_s=3.35e12,
+        link_bytes_per_s=50e9,
+    )
+
+
 def comparison_points() -> dict[str, Parameters]:
     """Return the five uncalibrated model and hardware comparison points.
 
@@ -101,18 +136,10 @@ def comparison_points() -> dict[str, Parameters]:
     """
     p = spec_parameters()
     # https://huggingface.co/Qwen/Qwen3-{0.6B,4B,8B}/tree/main
-    # https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
-    # Use NanoFlow Table 1 for the H100 and one 400 Gbit/s NIC per GPU.
     return {
         "Qwen3-0.6B / A40": replace(p, model=Model(600_000_000, 28, 16, 8, 128)),
         "Qwen3-1.7B / A40": p,
         "Qwen3-4B / A40": replace(p, model=Model(4_020_000_000, 36, 32, 8, 128)),
         "Qwen3-8B / A40": replace(p, model=Model(7_570_000_000, 36, 32, 8, 128)),
-        "Llama-3.1-8B / H100": replace(
-            p,
-            model=Model(7_500_000_000, 32, 32, 8, 128),
-            peak_flops_per_s=989e12,
-            memory_bytes_per_s=3.35e12,
-            link_bytes_per_s=50e9,
-        ),
+        "Llama-3.1-8B / H100": llama_h100_parameters(p),
     }

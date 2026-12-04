@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from dataclasses import replace
 from math import inf
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -96,6 +99,17 @@ def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
     assert row["recompute_tokens"] == output_tokens
     assert row["counterfactual_gain_s"] == pytest.approx(row["cost_s"] - staged.total_s)
     assert row["counterfactual_waste_s"] == pytest.approx(launch_work.transfer_s * transfer_weight)
+
+
+def test_counterfactual_does_not_consume_a_live_return_handle() -> None:
+    p = spec.spec_parameters()
+    window = _window((4096, 96, 1), (4096, 32, 1))
+
+    row = gap.replay(p, (window,), 4, "reactive").iloc[1]
+
+    assert row["handle_tokens"] == 96
+    assert row["recompute_tokens"] == 0
+    assert row["counterfactual_gain_s"] == pytest.approx(cost.transfer_s(p, 96))
 
 
 def test_wasted_staging_populates_cache_and_consumes_pull_handle() -> None:
@@ -240,3 +254,60 @@ def test_replay_rejects_empty_tool_names() -> None:
     bad = replace(window, resumes=(replace(window.resumes[0], tools=("",)),))
     with pytest.raises(ValueError, match="tool names"):
         gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_cli_rejects_a_report_that_would_overwrite_the_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    destination = tmp_path / "resumes_tracelab.csv"
+    trace = tmp_path / "reference.jsonl" if linked else destination
+    original = b'{"sentinel": true}\n'
+    trace.write_bytes(original)
+    if linked:
+        destination.hardlink_to(trace)
+
+    def unexpected_read(*_: object) -> None:
+        pytest.fail("the CLI read the trace before rejecting the output collision")
+
+    monkeypatch.setattr(gap, "read_tracelab", unexpected_read)
+    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(tmp_path)])
+
+    with pytest.raises(SystemExit) as exc:
+        gap.main()
+
+    assert exc.value.code == 2
+    assert trace.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {trace, destination}
+
+
+def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    trace = tmp_path / "reference.jsonl"
+    rows = [
+        {
+            "provider": "test",
+            "session_id": "test",
+            "round_index": index,
+            "input_tokens_total": prompt_tokens,
+            "output_tokens": 32,
+            "current_tool_result_count": int(index > 0),
+            "current_user_message_count": 0,
+            "tools": [{"tool_name": "Read", "emitted_at": "2026-01-01T00:00:00Z", "result_at": "2026-01-01T00:00:01Z"}],
+        }
+        for index, prompt_tokens in enumerate((8160, 12288, 12448))
+    ]
+    trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    out = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(out)])
+
+    gap.main()
+
+    assert {file.name for file in out.iterdir()} == {
+        "resumes_tracelab.csv",
+        "gap_tracelab.csv",
+        "F-M1_workload.png",
+        "F-M4_win_region.png",
+        "F-M5_policy_gaps.png",
+        "predictor_requirement_tracelab.csv",
+        "F-M6_predictor_requirement.png",
+    }

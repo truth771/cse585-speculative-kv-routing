@@ -1,4 +1,4 @@
-"""Own the spec routing table, classification figures and projection tables.
+"""Publish the spec routing table and generate classification and projection reports.
 
 Publish the pinned spec point using exact chunked crossings from the solver.
 The YAML table needs no trace. TraceLab supplies reference bucket shares only
@@ -10,19 +10,18 @@ when generating reports, which use a headless backend and default to runs/model.
 from __future__ import annotations
 
 import argparse
-from math import ceil, sqrt
+from math import sqrt
 from pathlib import Path
-from stat import S_IMODE
-from tempfile import TemporaryDirectory
-from typing import TypedDict
 
 import numpy as np
 import pandas as pd
-import yaml
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from analysis.model import cost, spec
+from analysis.model.paths import validate_output_paths
+from analysis.model.routing_table import RoutingTable, publish_table, table_yaml
+from analysis.model.routing_table import build_routing_table as routing_table
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
 
@@ -34,119 +33,6 @@ _EXPOSURE_POINTS = (
     (4096, 32768, 0),
     (4096, 0, 32768),
 )
-
-
-class _TransferRow(TypedDict):
-    """Describe the transfer inputs read by the proxy."""
-
-    tau_x_s: float
-    b_x_bytes_per_s: float
-    kappa_bytes_per_token: int
-    theta_r_tokens: int
-
-
-class _RecomputeRow(TypedDict):
-    """Describe the linear recompute fit read by the proxy."""
-
-    t_rc0_s_per_token: float
-    t_rc1_s_per_token_per_context_token: float
-
-
-class _LoadRow(TypedDict):
-    """Describe the thresholds and waste coefficients at one D load."""
-
-    b: int
-    l_star_tokens: list[int]
-    c_w_x: float
-    c_w_rc: float
-
-
-class _RoutingTable(TypedDict):
-    """Describe the routing YAML consumed by the proxy."""
-
-    objective: str
-    params: str
-    model_revision: str
-    x_eval_tokens: int
-    transfer: _TransferRow
-    recompute: _RecomputeRow
-    t_miss_grid_s: list[float]
-    by_b: list[_LoadRow]
-
-
-def routing_table() -> _RoutingTable:
-    """Build the routing table for the pinned, uncalibrated serving setup.
-
-    The spec cost assumes zero D transfer slowdown, so exposed prefix time in
-    seconds is also the added objective cost. Staging waste uses separate load
-    assumptions about P and link utilization.
-
-    Returns:
-        The proxy table with thresholds in tokens aligned to the sorted exposure
-        grid in seconds. The context limit encodes an unreachable crossing and
-        is above every legal append at the fixed evaluation prefix.
-
-    Raises:
-        OSError: If the pinned model snapshot cannot be read.
-        ValueError: If the pinned inputs are invalid or cannot encode the sentinel.
-    """
-    p = spec.spec_parameters()
-    x = spec.X_EVAL_TOKENS
-    limit = p.context_limit_tokens
-    if not 0 < x < limit:
-        raise ValueError("the spec evaluation prefix must be positive and below the context limit")
-    if p.transfer_slowdown != 0:
-        raise ValueError("the spec routing grid requires zero transfer slowdown")
-
-    rc0, rc1 = cost.recompute_fit(p)
-    # Cover both the exact recompute cost and the proxy's linear approximation.
-    max_miss = max(
-        cost.prefill_s(p, limit, 0),
-        limit * max(rc0 + rc1 * x, p.model.kv_bytes_per_token / p.link_bytes_per_s) + p.transfer_overhead_s,
-    )
-    grid = sorted(
-        set(
-            [i / 1000 for i in range(0, ceil(max_miss * 1000), 5)]
-            + [max_miss]
-            + [cost.prefix_work(p, x, h, m).total_s for h, m in ((8192, 0), (0, 8192))]
-        )
-    )
-    by_b: list[_LoadRow] = []
-    for victims in spec.LOADS:
-        cw_x, cw_rc = _waste_coefficients(victims)
-        crossings = exact_thresholds(p, victims, x, x, grid)
-        by_b.append(
-            {
-                "b": victims,
-                "l_star_tokens": [limit if crossing is None else crossing for crossing in crossings],
-                "c_w_x": cw_x,
-                "c_w_rc": cw_rc,
-            }
-        )
-    return {
-        "objective": "completion_time",
-        "params": "spec",
-        "model_revision": spec.MODEL_REVISION,
-        "x_eval_tokens": x,
-        "transfer": {
-            "tau_x_s": p.transfer_overhead_s,
-            "b_x_bytes_per_s": p.link_bytes_per_s,
-            "kappa_bytes_per_token": p.model.kv_bytes_per_token,
-            "theta_r_tokens": p.recompute_threshold_tokens,
-        },
-        "recompute": {
-            "t_rc0_s_per_token": rc0,
-            "t_rc1_s_per_token_per_context_token": rc1,
-        },
-        "t_miss_grid_s": grid,
-        "by_b": by_b,
-    }
-
-
-def _waste_coefficients(victims: int) -> tuple[float, float]:
-    return cost.waste_coefficients(
-        victims, spec.SPEC_WASTE_SLOWDOWN, spec.SPEC_LINK_UTILIZATION, spec.SPEC_UTILIZATION, spec.SPEC_SERVICE_CV
-    )
 
 
 def _heatmap(
@@ -177,7 +63,7 @@ def _heatmap(
     fig.savefig(path, dpi=150)
 
 
-def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: TraceLab) -> None:
+def _render_heatmaps(reports: dict[str, Path], points: dict[str, cost.Parameters], trace: TraceLab) -> None:
     x = spec.X_EVAL_TOKENS
     columns, appends = [], []
     max_append_tokens = min(p.context_limit_tokens for p in points.values()) - x
@@ -203,7 +89,7 @@ def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: Trace
         phi.append(panel_phi)
         rx.append(panel_rx)
     _heatmap(
-        out / "F-M2_phi.png",
+        reports["phi"],
         phi,
         list(points),
         columns,
@@ -212,7 +98,7 @@ def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: Trace
     )
     rx_columns = [f"{n // 1024}k\n{h // 1024}k, {m // 1024}k" for n, h, m in _EXPOSURE_POINTS]
     _heatmap(
-        out / "F-M3_exposure.png",
+        reports["exposure"],
         rx,
         list(points),
         rx_columns,
@@ -230,10 +116,12 @@ def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: Trace
             "step_share": np.array(trace.bucket_counts) / total_steps,
             "token_share": np.array(trace.bucket_tokens) / total_tokens,
         }
-    ).to_csv(out / "tracelab_append_buckets.csv", index=False)
+    ).to_csv(reports["append_buckets"], index=False)
 
 
-def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Parameters], table: _RoutingTable) -> None:
+def _write_projections(
+    reports: dict[str, Path], p: cost.Parameters, points: dict[str, cost.Parameters], table: RoutingTable
+) -> None:
     x = spec.X_EVAL_TOKENS
     constants, decode, staging, worked = [], [], [], []
     for name, point in points.items():
@@ -266,6 +154,13 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
         long = cost.Resume(x, x, b, x)
         inline = cost.inline_cost(p, long)
 
+        ready_deltas = {}
+        for n in (128, 512):
+            r = cost.Resume(n, x, b, x)
+            ready_deltas[f"ready_offload_minus_inline_{n}_tokens_s"] = (
+                cost.offload_cost(p, r).total_s - cost.inline_cost(p, r).total_s
+            )
+
         decode.append(
             {
                 "b": b,
@@ -275,12 +170,7 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
                 "decode_slowdown": cost.decode_slowdown(p, long),
                 "stall_per_victim_s": inline.victim_s / b,
                 "victim_delay_s": inline.victim_s,
-                **{
-                    f"ready_offload_minus_inline_{n}_tokens_s": cost.offload_cost(p, r).total_s
-                    - cost.inline_cost(p, r).total_s
-                    for n in (128, 512)
-                    for r in (cost.Resume(n, x, b, x),)
-                },
+                **ready_deltas,
             }
         )
 
@@ -319,40 +209,14 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
             )
 
     for name, rows in (
-        ("T-M2_constants", constants),
-        ("T-M4_thresholds", worked),
-        ("projected_decode", decode),
-        ("projected_staging", staging),
+        ("constants", constants),
+        ("thresholds", worked),
+        ("decode", decode),
+        ("staging", staging),
     ):
-        pd.DataFrame(rows).to_csv(out / f"{name}.csv", index=False)
+        pd.DataFrame(rows).to_csv(reports[name], index=False)
 
-    (out / "T-M4_grid.yaml").write_text(_table_yaml(table), encoding="utf-8", newline="\n")
-
-
-def _table_yaml(table: _RoutingTable) -> str:
-    sections = {"transfer", "recompute", "t_miss_grid_s", "by_b"}
-
-    return "".join(
-        ("\n" if key in sections else "") + yaml.safe_dump({key: value}, sort_keys=False)
-        for key, value in table.items()
-    )
-
-
-def _publish_table(destination: Path, table: _RoutingTable) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    with TemporaryDirectory(dir=destination.parent) as temp_dir:
-        staged = Path(temp_dir) / destination.name
-        staged.write_text(_table_yaml(table), encoding="utf-8", newline="\n")
-
-        try:
-            mode = S_IMODE(destination.stat().st_mode)
-        except FileNotFoundError:
-            pass
-        else:
-            staged.chmod(mode)
-
-        staged.replace(destination)
+    reports["grid"].write_text(table_yaml(table), encoding="utf-8", newline="\n")
 
 
 def main() -> None:
@@ -365,6 +229,24 @@ def main() -> None:
     parser.add_argument("--thresholds", type=Path, default=Path(__file__).with_name("thresholds.yaml"))
     args = parser.parse_args()
 
+    out = args.output_dir
+    reports: dict[str, Path] = {}
+    if args.tracelab is not None:
+        reports = {
+            "phi": out / "F-M2_phi.png",
+            "exposure": out / "F-M3_exposure.png",
+            "append_buckets": out / "tracelab_append_buckets.csv",
+            "constants": out / "T-M2_constants.csv",
+            "thresholds": out / "T-M4_thresholds.csv",
+            "decode": out / "projected_decode.csv",
+            "staging": out / "projected_staging.csv",
+            "grid": out / "T-M4_grid.yaml",
+        }
+    try:
+        validate_output_paths(args.tracelab, (args.thresholds, *reports.values()))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
     table = routing_table()
     if args.tracelab is not None:
         p = spec.spec_parameters()
@@ -373,11 +255,11 @@ def main() -> None:
             parser.error("TraceLab input contains no positive raw append counts")
 
         points = spec.comparison_points()
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        _render_heatmaps(args.output_dir, points, trace)
-        _write_projections(args.output_dir, p, points, table)
+        out.mkdir(parents=True, exist_ok=True)
+        _render_heatmaps(reports, points, trace)
+        _write_projections(reports, p, points, table)
 
-    _publish_table(args.thresholds, table)
+    publish_table(args.thresholds, table)
 
 
 if __name__ == "__main__":

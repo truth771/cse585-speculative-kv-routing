@@ -70,20 +70,27 @@ class TraceLab:
 
 
 @dataclass(frozen=True)
+class _ToolTiming:
+    name: str
+    emitted_s: float
+    result_s: float
+
+
+@dataclass(frozen=True)
 class _Round:
     index: int
     prompt_tokens: int | None
     output_tokens: int | None
     tool_results: int | None
     user_messages: int | None
-    calls: tuple[tuple[str, float, float], ...]
+    calls: tuple[_ToolTiming, ...]
 
 
 def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _calls(tools: object) -> tuple[tuple[str, float, float], ...]:
+def _calls(tools: object) -> tuple[_ToolTiming, ...]:
     if not isinstance(tools, list):
         return ()
     calls = []
@@ -97,7 +104,7 @@ def _calls(tools: object) -> tuple[tuple[str, float, float], ...]:
             return ()
         if emitted.tzinfo is None or result.tzinfo is None or result < emitted:
             return ()
-        calls.append((tool["tool_name"], emitted.timestamp(), result.timestamp()))
+        calls.append(_ToolTiming(tool["tool_name"], emitted.timestamp(), result.timestamp()))
     return tuple(calls)
 
 
@@ -119,8 +126,40 @@ def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> ToolRes
     if append_tokens <= 0 or current.prompt_tokens + current.output_tokens > context_limit_tokens:
         return None
 
-    wait_s = max(c[2] for c in prev.calls) - min(c[1] for c in prev.calls)
-    return ToolResume(prefix_tokens, append_tokens, current.output_tokens, wait_s, tuple(c[0] for c in prev.calls))
+    wait_s = max(call.result_s for call in prev.calls) - min(call.emitted_s for call in prev.calls)
+    return ToolResume(
+        prefix_tokens, append_tokens, current.output_tokens, wait_s, tuple(call.name for call in prev.calls)
+    )
+
+
+def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_tokens: int) -> tuple[ReplayWindow, ...]:
+    windows = []
+
+    for (provider, _), rounds in groups.items():
+        rounds.sort(key=lambda row: row.index)
+        index_counts = Counter(row.index for row in rounds)
+        resumes: list[ToolResume] = []
+        start_s = 0.0
+
+        for prev, current in pairwise(rounds):
+            # A duplicate index makes both neighboring pairs ambiguous.
+            unambiguous = index_counts[prev.index] == index_counts[current.index] == 1
+            resume = _resume(prev, current, context_limit_tokens) if unambiguous else None
+
+            if resume is None:
+                if resumes:
+                    windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+                    resumes = []
+                continue
+
+            if not resumes:
+                start_s = min(call.emitted_s for call in prev.calls)
+            resumes.append(resume)
+
+        if resumes:
+            windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+
+    return tuple(windows)
 
 
 def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: bool = True) -> TraceLab:
@@ -197,28 +236,5 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
                         )
                     )
 
-    windows = []
-    for (provider, _), rounds in groups.items():
-        rounds.sort(key=lambda r: r.index)
-        index_counts = Counter(r.index for r in rounds)
-        resumes: list[ToolResume] = []
-        start_s = 0.0
-
-        for prev, current in pairwise(rounds):
-            resume = None
-            if index_counts[prev.index] == index_counts[current.index] == 1:
-                resume = _resume(prev, current, context_limit_tokens)
-
-            if resume is None:
-                if resumes:
-                    windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
-                    resumes = []
-            else:
-                if not resumes:
-                    start_s = min(c[1] for c in prev.calls)
-                resumes.append(resume)
-
-        if resumes:
-            windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
-
-    return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), tuple(windows))
+    windows = _build_windows(groups, context_limit_tokens)
+    return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), windows)

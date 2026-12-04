@@ -11,7 +11,7 @@ From the repository root:
 ```bash
 uv sync
 uv run python -m analysis.model.thresholds
-uv run pytest
+uv run pytest tests/test_model_*.py
 ```
 
 The command writes `analysis/model/thresholds.yaml` for the proxy. Use
@@ -36,12 +36,14 @@ Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
 (default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not
 reactive prefix refreshes.
 
-- `thresholds` writes F-M2, F-M3, T-M2, T-M4, append bucket shares, and decode
-  and staging projections. F-M3 contains the fixed exposure cases; the
-  project-trace medians require project replay.
-- `gap` writes F-M1 and F-M4 through F-M6, a per-resume CSV, a provider and
-  load summary, and the predictor requirement. It checks the free-staging
-  bound and the loss breakdown on every resume.
+- `thresholds` writes heatmaps for ready-prefix offload advantage (F-M2)
+  and missing-prefix exposure (F-M3), model constants and worked thresholds
+  (T-M2 and T-M4), append bucket shares, and decode and staging projections.
+- `gap` writes the append and wait distributions (F-M1), staging win region
+  (F-M4), policy gaps (F-M5), and predictor requirement (F-M6). The last
+  figure projects gain assuming the launch-time prefix remains usable;
+  it does not simulate eviction caused by staging. For replayed costs, use
+  the per-resume and aggregate CSVs.
 
 Replay uses consecutive tool-only rounds whose prompt and output fit the
 context limit. The wait spans the first tool call to the last result and may
