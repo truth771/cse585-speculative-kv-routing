@@ -21,7 +21,7 @@ The mock does not validate transferred block contents or producer handles.
 Tests must compare prompts separately from generated IDs, which depend only
 on prompt length.
 
-    python -m tests.mock_vllm --port 8100 --role producer --name P
+    python -m tests.support.mock_vllm --port 8100 --role producer --name P
 """
 
 from __future__ import annotations

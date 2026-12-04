@@ -17,7 +17,7 @@ For Qwen2.5 a tool result segment is:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -138,13 +138,17 @@ class ChatTokenizer:
     def _render(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
     ) -> str:
-        return self.hf.apply_chat_template(
+        template_tools: list[dict[str, Any] | Callable[..., Any]] | None = None if tools is None else [*tools]
+        text = self.hf.apply_chat_template(
             messages,
-            tools=tools,
+            tools=template_tools,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
             **self.chat_template_kwargs,
         )
+        if not isinstance(text, str):
+            raise TypeError("chat template must render one text prompt")
+        return text
 
     def initial_prompt_ids(self, session: Session) -> list[int]:
         """Return the rendered prompt through the first assistant header."""

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import FIXTURES
+from tests.support.config import FIXTURES
 from traces.schema import Observation, Session, Turn, load_sessions
 
 

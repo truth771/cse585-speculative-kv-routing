@@ -21,11 +21,11 @@ from proxy.policies.stage_always import StageAlways
 from proxy.records import DecisionLog, Reason, StageState
 from proxy.session import SessionState, Turn
 from proxy.staging import StagingConfig, StagingManager, Warmup
-from tests.mock_vllm import MockFabric, MockState, gen_tokens
-from tests.mock_vllm import create_app as mock_app
+from tests.support.config import ConfigFactory
+from tests.support.mock_vllm import MockFabric, MockState, gen_tokens
+from tests.support.mock_vllm import create_app as mock_app
 
 pytestmark = pytest.mark.anyio
-ConfigFactory = Callable[..., dict[str, Any]]
 
 
 @pytest.fixture

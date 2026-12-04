@@ -17,9 +17,9 @@ from proxy.server import create_app
 from replayer import planning
 from replayer import replay as replay_module
 from replayer.session import SessionPlan
-from tests.conftest import ServerThread, free_port
-from tests.mock_vllm import MockFabric, MockState, gen_tokens
-from tests.mock_vllm import create_app as mock_app
+from tests.support.mock_vllm import MockFabric, MockState, gen_tokens
+from tests.support.mock_vllm import create_app as mock_app
+from tests.support.servers import ServerThread, free_port
 from traces.schema import Observation, Session
 
 

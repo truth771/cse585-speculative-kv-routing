@@ -16,8 +16,8 @@ from fastapi import FastAPI
 from common.config import load_config
 from proxy.server import create_app
 from proxy.upstream import disagg_proxy_multiturn as upstream
-from tests.mock_vllm import MockFabric, MockState, gen_tokens
-from tests.mock_vllm import create_app as mock_worker
+from tests.support.mock_vllm import MockFabric, MockState, gen_tokens
+from tests.support.mock_vllm import create_app as mock_worker
 
 P_HOST = "prefill.test"
 D_HOST = "decode.test"

@@ -477,7 +477,7 @@ Every run starts from the same state:
 | `analysis/metrics.py` | Modify | Victim gaps, append buckets, bytes, wasted staging, precision and recall, run checks |
 | `analysis/plots.py` | Modify | Shared figure styles |
 | `analysis/equivalence.py` | Modify | Noise-floor mode comparing two runs of the same policy |
-| `tests/test_bench.py`, `tests/test_metrics_ext.py` | Create | Matrix expansion, history-file selection, gate-session validity, overlay merging, metrics, pairing and intervals on mock runs |
+| `tests/bench/test_matrix.py`, `tests/analysis/test_metrics_ext.py` | Create | Matrix expansion, history-file selection, gate-session validity, overlay merging, metrics, pairing and intervals on mock runs |
 | `README.md` | Create | 4090 host and RunPod setup |
 
 ## Ordered steps

@@ -12,7 +12,7 @@ import pytest
 from common.util import read_jsonl
 from replayer.replay import Replayer, ReplayOptions
 from replayer.session import SessionPlan, TurnPlan
-from tests.conftest import ConfigFactory
+from tests.support.config import ConfigFactory
 
 
 @pytest.mark.parametrize("ignore_eos", [True, False])

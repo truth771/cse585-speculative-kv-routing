@@ -1,53 +1,17 @@
+"""Register fixtures available to tests in every subsystem."""
+
 from __future__ import annotations
 
-import copy
-import socket
-import threading
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-import uvicorn
 
-from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, read_model_pin, resolve
+from tests.support.config import TOKENIZER, TOKENIZER_REVISION, ConfigFactory, make_cfg
 
 if TYPE_CHECKING:
     from replayer.tokens import ChatTokenizer
-
-FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
-TOKENIZER, TOKENIZER_REVISION = read_model_pin()
-ConfigFactory = Callable[..., dict[str, Any]]
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-class ServerThread:
-    def __init__(self, app: Any, port: int):
-        self.port = port
-        self.url = f"http://127.0.0.1:{port}"
-        self.server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on")
-        )
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
-
-    def __enter__(self) -> ServerThread:
-        self.thread.start()
-        deadline = time.time() + 10
-        while not self.server.started:
-            if time.time() > deadline:
-                raise RuntimeError("server did not start")
-            time.sleep(0.02)
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.server.should_exit = True
-        self.thread.join(timeout=10)
 
 
 @pytest.fixture(scope="session")
@@ -65,41 +29,6 @@ def tokenizer_available() -> bool:
 def needs_tokenizer(tokenizer_available: bool) -> None:
     if not tokenizer_available:
         pytest.skip(f"tokenizer {TOKENIZER} not available (needs a one-time download from Hugging Face)")
-
-
-def make_cfg(
-    tmp_path: Path,
-    deployment: str,
-    ports: dict[str, int],
-    policy: str | None = None,
-    target: str = "proxy",
-    proxy_port: int | None = None,
-    **replay: Any,
-) -> dict[str, Any]:
-    """The real deploy/config.yaml, pointed at mock servers on free ports."""
-    cfg = copy.deepcopy(load_yaml(DEFAULT_CONFIG))
-    cfg["deployment"] = deployment
-    for name, port in ports.items():
-        cfg["deployments"][deployment]["instances"][name]["port"] = port
-    cfg["proxy"]["port"] = proxy_port or free_port()
-    if policy:
-        cfg["proxy"]["policy"] = policy
-
-    # Scale the recorded waits to keep replay tests fast.
-    settings = dict(
-        sessions_file=str(FIXTURES),
-        target=target,
-        mode="closed",
-        concurrency=3,
-        num_sessions=None,
-        metrics_poll_s=0.2,
-        latency_scale=0.05,
-    )
-    settings.update(replay)
-    cfg["replay"].update(settings)
-    cfg["paths"]["runs_dir"] = str(tmp_path / "runs")
-    cfg["run_id"] = "test"
-    return resolve(cfg)
 
 
 @pytest.fixture

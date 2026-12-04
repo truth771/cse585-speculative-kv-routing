@@ -14,7 +14,7 @@ from capture.coverage import report as coverage_report
 from capture.ledger import Ledger, write_json
 from common.util import sha256_file, write_jsonl
 from replayer import planning
-from tests.test_convert_minisweagent import SyntheticTokenizer
+from tests.support.tokenizers import SyntheticCaptureTokenizer
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
 from traces.schema import load_sessions, write_sessions
 
@@ -33,7 +33,7 @@ def validator() -> ModuleType:
 
 @pytest.fixture
 def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: ModuleType) -> MiniSweAgentConverter:
-    class CaptureTokenizer(SyntheticTokenizer):
+    class CaptureTokenizer(SyntheticCaptureTokenizer):
         hf = SimpleNamespace(chat_template=TEMPLATE)
 
     tok = CaptureTokenizer()

@@ -72,7 +72,8 @@ The proxy cost module's `CostModel.final_thresholds` documents units, return val
 
 ### Tests
 
-- Tests live under `tests/`, separate from production modules, in files named `test_<module>.py`.
+- Tests live in subsystem directories under `tests/`, in files named `test_<module>.py`. Cross-component tests live in `tests/integration/`.
+- Shared pytest setup lives in `tests/conftest.py`, reusable helpers and mock workers in `tests/support/`, and shared fixture data in `tests/fixtures/`. Generate fixtures during setup when a checked-in input would be too large or restricted.
 - Each test function, `test_<behavior>`, checks one behavior.
 - Tests that need downloads or hardware carry a pytest marker, such as `tokenizer`.
 

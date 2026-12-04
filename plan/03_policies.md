@@ -7,7 +7,7 @@ The extended proxy runs the routing and staging policies. Interfaces with other 
 - P and D run stock vLLM 0.34.0, as pinned in `deploy/versions.lock`.
 - The unmodified upstream proxy is the baseline. `upstream_offload` preserves parity for [valid completion traffic](#parity-definition).
 - One policy runs per proxy process, selected with `--policy` at startup.
-- The route at tool return always uses the actual append length. Prediction only decides whether to stage the prefix KV on P during the tool wait.
+- Adaptive policies compare the actual append length with the applicable cutoff at tool return. Prediction only decides whether to attempt staging during the tool wait.
 - The proxy never releases D's held blocks explicitly. D frees them when P reads them or when `decoder_kv_blocks_ttl` expires.
 - The proxy validates the replayer's metadata and strips it before forwarding requests to workers.
 
@@ -127,7 +127,7 @@ The extended proxy uses one P/D pair and adds the `x-agentic-route` and `x-agent
 ### Parity definition
 
 Parity covers normalized traffic for valid `/v1/completions` requests.
-[`tests/test_parity.py`](../tests/test_parity.py) drives both proxies through the same multi-turn sequence in streaming
+[`tests/integration/test_parity.py`](../tests/integration/test_parity.py) drives both proxies through the same multi-turn sequence in streaming
 and non-streaming modes and compares what the mock workers and clients receive.
 
 Equal after normalization:
@@ -143,7 +143,7 @@ Real-worker validation belongs to [benchmarking](04_benchmarking.md).
 
 ### Local smoke test
 
-From the repository root, run `uv run pytest -q tests/test_parity.py tests/test_policies_e2e.py`.
+From the repository root, run `uv run --locked pytest -q tests/integration/test_parity.py tests/integration/test_policies_e2e.py`.
 These tests use mock P and D workers and checked-in fixtures. They do not need GPUs, captured traces, or calibrated thresholds.
 
 Workload evaluation needs the verified accepted traces from [capture](02_agent_traces.md) and a thresholds table from the [cost model](01_math_model.md).
@@ -242,7 +242,7 @@ Outputs for each tool category `f` in the turn:
 - the wait CDF `F_W(f)`, which `should_stage` reads;
 - `source` (`default`, `global` or `category`) and the history size used.
 
-A turn with several tool observations takes the maximum `p_long` and the wait CDF of its longest-predicted category.
+A turn with several tool observations uses the largest `p_long` and the wait CDF from the category that supplied it.
 
 ### Update timing
 
@@ -354,7 +354,7 @@ Shutdown waits for sent warm-ups before closing the worker clients.
 
 [`deploy/config.yaml`](../deploy/config.yaml) owns the shipped configuration. `reactive`, `predictive`, `stage_always` and `oracle` need the thresholds file from the [cost model](01_math_model.md). [`proxy/cost.py`](../proxy/cost.py) evaluates the final-route and staging thresholds and rejects objectives other than `completion_time`. The table's `theta_r_tokens` must match the workers' `kv_recompute_threshold`. The three staging policies also need a complete `staging` section.
 
-Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The thresholds file must describe the pinned serving profile and follow the [format in plan 01](01_math_model.md#71-offload-thresholds). The proxy rejects a file whose rows do not start at `b = 0`.
+Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The proxy validates the table's structure and requires its rows to start at `b = 0`. The benchmark validates the calibrated table against the pinned serving profile before E1. [Routing table contract](01_math_model.md#71-offload-thresholds)
 
 ## Decision log schema
 
@@ -370,7 +370,7 @@ A process exit code alone does not confirm the drain.
 
 ## Test plan
 
-Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware validation belongs to [04_benchmarking.md](04_benchmarking.md).
+Unit and mock end-to-end tests run locally with `tests/support/mock_vllm.py`. Hardware validation belongs to [04_benchmarking.md](04_benchmarking.md).
 
 ### Mock extensions
 
@@ -404,6 +404,6 @@ Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware v
 
 | Risk | Signal | Response |
 |---|---|---|
-| P does not reuse blocks pulled by a warm-up under load | 04's retention check; `reuse_miss` on staged resumes | Set `staging.mode: recompute` |
+| P does not reuse blocks pulled by a warm-up under load | 04's retention check, `reuse_miss` on staged resumes | Follow the [G1 fallback](04_benchmarking.md#g1-standard-pd) and repeat the affected checks. |
 | Unused P leases from `pull` warm-ups take P memory | `p_lease_unused`; P's expired-lease counter | Lower `staging.p_inflight_cap` |
 | Late warm-ups queue behind P prefills | `late_wait_s` distribution | Lower `staging.p_inflight_cap` |

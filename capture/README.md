@@ -53,7 +53,7 @@ A live job is flagged `stalled` when it produces no phase change, ledger entry, 
 
 `--watch` prints JSON snapshots and exits 0 on completion, 1 on failure or interruption, or 2 on a stall. A stall ends the watch and leaves the runner active. Disconnecting or stopping the watcher also leaves the job active.
 
-Run capture tests with `uv run --locked --group capture pytest tests/test_capture*.py`. On Linux, `tests/test_capture_job.py` tests supervisor disconnect, both stop modes, resume and stall/error reporting without a GPU, Docker, or a model server.
+Run capture tests with `uv run --locked --group capture pytest tests/capture tests/traces`. On Linux, `tests/capture/test_job.py` tests supervisor disconnect, both stop modes, resume and stall/error reporting without a GPU, Docker, or a model server.
 
 ## Capture a supplemental batch
 

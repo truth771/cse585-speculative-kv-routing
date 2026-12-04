@@ -15,7 +15,7 @@ from analysis import _predictor_traces, predictor_split
 from common import config, util
 from proxy import predictor
 from replayer import tokens
-from tests import predictor_helpers as helpers
+from tests.analysis import predictor_helpers as helpers
 from traces import schema
 
 

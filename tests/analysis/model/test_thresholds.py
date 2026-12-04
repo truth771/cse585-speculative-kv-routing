@@ -15,12 +15,12 @@ import pytest
 import yaml
 
 from analysis.model import cost, routing_table, spec, thresholds
+from common.config import REPO_ROOT
 from common.util import sha256_file
 from deploy.capture_env import read_model_pin
 from proxy.cost import CostModel
 
-ROOT = Path(__file__).parents[1]
-PUBLISHED_TABLE = ROOT / "analysis/model/thresholds.yaml"
+PUBLISHED_TABLE = REPO_ROOT / "analysis/model/thresholds.yaml"
 
 REPORT_NAMES = (
     "F-M2_phi.png",
@@ -61,7 +61,7 @@ def test_published_yaml_labels_the_pinned_spec_point() -> None:
     }
     assert published["objective"] == "completion_time"
     assert published["params"] == "spec"
-    assert ("Qwen/Qwen3-1.7B", published["model_revision"]) == read_model_pin(ROOT / "deploy/versions.lock")
+    assert ("Qwen/Qwen3-1.7B", published["model_revision"]) == read_model_pin(REPO_ROOT / "deploy/versions.lock")
 
 
 @pytest.mark.parametrize(("transfer_overhead_s", "link_bytes_per_s"), [(0.0, None), (0.05, None), (0.0, 1e9)])

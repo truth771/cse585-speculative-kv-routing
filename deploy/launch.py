@@ -33,7 +33,7 @@ from common.config import (
     instance_url,
     load_config,
     proxy_url,
-    resolve_path,
+    resolve_runs_dir,
 )
 
 
@@ -356,9 +356,7 @@ def main(argv: list[str] | None = None) -> int:
 
     overrides = list(args.set) + ([f"deployment={args.deployment}"] if args.deployment else [])
     cfg = load_config(args.config, overrides)
-    run_dir = (
-        Path(args.run_dir) if args.run_dir else resolve_path(cfg["paths"]["runs_dir"]) / f"servers-{cfg['deployment']}"
-    )  # type: ignore[operator]
+    run_dir = Path(args.run_dir) if args.run_dir else resolve_runs_dir(cfg) / f"servers-{cfg['deployment']}"
 
     launched = up(cfg, run_dir, dry_run=args.dry_run)
     if args.dry_run:

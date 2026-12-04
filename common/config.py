@@ -141,3 +141,15 @@ def resolve_path(p: str | Path | None) -> Path | None:
         return None
     path = Path(p).expanduser()
     return path if path.is_absolute() else REPO_ROOT / path
+
+
+def resolve_runs_dir(cfg: dict[str, Any]) -> Path:
+    """Return the run output directory, defaulting to the repository's runs directory.
+
+    Raises:
+        ValueError: If the configuration explicitly sets the run directory to null.
+    """
+    path = resolve_path(get_dotted(cfg, "paths.runs_dir", "runs"))
+    if path is None:
+        raise ValueError("paths.runs_dir must be a path")
+    return path

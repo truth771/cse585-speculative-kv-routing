@@ -8,7 +8,6 @@ that analysis runs on the resulting logs.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +20,12 @@ from analysis.plots import plot_run
 from common.util import read_jsonl
 from proxy.server import create_app
 from replayer.replay import replay
-from tests.conftest import ServerThread, free_port
-from tests.mock_vllm import MockFabric, MockState, gen_tokens
-from tests.mock_vllm import create_app as create_mock
+from tests.support.config import ConfigFactory
+from tests.support.mock_vllm import MockFabric, MockState, gen_tokens
+from tests.support.mock_vllm import create_app as create_mock
+from tests.support.servers import ServerThread, free_port
 
 pytestmark = [pytest.mark.tokenizer, pytest.mark.usefixtures("needs_tokenizer")]
-ConfigFactory = Callable[..., dict[str, Any]]
 
 N_SESSIONS = 3
 # Fixture sessions have 4, 2 and 3 turns -> requests = turns + 1 (final).

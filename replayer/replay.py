@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 import numpy as np
 
-from common.config import ROUTE_HEADER, get_dotted, load_config, resolve_path
+from common.config import ROUTE_HEADER, get_dotted, load_config, resolve_runs_dir
 from common.util import JsonlWriter, now, stable_hash
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
@@ -505,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0
 
-    run_dir = Path(args.run_dir) if args.run_dir else resolve_path(get_dotted(cfg, "paths.runs_dir", "runs")) / run_id  # type: ignore[operator]
+    run_dir = Path(args.run_dir) if args.run_dir else resolve_runs_dir(cfg) / run_id
     summary = asyncio.run(replay(cfg, run_dir, run_id))
     print(json.dumps(summary, indent=2))
     return 0 if summary["n_failed"] == 0 else 1

@@ -24,7 +24,7 @@ from typing import Any
 import yaml
 
 from analysis.metrics import load_proxy_events, summarize_run
-from common.config import load_config, resolve_path
+from common.config import load_config, resolve_runs_dir
 from common.util import git_commit, now
 from deploy import launch
 from deploy.capture_env import capture
@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(planned[1], indent=2))
         return 0
 
-    run_dir = resolve_path(cfg["paths"]["runs_dir"]) / run_id  # type: ignore[operator]
+    run_dir = resolve_runs_dir(cfg) / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     config_path = run_dir / "config.yaml"
     config_path.write_text(yaml.safe_dump(cfg, sort_keys=False))

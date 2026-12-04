@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +13,7 @@ from replayer import planning, replay
 from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
-from tests.conftest import FIXTURES, TOKENIZER, TOKENIZER_REVISION
+from tests.support.config import FIXTURES, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import Observation, Session, load_sessions, write_sessions
 
 
@@ -26,6 +27,18 @@ def tok(tokenizer_available: bool) -> ChatTokenizer:
 @pytest.fixture(scope="module")
 def sessions() -> dict[str, Session]:
     return {s.session_id: s for s in load_sessions(FIXTURES)}
+
+
+def test_initial_prompt_rejects_a_non_text_render(
+    monkeypatch: pytest.MonkeyPatch, sessions: dict[str, Session]
+) -> None:
+    tokenizer = ChatTokenizer.__new__(ChatTokenizer)
+    tokenizer.chat_template_kwargs = {}
+    backend = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: [1, 2])
+    monkeypatch.setattr(tokenizer, "hf", backend, raising=False)
+
+    with pytest.raises(TypeError, match="chat template must render one text prompt"):
+        tokenizer.initial_prompt_ids(sessions["fixture:swe-like"])
 
 
 def _render_append_only_reference(tok, messages, tools):

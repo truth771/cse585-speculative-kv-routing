@@ -11,7 +11,7 @@ From the repository root:
 ```bash
 uv sync
 uv run python -m analysis.model.thresholds
-uv run pytest tests/test_model_*.py
+uv run pytest tests/analysis/model
 ```
 
 `thresholds` writes `analysis/model/thresholds.yaml` for the proxy. Use

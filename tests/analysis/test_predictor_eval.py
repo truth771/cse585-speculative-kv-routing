@@ -11,7 +11,7 @@ import pytest
 
 from analysis import _predictor_traces, predictor_eval, predictor_split
 from common import util
-from tests import predictor_helpers as helpers
+from tests.analysis import predictor_helpers as helpers
 from traces import schema
 
 SWE = "swebench-verified"

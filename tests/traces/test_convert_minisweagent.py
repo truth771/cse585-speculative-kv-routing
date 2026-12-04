@@ -3,39 +3,21 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from common.util import write_jsonl
+from tests.support.tokenizers import SyntheticCaptureTokenizer
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt, SkipSession
-from traces.schema import Observation, Session
-
-
-class SyntheticTokenizer:
-    """Provide deterministic counts for synthetic capture and conversion tests."""
-
-    chat_template_kwargs = {"enable_thinking": False}
-
-    def count_text_tokens(self, text: str) -> int:
-        return len(text.split())
-
-    def initial_prompt_ids(self, session: Session) -> list[int]:
-        assert session.initial_len_tokens is not None
-        return [1] * session.initial_len_tokens
-
-    def observation_segment_ids(self, observations: Sequence[Observation], _key: Sequence[object]) -> list[int]:
-        [observation] = observations
-        length = observation.output_len_tokens
-        return [1] * (length + 5)
 
 
 @pytest.fixture
 def converter(monkeypatch: pytest.MonkeyPatch) -> MiniSweAgentConverter:
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
-    monkeypatch.setattr(converter, "tok", SyntheticTokenizer(), raising=False)
+    monkeypatch.setattr(converter, "tok", SyntheticCaptureTokenizer(), raising=False)
 
     converter.source = "swebench-verified/mini-swe-agent/linux-4090"
     converter.tokenizer_name = "Qwen/Qwen3-1.7B"

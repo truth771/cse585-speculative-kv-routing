@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +17,9 @@ from common.util import read_jsonl
 from proxy import server
 from proxy.records import Load
 from replayer.replay import CompletionClient, ReplayOptions, RequestFailed
+from tests.support.config import ConfigFactory
 
 pytestmark = pytest.mark.anyio
-ConfigFactory = Callable[..., dict[str, Any]]
 
 TOKEN = b'data: {"choices":[{"text":"x","token_ids":[2]}]}\n\n'
 FINISH = b'data: {"choices":[{"index":0,"text":"","finish_reason":"stop"}]}\n\n'

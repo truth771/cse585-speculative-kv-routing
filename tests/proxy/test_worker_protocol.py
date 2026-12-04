@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from proxy.executor import DecodeCapture, Executor, WorkerError, WorkerPhase, pull_from_d_params
-from tests.mock_vllm import MockFabric, MockState, create_app, gen_tokens
+from tests.support.mock_vllm import MockFabric, MockState, create_app, gen_tokens
 
 pytestmark = pytest.mark.anyio
 

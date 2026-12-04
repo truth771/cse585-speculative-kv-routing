@@ -6,7 +6,6 @@ import asyncio
 import json
 import signal
 import sys
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -26,12 +25,11 @@ from deploy.capture_env import capture, read_lock, read_model_pin
 from deploy.run import main
 from proxy.server import create_app
 from replayer.replay import Replayer
-from tests.conftest import FIXTURES, ServerThread, free_port
-from tests.mock_vllm import MockFabric, MockState
-from tests.mock_vllm import create_app as mock_worker
+from tests.support.config import FIXTURES, ConfigFactory
+from tests.support.mock_vllm import MockFabric, MockState
+from tests.support.mock_vllm import create_app as mock_worker
+from tests.support.servers import ServerThread, free_port
 from traces.schema import load_sessions, write_sessions
-
-ConfigFactory = Callable[..., dict[str, Any]]
 
 
 def _args_after(argv: list[str], flag: str) -> str:
