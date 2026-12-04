@@ -20,7 +20,7 @@ def _window(*turns: tuple[int, int, float], prefix_tokens: int = 8192, start_s: 
 
 
 @pytest.mark.parametrize("policy", gap.POLICIES)
-def test_policy_costs_decompose_above_bound(policy):
+def test_policy_costs_decompose_above_bound(policy: str) -> None:
     p = replace(spec.spec_parameters(), transfer_slowdown=0.03, queue_s=0.01)
     window = _window((700, 72, 0.4), (6500, 100, 0.02), (240, 66, 3), (6200, 33, 1))
     rows = gap.replay(p, (window,), 4, policy)
@@ -29,7 +29,7 @@ def test_policy_costs_decompose_above_bound(policy):
     np.testing.assert_allclose(rows["cost_s"] - rows["bound_s"], rows[list(gap.LOSSES)].sum(axis=1), atol=1e-12)
 
 
-def test_inline_turns_accumulate_recompute_without_extending_handle():
+def test_inline_turns_accumulate_recompute_without_extending_handle() -> None:
     p = spec.spec_parameters()
     window = _window((6500, 100, 1), (64, 144, 1), (6500, 33, 1))
     rows = gap.replay(p, (window,), 4, "reactive")
@@ -38,7 +38,7 @@ def test_inline_turns_accumulate_recompute_without_extending_handle():
     assert rows["recompute_tokens"].iloc[2] == 64 + 144
 
 
-def test_handle_expiry_moves_coverage_into_recompute():
+def test_handle_expiry_moves_coverage_into_recompute() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 100, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S))
     second = gap.replay(p, (window,), 4, "upstream_offload").iloc[1]
@@ -46,7 +46,7 @@ def test_handle_expiry_moves_coverage_into_recompute():
     assert second["recompute_tokens"] == 100
 
 
-def test_late_staging_charges_only_unfinished_refresh():
+def test_late_staging_charges_only_unfinished_refresh() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 32, 0.03))
     row = gap.replay(p, (window,), 4, "oracle", prediction_s=0.01).iloc[0]
@@ -54,7 +54,50 @@ def test_late_staging_charges_only_unfinished_refresh():
     assert row["exposed_s"] == pytest.approx(cost.prefill_s(p, 8192, 0) - 0.02)
 
 
-def test_wasted_staging_populates_cache_and_consumes_pull_handle():
+def test_oracle_skips_recompute_when_wait_cannot_beat_an_available_pull() -> None:
+    p = spec.spec_parameters()
+    window = _window((4096, 8000, 1), (4096, 32, 0.01))
+    oracle = gap.replay(p, (window,), 4, "oracle", force_recompute=True).iloc[1]
+    reactive = gap.replay(p, (window,), 4, "reactive", force_recompute=True).iloc[1]
+    assert oracle["long"]
+    assert not oracle["staged"]
+    assert oracle["cost_s"] == pytest.approx(reactive["cost_s"])
+    assert reactive["counterfactual_gain_s"] < 0
+
+
+@pytest.mark.parametrize("prediction_s", [0.01, 1.0])
+def test_no_counterfactual_gain_or_waste_if_prediction_is_too_late(prediction_s: float) -> None:
+    window = _window((4096, 32, 0.01), (64, 32, 0.01))
+    rows = gap.replay(spec.spec_parameters(), (window,), 4, "reactive", prediction_s=prediction_s)
+    assert (rows[["counterfactual_gain_s", "counterfactual_waste_s"]] == 0).all().all()
+
+
+def test_no_counterfactual_gain_or_waste_if_there_is_no_work_at_launch() -> None:
+    window = _window((64, 32, 1), prefix_tokens=0)
+    row = gap.replay(spec.spec_parameters(), (window,), 4, "reactive").iloc[0]
+    assert row["counterfactual_gain_s"] == row["counterfactual_waste_s"] == 0
+
+
+def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
+    p = replace(spec.spec_parameters(), transfer_slowdown=0.03)
+    output_tokens = 96
+    window = _window((4096, output_tokens, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S + 1))
+    row = gap.replay(p, (window,), 4, "reactive").iloc[1]
+    turn = window.resumes[1]
+    launch_work = cost.prefix_work(p, turn.prefix_tokens, output_tokens, 0)
+    staged = cost.offload_cost(
+        p,
+        cost.Resume(turn.append_tokens, turn.prefix_tokens, 4, spec.X_EVAL_TOKENS),
+        prefix_transfer_s=launch_work.transfer_s,
+    )
+    transfer_weight = 4 * spec.SPEC_WASTE_SLOWDOWN + spec.SPEC_LINK_UTILIZATION
+    assert row["handle_tokens"] == 0
+    assert row["recompute_tokens"] == output_tokens
+    assert row["counterfactual_gain_s"] == pytest.approx(row["cost_s"] - staged.total_s)
+    assert row["counterfactual_waste_s"] == pytest.approx(launch_work.transfer_s * transfer_weight)
+
+
+def test_wasted_staging_populates_cache_and_consumes_pull_handle() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 96, 1), (64, 32, 1), (4096, 32, 1))
     rows = gap.replay(p, (window,), 4, "stage_always")
@@ -64,7 +107,7 @@ def test_wasted_staging_populates_cache_and_consumes_pull_handle():
     assert next_turn["handle_tokens"] == next_turn["recompute_tokens"] == 0
 
 
-def test_recompute_warmup_does_not_consume_handle():
+def test_recompute_warmup_does_not_consume_handle() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 100, 1), (64, 32, 1))
     pulled = gap.replay(p, (window,), 4, "stage_always").iloc[1]
@@ -73,27 +116,78 @@ def test_recompute_warmup_does_not_consume_handle():
     assert recomputed["handle_tokens"] == 100 % p.block_tokens
 
 
-def test_interleaved_stage_evicts_older_prefix():
+@pytest.mark.parametrize("policy", ["stage_always", "oracle"])
+def test_interleaved_stage_evicts_older_prefix(policy: str) -> None:
     p = replace(spec.spec_parameters(), p_capacity_tokens=8192)
     first = _window((4096, 32, 3))
     other = _window((4096, 32, 1), start_s=1)
-    rows = gap.replay(p, (first, other), 4, "stage_always").set_index("window")
+    rows = gap.replay(p, (first, other), 4, policy).set_index("window")
     assert rows.loc[0, "staged"]
     assert not rows.loc[0, "staged_used"]
     assert rows.loc[0, "recompute_tokens"] == 8192
     assert rows.loc[1, "staged_used"]
 
 
-def test_reference_predictor_learns_only_after_tool_return():
+@pytest.mark.parametrize(("prefix_tokens", "capacity_tokens"), [(8, 8192), (8192, 4096)])
+def test_stage_requires_a_reusable_prefix_that_fits_cache(prefix_tokens: int, capacity_tokens: int) -> None:
+    p = replace(spec.spec_parameters(), p_capacity_tokens=capacity_tokens)
+    window = _window((4096, 32, 1), prefix_tokens=prefix_tokens)
+    staged = gap.replay(p, (window,), 4, "stage_always").iloc[0]
+    reactive = gap.replay(p, (window,), 4, "reactive").iloc[0]
+    assert not staged["staged"]
+    assert reactive["counterfactual_gain_s"] == reactive["counterfactual_waste_s"] == 0
+
+
+def test_reference_predictor_learns_only_after_tool_return() -> None:
     p = spec.spec_parameters()
     windows = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(22))
     rows = gap.replay(p, windows, 4, "predictive")
     assert rows["staged"].tolist() == [False] * 21 + [True]
 
 
-def test_replay_rejects_discontinuous_token_prefix():
+def test_reference_predictor_never_stages_if_long_threshold_is_unreachable() -> None:
+    p = spec.spec_parameters()
+    windows = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(22))
+    rows = gap.replay(p, windows, 0, "predictive")
+    assert not rows["staged"].any()
+
+
+def test_replay_rejects_discontinuous_token_prefix() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 32, 1), (256, 32, 1))
     bad = replace(window, resumes=(window.resumes[0], replace(window.resumes[1], prefix_tokens=100)))
     with pytest.raises(ValueError, match="contiguous"):
         gap.replay(p, (bad,), 4, "reactive")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("prefix_tokens", -1),
+        ("append_tokens", 0),
+        ("append_tokens", 1.5),
+        ("output_tokens", float("nan")),
+        ("output_tokens", 0.5),
+        ("output_tokens", True),
+    ],
+)
+def test_replay_rejects_invalid_token_counts(field: str, value: int | float) -> None:
+    window = _window((4096, 32, 1))
+    bad = replace(window, resumes=(replace(window.resumes[0], **{field: value}),))
+    with pytest.raises(ValueError, match="token counts"):
+        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
+
+
+@pytest.mark.parametrize("wait_s", ["1", True, float("inf"), -1])
+def test_replay_rejects_invalid_tool_waits(wait_s: object) -> None:
+    window = _window((4096, 32, 1))
+    bad = replace(window, resumes=(replace(window.resumes[0], wait_s=wait_s),))
+    with pytest.raises(ValueError, match="tool waits"):
+        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
+
+
+def test_replay_rejects_empty_tool_names() -> None:
+    window = _window((4096, 32, 1))
+    bad = replace(window, resumes=(replace(window.resumes[0], tools=("",)),))
+    with pytest.raises(ValueError, match="tool names"):
+        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")

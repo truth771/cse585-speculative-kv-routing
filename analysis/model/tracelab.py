@@ -2,7 +2,8 @@
 
 Bucket shares use raw append accounting as in TraceLab Figure 2. Replay uses
 only adjacent tool-return rounds with positive net growth and complete tool
-timings that fit the serving context. Neither view replaces project traces.
+timings that fit the serving context. Duplicate round indices break replay
+windows without affecting raw counts. Neither view replaces project traces.
 """
 
 from __future__ import annotations
@@ -10,11 +11,11 @@ from __future__ import annotations
 import gzip
 import json
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
 
 APPEND_EDGES_TOKENS = (10, 100, 1_000, 10_000, 40_961)
 
@@ -78,11 +79,11 @@ class _Round:
     calls: tuple[tuple[str, float, float], ...]
 
 
-def _count(value: Any) -> int | None:
+def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _calls(tools: Any) -> tuple[tuple[str, float, float], ...]:
+def _calls(tools: object) -> tuple[tuple[str, float, float], ...]:
     if not isinstance(tools, list):
         return ()
     calls = []
@@ -125,12 +126,29 @@ def _resume(prev: _Round, current: _Round, context_limit_tokens: int) -> ToolRes
 def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: bool = True) -> TraceLab:
     """Read TraceLab v0.0.1 JSONL or JSONL.gz, validating records before modeling them.
 
-    Missing or inconsistent timing and token fields break a replay window but
-    do not discard a valid raw append count. A malformed JSON record fails
-    with its line number. No user or session metadata leaves this adapter.
+    Args:
+        path: Path to the sanitized release or a file with the same schema.
+        context_limit_tokens: Positive integer maximum prompt plus output size
+            for an eligible round.
+        include_windows: Build replay windows as well as raw append aggregates.
+
+    Returns:
+        Counts and token sums for valid raw appends, including out-of-range
+        appends, and optional replay windows without session identifiers.
+        Missing or inconsistent timing or token fields and duplicate round
+        indices break windows but do not discard valid raw append counts.
+
+    Raises:
+        ValueError: If the input options are invalid, or if a nonblank input
+            line is not a JSON object. Record errors include the line number.
+        OSError: If the trace cannot be opened or read.
     """
-    if context_limit_tokens <= 0:
-        raise ValueError("context limit must be positive")
+    if not isinstance(path, Path):
+        raise ValueError("trace path must be a Path")
+    if type(context_limit_tokens) is not int or context_limit_tokens <= 0:
+        raise ValueError("context limit must be a positive integer token count")
+    if type(include_windows) is not bool:
+        raise ValueError("include_windows must be a boolean")
     bucket_counts = [0] * len(APPEND_EDGES_TOKENS)
     bucket_tokens = [0] * len(APPEND_EDGES_TOKENS)
     groups: dict[tuple[str, str], list[_Round]] = defaultdict(list)
@@ -147,11 +165,13 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{line_num}: expected a JSON object")
 
-            append = _count(row.get("newly_append_tokens"))
-            if append is not None:
-                index = bisect_right(APPEND_EDGES_TOKENS, append) - 1
-                bucket_counts[index] += 1
-                bucket_tokens[index] += append
+            append_tokens = _count(row.get("newly_append_tokens"))
+            if append_tokens is not None:
+                bucket = bisect_right(APPEND_EDGES_TOKENS, append_tokens) - 1
+                if bucket < 0:
+                    bucket = len(bucket_counts) - 1
+                bucket_counts[bucket] += 1
+                bucket_tokens[bucket] += append_tokens
 
             if include_windows:
                 index = _count(row.get("round_index"))
@@ -177,10 +197,13 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
     windows = []
     for (provider, _), rounds in groups.items():
         rounds.sort(key=lambda r: r.index)
+        index_counts = Counter(r.index for r in rounds)
         resumes: list[ToolResume] = []
         start_s = 0.0
-        for prev, current in zip(rounds, rounds[1:], strict=False):
-            resume = _resume(prev, current, context_limit_tokens)
+        for prev, current in pairwise(rounds):
+            resume = None
+            if index_counts[prev.index] == index_counts[current.index] == 1:
+                resume = _resume(prev, current, context_limit_tokens)
             if resume is None:
                 if resumes:
                     windows.append(ReplayWindow(provider, start_s, tuple(resumes)))

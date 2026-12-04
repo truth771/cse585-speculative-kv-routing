@@ -1,8 +1,8 @@
 """Own the spec routing table, classification figures and projection tables.
 
-Publish exact chunked crossings at a fixed context and load. TraceLab supplies
-reference bucket shares, not model parameters. Output figures use a headless
-backend and all report artifacts other than the routing table go under runs.
+Publish the pinned spec point using exact chunked crossings from the solver.
+The YAML table needs no trace. TraceLab supplies reference bucket shares only
+when generating reports, which use a headless backend and default to runs/model.
 
 ``python -m analysis.model.thresholds --tracelab runs/model/syfi_coding_trace.jsonl.gz``
 """
@@ -10,18 +10,18 @@ backend and all report artifacts other than the routing table go under runs.
 from __future__ import annotations
 
 import argparse
-from math import ceil, isclose, sqrt
+from math import ceil, sqrt
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING, TypedDict
 
-import numpy as np
-import pandas as pd
 import yaml
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 
 from analysis.model import cost, spec
-from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
+from analysis.model.solver import exact_thresholds
+
+if TYPE_CHECKING:
+    from analysis.model.tracelab import TraceLab
 
 _EXPOSURE_POINTS = (
     (1024, 8192, 0),
@@ -33,29 +33,70 @@ _EXPOSURE_POINTS = (
 )
 
 
-def exact_thresholds(
-    p: cost.Parameters, b: int, prefix_tokens: int, victim_context_tokens: float, exposures_s: list[float]
-) -> list[int]:
-    """Return the first sustained integer crossing per exposure, or the context limit if unreachable.
+class _TransferRow(TypedDict):
+    """Describe the transfer inputs read by the proxy."""
 
-    An exposure includes any prefix transfer externality. The scan allows
-    crossovers to occur at chunk boundaries. A point followed by a cheaper
-    inline region is not a threshold: downstream routers use ``L >= L*``.
+    tau_x_s: float
+    b_x_bytes_per_s: float
+    kappa_bytes_per_token: int
+    theta_r_tokens: int
+
+
+class _RecomputeRow(TypedDict):
+    """Describe the linear recompute fit read by the proxy."""
+
+    t_rc0_s_per_token: float
+    t_rc1_s_per_token_per_context_token: float
+
+
+class _LoadRow(TypedDict):
+    """Describe the thresholds and waste coefficients at one D load."""
+
+    b: int
+    l_star_tokens: list[int]
+    c_w_x: float
+    c_w_rc: float
+
+
+class _RoutingTable(TypedDict):
+    """Describe the section 7.1 YAML contract consumed by the proxy."""
+
+    objective: str
+    params: str
+    model_revision: str
+    x_eval_tokens: int
+    transfer: _TransferRow
+    recompute: _RecomputeRow
+    t_miss_grid_s: list[float]
+    by_b: list[_LoadRow]
+
+
+def routing_table() -> _RoutingTable:
+    """Build the section 7.1 routing table for the pinned, uncalibrated spec point.
+
+    The spec cost assumes zero D transfer slowdown, so exposed prefix time in
+    seconds is also the added objective cost. Staging waste uses separate load
+    assumptions from section 7.2.
+
+    Returns:
+        The proxy table with thresholds in tokens aligned to the sorted exposure
+        grid in seconds. The context limit encodes an unreachable crossing and
+        is above every legal append at the fixed evaluation prefix.
+
+    Raises:
+        OSError: If the pinned model snapshot cannot be read.
+        ValueError: If the pinned inputs are invalid or cannot encode the sentinel.
     """
-    exposures = np.asarray(exposures_s)
-    if not np.all(np.isfinite(exposures) & (exposures >= 0)):
-        raise ValueError("exposures must be finite and nonnegative")
-    advantages = cost.offload_advantages(p, prefix_tokens, b, victim_context_tokens)
-    indices = np.searchsorted(np.minimum.accumulate(advantages[::-1])[::-1], exposures, side="left")
-    return [int(i + 1) if i < len(advantages) else p.context_limit_tokens for i in indices]
-
-
-def routing_table(p: cost.Parameters) -> dict:
-    """Build the section 7.1 YAML schema at the spec evaluation point."""
+    p = spec.spec_parameters()
     x = spec.X_EVAL_TOKENS
+    limit = p.context_limit_tokens
+    if not 0 < x < limit:
+        raise ValueError("the spec evaluation prefix must be positive and below the context limit")
+    if p.transfer_slowdown != 0:
+        raise ValueError("the spec routing grid requires zero transfer slowdown")
+
     rc0, rc1 = cost.recompute_fit(p)
     # 01_math_model.md section 7.1: Cover both the exact and proxy-linear extremes.
-    limit = p.context_limit_tokens
     max_miss = max(
         cost.prefill_s(p, limit, 0),
         limit * max(rc0 + rc1 * x, p.model.kv_bytes_per_token / p.link_bytes_per_s) + p.transfer_overhead_s,
@@ -67,13 +108,14 @@ def routing_table(p: cost.Parameters) -> dict:
             + [cost.prefix_work(p, x, h, m).total_s for h, m in ((8192, 0), (0, 8192))]
         )
     )
-    by_b = []
-    for b in spec.LOADS:
-        cw_x, cw_rc = _waste_coefficients(b)
+    by_b: list[_LoadRow] = []
+    for victims in spec.LOADS:
+        cw_x, cw_rc = _waste_coefficients(victims)
+        crossings = exact_thresholds(p, victims, x, x, grid)
         by_b.append(
             {
-                "b": b,
-                "l_star_tokens": exact_thresholds(p, b, x, x, grid),
+                "b": victims,
+                "l_star_tokens": [limit if crossing is None else crossing for crossing in crossings],
                 "c_w_x": cw_x,
                 "c_w_rc": cw_rc,
             }
@@ -98,15 +140,18 @@ def routing_table(p: cost.Parameters) -> dict:
     }
 
 
-def _waste_coefficients(b: int) -> tuple[float, float]:
+def _waste_coefficients(victims: int) -> tuple[float, float]:
     return cost.waste_coefficients(
-        b, spec.SPEC_WASTE_SLOWDOWN, spec.SPEC_LINK_UTILIZATION, spec.SPEC_UTILIZATION, spec.SPEC_SERVICE_CV
+        victims, spec.SPEC_WASTE_SLOWDOWN, spec.SPEC_LINK_UTILIZATION, spec.SPEC_UTILIZATION, spec.SPEC_SERVICE_CV
     )
 
 
 def _heatmap(
     path: Path, panels: list[list[list[float]]], rows: list[str], columns: list[str], title: str, cutoff: float
 ) -> None:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     fig = Figure(figsize=(15, 6), layout="constrained")
     FigureCanvasAgg(fig)
     vmax = max(cutoff, max(value for panel in panels for row in panel for value in row))
@@ -133,6 +178,11 @@ def _heatmap(
 
 
 def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: TraceLab) -> None:
+    import numpy as np
+    import pandas as pd
+
+    from analysis.model.tracelab import APPEND_EDGES_TOKENS
+
     x = spec.X_EVAL_TOKENS
     columns, appends = [], []
     max_append_tokens = min(p.context_limit_tokens for p in points.values()) - x
@@ -188,7 +238,9 @@ def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: Trace
     ).to_csv(out / "tracelab_append_buckets.csv", index=False)
 
 
-def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Parameters], table: dict) -> None:
+def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Parameters], table: _RoutingTable) -> None:
+    import pandas as pd
+
     x = spec.X_EVAL_TOKENS
     constants, decode, staging, worked = [], [], [], []
     for name, point in points.items():
@@ -254,7 +306,7 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
         row = next(row for row in table["by_b"] if row["b"] == b)
         for h, m in ((0, 0), (8192, 0), (0, 8192)):
             miss = cost.prefix_work(p, x, h, m).total_s
-            index = next(i for i, v in enumerate(table["t_miss_grid_s"]) if isclose(v, miss))
+            index = table["t_miss_grid_s"].index(miss)
             worked.append(
                 {
                     "b": b,
@@ -279,24 +331,30 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
 
 
 def main() -> None:
-    """Generate the spec figures, tables and proxy routing file."""
+    """Publish the spec routing file and generate reports if a trace is supplied."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tracelab", type=Path, required=True, help="TraceLab v0.0.1 sanitized JSONL or JSONL.gz")
+    parser.add_argument(
+        "--tracelab", type=Path, help="Generate reports from TraceLab v0.0.1 sanitized JSONL or JSONL.gz"
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("runs/model"))
     parser.add_argument("--thresholds", type=Path, default=Path(__file__).with_name("thresholds.yaml"))
     args = parser.parse_args()
 
-    p = spec.spec_parameters()
-    trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
-    if not sum(trace.bucket_tokens):
-        parser.error("TraceLab input contains no positive raw append counts")
-    points = spec.comparison_points()
-    table = routing_table(p)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    _render_heatmaps(args.output_dir, points, trace)
-    _write_projections(args.output_dir, p, points, table)
+    table = routing_table()
+    if args.tracelab is not None:
+        from analysis.model.tracelab import read_tracelab
+
+        p = spec.spec_parameters()
+        trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
+        if not sum(trace.bucket_tokens):
+            parser.error("TraceLab input contains no positive raw append counts")
+        points = spec.comparison_points()
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        _render_heatmaps(args.output_dir, points, trace)
+        _write_projections(args.output_dir, p, points, table)
+
     args.thresholds.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", dir=args.thresholds.parent, delete_on_close=False) as output:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.thresholds.parent, delete_on_close=False) as output:
         output.write(yaml.safe_dump(table, sort_keys=False))
         output.flush()
         Path(output.name).replace(args.thresholds)

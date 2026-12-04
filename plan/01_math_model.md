@@ -6,33 +6,41 @@ This plan defines the per-resume cost model for resuming an agent session after 
 
 ```mermaid
 flowchart LR
-    HF[(Pinned model config.json)] --> S[spec.py]
-    HW[(Spec sheets)] --> S
-    S --> C[cost.py]
+    HF[(Pinned model config)] --> S[spec.py]
+    HW[(Hardware specs)] --> S
+    S -->|spec parameters| TH[thresholds.py]
+    S -->|spec parameters| G[gap.py]
     TL[(TraceLab JSONL)] --> TA[tracelab.py]
-    TA --> TH
-    TA --> G
-    MB[(A40 microbenchmarks, 04)] --> CAL[calibrate.py]
-    C --- CAL
-    C --- TH[thresholds.py]
-    C --- G[gap.py]
-    CAL -->|params| TH
-    CAL -->|params| G
-    PT[(Project traces, 02)] --> G
-    G -->|reactive replay| TH
+    TA -->|bucket shares| TH
+    TA -->|replay windows| G
+    C[cost.py] --> N[solver.py]
+    C --> TH
+    C --> G
+    N --> TH
+    N --> G
     TH --> TY[(thresholds.yaml)]
     TY --> P03[Policies, 03]
-    EX[(Experiment results, 04)] --> G
+    MB[(A40 microbenchmarks, 04)] -.-> CAL[calibrate.py]
+    C -.-> CAL
+    CAL -.->|fitted parameters| TH
+    CAL -.->|fitted parameters| G
+    PT[(Project traces, 02)] -.-> G
+    G -.->|project reactive replay| TH
+    EX[(Experiment results, 04)] -.-> G
 ```
+
+Solid lines show the spec implementation. Dotted lines show the inputs and
+outputs for calibration and project replay.
 
 | Component | Owns | Interacts with |
 |---|---|---|
-| `cost.py` | Parameter types and the equations in section 2 as pure functions of a parameter set. It has no I/O. | Imported by the spec and analysis modules |
+| `cost.py` | Parameter types and pure cost equations | Imported by the spec, solver and analysis modules |
 | `spec.py` | Pinned runtime model shape and uncalibrated hardware and serving assumptions | Loads the checked-in config subset and supplies parameters to the analysis scripts |
+| `solver.py` | Exact offload thresholds for a single context and load | Uses the chunked costs without loading trace or reporting dependencies |
 | `tracelab.py` | Raw append buckets and context-fitting tool-return windows for the reference run | Reads the public TraceLab release for `thresholds.py` and `gap.py` |
-| `calibrate.py` | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
-| `thresholds.py` | Classification ratios, heatmaps, projections, the thresholds and the staging constants | Writes `thresholds.yaml` for plan 03 |
-| `gap.py` | Per-policy replay of sessions through the state in section 2.3, the oracle bound, per-policy gap, the win region and the predictor requirement | Reads project traces and plan 04's experiment results |
+| `thresholds.py` | Routing-table publication, classification heatmaps and projections | Writes `thresholds.yaml` for plan 03 independently of report inputs |
+| `gap.py` | Per-policy replay, the free-staging bound and policy-gap reports | Replays TraceLab before project traces and plan 04 results are available |
+| `calibrate.py` (planned) | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
 
 ## 1 Key factors
 
@@ -395,7 +403,8 @@ When $\text{slope}(b) \le 0$, $L^*_0 = \infty$ and offload never pays. When the 
 
 $$L^*(b, m_h, m_r) \approx L^*_0(b) + \frac{T_{miss}(m_h, m_r)}{\text{slope}(b)}$$
 
-The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` solves the exact piecewise equations numerically.
+The linear form is a one-chunk approximation. The published table uses the
+exact chunked equations at all append sizes.
 
 **Worked values.** With the section 3.3 assumptions at 16k context, the exact equations give:
 
@@ -406,13 +415,17 @@ The linear form holds while $L^* \le C - b$. Above one chunk, `thresholds.py` so
 
 **Published file.** `thresholds.py` writes `analysis/model/thresholds.yaml`. Plan 03's proxy reads it through `final_thresholds(b, m_h, m_r)` and `should_stage`. Step 2 in section 10 writes it from spec parameters, and step 5 rewrites it from the calibrated A40 parameters.
 
-`thresholds.py` solves the exact equations above, so the file holds $L^*$ as a table over $b$ and $T_{miss}$. The proxy never applies the linear form. The format, with the spec-parameter values of the worked tables:
+`solver.py` finds the first integer append at or above which offload is never
+more expensive than inline over the legal range. Checking for a sustained
+crossing matters because P and D can start new chunks at different lengths.
+`thresholds.py` tabulates these crossings over $b$ and $T_{miss}$; the proxy
+never applies the linear threshold formula. The spec file uses this format:
 
 ```yaml
 objective: completion_time      # lambda = 1. The proxy rejects any other value.
 params: spec                    # spec, or a40 after calibration.
 model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
-x_eval_tokens: 16384            # Median context at resumes in the project traces.
+x_eval_tokens: 16384            # Fixed reference context for the spec file.
 transfer:
   tau_x_s: 0.0
   b_x_bytes_per_s: 3.2e10
@@ -433,7 +446,7 @@ by_b:
     c_w_rc: 0.31
 ```
 
-- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$.
+- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as the context limit, which lies outside the legal append range at the evaluation context.
 - The grid covers both the exact time to recompute 40,960 tokens and the proxy's linear approximation on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
 - $c_{w,rc}$ is evaluated at $
 ho_P = 0.2$ (section 7.2).
@@ -465,7 +478,7 @@ When the wait covers the staging time, it reduces to $p > \bar c_w/(1 + \bar c_w
 
 At $\rho_P = 0.5$, $c_{w,rc} = 2.0$ and the recompute bound rises to $p > 0.67$.
 
-$\rho_P$ at each $b$ in `thresholds.yaml` comes from `gap.py`'s replay of the project traces under `reactive`.
+The spec table uses $\rho_P = 0.2$ for the staging waste coefficient at both load points. The calibrated table will use $\rho_P$ from `gap.py`'s project replay under `reactive`.
 
 ### 7.3 Required precision and recall
 
@@ -516,7 +529,38 @@ SWE-bench Verified and BrowseComp-Plus are analysed separately, on the evaluatio
 
 ### 8.2 TraceLab
 
-TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buckets of the $\Phi$ heatmap (section 3.2) and a reference replay for the spec model. Its numbers are not experiment-point inputs: many contexts exceed 40,960 tokens, and the tool wall waits include approval and network time. The [local run guide](../analysis/model/README.md) defines the reference filters and outputs.
+TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buckets of the $\Phi$ heatmap (section 3.2) and a reference replay for the spec model. Its numbers are not experiment-point inputs: many contexts exceed 40,960 tokens, and the tool wall waits include approval and network time.
+
+The heatmap uses raw append counts and token sums across the full release,
+including out-of-range rounds in the denominators. Each cell represents the
+geometric midpoint of the portion of the bucket that fits the modeled prefix.
+
+Replay uses unambiguous consecutive tool-only rounds whose prompt and output
+fit the context limit. The preceding prompt plus assistant output estimates the
+prefix; subtracting that prefix from the current prompt estimates the append.
+The wait spans the first tool emission to the last result. Missing timing,
+unequal tool and result counts, user messages, nonpositive growth and context
+overflow break windows. Each window starts with its prefix on D and no P cache
+or transfer handle. Only the first call uses the observed timestamp; subsequent
+calls follow the modeled turn times.
+
+The reference replay uses the exact per-resume cost to route rather than the
+fixed-context proxy table. The reference predictor uses earlier observations
+from the same provider, with global fallback when a tool has too little
+history, and labels historical appends against the fixed-context threshold.
+Its results are not Workstream 03 predictor measurements.
+
+The replay oracle uses the actual append and wait, but only the cache and
+handle state available when the warm-up would start. The predictor report
+prices hypothetical staging from that same launch point on the reactive
+timeline. It prices the unstaged alternative at tool return, when an earlier
+handle may have expired or a prefix may have been evicted.
+
+The spec replay sets mean P queueing to zero for the policies and the
+free-staging bound. It uses section 3.3's zero D transfer slowdown for route
+cost and section 7.2's worked coefficients for staging waste. LRU eviction
+changes later prefix costs; no fitted retention penalty is added. See the
+[local run guide](../analysis/model/README.md) for reproduction commands.
 
 ## 9 Report figures and tables
 
@@ -536,7 +580,7 @@ TraceLab ([tracelab/tracelab.md](tracelab/tracelab.md)) supplies the append buck
 
 ## 10 Scripts and steps
 
-Every script lives in `analysis/model/` and runs as `python -m analysis.model.<name>`. Outputs go to the gitignored `runs/model/`. The exception is `analysis/model/thresholds.yaml`, which is committed so the proxy finds it on every machine. Unit tests live in `tests/test_model_cost.py`.
+Every script lives in `analysis/model/` and runs as `uv run python -m analysis.model.<name>`. Outputs go to the gitignored `runs/model/`. The exception is `analysis/model/thresholds.yaml`, which is committed so the proxy finds it on every machine. Unit tests live in `tests/test_model_*.py`.
 
 | Script | Inputs | Outputs |
 |---|---|---|

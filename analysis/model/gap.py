@@ -3,6 +3,8 @@
 Replay interleaves windows on a modeled clock and tracks P cache retention and
 D handle validity separately per policy. The spec replay uses zero P queueing;
 TraceLab's native token accounting and wall waits are reference proxies only.
+Staging decisions see cache and handle state only at launch. The oracle also
+knows the append and wait, but cannot foresee cache changes before tool return.
 
 ``python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.jsonl.gz``
 """
@@ -26,7 +28,7 @@ from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
 
 from analysis.model import cost, spec
-from analysis.model.thresholds import exact_thresholds
+from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import ReplayWindow, ToolResume, read_tracelab
 
 POLICIES = ("upstream_offload", "decode_inline", "reactive", "stage_always", "predictive", "oracle")
@@ -46,12 +48,12 @@ class _PrefixCache:
         return self._entries.get(session, 0)
 
     def put(self, session: int, prefix_tokens: int) -> None:
-        aligned = prefix_tokens // self._block_tokens * self._block_tokens
-        aligned = max(aligned, self.get(session))
-        if not 0 < aligned <= self._capacity_tokens:
+        aligned_tokens = prefix_tokens // self._block_tokens * self._block_tokens
+        aligned_tokens = max(aligned_tokens, self.get(session))
+        if not 0 < aligned_tokens <= self._capacity_tokens:
             return
-        self._used_tokens += aligned - self._entries.pop(session, 0)
-        self._entries[session] = aligned
+        self._used_tokens += aligned_tokens - self._entries.pop(session, 0)
+        self._entries[session] = aligned_tokens
         while self._used_tokens > self._capacity_tokens:
             _, evicted_tokens = self._entries.popitem(last=False)
             self._used_tokens -= evicted_tokens
@@ -71,7 +73,7 @@ class _Stage:
 
 
 class _History:
-    def __init__(self, threshold_tokens: int) -> None:
+    def __init__(self, threshold_tokens: int | None) -> None:
         self._threshold_tokens = threshold_tokens
         self._global: deque[tuple[int, float]] = deque(maxlen=256)
         self._by_tool: dict[str, deque[tuple[int, float]]] = defaultdict(lambda: deque(maxlen=256))
@@ -82,11 +84,14 @@ class _History:
         candidates = [self._by_tool[tool] if len(self._by_tool[tool]) > 20 else self._global for tool in tools]
         history = max(candidates, key=self._probability)
         probability = self._probability(history)
-        benefit = sum(min(stage_s, max(0, wait_s - prediction_s)) for _, wait_s in history) / len(history)
-        return probability * benefit > (1 - probability) * waste_s
+        benefit_s = sum(min(stage_s, max(0, wait_s - prediction_s)) for _, wait_s in history) / len(history)
+        return probability * benefit_s > (1 - probability) * waste_s
 
     def _probability(self, history: deque[tuple[int, float]]) -> float:
-        return sum(n >= self._threshold_tokens for n, _ in history) / len(history)
+        threshold_tokens = self._threshold_tokens
+        if threshold_tokens is None:
+            return 0.0
+        return sum(append_tokens >= threshold_tokens for append_tokens, _ in history) / len(history)
 
     def observe(self, resume: ToolResume) -> None:
         observation = (resume.append_tokens, resume.wait_s)
@@ -111,28 +116,45 @@ class _Replay:
             b, spec.SPEC_WASTE_SLOWDOWN, spec.SPEC_LINK_UTILIZATION, spec.SPEC_UTILIZATION, spec.SPEC_SERVICE_CV
         )
         self.history: dict[str, _History] = {}
-        (self.threshold_tokens,) = exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])
+        self.threshold_tokens = (
+            exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])[0] if policy == "predictive" else None
+        )
 
     def schedule(self, time_s: float, event: Callable[[float], None]) -> None:
+        if not isfinite(time_s):
+            raise ValueError("replay event time exceeds the finite clock range")
         heappush(self.pending, (time_s, next(self.order), event))
 
     def missing(self, session: int, prefix_tokens: int, now_s: float) -> tuple[int, int]:
-        h = min(prefix_tokens, self.cache.get(session))
+        cached_tokens = min(prefix_tokens, self.cache.get(session))
         handle = self.handles.get(session)
-        g = handle.tokens if handle and now_s < handle.expiry_s else 0
-        return max(0, g - h), prefix_tokens - max(h, g)
+        covered_tokens = handle.tokens if handle and now_s < handle.expiry_s else 0
+        return max(0, covered_tokens - cached_tokens), prefix_tokens - max(cached_tokens, covered_tokens)
+
+    def _staged_cost(self, r: cost.Resume, work: cost.PrefixWork, wait_s: float) -> cost.Cost:
+        return cost.offload_cost(
+            self.p,
+            r,
+            cost.staging_exposure_s(work, wait_s, self.prediction_s),
+            prefix_transfer_s=work.transfer_s,
+        )
 
     def tool_call(self, window: ReplayWindow, session: int, index: int, now_s: float) -> None:
+        """Schedule one turn's launch, return and state updates on the replay clock."""
         turn = window.resumes[index]
         r = cost.Resume(turn.append_tokens, turn.prefix_tokens, self.b, spec.X_EVAL_TOKENS)
         inline = cost.inline_cost(self.p, r)
         ready = cost.offload_cost(self.p, r)
         long = ready.total_s <= inline.total_s
         stage: _Stage | None = None
+        launch_work: cost.PrefixWork | None = None
         returns_s = now_s + turn.wait_s
-        if window.provider not in self.history:
-            self.history[window.provider] = _History(self.threshold_tokens)
-        history = self.history[window.provider]
+        aligned_tokens = turn.prefix_tokens // self.p.block_tokens * self.p.block_tokens
+        history = None
+        if self.policy == "predictive":
+            if window.provider not in self.history:
+                self.history[window.provider] = _History(self.threshold_tokens)
+            history = self.history[window.provider]
 
         def finish_stage(_: float) -> None:
             assert stage is not None
@@ -140,21 +162,36 @@ class _Replay:
             stage.ready = True
 
         def start_stage(at_s: float) -> None:
-            nonlocal stage
-            if at_s >= returns_s:
+            nonlocal launch_work, stage
+            # A warm-up cannot produce reusable blocks if its aligned prefix will not fit.
+            if not 0 < aligned_tokens <= self.p.p_capacity_tokens:
                 return
-            h, m = self.missing(session, turn.prefix_tokens, at_s)
-            work = cost.prefix_work(self.p, turn.prefix_tokens, h, m, force_recompute=self.force_recompute)
+            handle_tokens, recompute_tokens = self.missing(session, turn.prefix_tokens, at_s)
+            work = cost.prefix_work(
+                self.p, turn.prefix_tokens, handle_tokens, recompute_tokens, force_recompute=self.force_recompute
+            )
             if not work.total_s:
                 return
-            waste = cost.staging_waste_s(work, *self.cw)
-            want = (
-                self.policy == "stage_always"
-                or (self.policy == "predictive" and history.decide(turn.tools, work.total_s, self.prediction_s, waste))
-                or (self.policy == "oracle" and long)
-            )
-            if not want:
+            if self.policy == "reactive":
+                launch_work = work
                 return
+            if history is not None:
+                waste_s = cost.staging_waste_s(work, *self.cw)
+                if not history.decide(turn.tools, work.total_s, self.prediction_s, waste_s):
+                    return
+            if self.policy == "oracle":
+                if not long:
+                    return
+                # 01_math_model.md section 7.2: Compare routes using the state visible at launch.
+                miss = (
+                    cost.prefix_work(self.p, turn.prefix_tokens, handle_tokens, recompute_tokens)
+                    if self.force_recompute
+                    else work
+                )
+                unstaged = cost.offload_cost(self.p, r, miss.total_s, prefix_transfer_s=miss.transfer_s)
+                if self._staged_cost(r, work, turn.wait_s).total_s >= min(inline.total_s, unstaged.total_s):
+                    return
+
             if work.pulled_tokens:
                 self.handles.pop(session, None)
             self.cache.get(session, touch=True)
@@ -162,30 +199,24 @@ class _Replay:
             self.schedule(stage.finish_s, finish_stage)
 
         def resume(at_s: float) -> None:
-            h, m = self.missing(session, turn.prefix_tokens, at_s)
-            miss = cost.prefix_work(self.p, turn.prefix_tokens, h, m)
+            handle_tokens, recompute_tokens = self.missing(session, turn.prefix_tokens, at_s)
+            miss = cost.prefix_work(self.p, turn.prefix_tokens, handle_tokens, recompute_tokens)
             unstaged = cost.offload_cost(self.p, r, miss.total_s, prefix_transfer_s=miss.transfer_s)
-            aligned = turn.prefix_tokens // self.p.block_tokens * self.p.block_tokens
-            reusable = stage is not None and (
-                self.cache.get(session) >= aligned if stage.ready else aligned <= self.p.p_capacity_tokens
-            )
+            reusable = stage is not None and (not stage.ready or self.cache.get(session) >= aligned_tokens)
             used = bool(long and reusable)
             offload = self.policy == "upstream_offload" or (
                 self.policy != "decode_inline" and (used or unstaged.total_s <= inline.total_s)
             )
-            extra_s = wasted_s = 0.0
             if used and stage is not None:
                 extra_s = max(0.0, stage.finish_s - at_s)
                 chosen = cost.offload_cost(self.p, r, extra_s, prefix_transfer_s=stage.work.transfer_s)
             elif offload:
-                extra_s = miss.total_s
                 chosen = unstaged
                 if miss.pulled_tokens:
                     self.handles.pop(session, None)
             else:
                 chosen = inline
-            if stage is not None and not used:
-                wasted_s = cost.staging_waste_s(stage.work, *self.cw)
+            wasted_s = cost.staging_waste_s(stage.work, *self.cw) if stage is not None and not used else 0.0
             if offload:
                 self.cache.get(session, touch=True)
 
@@ -194,20 +225,11 @@ class _Replay:
             base = min(inline.total_s, base_offload)
             misroute_s = (base_offload if offload else inline.total_s) - base
             exposed_s = chosen.total_s - ready.total_s if offload else 0.0
-            if self.policy == "reactive":
-                warmup = cost.prefix_work(self.p, turn.prefix_tokens, h, m, force_recompute=self.force_recompute)
-                gain_s = (
-                    min(inline.total_s, unstaged.total_s)
-                    - cost.offload_cost(
-                        self.p,
-                        r,
-                        cost.staging_exposure_s(warmup, turn.wait_s, self.prediction_s),
-                        prefix_transfer_s=warmup.transfer_s,
-                    ).total_s
-                )
-                waste_s = cost.staging_waste_s(warmup, *self.cw)
-            else:
-                gain_s = waste_s = 0.0
+            gain_s = waste_s = 0.0
+            if launch_work is not None:
+                # 01_math_model.md section 7.2: Price staged work at launch and the alternatives at return.
+                gain_s = min(inline.total_s, unstaged.total_s) - self._staged_cost(r, launch_work, turn.wait_s).total_s
+                waste_s = cost.staging_waste_s(launch_work, *self.cw)
             self.rows.append(
                 {
                     "provider": window.provider,
@@ -218,8 +240,8 @@ class _Replay:
                     "append_tokens": turn.append_tokens,
                     "prefix_tokens": turn.prefix_tokens,
                     "wait_s": turn.wait_s,
-                    "handle_tokens": h,
-                    "recompute_tokens": m,
+                    "handle_tokens": handle_tokens,
+                    "recompute_tokens": recompute_tokens,
                     "missing_s": miss.total_s,
                     "long": long,
                     "staged": stage is not None,
@@ -237,14 +259,14 @@ class _Replay:
                     "counterfactual_waste_s": waste_s,
                 }
             )
-            if self.policy == "predictive":
+            if history is not None:
                 history.observe(turn)
 
             prompt_tokens = turn.prefix_tokens + turn.append_tokens
             end_tokens = prompt_tokens + turn.output_tokens
             response_s = at_s + chosen.resume_s
-            decode = cost.decode_s(self.p, cost.Resume(0, end_tokens, self.b, spec.X_EVAL_TOKENS))
-            done_s = response_s + max(0, turn.output_tokens - 1) * decode
+            decode_s = cost.decode_s(self.p, cost.Resume(0, end_tokens, self.b, spec.X_EVAL_TOKENS))
+            done_s = response_s + max(0, turn.output_tokens - 1) * decode_s
 
             def finish(_: float) -> None:
                 if offload:
@@ -258,9 +280,59 @@ class _Replay:
                 self.schedule(response_s, lambda _: self.cache.put(session, prompt_tokens))
             self.schedule(done_s, finish)
 
-        if self.policy in ("stage_always", "predictive", "oracle"):
-            self.schedule(now_s + self.prediction_s, start_stage)
+        launch_s = now_s + self.prediction_s
+        if self.policy in ("reactive", "stage_always", "predictive", "oracle") and launch_s < returns_s:
+            self.schedule(launch_s, start_stage)
         self.schedule(returns_s, resume)
+
+
+def _finite_seconds(value: float) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_delay(value: float) -> bool:
+    return _finite_seconds(value) and value >= 0
+
+
+def _validate_windows(windows: tuple[ReplayWindow, ...], context_limit_tokens: int) -> None:
+    if not isinstance(windows, tuple) or not windows:
+        raise ValueError("replay needs a nonempty tuple of windows")
+    for window in windows:
+        if (
+            not isinstance(window, ReplayWindow)
+            or not isinstance(window.provider, str)
+            or not window.provider
+            or not _finite_seconds(window.start_s)
+            or not isinstance(window.resumes, tuple)
+            or not window.resumes
+        ):
+            raise ValueError("replay windows need a provider, a finite start and a nonempty tuple of resumes")
+        previous_end_tokens: int | None = None
+        for turn in window.resumes:
+            if not isinstance(turn, ToolResume):
+                raise ValueError("replay windows must contain tool resumes")
+            counts = (turn.prefix_tokens, turn.append_tokens, turn.output_tokens)
+            if any(type(tokens) is not int or tokens < 0 for tokens in counts) or turn.append_tokens == 0:
+                raise ValueError("resume token counts must be nonnegative integers with a positive append")
+            end_tokens = sum(counts)
+            if end_tokens > context_limit_tokens or (
+                previous_end_tokens is not None and turn.prefix_tokens != previous_end_tokens
+            ):
+                raise ValueError("expected contiguous context-fitting tool resumes")
+            if not _valid_delay(turn.wait_s):
+                raise ValueError("tool waits must be finite and nonnegative")
+            if (
+                not isinstance(turn.tools, tuple)
+                or not turn.tools
+                or any(not isinstance(tool, str) or not tool for tool in turn.tools)
+            ):
+                raise ValueError("tool resumes need a nonempty tuple of tool names")
+            previous_end_tokens = end_tokens
 
 
 def replay(
@@ -275,31 +347,44 @@ def replay(
     """Replay append-only windows and return one cost and loss breakdown per resume.
 
     Windows start at their reference timestamps; subsequent turns use modeled
-    TTFT, decode time and recorded waits. Invalid windows, policies, or launch
-    delays raise ``ValueError``. The bound never includes a prefix refresh,
-    staging waste or queueing.
+    TTFT, decode time and recorded waits. The free-staging bound excludes
+    prefix refresh, staging waste and queueing.
+
+    Args:
+        p: Serving point that can accommodate the reference victim context.
+        windows: Nonempty tuple of append-only windows. Each window has a
+            provider, a finite Unix start time and at least one tool resume.
+            Resumes have contiguous integer token counts within the context
+            limit, positive appends, nonempty tool names and finite nonnegative
+            waits in seconds.
+        b: Number of active decode victims, from zero to one below the iteration
+            token budget.
+        policy: One of ``POLICIES``.
+        prediction_s: Finite nonnegative delay from tool call to staging launch.
+        force_recompute: Recompute warm-ups without pulling from D.
+
+    Returns:
+        Rows in modeled return order, with window and turn indices, per-resume
+        token counts, route decisions and cost, bound and loss columns in
+        seconds. The reactive rows also report the signed staging gain and
+        waste from a hypothetical launch in the reactive timeline. Both are
+        zero if no work could launch.
+
+    Raises:
+        ValueError: If replay inputs violate these constraints or the modeled
+            clock leaves the finite range.
     """
-    if policy not in POLICIES or not isfinite(prediction_s) or prediction_s < 0:
-        raise ValueError("invalid policy or prediction delay")
-    if not windows:
-        raise ValueError("replay needs at least one window")
-    for window in windows:
-        if not window.resumes or not isfinite(window.start_s):
-            raise ValueError("replay windows need a finite start and nonempty resumes")
-        previous_end = window.resumes[0].prefix_tokens
-        for turn in window.resumes:
-            end = turn.prefix_tokens + turn.append_tokens + turn.output_tokens
-            if (
-                turn.prefix_tokens != previous_end
-                or turn.append_tokens <= 0
-                or turn.output_tokens < 0
-                or end > p.context_limit_tokens
-                or not isfinite(turn.wait_s)
-                or turn.wait_s < 0
-                or not turn.tools
-            ):
-                raise ValueError("expected contiguous context-fitting tool resumes with finite nonnegative waits")
-            previous_end = end
+    if not isinstance(p, cost.Parameters) or p.context_limit_tokens < spec.X_EVAL_TOKENS:
+        raise ValueError("serving parameters must accommodate the reference victim context")
+    if type(b) is not int or not 0 <= b < p.budget_tokens:
+        raise ValueError("decode victim count must be an integer within the iteration token budget")
+    if not isinstance(policy, str) or policy not in POLICIES:
+        raise ValueError("unknown replay policy")
+    if not _valid_delay(prediction_s):
+        raise ValueError("prediction delay must be finite and nonnegative")
+    if type(force_recompute) is not bool:
+        raise ValueError("force_recompute must be a boolean")
+    _validate_windows(windows, p.context_limit_tokens)
 
     engine = _Replay(p, b, policy, prediction_s, force_recompute)
     origin_s = min(w.start_s for w in windows)
@@ -311,22 +396,23 @@ def replay(
     return pd.DataFrame(engine.rows)
 
 
-def _cdf(out: Path, reactive: pd.DataFrame, tables: dict[int, int], prediction_s: float) -> None:
+def _cdf(out: Path, reactive: pd.DataFrame, tables: dict[int, int | None], prediction_s: float) -> None:
     fig = Figure(figsize=(11, 6), layout="constrained")
     FigureCanvasAgg(fig)
     a, w = fig.subplots(1, 2)
     for provider, rows in reactive.loc[reactive["b"] == spec.LOADS[0]].groupby("provider"):
-        n = np.sort(rows["append_tokens"])
-        waits = np.sort(rows["wait_s"])
-        a.step(n, np.arange(1, len(n) + 1) / len(n), label=f"{provider} resumes")
-        a.step(n, np.cumsum(n) / sum(n), ls=":", label=f"{provider} tokens")
-        w.step(waits, np.arange(1, len(waits) + 1) / len(waits), label=provider)
-    for b, threshold in tables.items():
-        a.axvline(threshold, ls="--", label=f"$L^*_0$, b={b}")
+        append_tokens = np.sort(rows["append_tokens"])
+        waits_s = np.sort(rows["wait_s"])
+        a.step(append_tokens, np.arange(1, len(append_tokens) + 1) / len(append_tokens), label=f"{provider} resumes")
+        a.step(append_tokens, np.cumsum(append_tokens) / sum(append_tokens), ls=":", label=f"{provider} tokens")
+        w.step(waits_s, np.arange(1, len(waits_s) + 1) / len(waits_s), label=provider)
+    for b, threshold_tokens in tables.items():
+        if threshold_tokens is not None:
+            a.axvline(threshold_tokens, ls="--", label=f"$L^*_0$, b={b}")
         long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
         if not long.empty:
-            refresh = long["missing_s"].median()
-            w.axvline(prediction_s + refresh, ls="--", label=f"Prediction + median refresh, b={b}")
+            refresh_s = long["missing_s"].median()
+            w.axvline(prediction_s + refresh_s, ls="--", label=f"Prediction + median refresh, b={b}")
     a.set(xscale="log", xlabel="Net append (tokens)", ylabel="Cumulative share", title="Appends")
     w.set(xscale="symlog", xlabel="Tool wall wait (s)", title="Waits")
     for ax in (a, w):
@@ -345,36 +431,47 @@ def _win_region(
     for i, b in enumerate(spec.LOADS):
         load_rows = reactive.loc[reactive["b"] == b]
         long = load_rows.loc[load_rows["long"]]
-        h, m = map(int, long[["handle_tokens", "recompute_tokens"]].median()) if not long.empty else (0, 8192)
-        for j, (name, point, h_tokens, m_tokens) in enumerate(
+        median_handle_tokens, median_recompute_tokens = (
+            map(int, long[["handle_tokens", "recompute_tokens"]].median()) if not long.empty else (0, 8192)
+        )
+        for j, (name, point, handle_tokens, recompute_tokens) in enumerate(
             (
-                ("Qwen3 reference median", p, h, m),
+                ("Qwen3 reference median", p, median_handle_tokens, median_recompute_tokens),
                 ("Qwen3 pull-only", p, 8192, 0),
                 ("Llama-3.1-8B / 400G", llama, 8192, 0),
             )
         ):
             ax = axes[i, j]
-            x = max(spec.X_EVAL_TOKENS, h_tokens + m_tokens)
-            append = np.geomspace(10, point.context_limit_tokens - x, 120).astype(int)
-            wait = np.geomspace(0.001, max(30.0, prediction_s * 2), 100)
-            miss = cost.prefix_work(point, x, h_tokens, m_tokens)
-            warmup = cost.prefix_work(point, x, h_tokens, m_tokens, force_recompute=force_recompute)
-            advantage = []
-            for n in append:
-                r = cost.Resume(int(n), x, b, spec.X_EVAL_TOKENS)
-                ready_s = cost.offload_cost(point, r).total_s
-                reactive_s = min(cost.inline_cost(point, r).total_s, ready_s + miss.total_s)
-                advantage.append(reactive_s - ready_s)
-            exposed_s = np.maximum(0, prediction_s + warmup.total_s - wait) if warmup.total_s else np.zeros_like(wait)
-            gain = np.maximum(0, np.asarray(advantage)[:, None] - exposed_s[None, :])
-            gain[:, wait <= prediction_s] = 0.0
-            image = ax.pcolormesh(wait, append, gain * 1000, cmap="Blues", shading="auto")
+            prefix_tokens = max(spec.X_EVAL_TOKENS, handle_tokens + recompute_tokens)
+            append_tokens = np.geomspace(10, point.context_limit_tokens - prefix_tokens, 120).astype(int)
+            waits_s = np.geomspace(0.001, max(30.0, prediction_s * 2), 100)
+            miss = cost.prefix_work(point, prefix_tokens, handle_tokens, recompute_tokens)
+            warmup = cost.prefix_work(
+                point, prefix_tokens, handle_tokens, recompute_tokens, force_recompute=force_recompute
+            )
+            advantage_s = []
+            # 01_math_model.md section 7.4: Subtract the staged route's cost from the best unstaged route.
+            for n_tokens in append_tokens:
+                r = cost.Resume(int(n_tokens), prefix_tokens, b, spec.X_EVAL_TOKENS)
+                unstaged_s = cost.offload_cost(point, r, miss.total_s, prefix_transfer_s=miss.transfer_s).total_s
+                reactive_s = min(cost.inline_cost(point, r).total_s, unstaged_s)
+                staged_ready_s = cost.offload_cost(point, r, prefix_transfer_s=warmup.transfer_s).total_s
+                advantage_s.append(reactive_s - staged_ready_s)
+            exposed_s = (
+                np.maximum(0, prediction_s + warmup.total_s - waits_s) if warmup.total_s else np.zeros_like(waits_s)
+            )
+            gain_s = np.maximum(0, np.asarray(advantage_s)[:, None] - exposed_s[None, :])
+            gain_s[:, waits_s <= prediction_s] = 0.0
+            image = ax.pcolormesh(waits_s, append_tokens, gain_s * 1000, cmap="Blues", shading="auto")
             fig.colorbar(image, ax=ax, label="Gain (ms)")
-            hist, _, _ = np.histogram2d(load_rows["wait_s"], load_rows["append_tokens"], bins=(wait, np.unique(append)))
+            append_edges_tokens = np.unique(append_tokens)
+            hist, _, _ = np.histogram2d(
+                load_rows["wait_s"], load_rows["append_tokens"], bins=(waits_s, append_edges_tokens)
+            )
             if hist.max() > 0:
                 ax.pcolormesh(
-                    wait,
-                    np.unique(append),
+                    waits_s,
+                    append_edges_tokens,
                     np.ma.masked_equal(hist.T, 0),
                     alpha=0.25,
                     cmap="Oranges",
@@ -385,7 +482,7 @@ def _win_region(
                 yscale="log",
                 xlabel="Wait (s)",
                 ylabel="Append (tokens)",
-                title=f"{name}, b={b}\nmissing: {h_tokens:,} pulled / {m_tokens:,} recomputed",
+                title=f"{name}, b={b}\nmissing: {handle_tokens:,} pulled / {recompute_tokens:,} recomputed",
             )
     fig.suptitle("F-M4 · Best available baseline versus staged oracle; orange = TraceLab reference density")
     fig.savefig(out / "F-M4_win_region.png", dpi=150)
@@ -415,21 +512,22 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         frame = reactive.loc[reactive["b"] == b]
         base_rate = frame["long"].mean()
         # 01_math_model.md section 7.3: Use reactive prefix states for both expectations.
-        benefit = frame.loc[frame["long"], "counterfactual_gain_s"].mean()
-        waste = frame.loc[~frame["long"], "counterfactual_waste_s"].mean()
+        benefit_s = frame.loc[frame["long"], "counterfactual_gain_s"].mean()
+        waste_s = frame.loc[~frame["long"], "counterfactual_waste_s"].mean()
         pi_min = None
-        if isfinite(benefit) and benefit > 0 and isfinite(waste):
-            pi_min = waste / (benefit + waste)
+        if isfinite(benefit_s) and benefit_s > 0 and isfinite(waste_s):
+            pi_min = waste_s / (benefit_s + waste_s)
             precision = np.linspace(0.01, 1, 100)
             recall = np.linspace(0, 1, 101)
-            closed = recall[:, None] * (1 - (1 - precision) / precision * waste / benefit)[None, :]
+            # 01_math_model.md section 7.3: Evaluate the gain fraction over precision and recall.
+            closed = recall[:, None] * (1 - (1 - precision) / precision * waste_s / benefit_s)[None, :]
             image = ax.contourf(precision, recall, np.maximum(closed, 0), np.linspace(0, 1, 11), cmap="Blues")
             fig.colorbar(image, ax=ax, label="Fraction of gap closed")
             ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
         else:
             reason = (
                 "No positive mean staging gain"
-                if isfinite(benefit) and isfinite(waste)
+                if isfinite(benefit_s) and isfinite(waste_s)
                 else "Insufficient long/short reference data"
             )
             ax.text(0.5, 0.5, reason, ha="center", transform=ax.transAxes)
@@ -444,8 +542,8 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
             {
                 "b": b,
                 "p_long": base_rate,
-                "mean_gain_s": benefit,
-                "mean_waste_s": waste,
+                "mean_gain_s": benefit_s,
+                "mean_waste_s": waste_s,
                 "break_even_precision": pi_min,
                 "reference_precision": pi,
                 "reference_recall": rho,
@@ -465,7 +563,7 @@ def main() -> None:
     parser.add_argument("--prediction-s", type=float, default=0.0)
     parser.add_argument("--stage-mode", choices=("pull", "recompute"), default="pull")
     args = parser.parse_args()
-    if not isfinite(args.prediction_s) or args.prediction_s < 0:
+    if not _valid_delay(args.prediction_s):
         parser.error("--prediction-s must be finite and nonnegative")
     p = spec.spec_parameters()
     trace = read_tracelab(args.tracelab, p.context_limit_tokens)

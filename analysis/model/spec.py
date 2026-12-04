@@ -1,7 +1,8 @@
 """Own the pinned model input and uncalibrated hardware and serving assumptions.
 
-Load the checked-in model shape locally; no network or GPU is needed. The
-comparison points hold serving parameters constant to isolate model and hardware.
+Validate the checked-in Qwen snapshot before deriving the dense BF16 runtime
+shape. The cost model receives validated parameters without needing a network
+or GPU. Comparison points hold serving settings constant except for hardware.
 """
 
 from __future__ import annotations
@@ -22,29 +23,66 @@ SPEC_SERVICE_CV = 1.0
 SPEC_HANDLE_TTL_S = 450.0
 
 
-def spec_parameters() -> Parameters:
-    """Load the Qwen3-1.7B runtime shape and return the A40 spec point."""
-    # https://huggingface.co/Qwen/Qwen3-1.7B/blob/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/config.json
-    config = json.loads(Path(__file__).with_name("qwen3_1_7b.json").read_text())
-    hidden, intermediate = config["hidden_size"], config["intermediate_size"]
-    layers, head_dim = config["num_hidden_layers"], config["head_dim"]
-    heads, kv_heads = config["num_attention_heads"], config["num_key_value_heads"]
-    if not config["tie_word_embeddings"] or config["attention_bias"] or config["torch_dtype"] != "bfloat16":
-        raise ValueError("the spec point requires tied BF16 weights and bias-free attention")
+def _positive_dimension(config: dict[str, object], name: str) -> int:
+    value = config.get(name)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer in the Qwen snapshot")
+    return value
 
-    # Count the embedding/LM-head matrix once, and include the Q/K and RMS norms.
+
+def _read_model_shape(path: Path) -> tuple[Model, int]:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("the Qwen snapshot must be a JSON object")
+    if (
+        config.get("tie_word_embeddings") is not True
+        or config.get("attention_bias") is not False
+        or config.get("torch_dtype") != "bfloat16"
+    ):
+        raise ValueError("the Qwen snapshot must declare tied BF16 weights and bias-free attention")
+
+    hidden = _positive_dimension(config, "hidden_size")
+    intermediate = _positive_dimension(config, "intermediate_size")
+    layers = _positive_dimension(config, "num_hidden_layers")
+    head_dim = _positive_dimension(config, "head_dim")
+    heads = _positive_dimension(config, "num_attention_heads")
+    kv_heads = _positive_dimension(config, "num_key_value_heads")
+    vocab_size = _positive_dimension(config, "vocab_size")
+    context_limit_tokens = _positive_dimension(config, "max_position_embeddings")
+
+    # 01_math_model.md section 1.2: Count the tied matrix once and include the Q/K and RMS norms.
     attention = 2 * hidden * (heads + kv_heads) * head_dim
     mlp = 3 * hidden * intermediate
     norms = 2 * hidden + 2 * head_dim
-    parameters = layers * (attention + mlp + norms) + config["vocab_size"] * hidden + hidden
-    model = Model(parameters, layers, heads, kv_heads, head_dim)
+    parameters = layers * (attention + mlp + norms) + vocab_size * hidden + hidden
+    return Model(parameters, layers, heads, kv_heads, head_dim), context_limit_tokens
 
-    # https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a40/proviz-print-nvidia-a40-datasheet-us-nvidia-1469713-r8-web.pdf
-    return Parameters(model, 149.7e12, 696e9, 32e9, context_limit_tokens=config["max_position_embeddings"])
+
+def spec_parameters() -> Parameters:
+    """Load the pinned Qwen3-1.7B snapshot for the uncalibrated A40 serving point.
+
+    Returns:
+        Validated serving parameters with rates in SI units and context in tokens.
+
+    Raises:
+        OSError: If the checked-in snapshot cannot be read.
+        ValueError: If the snapshot is malformed or violates the model assumptions.
+    """
+    model, context_limit_tokens = _read_model_shape(Path(__file__).with_name("qwen3_1_7b.json"))
+    # 01_math_model.md section 1.3: Use the A40 datasheet and per-direction PCIe bandwidth.
+    return Parameters(model, 149.7e12, 696e9, 32e9, transfer_slowdown=0.0, context_limit_tokens=context_limit_tokens)
 
 
 def comparison_points() -> dict[str, Parameters]:
-    """Return the five section 1.3 rooflines, including the uncalibrated experiment point."""
+    """Return the five uncalibrated rooflines from section 1.3.
+
+    Returns:
+        Serving parameters keyed by model and hardware display name.
+
+    Raises:
+        OSError: If the checked-in snapshot cannot be read.
+        ValueError: If the snapshot is malformed or violates the model assumptions.
+    """
     p = spec_parameters()
     # https://huggingface.co/Qwen/Qwen3-{0.6B,4B,8B}/tree/main
     # https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
