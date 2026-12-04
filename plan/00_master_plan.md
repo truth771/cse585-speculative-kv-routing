@@ -20,7 +20,7 @@ An agent session alternates model turns with tool calls, and each tool result is
   - vLLM's multi-turn disaggregation proxy prefills every new turn on the prefill instance (P), then moves the KV cache to the decode instance (D). A short append pays a P round trip and a KV transfer for nothing.
   - Keeping every resume on D makes a long append prefill on D, which stalls the other decodes there.
 - **Reactive routing still waits.** Routing on the actual length at tool return picks the right instance. A long append then waits while P catches up on the session's prefix.
-- **Prediction hides the wait.** The proxy predicts each tool call's output length while the tool runs, and brings P's prefix up to date during the wait for calls predicted long. The route at tool return still uses the actual length, so a misprediction costs efficiency, never correctness.
+- **Prediction hides the wait.** The proxy predicts each turn's append length while the tool runs, and brings P's prefix up to date during the wait for turns predicted long. The route at tool return still uses the actual length, so a misprediction costs efficiency, never correctness.
 
 ## System overview
 

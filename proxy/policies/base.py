@@ -1,0 +1,236 @@
+"""Define the inputs, outputs, and rules shared by the routing policies.
+
+Policies consume immutable snapshots and return decisions. The server owns
+session changes and executes the selected route. Warm-up predictions do not
+replace the actual append length used at resume.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import StrEnum
+from statistics import median
+from typing import ClassVar
+
+from proxy.cost import CostModel, StageInputs
+from proxy.records import HandleState, Reason, StageState
+
+
+class Phase(StrEnum):
+    """Identify a worker phase in a route plan."""
+
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    """Describe worker order and D-handle use for a completion.
+
+    Attributes:
+        label: Public route label.
+        reason: Reason the policy chose the route.
+        thresholds: Staged and unstaged append thresholds, if evaluated.
+    """
+
+    label: str
+    reason: Reason
+    thresholds: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a label that does not describe a supported worker sequence."""
+        if self.label not in {"P>D", "D>P>D", "D", "Pstaged>D"}:
+            raise ValueError(f"unknown route: {self.label}")
+
+    @property
+    def phases(self) -> tuple[Phase, ...]:
+        """Return the ordered HTTP calls; the first D in ``D>P>D`` is a KV source."""
+        return (Phase.DECODE,) if self.label == "D" else (Phase.PREFILL, Phase.DECODE)
+
+
+@dataclass(frozen=True)
+class ValidatedRequest:
+    """Hold the routing inputs validated by the request handler.
+
+    Attributes:
+        kind: Initial, resume, or final request.
+        n: Actual appended tokens.
+        m_h: Missing tokens covered by the D handle.
+        m_r: Remaining missing prefix tokens.
+        b: Current decode batch.
+        handle_state: D handle state.
+        staging_state: Worker progress for the previous turn's warm-up, if any.
+        prefix_mismatch: Whether reuse was invalidated.
+    """
+
+    kind: str
+    n: int
+    m_h: int = 0
+    m_r: int = 0
+    b: int = 0
+    handle_state: HandleState = HandleState.ABSENT
+    staging_state: StageState | None = None
+    prefix_mismatch: bool = False
+
+
+@dataclass(frozen=True)
+class OracleTruth:
+    """Hold replay ground truth visible only to the oracle policy.
+
+    Attributes:
+        new_tokens: Exact appended length.
+        wait_s: Scaled replay tool wait.
+    """
+
+    new_tokens: int
+    wait_s: float
+
+
+@dataclass(frozen=True)
+class ToolEvent:
+    """Hold the inputs a policy needs to decide whether to stage.
+
+    Attributes:
+        categories: Position-matched tool categories.
+        b: Decode batch at decision time.
+        m_h: Missing prefix tokens covered by a valid D handle.
+        m_r: Remaining missing tokens.
+        mode: Eligible warm-up mechanism.
+        oracle: Ground truth, available only to oracle.
+        t_pred_s: Time elapsed since the tool call reached the proxy.
+    """
+
+    categories: tuple[str | None, ...]
+    b: int
+    m_h: int
+    m_r: int
+    mode: str
+    oracle: OracleTruth | None = None
+    t_pred_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class StageDecision:
+    """Hold a pure staging decision and the estimates that explain it.
+
+    Attributes:
+        stage: Whether to request a warm-up.
+        reason: Decision reason code.
+        mode: Requested warm-up mechanism.
+        source: Predictor history source.
+        history_n: Number of entries in the selected history.
+        p_long: Estimated probability of a long append.
+        wait_q50_s: Median estimated tool wait.
+        wait_cover_prob: Estimated probability of covering the warm-up.
+        l_star_0: Staged cutoff used to classify appends, in tokens.
+    """
+
+    stage: bool
+    reason: Reason
+    mode: str | None = None
+    source: str | None = None
+    history_n: int | None = None
+    p_long: float | None = None
+    wait_q50_s: float | None = None
+    wait_cover_prob: float | None = None
+    l_star_0: float | None = None
+
+    @classmethod
+    def no(cls, reason: Reason = Reason.POLICY, *, l_star_0: float | None = None) -> StageDecision:
+        """Return a decision that does not request a warm-up."""
+        return cls(False, reason, l_star_0=l_star_0)
+
+
+class Policy(ABC):
+    """Provide worker-independent decisions without mutating session state."""
+
+    name: ClassVar[str]
+
+    @abstractmethod
+    def route(self, req: ValidatedRequest) -> RoutePlan:
+        """Return the route given the validated per-request snapshot."""
+
+    def decide_staging(self, event: ToolEvent) -> StageDecision:
+        """Return the default no-staging decision."""
+        return StageDecision.no()
+
+
+class StagingPolicy(Policy):
+    """Share actual-length resume routing across policies that can stage."""
+
+    def __init__(self, cost: CostModel) -> None:
+        """Bind the final-route thresholds."""
+        self.cost = cost
+
+    def route(self, req: ValidatedRequest) -> RoutePlan:
+        """Return the route given the actual append and staging state."""
+        return final_route(self.cost, req)
+
+
+def estimated_decision(
+    cost: CostModel,
+    event: ToolEvent,
+    p_long: float,
+    waits_s: tuple[float, ...],
+    source: str,
+    history_n: int,
+    *,
+    l_star_0: float,
+) -> StageDecision:
+    """Score empirical or oracle estimates using the same staging cost model."""
+    if not waits_s:
+        return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long, l_star_0=l_star_0)
+
+    inputs = StageInputs(
+        b=event.b,
+        m_h=event.m_h,
+        m_r=event.m_r,
+        p_long=p_long,
+        waits_s=waits_s,
+        mode=event.mode,
+        t_pred_s=event.t_pred_s,
+    )
+    stage, reason = cost.should_stage(inputs)
+
+    stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
+    cover = sum(wait_s >= event.t_pred_s + stage_s for wait_s in waits_s) / len(waits_s)
+
+    return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover, l_star_0)
+
+
+def initial_route(req: ValidatedRequest) -> RoutePlan | None:
+    """Return a compulsory fresh prefill for first or mismatched requests."""
+    if req.prefix_mismatch:
+        return RoutePlan("P>D", Reason.PREFIX_MISMATCH)
+
+    if req.kind == "initial":
+        return RoutePlan("P>D", Reason.INITIAL)
+    return None
+
+
+def offload(req: ValidatedRequest, thresholds: tuple[float, float] | None = None) -> RoutePlan:
+    """Return the offload route for the available handle state."""
+    if req.handle_state == HandleState.VALID:
+        return RoutePlan("D>P>D", Reason.HANDLE_VALID, thresholds)
+    return RoutePlan("P>D", Reason.NO_HANDLE, thresholds)
+
+
+def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True) -> RoutePlan:
+    """Select a resume route using actual tokens and the staging outcome."""
+    if compulsory := initial_route(req):
+        return compulsory
+
+    thresholds = cost.final_thresholds(req.b, req.m_h, req.m_r)
+    l_star_0, l_star_m = thresholds
+
+    if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
+        if req.n < l_star_0:
+            return RoutePlan("D", Reason.SHORT, thresholds)
+        if req.staging_state == StageState.FAILED:
+            return RoutePlan("P>D", Reason.WARMUP_FAILED, thresholds)
+        return RoutePlan("Pstaged>D", Reason.STAGED, thresholds)
+
+    if req.n < l_star_m:
+        return RoutePlan("D", Reason.SHORT, thresholds)
+    return offload(req, thresholds)

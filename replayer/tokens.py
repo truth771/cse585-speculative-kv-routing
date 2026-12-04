@@ -110,6 +110,7 @@ class ChatTokenizer:
             raise ValueError(f"tokenizer {name_or_path} has no chat template")
 
         self.name = name_or_path
+        self.revision = revision
         self.hf = tokenizer
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)

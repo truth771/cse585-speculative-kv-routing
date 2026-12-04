@@ -1,0 +1,540 @@
+"""Verify proxy failure reporting and resource cleanup at the ASGI boundary."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from starlette.types import Message, Scope
+
+from common.config import REPO_ROOT, ROUTE_HEADER
+from common.util import read_jsonl
+from proxy import server
+from proxy.records import Load
+from replayer.replay import CompletionClient, ReplayOptions, RequestFailed
+
+pytestmark = pytest.mark.anyio
+ConfigFactory = Callable[..., dict[str, Any]]
+
+TOKEN = b'data: {"choices":[{"text":"x","token_ids":[2]}]}\n\n'
+FINISH = b'data: {"choices":[{"index":0,"text":"","finish_reason":"stop"}]}\n\n'
+USAGE = b'data: {"choices":[],"usage":{"prompt_tokens":1}}\n\n'
+DONE = b"data: [DONE]\n\n"
+P_EXPORT = {
+    "do_remote_prefill": True,
+    "do_remote_decode": False,
+    "remote_engine_id": "P",
+    "remote_request_id": "prefill",
+    "remote_block_ids": [[0]],
+    "remote_port": 5600,
+}
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _meta(session_id: str = "test") -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "turn_idx": 0,
+        "request_kind": "initial",
+        "prompt_len": 1,
+        "new_tokens": 1,
+    }
+
+
+def _initial(session_id: str = "test") -> dict[str, Any]:
+    return {"model": "qwen", "prompt": [1], "return_token_ids": True, "stream": True, "agentic": _meta(session_id)}
+
+
+class _TrackingTransport(httpx.MockTransport):
+    closed = False
+
+    async def aclose(self) -> None:
+        self.closed = True
+        await super().aclose()
+
+
+@pytest.mark.parametrize(
+    ("stream", "error"),
+    [
+        (TOKEN, "ended without"),
+        (DONE, "requires one completed choice"),
+        (TOKEN + FINISH + DONE.rstrip(b"\n"), "ended without"),
+        (TOKEN + FINISH + DONE[:-1], "must end with an SSE delimiter"),
+        (TOKEN + FINISH + "data: [DONE]\u2028\u2028".encode(), "ended without"),
+        (TOKEN + FINISH[:-1] + DONE, "one data line per SSE event"),
+        (USAGE + DONE, "requires one completed choice"),
+        (TOKEN + DONE, "requires one completed choice"),
+        (TOKEN + b'data: {"choices":[{"index":0},{"index":1}]}\n\n' + FINISH + DONE, "one choice per chunk"),
+        (TOKEN + b'data: {"choices":[{"index":1,"finish_reason":"stop"}]}\n\n' + DONE, "choice index 0"),
+        (TOKEN + FINISH + TOKEN + DONE, "after its finish reason"),
+        (TOKEN + FINISH + FINISH + DONE, "after its finish reason"),
+        (TOKEN + b"data: [BROKEN]\n\n" + DONE, "invalid decode event"),
+        (TOKEN + b"data:[DONE]\n\n", "invalid decode event"),
+        (TOKEN + b"data: {incomplete\n\n" + DONE, "invalid decode event"),
+        (TOKEN + b'data: {"choices":[{"token_ids":[-1]}]}\n\n' + DONE, "nonnegative integers"),
+        (TOKEN + b'data: {"choices":[{"text":"y"}]}\n\n' + DONE, "omitted token IDs"),
+        (TOKEN + b'data: {"choices":[{"text":"y","token_ids":[]}]}\n\n' + DONE, "omitted token IDs"),
+        (TOKEN + b'data: {"choices":[{"delta":{"token_ids":[3]}}]}\n\n' + DONE, "omitted token IDs"),
+        (TOKEN + b'data: {"error":"worker failed","choices":[]}\n\n' + DONE, "worker failed"),
+    ],
+)
+async def test_existing_replayer_raises_request_failed_for_unsuccessful_stream(
+    cfg_factory: ConfigFactory, tmp_path: Path, stream: bytes, error: str
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=stream)
+
+    path = tmp_path / "decisions.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    replay = CompletionClient(ReplayOptions.from_config(cfg, "test"))
+    await replay.http.aclose()
+    replay.http = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+    try:
+        async with app.router.lifespan_context(app):
+            with pytest.raises(RequestFailed, match=f"stream error: .*{error}"):
+                await replay.generate([1], 2, _meta(), 0, None)
+
+            response = await replay.http.post("/v1/completions", json=_initial("raw"))
+            if stream.startswith(TOKEN):
+                assert response.content.startswith(TOKEN)
+            assert DONE not in response.content
+            assert error in json.loads(response.content.splitlines()[-2][6:])["error"]
+
+            nonstream = await replay.http.post("/v1/completions", json={**_initial("json"), "stream": False})
+            assert nonstream.status_code == 502 and error in nonstream.json()["error"]
+    finally:
+        await replay.close()
+
+    requests = [row for row in read_jsonl(path) if row["event"] == "request"]
+    assert len(requests) == 3
+    for row in requests:
+        assert error in row["error"] and error in row["phases"][-1]["error"]
+        assert row["t_done"] is not None
+
+
+@pytest.mark.parametrize(
+    ("policy", "agentic", "output", "expected_ids"),
+    [
+        ("decode_inline", True, TOKEN, [2]),
+        ("decode_inline", True, b"", []),
+        ("decode_inline", False, TOKEN, None),
+        ("upstream_offload", True, TOKEN, None),
+    ],
+)
+async def test_completed_choice_accepts_usage_chunk_and_returns_ids_only_for_agentic_nonlegacy_json(
+    cfg_factory: ConfigFactory, policy: str, agentic: bool, output: bytes, expected_ids: list[int] | None
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy=policy)
+    stream = output + FINISH + USAGE + DONE
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=stream)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    body = _initial()
+    if not agentic:
+        body.pop("agentic")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=body)
+        assert response.content == stream
+        if agentic:
+            body["agentic"] = _meta("json")
+        response = await client.post("/v1/completions", json={**body, "stream": False})
+        assert response.status_code == 200
+
+        [choice] = response.json()["choices"]
+        expected_choice = {"index": 0, "text": "x" if output else "", "logprobs": None, "finish_reason": "stop"}
+        if expected_ids is not None:
+            expected_choice["token_ids"] = expected_ids
+        assert choice == expected_choice
+
+        if expected_ids is not None:
+            prompt = [*body["prompt"], *choice["token_ids"], 42]
+            meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": len(prompt)}
+            resumed = await client.post("/v1/completions", json={**body, "prompt": prompt, "agentic": meta})
+
+            assert resumed.status_code == 200
+            assert resumed.headers[ROUTE_HEADER] == "D"
+
+
+@pytest.mark.parametrize("stream", [DONE, b'data: {"choices":[{},{}]}\n\n' + DONE, FINISH + DONE[:-1]])
+async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: ConfigFactory, stream: bytes) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="decode_inline")
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        output = stream if json.loads(request.content)["prompt"] == [1] else FINISH + DONE
+        return httpx.Response(200, content=output)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=_initial())
+        assert b'"error"' in response.content
+
+        body = _initial()
+        meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": 2}
+        resumed = await client.post("/v1/completions", json={**body, "prompt": [1, 42], "agentic": meta})
+
+        assert resumed.content == FINISH + DONE
+        assert resumed.headers[ROUTE_HEADER] == "P>D"
+
+
+async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="predictive")
+    thresholds = tmp_path / "thresholds.yaml"
+    base = (REPO_ROOT / "tests/fixtures/staging_thresholds.yaml").read_text(encoding="utf-8")
+    thresholds.write_text(base + "  - {b: 1, l_star_tokens: [16, 26], c_w_x: 0.2, c_w_rc: 0.3}\n", encoding="utf-8")
+    cfg["cost"]["thresholds_file"] = str(thresholds)
+    decoding = asyncio.Event()
+    release = asyncio.Event()
+
+    class HeldDecode(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield TOKEN
+            decoding.set()
+            await release.wait()
+            yield FINISH + DONE
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        if json.loads(request.content)["prompt"] == "holds decode load":
+            return httpx.Response(200, stream=HeldDecode())
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    path = tmp_path / "proxy.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+        asyncio.timeout(2),
+        asyncio.TaskGroup() as tasks,
+    ):
+        initial = _initial()
+        assert (await client.post("/v1/completions", json=initial)).content == TOKEN + FINISH + DONE
+
+        other = tasks.create_task(client.post("/v1/completions", json={"prompt": "holds decode load", "stream": True}))
+        await decoding.wait()
+
+        tool = {"kind": "tool", "name": "search"}
+        response = await client.post(
+            "/agentic/tool_call",
+            json={"session_id": "test", "turn_idx": 0, "prefix_len": 2, "tool_calls": [tool]},
+        )
+        assert response.status_code == 200
+
+        release.set()
+        assert (await other).content == TOKEN + FINISH + DONE
+
+        # The appended token is template only, so n differs from the raw output length.
+        meta = {
+            **initial["agentic"],
+            "turn_idx": 1,
+            "request_kind": "resume",
+            "prompt_len": 3,
+            "observations": [{**tool, "output_len_tokens": 0}],
+        }
+        response = await client.post("/v1/completions", json={**initial, "prompt": [1, 2, 42], "agentic": meta})
+        assert response.content == TOKEN + FINISH + DONE
+
+    rows = list(read_jsonl(path))
+    [decision] = [row for row in rows if row["event"] == "tool_call"]
+    [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
+    [update] = [row for row in rows if row["event"] == "predictor_update"]
+    assert update["append_tokens"] == resume["n"] == 1
+
+    assert (decision["b"], decision["l_star_0"], decision["reason"]) == (1, 16, "cold_start")
+    assert (resume["b"], resume["l_star_0"]) == (0, 8)
+
+
+@pytest.mark.parametrize("truncate_tokens", [1, -1])
+async def test_prompt_truncation_is_rejected_only_for_agentic_requests(
+    cfg_factory: ConfigFactory, truncate_tokens: int
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200})
+    payloads = []
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    body = {**_initial(), "truncate_prompt_tokens": truncate_tokens}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=body)
+        assert response.status_code == 400
+        assert "truncate_prompt_tokens" in response.json()["error"]
+        assert not payloads
+
+        body.pop("agentic")
+        response = await client.post("/v1/completions", json=body)
+        assert response.content == TOKEN + FINISH + DONE
+        assert [payload["truncate_prompt_tokens"] for payload in payloads] == [truncate_tokens] * 2
+
+
+async def test_client_disconnect_during_worker_read_shields_transport_close(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    class OpenStream(httpx.AsyncByteStream):
+        read_pending = asyncio.Event()
+        close_calls = 0
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield TOKEN
+            self.read_pending.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+            await asyncio.sleep(0)
+            self.closed = True
+
+    stream = OpenStream()
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, stream=stream)
+
+    path = tmp_path / "decisions.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    request_sent = False
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": json.dumps(_initial()).encode()}
+        await stream.read_pending.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"spec_version": "2.3"},
+        "method": "POST",
+        "path": "/v1/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+    async with app.router.lifespan_context(app), asyncio.timeout(2):
+        await app(scope, receive, send)
+        assert stream.closed and stream.close_calls == 1
+
+    assert b"".join(msg.get("body", b"") for msg in sent) == TOKEN
+    [request] = [row for row in read_jsonl(path) if row["event"] == "request"]
+    decode = request["phases"][-1]
+    assert request["error"] and request["t_done"] is not None
+    assert decode["error"] == "cancelled" and decode["t_done"] is not None
+
+
+async def test_worker_disconnect_after_valid_text_emits_framed_error_and_closes_response(
+    cfg_factory: ConfigFactory,
+) -> None:
+    class BrokenStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"text":"non-agentic text"}]}\n'
+            raise httpx.ReadError("worker disconnected")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = BrokenStream()
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, stream=stream)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json={"model": "qwen", "prompt": "hello", "stream": True})
+
+    assert response.content == (
+        b'data: {"choices":[{"text":"non-agentic text"}]}\n\ndata: {"error": "worker disconnected"}\n\n'
+    )
+    assert stream.closed
+
+
+@pytest.mark.parametrize(
+    ("policy", "export", "expected_status"),
+    [
+        ("upstream_offload", None, 200),
+        ("upstream_offload", {}, 200),
+        ("upstream_offload", {**P_EXPORT, "remote_port": None}, 502),
+        ("decode_inline", None, 502),
+    ],
+)
+async def test_prefill_handoff_distinguishes_absence_from_malformed_export(
+    cfg_factory: ConfigFactory, policy: str, export: dict[str, Any] | None, expected_status: int
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy=policy)
+    calls = []
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": export})
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=_initial())
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert calls[1]["kv_transfer_params"] == calls[0]["kv_transfer_params"]
+        assert response.content == TOKEN + FINISH + DONE
+    else:
+        assert len(calls) == 1
+
+
+async def test_log_open_failure_closes_worker_transport(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    transport = _TrackingTransport(lambda _: pytest.fail("worker contacted during startup"))
+    app = server.create_app(cfg, tmp_path, transport=transport)
+
+    with pytest.raises(IsADirectoryError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("lifespan started with a directory as its log file")
+    assert transport.closed
+
+
+async def test_sampler_failure_drains_unicode_warmup_before_closing(
+    cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="stage_always")
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["staging"]["mode"] = "recompute"
+    cfg["proxy"]["load_log_s"] = 0.001
+
+    sampled = asyncio.Event()
+    warmup_sent = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    warmup_ids: list[str] = []
+    write = server.DecisionLog.write
+    close_log = server.DecisionLog.close
+    drain = server.StagingManager.aclose
+    log_closed = False
+
+    def fail_sampler(log: server.DecisionLog, record: Any, session_id: str | None = None) -> None:
+        if isinstance(record, Load):
+            sampled.set()
+            raise OSError("load sampler failed")
+        write(log, record, session_id)
+
+    def mark_log_closed(log: server.DecisionLog) -> None:
+        nonlocal log_closed
+        log_closed = True
+        close_log(log)
+
+    async def mark_draining(manager: server.StagingManager) -> None:
+        draining.set()
+        await drain(manager)
+
+    monkeypatch.setattr(server.DecisionLog, "write", fail_sampler)
+    monkeypatch.setattr(server.DecisionLog, "close", mark_log_closed)
+    monkeypatch.setattr(server.StagingManager, "aclose", mark_draining)
+
+    async def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8200:
+            return httpx.Response(200, content=TOKEN + FINISH + DONE)
+        if json.loads(request.content)["prompt"] == [1, 2]:
+            warmup_ids.append(request.headers["X-Request-Id"])
+            warmup_sent.set()
+            await release.wait()
+            assert not transport.closed and not log_closed
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+
+    path = tmp_path / "decisions.jsonl"
+    transport = _TrackingTransport(workers)
+    app = server.create_app(cfg, path, transport=transport)
+    sid = "会話-🧪"
+
+    async def run_lifespan() -> None:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+        ):
+            assert (await client.post("/v1/completions", json=_initial(sid))).content == TOKEN + FINISH + DONE
+            response = await client.post(
+                "/agentic/tool_call",
+                json={
+                    "session_id": sid,
+                    "turn_idx": 0,
+                    "prefix_len": 2,
+                    "tool_calls": [{"kind": "tool", "name": "search"}],
+                },
+            )
+            assert response.status_code == 200
+            await warmup_sent.wait()
+            await sampled.wait()
+
+    async def release_during_drain() -> None:
+        await draining.wait()
+        assert not transport.closed and not log_closed
+        release.set()
+
+    async with asyncio.timeout(2):
+        releaser = asyncio.create_task(release_during_drain())
+        try:
+            with pytest.raises(OSError, match="load sampler failed"):
+                await run_lifespan()
+        finally:
+            releaser.cancel()
+            await asyncio.gather(releaser, return_exceptions=True)
+
+    assert transport.closed and log_closed
+    [worker_id] = warmup_ids
+    assert worker_id.isascii() and worker_id.startswith("stage-") and sid not in worker_id
+    [stage] = [row for row in read_jsonl(path) if row["event"] == "staging"]
+    assert stage["staging_id"] == worker_id and stage["session_id"] == sid
+    assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
+    assert not any(row["event"] == "proxy_drained" for row in read_jsonl(path))

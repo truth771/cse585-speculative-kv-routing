@@ -1,4 +1,4 @@
-"""Replay converted agent sessions against a vLLM server or the router.
+"""Replay converted agent sessions against a vLLM server or the proxy.
 
 Per session: send the initial prompt as token IDs, stream the generation,
 append the generated token IDs, sleep the tool wait (x latency_scale), append
@@ -88,7 +88,7 @@ class CompletionClient:
         }
         if cache_salt:
             payload["cache_salt"] = cache_salt
-        if self.opts.target == "router":
+        if self.opts.target == "proxy":
             payload["agentic"] = meta
         token_ids: list[int] = []
         token_times: list[float] = []
@@ -135,7 +135,7 @@ class CompletionClient:
         )
 
     async def post_event(self, path: str, body: dict[str, Any]) -> None:
-        if self.opts.target != "router":
+        if self.opts.target != "proxy":
             return
         try:
             r = await self.http.post(path, json=body)
@@ -233,6 +233,9 @@ class Replayer:
                 status, error = "failed", row["error"]
                 break
             details = (res.usage or {}).get("prompt_tokens_details") or {}
+            length_error = None
+            if opts.ignore_eos and len(res.token_ids) != max_tokens:
+                length_error = f"length_mismatch: expected {max_tokens}, got {len(res.token_ids)}"
             row.update(
                 t_send=res.t_send,
                 t_first_token=res.t_first_token,
@@ -244,12 +247,16 @@ class Replayer:
                 cached_tokens=details.get("cached_tokens"),
                 usage_prompt_tokens=(res.usage or {}).get("prompt_tokens"),
                 server_metrics=res.server_metrics,
-                error=(None if len(res.token_ids) == max_tokens or not opts.ignore_eos
-                       else f"length_mismatch: got {len(res.token_ids)}"),
+                error=length_error,
             )
             if opts.log_token_ids:
                 row["output_token_ids"] = res.token_ids
             self.req_log.write(row)
+
+            if length_error is not None:
+                status, error = "failed", length_error
+                break
+
             tokens.extend(res.token_ids)
 
             if kind == "final" or (kind == "initial" and not plan.turns):
@@ -399,8 +406,15 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
     writer.close()
 
 
-async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
-                 planned: tuple[list[SessionPlan], dict[str, Any]] | None = None) -> dict[str, Any]:
+async def replay(
+    cfg: dict[str, Any],
+    run_dir: Path,
+    run_id: str,
+    planned: tuple[list[SessionPlan], dict[str, Any]] | None = None,
+    *,
+    final_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Replay sessions and capture metrics unless the caller owns the final snapshot."""
     opts = ReplayOptions.from_config(cfg, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     plans, report = planned if planned is not None else build_plans(opts)
@@ -419,7 +433,8 @@ async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
         stop.set()
         if poller is not None:
             await poller
-    await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
+    if final_snapshot:
+        await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
     summary["plan"] = {k: report[k] for k in ("n_planned", "n_truncated", "n_dropped")}
     (run_dir / "replay_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

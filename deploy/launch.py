@@ -21,11 +21,20 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import httpx
 
-from common.config import deployment_instances, instance_host, instance_url, load_config, resolve_path
+from common.config import (
+    REPO_ROOT,
+    deployment_instances,
+    instance_host,
+    instance_url,
+    load_config,
+    proxy_url,
+    resolve_path,
+)
 
 
 @dataclass
@@ -98,6 +107,8 @@ def serve_command(
 
     env = {k: str(v) for k, v in (cfg["vllm"].get("env") or {}).items()}
     idx = int(inst["gpu"])
+    if idx < 0:
+        raise ValueError(f"instance {name} wants GPU index {idx}, which must be nonnegative")
     if gpus:
         if idx >= len(gpus):
             raise ValueError(f"instance {name} wants GPU index {idx} but the job has {len(gpus)} GPU(s): {gpus}")
@@ -135,44 +146,83 @@ def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
 
 
 def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launched]:
+    """Prepare all worker commands, then launch and register them as a group."""
     gpus = allocated_gpus()
     logs = run_dir / "logs"
+    commands = []
+    for name, inst in deployment_instances(cfg).items():
+        argv, env = serve_command(cfg, name, inst, gpus)
+        commands.append((Launched(name, instance_url(cfg, inst), None, logs / f"{name}.log"), argv, env))
+
     launched: list[Launched] = []
     if not dry_run:
         logs.mkdir(parents=True, exist_ok=True)
-    for name, inst in deployment_instances(cfg).items():
-        argv, env = serve_command(cfg, name, inst, gpus)
-        log_path = logs / f"{name}.log"
-        if dry_run:
-            env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
-            print(f"# {name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
-            launched.append(Launched(name, instance_url(cfg, inst), None, log_path))
-            continue
-        f = open(log_path, "ab")
-        proc = subprocess.Popen(argv, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
-        print(f"[launch] {name}: pid {proc.pid}, GPU {env['CUDA_VISIBLE_DEVICES']}, log {log_path}", flush=True)
-        launched.append(Launched(name, instance_url(cfg, inst), proc, log_path))
-    if not dry_run:
-        _write_pids(run_dir, {l.name: l.proc.pid for l in launched if l.proc})
+    try:
+        for worker, argv, env in commands:
+            if dry_run:
+                env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+                print(f"# {worker.name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
+                launched.append(worker)
+                continue
+            with worker.log_path.open("ab") as log:
+                worker.proc = subprocess.Popen(
+                    argv, env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+                )
+                launched.append(worker)
+            print(
+                f"[launch] {worker.name}: pid {worker.proc.pid}, "
+                f"GPU {env['CUDA_VISIBLE_DEVICES']}, log {worker.log_path}",
+                flush=True,
+            )
+        if not dry_run:
+            _write_pids(run_dir, {worker.name: worker.proc.pid for worker in launched if worker.proc is not None})
+    except BaseException:
+        stop(launched)
+        raise
     return launched
 
 
-def start_router(config_path: Path, run_dir: Path, run_id: str) -> Launched:
+def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
+    """Start and register the proxy process for a run.
+
+    Args:
+        config_path: Saved configuration the proxy subprocess will read.
+        run_dir: Directory for the proxy logs and process registry.
+        run_id: Run identifier used in decision records.
+
+    Returns:
+        The registered process and its health-check URL.
+    """
     cfg = load_config(config_path)
-    log_path = run_dir / "logs" / "router.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-m", "router.server", "--config", str(config_path),
-            "--log", str(run_dir / "router.jsonl"), "--run-id", run_id]
-    f = open(log_path, "ab")
-    proc = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
-                            cwd=str(Path(__file__).resolve().parent.parent))
-    rt = cfg["router"]
-    url = f"http://{rt.get('host', '127.0.0.1')}:{rt['port']}"
-    print(f"[launch] router: pid {proc.pid}, {url}, log {log_path}", flush=True)
+    url = proxy_url(cfg)
     pids = _read_pids(run_dir)
-    pids["router"] = proc.pid
-    _write_pids(run_dir, pids)
-    return Launched("router", url, proc, log_path)
+
+    log_path = run_dir / "logs" / "proxy.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        sys.executable,
+        "-m",
+        "proxy.server",
+        "--config",
+        str(config_path),
+        "--log",
+        str(run_dir / "proxy.jsonl"),
+        "--run-id",
+        run_id,
+    ]
+    with log_path.open("ab") as log:
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=REPO_ROOT)
+
+    proxy = Launched("proxy", url, proc, log_path)
+    try:
+        print(f"[launch] proxy: pid {proc.pid}, {url}, log {log_path}", flush=True)
+        pids["proxy"] = proc.pid
+        _write_pids(run_dir, pids)
+    except BaseException:
+        stop([proxy])
+        raise
+
+    return proxy
 
 
 def stop(launched: list[Launched], grace_s: float = 30.0) -> None:
@@ -231,12 +281,26 @@ def _alive(pid: int) -> bool:
 
 def _read_pids(run_dir: Path) -> dict[str, int]:
     path = run_dir / "pids.json"
-    return json.loads(path.read_text()) if path.exists() else {}
+    if not path.exists():
+        return {}
+
+    pids = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(pids, dict) or any(type(pid) is not int or pid <= 0 for pid in pids.values()):
+        raise ValueError(f"{path}: expected a mapping of instance names to positive process IDs")
+    return pids
 
 
 def _write_pids(run_dir: Path, pids: dict[str, int]) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "pids.json").write_text(json.dumps(pids, indent=2) + "\n")
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(json.dumps(pids, indent=2) + "\n")
+        temporary.replace(run_dir / "pids.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _quote(arg: str) -> str:

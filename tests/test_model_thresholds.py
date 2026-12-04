@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import math
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ import yaml
 from analysis.model import cost, routing_table, spec, thresholds
 from common.util import sha256_file
 from deploy.capture_env import read_model_pin
+from proxy.cost import CostModel
 
 ROOT = Path(__file__).parents[1]
 PUBLISHED_TABLE = ROOT / "analysis/model/thresholds.yaml"
@@ -62,39 +64,45 @@ def test_published_yaml_labels_the_pinned_spec_point() -> None:
     assert ("Qwen/Qwen3-1.7B", published["model_revision"]) == read_model_pin(ROOT / "deploy/versions.lock")
 
 
-def test_published_yaml_exposure_grid_covers_legal_proxy_inputs(p: cost.Parameters) -> None:
-    published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    grid_s = published["t_miss_grid_s"]
-    transfer, recompute = published["transfer"], published["recompute"]
-    assert grid_s[0] == 0
-    assert all(upper_s > lower_s for lower_s, upper_s in zip(grid_s, grid_s[1:], strict=False))
-    recompute_s_per_token = (
-        recompute["t_rc0_s_per_token"] + recompute["t_rc1_s_per_token_per_context_token"] * published["x_eval_tokens"]
-    )
-    transfer_s_per_token = transfer["kappa_bytes_per_token"] / transfer["b_x_bytes_per_s"]
-    assert grid_s[-1] >= max(
-        cost.prefill_s(p, p.context_limit_tokens, 0),
-        p.context_limit_tokens * max(recompute_s_per_token, transfer_s_per_token) + transfer["tau_x_s"],
-    )
+@pytest.mark.parametrize(("transfer_overhead_s", "link_bytes_per_s"), [(0.0, None), (0.05, None), (0.0, 1e9)])
+def test_exposure_grid_covers_every_proxy_missing_prefix(
+    p: cost.Parameters, tmp_path: Path, transfer_overhead_s: float, link_bytes_per_s: float | None
+) -> None:
+    point = replace(p, transfer_overhead_s=transfer_overhead_s, link_bytes_per_s=link_bytes_per_s or p.link_bytes_per_s)
+    table = routing_table.build_routing_table(point, "a" * 40)
+    path = tmp_path / "thresholds.yaml"
+    routing_table.publish_table(path, table)
+    proxy_cost = CostModel.load(path)
+
+    limit = point.context_limit_tokens
+    grid_max_s = table["t_miss_grid_s"][-1]
+    assert grid_max_s >= cost.prefill_s(point, limit, 0)
+    # A pull just above the cutoff followed by a long recompute is the costliest mix.
+    for missing in range(0, limit + 1, 2048):
+        handles = {*range(0, missing + 1, 1024), point.recompute_threshold_tokens}
+        for handle in sorted(h for h in handles if h <= missing):
+            assert proxy_cost.staging_cost(0, handle, missing - handle)[0] <= grid_max_s
 
 
 def test_published_yaml_threshold_rows_align_with_the_exposure_grid() -> None:
     published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    assert [row["b"] for row in published["by_b"]] == sorted(set(spec.LOADS))
+    assert [row["b"] for row in published["by_b"]] == list(range(max(spec.LOADS) + 1))
     for row in published["by_b"]:
         assert set(row) == {"b", "l_star_tokens", "c_w_x", "c_w_rc"}
         assert len(row["l_star_tokens"]) == len(published["t_miss_grid_s"])
         assert row["l_star_tokens"] == sorted(row["l_star_tokens"])
-        assert all(type(tokens) is int and tokens > 0 for tokens in row["l_star_tokens"])
+        assert all((type(tokens) is int and tokens > 0) or tokens == math.inf for tokens in row["l_star_tokens"])
+
+    # Inline decode always wins with no other decodes to delay.
+    assert all(tokens == math.inf for tokens in published["by_b"][0]["l_star_tokens"])
 
 
-def test_routing_table_encodes_unreachable_as_context_limit(
-    p: cost.Parameters, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_routing_table_encodes_unreachable_as_infinity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing_table, "exact_thresholds", lambda *args: [None] * len(args[-1]))
     table = routing_table.build_routing_table(*spec.load_spec())
     assert table["x_eval_tokens"] > 0
-    assert all(tokens == p.context_limit_tokens for row in table["by_b"] for tokens in row["l_star_tokens"])
+    assert all(tokens == math.inf for row in table["by_b"] for tokens in row["l_star_tokens"])
+    assert ".inf" in routing_table.table_yaml(table)
 
 
 def test_routing_table_rejects_nonzero_transfer_slowdown() -> None:
@@ -239,16 +247,26 @@ def test_cli_append_bucket_totals_include_raw_appends_outside_plot(worked_report
 def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p, revision = spec.load_spec()
     table = routing_table.build_routing_table(p, revision)
-    row = table["by_b"][0]
-    row["l_star_tokens"][0] = 1234
+    rows = {row["b"]: row for row in table["by_b"]}
+    first, last = spec.LOADS[0], spec.LOADS[-1]
+    rows[first]["l_star_tokens"][0] = 1234
+    rows[last]["l_star_tokens"] = [math.inf] * len(rows[last]["l_star_tokens"])
     reports = {name: tmp_path / name for name in ("constants", "thresholds", "decode", "staging", "grid")}
     monkeypatch.setattr(thresholds, "exact_thresholds", lambda *_: pytest.fail("reference crossing already solved"))
 
     thresholds._write_projections(reports, p, {"reference": p}, table)
 
-    for name in ("constants", "thresholds"):
+    for name in ("constants", "thresholds", "decode"):
         with reports[name].open(newline="", encoding="utf-8") as file:
-            assert next(csv.DictReader(file))["l_star_tokens"] == "1234"
+            report = list(csv.DictReader(file))
+        assert {int(row["b"]) for row in report} == set(spec.LOADS)
+        if name != "decode":
+            # The first row for each load is the ready prefix, the edited entry.
+            by_b: dict[int, str] = {}
+            for row in report:
+                by_b.setdefault(int(row["b"]), row["l_star_tokens"])
+            assert by_b[first] == "1234"
+            assert by_b[last] == ""
 
 
 @pytest.mark.parametrize(

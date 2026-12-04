@@ -1,0 +1,7 @@
+objective: completion_time
+x_eval_tokens: 100
+transfer: {tau_x_s: 0.0001, b_x_bytes_per_s: 1000000000, kappa_bytes_per_token: 1000, theta_r_tokens: 64}
+recompute: {t_rc0_s_per_token: 0.0001, t_rc1_s_per_token_per_context_token: 0}
+t_miss_grid_s: [0.0, 0.1]
+by_b:
+  - {b: 0, l_star_tokens: [8, 18], c_w_x: 0.2, c_w_rc: 0.3}

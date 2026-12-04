@@ -6,7 +6,7 @@ grid and writes the proxy's YAML format.
 
 from __future__ import annotations
 
-from math import ceil
+from math import ceil, inf
 from pathlib import Path
 from typing import TypedDict
 
@@ -17,6 +17,10 @@ from analysis.model.paths import publish_output, stage_outputs
 from analysis.model.solver import exact_thresholds
 
 WORKED_PREFIX_CASES = ((0, 0), (8192, 0), (0, 8192))
+
+# Publish every integer decode batch up to the largest modeled load, so the
+# proxy never interpolates between rows for an observed b.
+ROUTING_LOADS = tuple(range(max(spec.LOADS) + 1))
 
 
 class _TransferRow(TypedDict):
@@ -48,18 +52,19 @@ class _RecomputeRow(TypedDict):
     t_rc1_s_per_token_per_context_token: float
 
 
-class _LoadRow(TypedDict):
+class LoadRow(TypedDict):
     """Describe the thresholds and waste coefficients at one D load.
 
     Attributes:
         b: Number of active decode victims.
-        l_star_tokens: Threshold at each exposure in the table's grid.
+        l_star_tokens: Threshold at each exposure in the table's grid, or
+            infinity where offload never pays.
         c_w_x: Objective seconds charged per second of unused transfer.
         c_w_rc: Objective seconds charged per second of unused recompute.
     """
 
     b: int
-    l_star_tokens: list[int]
+    l_star_tokens: list[int | float]
     c_w_x: float
     c_w_rc: float
 
@@ -85,7 +90,7 @@ class RoutingTable(TypedDict):
     transfer: _TransferRow
     recompute: _RecomputeRow
     t_miss_grid_s: list[float]
-    by_b: list[_LoadRow]
+    by_b: list[LoadRow]
 
 
 def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable:
@@ -101,11 +106,11 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
 
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
-        grid in seconds. The context limit encodes an unreachable crossing and
-        is above every append that leaves an output slot at the fixed prefix.
+        grid in seconds. Rows cover every integer decode batch from zero to the
+        largest modeled load. Infinity encodes an unreachable crossing.
 
     Raises:
-        ValueError: If the pinned inputs are invalid or cannot encode the sentinel.
+        ValueError: If the pinned inputs are invalid.
     """
     x = spec.X_EVAL_TOKENS
     limit = p.context_limit_tokens
@@ -115,11 +120,12 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
         raise ValueError("the spec routing grid requires zero transfer slowdown")
 
     rc0, rc1 = cost.recompute_fit(p)
-    # Cover both the exact recompute cost and the proxy's linear approximation.
-    max_miss = max(
-        cost.prefill_s(p, limit, 0),
-        limit * max(rc0 + rc1 * x, p.model.kv_bytes_per_token / p.link_bytes_per_s) + p.transfer_overhead_s,
-    )
+    # The proxy prices each missing token as a transfer or a linear-fit
+    # recompute at its position, so neither can exceed the larger per-token
+    # rate. Also cover the exact full recompute.
+    transfer_s_per_token = p.model.kv_bytes_per_token / p.link_bytes_per_s
+    max_proxy_s = p.transfer_overhead_s + limit * (max(transfer_s_per_token, rc0) + rc1 * limit / 2)
+    max_miss = max(cost.prefill_s(p, limit, 0), max_proxy_s)
 
     grid = sorted(
         set(
@@ -129,14 +135,14 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
         )
     )
 
-    by_b: list[_LoadRow] = []
-    for victims in spec.LOADS:
+    by_b: list[LoadRow] = []
+    for victims in ROUTING_LOADS:
         cw_x, cw_rc = spec.staging_waste_coefficients(victims)
         crossings = exact_thresholds(p, victims, x, x, grid)
         by_b.append(
             {
                 "b": victims,
-                "l_star_tokens": [limit if crossing is None else crossing for crossing in crossings],
+                "l_star_tokens": [inf if crossing is None else crossing for crossing in crossings],
                 "c_w_x": cw_x,
                 "c_w_rc": cw_rc,
             }

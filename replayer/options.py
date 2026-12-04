@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from common.config import deployment_instances, instance_url, resolve_path, router_url
+from common.config import deployment_instances, instance_url, resolve_path, proxy_url
 
 
 @dataclass
@@ -19,7 +19,7 @@ class ReplayOptions:
 
     Attributes:
         sessions_file: Input session JSONL.
-        target: Deployment target, either router or vLLM.
+        target: Deployment target, either proxy or vLLM.
         target_url: Base URL for generation requests.
         served_model: Model name in generation requests.
         tokenizer: Model repository or local tokenizer directory.
@@ -75,7 +75,7 @@ class ReplayOptions:
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> ReplayOptions:
         """Resolve replay settings from the merged project configuration."""
         r = cfg["replay"]
-        target = r.get("target", "router")
+        target = r.get("target", "proxy")
         target_url = r.get("target_url") or default_target_url(cfg, target)
         sessions_file = resolve_path(r.get("sessions_file"))
         if sessions_file is None:
@@ -104,7 +104,7 @@ class ReplayOptions:
             log_token_ids=bool(r.get("log_token_ids", False)),
             request_timeout_s=float(r.get("request_timeout_s", 900)),
             latency_model=resolve_path(r.get("latency_model", "deploy/latency.yaml")),  # type: ignore[arg-type]
-            policy_label=(cfg.get("router", {}).get("policy") if target == "router" else "direct") or "unknown",
+            policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),
         )
@@ -120,8 +120,8 @@ def metrics_servers(cfg: dict[str, Any]) -> dict[str, str]:
 
 def default_target_url(cfg: dict[str, Any], target: str) -> str:
     """Return the proxy or single vLLM instance URL for the configured target."""
-    if target == "router":
-        return router_url(cfg)
+    if target == "proxy":
+        return proxy_url(cfg)
     if target == "vllm":
         insts = deployment_instances(cfg)
         if len(insts) != 1:
