@@ -28,6 +28,7 @@ def p() -> cost.Parameters:
 def test_pinned_runtime_shape_matches_unique_checkpoint_weights(p: cost.Parameters) -> None:
     stored_elements = 4_063_479_808 // 2
     duplicate_tied_head_elements = 151_936 * 2_048
+
     assert p.model.parameters == stored_elements - duplicate_tied_head_elements
     assert p.model.kv_bytes_per_token == 114_688
     assert p.model.attention_flops_per_pair == 229_376
@@ -50,6 +51,7 @@ def test_section_3_decode_projection(
     prefix_tokens = spec.X_EVAL_TOKENS
     long = cost.Resume(prefix_tokens, prefix_tokens, victims, prefix_tokens)
     short = replace(long, append_tokens=512)
+
     assert cost.decode_s(p, long) * 1000 == pytest.approx(decode_ms, abs=0.5)
     assert cost.iteration_s(p, replace(long, append_tokens=p.budget_tokens - victims)) * 1000 == pytest.approx(
         chunk_ms, abs=0.5
@@ -57,6 +59,7 @@ def test_section_3_decode_projection(
     assert cost.free_tokens(p, long) == pytest.approx(free_tokens, abs=2)
     assert cost.decode_slowdown(p, long) == pytest.approx(slowdown, abs=0.05)
     assert cost.inline_cost(p, long).victim_s / victims == pytest.approx(stall_s, abs=0.005)
+
     saving_s = cost.offload_cost(p, short).total_s - cost.inline_cost(p, short).total_s
     assert saving_s * 1000 == pytest.approx(saving_ms, abs=0.5)
 
@@ -72,6 +75,7 @@ def test_section_3_staging_projection(
     work = cost.prefix_work(p, r.prefix_tokens, handle_tokens, recompute_tokens)
     ready = cost.offload_cost(p, r)
     reactive = cost.offload_cost(p, r, work.total_s)
+
     assert work.total_s * 1000 == pytest.approx(miss_ms, abs=0.5)
     assert ready.resume_s * 1000 == pytest.approx(staged_ms, abs=0.5)
     assert reactive.resume_s - ready.resume_s == pytest.approx(work.total_s)

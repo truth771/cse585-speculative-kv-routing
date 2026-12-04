@@ -35,8 +35,10 @@ def test_adapter_uses_adjacent_net_growth_and_wall_span(tmp_path: Path) -> None:
     path = tmp_path / "test.jsonl.gz"
     with gzip.open(path, "wt", encoding="utf-8") as file:
         file.writelines(json.dumps(row) + "\n" for row in reversed(rows))
+
     trace = read_tracelab(path, 40960)
     (window,) = trace.windows
+
     assert window.provider == "claude"
     assert [(r.prefix_tokens, r.append_tokens, r.wait_s) for r in window.resumes] == [(1050, 450, 3), (1510, 490, 3)]
 
@@ -50,7 +52,9 @@ def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
     )
     path = tmp_path / "test.jsonl"
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+
     trace = read_tracelab(path, 40960)
+
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [400]]
 
 

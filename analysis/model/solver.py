@@ -55,5 +55,6 @@ def exact_thresholds(
     # 01_math_model.md section 7.1: A threshold must also work past any later chunk boundary.
     suffix_min = list(accumulate(reversed(advantages), min))
     suffix_min.reverse()
+
     indices = [bisect_left(suffix_min, exposure_s) for exposure_s in exposures_s]
     return [index + 1 if index < len(suffix_min) else None for index in indices]

@@ -157,10 +157,12 @@ class _Replay:
         inline = cost.inline_cost(self.p, r)
         ready = cost.offload_cost(self.p, r)
         long = ready.total_s <= inline.total_s
+
         stage: _Stage | None = None
         launch_work: cost.PrefixWork | None = None
         returns_s = now_s + turn.wait_s
         aligned_tokens = turn.prefix_tokens // self.p.block_tokens * self.p.block_tokens
+
         history = None
         if self.policy == "predictive":
             if window.provider not in self.history:
@@ -172,6 +174,7 @@ class _Replay:
             if not stage.joined and self.cache.get(session) < stage.dependency_tokens:
                 stage.invalid = True
                 return
+
             self.cache.put(session, turn.prefix_tokens)
             stage.ready = True
 
@@ -180,19 +183,23 @@ class _Replay:
             # A warm-up cannot produce reusable blocks if its aligned prefix will not fit.
             if not 0 < aligned_tokens <= self.p.p_capacity_tokens:
                 return
+
             handle_tokens, recompute_tokens = self.missing(session, turn.prefix_tokens, at_s)
             work = cost.prefix_work(
                 self.p, turn.prefix_tokens, handle_tokens, recompute_tokens, force_recompute=self.force_recompute
             )
             if not (work.pulled_tokens or work.recompute_s):
                 return
+
             if self.policy == "reactive":
                 launch_work = work
                 return
+
             if history is not None:
                 waste_s = cost.staging_waste_s(work, *self.cw)
                 if not history.decide(turn.tools, work.total_s, self.prediction_s, waste_s):
                     return
+
             if self.policy == "oracle":
                 if not long:
                     return
@@ -216,12 +223,14 @@ class _Replay:
             handle_tokens, recompute_tokens = self.missing(session, turn.prefix_tokens, at_s)
             miss = cost.prefix_work(self.p, turn.prefix_tokens, handle_tokens, recompute_tokens)
             unstaged = cost.offload_cost(self.p, r, miss.total_s, prefix_transfer_s=miss.transfer_s)
+
             used = False
             if stage is not None and long and not stage.invalid:
                 required_tokens = aligned_tokens if stage.ready else stage.dependency_tokens
                 used = self.cache.get(session) >= required_tokens
                 # A joined request owns the referenced blocks even if the reusable cache evicts its entry.
                 stage.joined = used
+
             offload = self.policy == "upstream_offload" or (
                 self.policy != "decode_inline" and (used or unstaged.total_s <= inline.total_s)
             )
@@ -234,6 +243,7 @@ class _Replay:
                     self.handles.pop(session, None)
             else:
                 chosen = inline
+
             wasted_s = cost.staging_waste_s(stage.work, *self.cw) if stage is not None and not used else 0.0
             if offload:
                 self.cache.get(session, touch=True)
@@ -243,11 +253,13 @@ class _Replay:
             base = min(inline.total_s, base_offload)
             misroute_s = (base_offload if offload else inline.total_s) - base
             exposed_s = chosen.total_s - ready.total_s if offload else 0.0
+
             gain_s = waste_s = 0.0
             if launch_work is not None:
                 # 01_math_model.md section 7.2: Price staged work at launch and the alternatives at return.
                 gain_s = min(inline.total_s, unstaged.total_s) - self._staged_cost(r, launch_work, turn.wait_s).total_s
                 waste_s = cost.staging_waste_s(launch_work, *self.cw)
+
             self.rows.append(
                 {
                     "provider": window.provider,
@@ -278,6 +290,7 @@ class _Replay:
                     "counterfactual_waste_s": waste_s,
                 }
             )
+
             if history is not None:
                 history.observe(turn)
 
@@ -589,10 +602,12 @@ def main() -> None:
     args = parser.parse_args()
     if not _valid_delay(args.prediction_s):
         parser.error("--prediction-s must be finite and nonnegative")
+
     p = spec.spec_parameters()
     trace = read_tracelab(args.tracelab, p.context_limit_tokens)
     if not trace.windows:
         parser.error("no complete, context-fitting tool-return windows in the TraceLab input")
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     force_recompute = args.stage_mode == "recompute"
     parts = [
@@ -601,11 +616,13 @@ def main() -> None:
         for policy in POLICIES
     ]
     frame = pd.concat(parts, ignore_index=True)
+
     if (
         not np.allclose(frame["cost_s"] - frame["bound_s"], frame[list(LOSSES)].sum(axis=1))
         or (frame["cost_s"] < frame["bound_s"] - 1e-12).any()
     ):
         raise RuntimeError("replay violated the cost bound or gap decomposition")
+
     frame.to_csv(args.output_dir / "resumes_tracelab.csv", index=False)
     columns = ["cost_s", "bound_s", *LOSSES]
     summary = frame.groupby(["provider", "b", "policy"], sort=False)[columns].agg("sum").reset_index()

@@ -591,11 +591,13 @@ def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squa
         raise ValueError("arrival rate and service moments must be finite and nonnegative")
     if mean_service_s == 0 and mean_service_squared_s2 != 0:
         raise ValueError("zero mean service requires a zero second moment")
+
     squared_mean_s2 = mean_service_s * mean_service_s
     if mean_service_squared_s2 < squared_mean_s2 and not isclose(
         mean_service_squared_s2, squared_mean_s2, rel_tol=1e-15
     ):
         raise ValueError("invalid arrival rate or service moments")
+
     utilization = arrival_per_s * mean_service_s
     return arrival_per_s * mean_service_squared_s2 / (2 * (1 - utilization)) if utilization < 1 else inf
 
@@ -626,10 +628,12 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
     if prefix_tokens == p.context_limit_tokens:
         return []
     _require_prefill_room(p, victims)
+
     d_budget, p_budget = p.budget_tokens - victims, p.budget_tokens
     d_full = p_full = 0.0
     d_offset = p_offset = d_count = 0
     fixed_off = p.round_trip_s + p.queue_s + baseline
+
     advantages = []
     for append in range(1, p.context_limit_tokens - prefix_tokens + 1):
         d_chunk = _iteration(p, append - d_offset, prefix_tokens + d_offset, victims, victim_context_tokens, p.eta_d)
@@ -637,6 +641,7 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
         inline = (1 + victims) * (d_full + d_chunk) - victims * (d_count + 1) * baseline
         offload = fixed_off + p_full + p_chunk + (1 + victims * p.transfer_slowdown) * _transfer_s(p, append)
         advantages.append(inline - offload)
+
         if append - d_offset == d_budget:
             d_full += d_chunk
             d_offset = append
@@ -644,4 +649,5 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
         if append - p_offset == p_budget:
             p_full += p_chunk
             p_offset = append
+
     return advantages

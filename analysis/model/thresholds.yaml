@@ -2,14 +2,17 @@ objective: completion_time
 params: spec
 model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
 x_eval_tokens: 16384
+
 transfer:
   tau_x_s: 0.0
   b_x_bytes_per_s: 32000000000.0
   kappa_bytes_per_token: 114688
   theta_r_tokens: 64
+
 recompute:
   t_rc0_s_per_token: 2.445181737725451e-05
   t_rc1_s_per_token_per_context_token: 1.5322378089512357e-09
+
 t_miss_grid_s:
 - 0.0
 - 0.005
@@ -472,6 +475,7 @@ t_miss_grid_s:
 - 2.28
 - 2.285
 - 2.2868806739794256
+
 by_b:
 - b: 4
   l_star_tokens:

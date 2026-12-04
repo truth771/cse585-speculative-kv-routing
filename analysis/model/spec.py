@@ -35,6 +35,7 @@ def _read_model_shape(path: Path) -> tuple[Model, int]:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("the Qwen snapshot must be a JSON object")
+
     if (
         config.get("tie_word_embeddings") is not True
         or config.get("attention_bias") is not False
@@ -55,6 +56,7 @@ def _read_model_shape(path: Path) -> tuple[Model, int]:
     attention = 2 * hidden * (heads + kv_heads) * head_dim
     mlp = 3 * hidden * intermediate
     norms = 2 * hidden + 2 * head_dim
+
     parameters = layers * (attention + mlp + norms) + vocab_size * hidden + hidden
     return Model(parameters, layers, heads, kv_heads, head_dim), context_limit_tokens
 

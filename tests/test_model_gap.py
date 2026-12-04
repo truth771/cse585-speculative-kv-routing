@@ -133,8 +133,10 @@ def test_interleaved_stage_evicts_older_prefix(policy: str) -> None:
 def test_stage_requires_a_reusable_prefix_that_fits_cache(prefix_tokens: int, capacity_tokens: int) -> None:
     p = replace(spec.spec_parameters(), p_capacity_tokens=capacity_tokens)
     window = _window((4096, 32, 1), prefix_tokens=prefix_tokens)
+
     staged = gap.replay(p, (window,), 4, "stage_always").iloc[0]
     reactive = gap.replay(p, (window,), 4, "reactive").iloc[0]
+
     assert not staged["staged"]
     assert reactive["counterfactual_gain_s"] == reactive["counterfactual_waste_s"] == 0
 
@@ -151,6 +153,7 @@ def test_inflight_stage_requires_its_launch_cache_hit_until_join(evict_offset_s:
 
     rows = gap.replay(p, (window, other), 4, "stage_always")
     second = rows.loc[(rows["window"] == 0) & (rows["turn"] == 1)].iloc[0]
+
     assert second["staged_used"] == joins
     if not joins:
         assert second["recompute_tokens"] == 12384
@@ -160,8 +163,10 @@ def test_inflight_stage_requires_its_launch_cache_hit_until_join(evict_offset_s:
 def test_zero_duration_pull_refreshes_cache_before_handle_expires() -> None:
     p = replace(spec.spec_parameters(), link_bytes_per_s=inf)
     window = _window((4096, 96, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S + 1))
+
     staged = gap.replay(p, (window,), 4, "stage_always").iloc[1]
     reactive = gap.replay(p, (window,), 4, "reactive").iloc[1]
+
     assert staged["staged_used"]
     assert staged["recompute_tokens"] == 0
     assert reactive["counterfactual_gain_s"] > 0

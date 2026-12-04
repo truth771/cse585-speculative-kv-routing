@@ -150,6 +150,7 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
         raise ValueError("context limit must be a positive integer token count")
     if type(include_windows) is not bool:
         raise ValueError("include_windows must be a boolean")
+
     bucket_counts = [0] * len(APPEND_EDGES_TOKENS)
     bucket_tokens = [0] * len(APPEND_EDGES_TOKENS)
     groups: dict[tuple[str, str], list[_Round]] = defaultdict(list)
@@ -159,6 +160,7 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
         for line_num, line in enumerate(source, 1):
             if not line.strip():
                 continue
+
             try:
                 row = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -201,10 +203,12 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
         index_counts = Counter(r.index for r in rounds)
         resumes: list[ToolResume] = []
         start_s = 0.0
+
         for prev, current in pairwise(rounds):
             resume = None
             if index_counts[prev.index] == index_counts[current.index] == 1:
                 resume = _resume(prev, current, context_limit_tokens)
+
             if resume is None:
                 if resumes:
                     windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
@@ -213,6 +217,8 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
                 if not resumes:
                     start_s = min(c[1] for c in prev.calls)
                 resumes.append(resume)
+
         if resumes:
             windows.append(ReplayWindow(provider, start_s, tuple(resumes)))
+
     return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), tuple(windows))

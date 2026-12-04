@@ -269,9 +269,11 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
                     "t_rc1_s_per_token_per_context_token": rc1,
                 }
             )
+
     for b in spec.LOADS:
         long = cost.Resume(x, x, b, x)
         inline = cost.inline_cost(p, long)
+
         decode.append(
             {
                 "b": b,
@@ -289,6 +291,7 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
                 },
             }
         )
+
         for h, m in ((8192, 0), (32768, 0), (0, 8192), (0, 32768)):
             r = cost.Resume(4096, h + m, b, x)
             miss = cost.prefix_work(p, r.prefix_tokens, h, m).total_s
@@ -304,6 +307,7 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
                     "ttft_share_hidden": miss / (staged_s + miss),
                 }
             )
+
         row = next(row for row in table["by_b"] if row["b"] == b)
         for h, m in ((0, 0), (8192, 0), (0, 8192)):
             miss = cost.prefix_work(p, x, h, m).total_s
@@ -321,6 +325,7 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
                     "p_min_recompute": row["c_w_rc"] / (1 + row["c_w_rc"]),
                 }
             )
+
     for name, rows in (
         ("T-M2_constants", constants),
         ("T-M4_thresholds", worked),
@@ -328,20 +333,33 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
         ("projected_staging", staging),
     ):
         pd.DataFrame(rows).to_csv(out / f"{name}.csv", index=False)
-    (out / "T-M4_grid.yaml").write_text(yaml.safe_dump(table, sort_keys=False))
+
+    (out / "T-M4_grid.yaml").write_text(_table_yaml(table), encoding="utf-8", newline="\n")
+
+
+def _table_yaml(table: _RoutingTable) -> str:
+    sections = {"transfer", "recompute", "t_miss_grid_s", "by_b"}
+
+    return "".join(
+        ("\n" if key in sections else "") + yaml.safe_dump({key: value}, sort_keys=False)
+        for key, value in table.items()
+    )
 
 
 def _publish_table(destination: Path, table: _RoutingTable) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+
     with TemporaryDirectory(dir=destination.parent) as temp_dir:
         staged = Path(temp_dir) / destination.name
-        staged.write_text(yaml.safe_dump(table, sort_keys=False), encoding="utf-8", newline="\n")
+        staged.write_text(_table_yaml(table), encoding="utf-8", newline="\n")
+
         try:
             mode = S_IMODE(destination.stat().st_mode)
         except FileNotFoundError:
             pass
         else:
             staged.chmod(mode)
+
         staged.replace(destination)
 
 
@@ -363,6 +381,7 @@ def main() -> None:
         trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
         if not sum(trace.bucket_tokens):
             parser.error("TraceLab input contains no positive raw append counts")
+
         points = spec.comparison_points()
         args.output_dir.mkdir(parents=True, exist_ok=True)
         _render_heatmaps(args.output_dir, points, trace)
