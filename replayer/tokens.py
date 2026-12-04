@@ -90,6 +90,7 @@ class ChatTokenizer:
         from transformers import AutoTokenizer
 
         self.name = name_or_path
+        self.revision = revision
         self.hf = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
         if not getattr(self.hf, "chat_template", None):
             raise ValueError(f"tokenizer {name_or_path} has no chat template")

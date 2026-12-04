@@ -142,7 +142,11 @@ def build(tok: ChatTokenizer) -> list[Session]:
         final_len_tokens=120,
         meta={"note": "lengths only, like sanitized TraceLab"},
     )
-    return [swe, parallel, textless]
+    sessions = [swe, parallel, textless]
+    if tok.revision is not None:
+        for session in sessions:
+            session.meta["tokenizer_revision"] = tok.revision
+    return sessions
 
 
 def main() -> None:

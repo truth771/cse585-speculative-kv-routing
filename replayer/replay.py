@@ -1,4 +1,4 @@
-"""Replay converted agent sessions against a vLLM server or the router.
+"""Replay converted agent sessions against a vLLM server or the proxy.
 
 Per session: send the initial prompt as token IDs, stream the generation,
 append the generated token IDs, sleep the tool wait (x latency_scale), append
@@ -38,8 +38,8 @@ from common.config import (
     get_dotted,
     instance_url,
     load_config,
+    proxy_url,
     resolve_path,
-    router_url,
 )
 from common.util import JsonlWriter, now, sha256_file, stable_hash
 from replayer.latency import LatencyModel
@@ -56,11 +56,10 @@ log = logging.getLogger("replayer")
 @dataclass
 class ReplayOptions:
     sessions_file: Path
-    target: str  # "router" | "vllm"
+    target: str  # "proxy" | "vllm"
     target_url: str
     served_model: str
     tokenizer: str
-    tokenizer_revision: str
     max_model_len: int
     margin_tokens: int
     mode: str  # "open" | "closed"
@@ -81,23 +80,25 @@ class ReplayOptions:
     policy_label: str
     run_id: str
     metrics_servers: dict[str, str] = field(default_factory=dict)
+    tokenizer_revision: str | None = None
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> "ReplayOptions":
         r = cfg["replay"]
-        target = r.get("target", "router")
+        target = r.get("target", "proxy")
         target_url = r.get("target_url") or default_target_url(cfg, target)
         sessions_file = resolve_path(r.get("sessions_file"))
         if sessions_file is None:
             raise ValueError("replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...)")
+        model = cfg["model"]
+        tokenizer = model.get("tokenizer") or model["name"]
         return cls(
             sessions_file=sessions_file,
             target=target,
             target_url=target_url.rstrip("/"),
-            served_model=cfg["model"]["served_name"],
-            tokenizer=cfg["model"]["name"],
-            tokenizer_revision=cfg["model"]["revision"],
-            max_model_len=int(cfg["model"]["max_model_len"]),
+            served_model=model["served_name"],
+            tokenizer=tokenizer,
+            max_model_len=int(model["max_model_len"]),
             margin_tokens=int(r.get("margin_tokens", 512)),
             mode=r.get("mode", "open"),
             rate=float(r.get("rate") or 0.0),
@@ -114,9 +115,10 @@ class ReplayOptions:
             log_token_ids=bool(r.get("log_token_ids", False)),
             request_timeout_s=float(r.get("request_timeout_s", 900)),
             latency_model=resolve_path(r.get("latency_model", "deploy/latency.yaml")),  # type: ignore[arg-type]
-            policy_label=(cfg.get("router", {}).get("policy") if target == "router" else "direct") or "unknown",
+            policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),
+            tokenizer_revision=model.get("revision") if tokenizer == model["name"] else None,
         )
 
 
@@ -128,8 +130,8 @@ def metrics_servers(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def default_target_url(cfg: dict[str, Any], target: str) -> str:
-    if target == "router":
-        return router_url(cfg)
+    if target == "proxy":
+        return proxy_url(cfg)
     if target == "vllm":
         insts = deployment_instances(cfg)
         if len(insts) != 1:
@@ -257,7 +259,7 @@ class CompletionClient:
         }
         if cache_salt:
             payload["cache_salt"] = cache_salt
-        if self.opts.target == "router":
+        if self.opts.target == "proxy":
             payload["agentic"] = meta
         token_ids: list[int] = []
         token_times: list[float] = []
@@ -304,7 +306,7 @@ class CompletionClient:
         )
 
     async def post_event(self, path: str, body: dict[str, Any]) -> None:
-        if self.opts.target != "router":
+        if self.opts.target != "proxy":
             return
         try:
             r = await self.http.post(path, json=body)
@@ -402,6 +404,9 @@ class Replayer:
                 status, error = "failed", row["error"]
                 break
             details = (res.usage or {}).get("prompt_tokens_details") or {}
+            length_error = None
+            if opts.ignore_eos and len(res.token_ids) != max_tokens:
+                length_error = f"length_mismatch: expected {max_tokens}, got {len(res.token_ids)}"
             row.update(
                 t_send=res.t_send,
                 t_first_token=res.t_first_token,
@@ -413,12 +418,16 @@ class Replayer:
                 cached_tokens=details.get("cached_tokens"),
                 usage_prompt_tokens=(res.usage or {}).get("prompt_tokens"),
                 server_metrics=res.server_metrics,
-                error=(None if len(res.token_ids) == max_tokens or not opts.ignore_eos
-                       else f"length_mismatch: got {len(res.token_ids)}"),
+                error=length_error,
             )
             if opts.log_token_ids:
                 row["output_token_ids"] = res.token_ids
             self.req_log.write(row)
+
+            if length_error is not None:
+                status, error = "failed", length_error
+                break
+
             tokens.extend(res.token_ids)
 
             if kind == "final" or (kind == "initial" and not plan.turns):
@@ -568,8 +577,15 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
     writer.close()
 
 
-async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
-                 planned: tuple[list[SessionPlan], dict[str, Any]] | None = None) -> dict[str, Any]:
+async def replay(
+    cfg: dict[str, Any],
+    run_dir: Path,
+    run_id: str,
+    planned: tuple[list[SessionPlan], dict[str, Any]] | None = None,
+    *,
+    final_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Replay sessions and capture metrics unless the caller owns the final snapshot."""
     opts = ReplayOptions.from_config(cfg, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     plans, report = planned if planned is not None else build_plans(opts)
@@ -588,7 +604,8 @@ async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
         stop.set()
         if poller is not None:
             await poller
-    await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
+    if final_snapshot:
+        await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
     summary["plan"] = {k: report[k] for k in ("n_planned", "n_truncated", "n_dropped")}
     (run_dir / "replay_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

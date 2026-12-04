@@ -75,17 +75,24 @@ def latency_file(tmp_path: Path) -> Path:
     return path
 
 
-def make_cfg(tmp_path: Path, deployment: str, ports: dict[str, int], policy: str | None = None,
-             target: str = "router", router_port: int | None = None, latency_file: Path | None = None,
-             **replay: Any) -> dict[str, Any]:
+def make_cfg(
+    tmp_path: Path,
+    deployment: str,
+    ports: dict[str, int],
+    policy: str | None = None,
+    target: str = "proxy",
+    proxy_port: int | None = None,
+    latency_file: Path | None = None,
+    **replay: Any,
+) -> dict[str, Any]:
     """The real deploy/config.yaml, pointed at mock servers on free ports."""
     cfg = copy.deepcopy(load_yaml(DEFAULT_CONFIG))
     cfg["deployment"] = deployment
     for name, port in ports.items():
         cfg["deployments"][deployment]["instances"][name]["port"] = port
-    cfg["router"]["port"] = router_port or free_port()
+    cfg["proxy"]["port"] = proxy_port or free_port()
     if policy:
-        cfg["router"]["policy"] = policy
+        cfg["proxy"]["policy"] = policy
     settings = dict(
         sessions_file=str(FIXTURES), target=target, mode="closed", concurrency=3, num_sessions=None,
         latency_model=str(latency_file) if latency_file else None, metrics_poll_s=0.2,
