@@ -130,11 +130,12 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
         path: Path to the sanitized release or a file with the same schema.
         context_limit_tokens: Positive integer maximum prompt plus output size
             for an eligible round.
-        include_windows: Build replay windows as well as raw append aggregates.
+        include_windows: Build replay windows. If false, return an empty windows tuple.
 
     Returns:
-        Counts and token sums for valid raw appends, including out-of-range
-        appends, and optional replay windows without session identifiers.
+        Counts and token sums for nonnegative integer ``newly_append_tokens``
+        values, including zero and out-of-range appends, regardless of replay
+        eligibility. Replay windows omit session identifiers.
         Missing or inconsistent timing or token fields and duplicate round
         indices break windows but do not discard valid raw append counts.
 

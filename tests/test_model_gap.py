@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import inf
 
 import numpy as np
 import pytest
@@ -136,6 +137,49 @@ def test_stage_requires_a_reusable_prefix_that_fits_cache(prefix_tokens: int, ca
     reactive = gap.replay(p, (window,), 4, "reactive").iloc[0]
     assert not staged["staged"]
     assert reactive["counterfactual_gain_s"] == reactive["counterfactual_waste_s"] == 0
+
+
+@pytest.mark.parametrize(("evict_offset_s", "joins"), [(0.0001, False), (0.00025, True)])
+def test_inflight_stage_requires_its_launch_cache_hit_until_join(evict_offset_s: float, joins: bool) -> None:
+    p = replace(spec.spec_parameters(), p_capacity_tokens=12384)
+    window = _window((4096, 96, 1), (4096, 32, 0.0002))
+    first = gap.replay(p, (window,), 4, "stage_always").iloc[0]
+    decode_s = cost.decode_s(p, cost.Resume(0, 12384, 4, spec.X_EVAL_TOKENS))
+    second_launch_s = 1 + first["resume_s"] + 95 * decode_s
+    other_start_s = second_launch_s + evict_offset_s - cost.prefill_s(p, 4096, 0)
+    other = _window((4096, 32, 1), prefix_tokens=4096, start_s=other_start_s)
+
+    rows = gap.replay(p, (window, other), 4, "stage_always")
+    second = rows.loc[(rows["window"] == 0) & (rows["turn"] == 1)].iloc[0]
+    assert second["staged_used"] == joins
+    if not joins:
+        assert second["recompute_tokens"] == 12384
+        assert second["wasted_s"] > 0
+
+
+def test_zero_duration_pull_refreshes_cache_before_handle_expires() -> None:
+    p = replace(spec.spec_parameters(), link_bytes_per_s=inf)
+    window = _window((4096, 96, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S + 1))
+    staged = gap.replay(p, (window,), 4, "stage_always").iloc[1]
+    reactive = gap.replay(p, (window,), 4, "reactive").iloc[1]
+    assert staged["staged_used"]
+    assert staged["recompute_tokens"] == 0
+    assert reactive["counterfactual_gain_s"] > 0
+
+
+def test_predictor_does_not_credit_short_wait_history_to_long_outputs() -> None:
+    history = gap._History(1000)
+    for _ in range(11):
+        history.observe(_window((1000, 32, 0.01)).resumes[0])
+        history.observe(_window((100, 32, 1.0)).resumes[0])
+    assert not history.decide(("Read",), stage_s=1, prediction_s=0, waste_s=0.2)
+
+
+def test_predictor_target_is_distinct_from_actual_prefix_route() -> None:
+    p = spec.spec_parameters()
+    rows = gap.replay(p, (_window((600, 32, 1)),), 4, "reactive")
+    assert rows.iloc[0]["predictor_target"]
+    assert not rows.iloc[0]["long"]
 
 
 def test_reference_predictor_learns_only_after_tool_return() -> None:

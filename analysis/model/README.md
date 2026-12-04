@@ -30,9 +30,11 @@ uv run python -m analysis.model.thresholds --tracelab runs/model/syfi_coding_tra
 uv run python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.jsonl.gz
 ```
 
-Both commands accept `--output-dir PATH` for the reports; by default they
-write to `runs/model/`. `gap` also accepts `--prediction-s` and
-`--stage-mode {pull,recompute}` to vary staging assumptions.
+Both commands accept `--output-dir PATH` for reports, which default to
+`runs/model/`. `thresholds --tracelab` also writes the routing YAML.
+Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
+(default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not
+reactive prefix refreshes.
 
 - `thresholds` writes F-M2, F-M3, T-M2, T-M4, append bucket shares, and decode
   and staging projections. F-M3 contains the fixed exposure cases; the

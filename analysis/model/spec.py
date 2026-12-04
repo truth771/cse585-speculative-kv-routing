@@ -2,7 +2,8 @@
 
 Validate the checked-in Qwen snapshot before deriving the dense BF16 runtime
 shape. The cost model receives validated parameters without needing a network
-or GPU. Comparison points hold serving settings constant except for hardware.
+or GPU. Comparison points vary the model shape and hardware while holding
+the other serving settings constant.
 """
 
 from __future__ import annotations
@@ -70,7 +71,20 @@ def spec_parameters() -> Parameters:
     """
     model, context_limit_tokens = _read_model_shape(Path(__file__).with_name("qwen3_1_7b.json"))
     # 01_math_model.md section 1.3: Use the A40 datasheet and per-direction PCIe bandwidth.
-    return Parameters(model, 149.7e12, 696e9, 32e9, transfer_slowdown=0.0, context_limit_tokens=context_limit_tokens)
+    return Parameters(
+        model=model,
+        peak_flops_per_s=149.7e12,
+        memory_bytes_per_s=696e9,
+        link_bytes_per_s=32e9,
+        overhead_s=0.003,
+        round_trip_s=0.0075,
+        budget_tokens=2048,
+        context_limit_tokens=context_limit_tokens,
+        block_tokens=16,
+        recompute_threshold_tokens=64,
+        p_capacity_tokens=350_000,
+        transfer_slowdown=0.0,
+    )
 
 
 def comparison_points() -> dict[str, Parameters]:

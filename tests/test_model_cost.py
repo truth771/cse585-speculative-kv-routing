@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 from math import inf, nan
 from pathlib import Path
+from stat import S_IMODE
 
 import pytest
 import yaml
@@ -113,6 +114,11 @@ def test_deterministic_queue_accepts_roundoff_in_second_moment() -> None:
 def test_queue_rejects_second_moment_below_squared_mean() -> None:
     with pytest.raises(ValueError, match="service moments"):
         cost.queue_delay_s(2, 0.2, 0.039)
+
+
+def test_queue_rejects_nonzero_second_moment_at_zero_mean() -> None:
+    with pytest.raises(ValueError, match="zero second moment"):
+        cost.queue_delay_s(2.0, 0.0, 0.04)
 
 
 def test_free_link_makes_reactive_equal_bound(p: cost.Parameters) -> None:
@@ -307,6 +313,15 @@ def test_cli_publishes_identical_yaml_with_or_without_reports(
         }
     else:
         assert not out.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_snapshot_publication_preserves_existing_permissions(tmp_path: Path) -> None:
+    destination = tmp_path / "thresholds.yaml"
+    destination.write_text("old")
+    destination.chmod(0o640)
+    thresholds._publish_table(destination, thresholds.routing_table())
+    assert S_IMODE(destination.stat().st_mode) == 0o640
 
 
 @pytest.mark.parametrize(

@@ -93,18 +93,18 @@ class Parameters:
     peak_flops_per_s: float
     memory_bytes_per_s: float
     link_bytes_per_s: float
+    overhead_s: float
+    round_trip_s: float
+    budget_tokens: int
+    context_limit_tokens: int
+    block_tokens: int
+    recompute_threshold_tokens: int
+    p_capacity_tokens: int
     eta_p: float = 1.0
     eta_d: float = 1.0
-    overhead_s: float = 0.003
-    round_trip_s: float = 0.0075
     transfer_overhead_s: float = 0.0
     transfer_slowdown: float = 0.0
     queue_s: float = 0.0
-    budget_tokens: int = 2048
-    context_limit_tokens: int = 40960
-    block_tokens: int = 16
-    recompute_threshold_tokens: int = 64
-    p_capacity_tokens: int = 350_000
 
     def __post_init__(self) -> None:
         """Validate rates, durations, fractions and token limits."""
@@ -227,7 +227,8 @@ def iteration_s(p: Parameters, r: Resume, *, on_prefill: bool = False) -> float:
         on_prefill: Use P throughput. A P iteration cannot have decode victims.
 
     Returns:
-        Iteration time in seconds, including the decode baseline for zero append tokens on D.
+        Iteration time in seconds. Zero append tokens still incur a baseline
+        on either engine; use ``prefill_s`` to price an empty prefill as zero.
 
     Raises:
         ValueError: If the context or budget is exceeded, or P has decode victims.
@@ -576,7 +577,8 @@ def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squa
         arrival_per_s: Finite nonnegative arrival rate per second.
         mean_service_s: Finite nonnegative mean service duration in seconds.
         mean_service_squared_s2: Finite nonnegative second raw moment in
-            seconds squared, at least the squared mean up to roundoff.
+            seconds squared, at least the squared mean up to roundoff and
+            zero if the mean is zero.
 
     Returns:
         Mean waiting time in seconds, or infinity if utilization is at least one.
@@ -587,6 +589,8 @@ def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squa
     # 01_math_model.md section 2.6: Use service moments, not the variance alone.
     if any(not isfinite(v) or v < 0 for v in (arrival_per_s, mean_service_s, mean_service_squared_s2)):
         raise ValueError("arrival rate and service moments must be finite and nonnegative")
+    if mean_service_s == 0 and mean_service_squared_s2 != 0:
+        raise ValueError("zero mean service requires a zero second moment")
     squared_mean_s2 = mean_service_s * mean_service_s
     if mean_service_squared_s2 < squared_mean_s2 and not isclose(
         mean_service_squared_s2, squared_mean_s2, rel_tol=1e-15

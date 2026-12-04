@@ -12,7 +12,8 @@ from __future__ import annotations
 import argparse
 from math import ceil, sqrt
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TypedDict
 
 import yaml
@@ -330,6 +331,20 @@ def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Par
     (out / "T-M4_grid.yaml").write_text(yaml.safe_dump(table, sort_keys=False))
 
 
+def _publish_table(destination: Path, table: _RoutingTable) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temp_dir:
+        staged = Path(temp_dir) / destination.name
+        staged.write_text(yaml.safe_dump(table, sort_keys=False), encoding="utf-8", newline="\n")
+        try:
+            mode = S_IMODE(destination.stat().st_mode)
+        except FileNotFoundError:
+            pass
+        else:
+            staged.chmod(mode)
+        staged.replace(destination)
+
+
 def main() -> None:
     """Publish the spec routing file and generate reports if a trace is supplied."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -353,11 +368,7 @@ def main() -> None:
         _render_heatmaps(args.output_dir, points, trace)
         _write_projections(args.output_dir, p, points, table)
 
-    args.thresholds.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=args.thresholds.parent, delete_on_close=False) as output:
-        output.write(yaml.safe_dump(table, sort_keys=False))
-        output.flush()
-        Path(output.name).replace(args.thresholds)
+    _publish_table(args.thresholds, table)
 
 
 if __name__ == "__main__":

@@ -69,7 +69,14 @@ class _Handle:
 class _Stage:
     work: cost.PrefixWork
     finish_s: float
+    dependency_tokens: int
     ready: bool = False
+    invalid: bool = False
+    joined: bool = False
+
+
+def _predictor_target(append_tokens: int, threshold_tokens: int | None) -> bool:
+    return threshold_tokens is not None and append_tokens >= threshold_tokens
 
 
 class _History:
@@ -82,16 +89,22 @@ class _History:
         if len(self._global) <= 20 or stage_s <= 0:
             return False
         candidates = [self._by_tool[tool] if len(self._by_tool[tool]) > 20 else self._global for tool in tools]
+        # Use the same tool history for the length class and its paired wait.
         history = max(candidates, key=self._probability)
-        probability = self._probability(history)
-        benefit_s = sum(min(stage_s, max(0, wait_s - prediction_s)) for _, wait_s in history) / len(history)
-        return probability * benefit_s > (1 - probability) * waste_s
+        return (
+            sum(
+                min(stage_s, wait_s - prediction_s) if self.is_long(append_tokens) else -waste_s
+                for append_tokens, wait_s in history
+                if wait_s > prediction_s
+            )
+            > 0
+        )
 
     def _probability(self, history: deque[tuple[int, float]]) -> float:
-        threshold_tokens = self._threshold_tokens
-        if threshold_tokens is None:
-            return 0.0
-        return sum(append_tokens >= threshold_tokens for append_tokens, _ in history) / len(history)
+        return sum(self.is_long(append_tokens) for append_tokens, _ in history) / len(history)
+
+    def is_long(self, append_tokens: int) -> bool:
+        return _predictor_target(append_tokens, self._threshold_tokens)
 
     def observe(self, resume: ToolResume) -> None:
         observation = (resume.append_tokens, resume.wait_s)
@@ -116,9 +129,7 @@ class _Replay:
             b, spec.SPEC_WASTE_SLOWDOWN, spec.SPEC_LINK_UTILIZATION, spec.SPEC_UTILIZATION, spec.SPEC_SERVICE_CV
         )
         self.history: dict[str, _History] = {}
-        self.threshold_tokens = (
-            exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])[0] if policy == "predictive" else None
-        )
+        (self.threshold_tokens,) = exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])
 
     def schedule(self, time_s: float, event: Callable[[float], None]) -> None:
         if not isfinite(time_s):
@@ -158,6 +169,9 @@ class _Replay:
 
         def finish_stage(_: float) -> None:
             assert stage is not None
+            if not stage.joined and self.cache.get(session) < stage.dependency_tokens:
+                stage.invalid = True
+                return
             self.cache.put(session, turn.prefix_tokens)
             stage.ready = True
 
@@ -170,7 +184,7 @@ class _Replay:
             work = cost.prefix_work(
                 self.p, turn.prefix_tokens, handle_tokens, recompute_tokens, force_recompute=self.force_recompute
             )
-            if not work.total_s:
+            if not (work.pulled_tokens or work.recompute_s):
                 return
             if self.policy == "reactive":
                 launch_work = work
@@ -194,16 +208,20 @@ class _Replay:
 
             if work.pulled_tokens:
                 self.handles.pop(session, None)
-            self.cache.get(session, touch=True)
-            stage = _Stage(work, at_s + work.total_s)
+            dependency_tokens = self.cache.get(session, touch=True)
+            stage = _Stage(work, at_s + work.total_s, dependency_tokens)
             self.schedule(stage.finish_s, finish_stage)
 
         def resume(at_s: float) -> None:
             handle_tokens, recompute_tokens = self.missing(session, turn.prefix_tokens, at_s)
             miss = cost.prefix_work(self.p, turn.prefix_tokens, handle_tokens, recompute_tokens)
             unstaged = cost.offload_cost(self.p, r, miss.total_s, prefix_transfer_s=miss.transfer_s)
-            reusable = stage is not None and (not stage.ready or self.cache.get(session) >= aligned_tokens)
-            used = bool(long and reusable)
+            used = False
+            if stage is not None and long and not stage.invalid:
+                required_tokens = aligned_tokens if stage.ready else stage.dependency_tokens
+                used = self.cache.get(session) >= required_tokens
+                # A joined request owns the referenced blocks even if the reusable cache evicts its entry.
+                stage.joined = used
             offload = self.policy == "upstream_offload" or (
                 self.policy != "decode_inline" and (used or unstaged.total_s <= inline.total_s)
             )
@@ -244,6 +262,7 @@ class _Replay:
                     "recompute_tokens": recompute_tokens,
                     "missing_s": miss.total_s,
                     "long": long,
+                    "predictor_target": _predictor_target(turn.append_tokens, self.threshold_tokens),
                     "staged": stage is not None,
                     "staged_used": used,
                     "offload": offload,
@@ -368,7 +387,9 @@ def replay(
         token counts, route decisions and cost, bound and loss columns in
         seconds. The reactive rows also report the signed staging gain and
         waste from a hypothetical launch in the reactive timeline. Both are
-        zero if no work could launch.
+        zero if no work could launch. ``predictor_target`` is the fixed-context
+        classifier label; ``long`` is the ready-route decision at the actual
+        prefix.
 
     Raises:
         ValueError: If replay inputs violate these constraints or the modeled
@@ -406,18 +427,19 @@ def _cdf(out: Path, reactive: pd.DataFrame, tables: dict[int, int | None], predi
         a.step(append_tokens, np.arange(1, len(append_tokens) + 1) / len(append_tokens), label=f"{provider} resumes")
         a.step(append_tokens, np.cumsum(append_tokens) / sum(append_tokens), ls=":", label=f"{provider} tokens")
         w.step(waits_s, np.arange(1, len(waits_s) + 1) / len(waits_s), label=provider)
-    for b, threshold_tokens in tables.items():
+    for (b, threshold_tokens), linestyle in zip(tables.items(), ("--", ":"), strict=True):
         if threshold_tokens is not None:
-            a.axvline(threshold_tokens, ls="--", label=f"$L^*_0$, b={b}")
+            a.axvline(threshold_tokens, ls=linestyle, label=f"$L^*_0$, b={b}")
         long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
         if not long.empty:
             refresh_s = long["missing_s"].median()
-            w.axvline(prediction_s + refresh_s, ls="--", label=f"Prediction + median refresh, b={b}")
+            w.axvline(prediction_s + refresh_s, ls=linestyle, label=f"Prediction + median refresh, b={b}")
     a.set(xscale="log", xlabel="Net append (tokens)", ylabel="Cumulative share", title="Appends")
     w.set(xscale="symlog", xlabel="Tool wall wait (s)", title="Waits")
+    w.set_xlim(left=0)
     for ax in (a, w):
         ax.legend(fontsize=8)
-    fig.suptitle("F-M1 · TraceLab context-fitting reference windows")
+    fig.suptitle("F-M1: TraceLab reference windows within the context limit")
     fig.savefig(out / "F-M1_workload.png", dpi=150)
 
 
@@ -437,7 +459,7 @@ def _win_region(
         for j, (name, point, handle_tokens, recompute_tokens) in enumerate(
             (
                 ("Qwen3 reference median", p, median_handle_tokens, median_recompute_tokens),
-                ("Qwen3 pull-only", p, 8192, 0),
+                ("Qwen3 handle-only", p, 8192, 0),
                 ("Llama-3.1-8B / 400G", llama, 8192, 0),
             )
         ):
@@ -482,9 +504,10 @@ def _win_region(
                 yscale="log",
                 xlabel="Wait (s)",
                 ylabel="Append (tokens)",
-                title=f"{name}, b={b}\nmissing: {handle_tokens:,} pulled / {recompute_tokens:,} recomputed",
+                title=f"{name}, b={b}\nmissing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered",
             )
-    fig.suptitle("F-M4 · Best available baseline versus staged oracle; orange = TraceLab reference density")
+    mode = "recompute" if force_recompute else "pull when eligible"
+    fig.suptitle(f"F-M4: Best unstaged route versus staged offload ({mode}); orange = TraceLab density")
     fig.savefig(out / "F-M4_win_region.png", dpi=150)
 
 
@@ -500,7 +523,7 @@ def _gap_plot(out: Path, summary: pd.DataFrame) -> None:
         ax.tick_params(axis="x", labelrotation=35)
         ax.set(title=f"b = {b}", ylabel="Total gap (s)")
         ax.legend()
-    fig.suptitle("F-M5 · Policy gap to free staging on reference windows")
+    fig.suptitle("F-M5: Policy gap to free staging on reference windows")
     fig.savefig(out / "F-M5_policy_gaps.png", dpi=150)
 
 
@@ -510,10 +533,11 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
     rows = []
     for b, ax in zip(spec.LOADS, fig.subplots(1, len(spec.LOADS), squeeze=False)[0], strict=True):
         frame = reactive.loc[reactive["b"] == b]
-        base_rate = frame["long"].mean()
+        target = frame["predictor_target"]
+        base_rate = target.mean()
         # 01_math_model.md section 7.3: Use reactive prefix states for both expectations.
-        benefit_s = frame.loc[frame["long"], "counterfactual_gain_s"].mean()
-        waste_s = frame.loc[~frame["long"], "counterfactual_waste_s"].mean()
+        benefit_s = frame.loc[target, "counterfactual_gain_s"].mean()
+        waste_s = frame.loc[~target, "counterfactual_waste_s"].mean()
         pi_min = None
         if isfinite(benefit_s) and benefit_s > 0 and isfinite(waste_s):
             pi_min = waste_s / (benefit_s + waste_s)
@@ -522,7 +546,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
             # 01_math_model.md section 7.3: Evaluate the gain fraction over precision and recall.
             closed = recall[:, None] * (1 - (1 - precision) / precision * waste_s / benefit_s)[None, :]
             image = ax.contourf(precision, recall, np.maximum(closed, 0), np.linspace(0, 1, 11), cmap="Blues")
-            fig.colorbar(image, ax=ax, label="Fraction of gap closed")
+            fig.colorbar(image, ax=ax, label="Projected net gain / long-resume staging gain")
             ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
         else:
             reason = (
@@ -533,10 +557,10 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
             ax.text(0.5, 0.5, reason, ha="center", transform=ax.transAxes)
         ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
         pred = predictive.loc[predictive["b"] == b]
-        caught = (pred["long"] & pred["staged"]).sum()
+        caught = (pred["predictor_target"] & pred["staged"]).sum()
         pi = caught / pred["staged"].sum() if pred["staged"].any() else 0.0
-        rho = caught / pred["long"].sum() if pred["long"].any() else 0.0
-        ax.scatter([pi], [rho], label="Reference predictor", color="red", clip_on=False)
+        rho = caught / pred["predictor_target"].sum() if pred["predictor_target"].any() else 0.0
+        ax.scatter([pi], [rho], label="Replayed predictor", color="red", clip_on=False)
         ax.legend(loc="lower right", fontsize=8)
         rows.append(
             {
@@ -551,7 +575,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         )
         ax.set(title=f"b = {b}", xlabel="Precision", ylabel="Recall", xlim=(0, 1), ylim=(0, 1))
     pd.DataFrame(rows).to_csv(out / "predictor_requirement_tracelab.csv", index=False)
-    fig.suptitle("F-M6 · Predictor requirement (reference only)")
+    fig.suptitle("F-M6: Reference predictor requirement (negative projections shown as zero)")
     fig.savefig(out / "F-M6_predictor_requirement.png", dpi=150)
 
 
