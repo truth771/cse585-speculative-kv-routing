@@ -269,7 +269,7 @@ Contract with [hardware benchmarking](04_benchmarking.md):
 `analysis/predictor_eval.py` replays the predictor over trace files in session and turn order, with the proxy's update timing.
 
 - **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file. `n` is the exact appended segment from `replayer.session.plan_session`.
-- **Decision.** A turn is predicted long if `p_long >= threshold`. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time. These are classifier metrics, not live staging outcomes.
+- **Decision.** A turn is predicted long if `p_long` is strictly above the threshold, as in `should_stage`. The operating point and every precision-recall curve point use this rule. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time. These are classifier metrics, not live staging outcomes.
 - **Staging scenarios.** Offline traces do not record P cache coverage or D handles. The evaluator reports the operating point for explicit pull and recompute scenarios with configurable missing-prefix counts. Non-tool turns update the global wait history but do not enter the classifier scores.
 - **Configurations.** Each evaluates online on the `eval` half:
   - in-domain: preload the same benchmark's `train` history;

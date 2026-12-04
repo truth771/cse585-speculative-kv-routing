@@ -121,7 +121,8 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert swe_cross["recall"] == 0.5
     assert swe_cross["coverage"] == 1
     assert swe_cross["wait_cover_rate_true_long"] == 1
-    assert swe_cross["precision_recall_curve"][0]["n_predicted_long"] == 1
+    curve = swe_cross["precision_recall_curve"]
+    assert (curve[0]["threshold"], curve[0]["n_predicted_long"]) == (1.0, 0)
 
     cold = points[4, "pull", "cold_start"]["by_benchmark"][SWE]["overall"]
     assert cold["coverage"] == pytest.approx(2 / 3)
@@ -150,6 +151,24 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert float(swe_cross_row["l_star_0_tokens"]) == cross["l_star_0_tokens"]
     assert float(swe_cross_row["t_stage_s"]) == cross["t_stage_s"]
     assert float(swe_cross_row["wait_cover_rate_true_long"]) == swe_cross["wait_cover_rate_true_long"]
+
+
+def _score(p_long: float, is_long: bool) -> predictor_eval._Score:
+    return predictor_eval._Score(p_long, is_long, True, True, True, 1.0)
+
+
+def test_probability_at_the_operating_point_is_not_predicted_long() -> None:
+    scores = [_score(0.2, True), _score(0.4, True), _score(0.0, False)]
+
+    metrics = predictor_eval._metrics(scores, 0.2)
+    assert (metrics["n_predicted_long"], metrics["recall"]) == (1, 0.5)
+
+    curve = {point["threshold"]: point["n_predicted_long"] for point in metrics["precision_recall_curve"]}
+    assert curve == {1.0: 0, 0.4: 0, 0.2: 1, 0.0: 2}
+
+
+def test_zero_operating_point_excludes_default_probability() -> None:
+    assert predictor_eval._metrics([_score(0.0, False)], 0.0)["n_predicted_long"] == 0
 
 
 def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: EvalInputs, tmp_path: Path) -> None:

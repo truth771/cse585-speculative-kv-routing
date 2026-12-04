@@ -119,8 +119,14 @@ def _ratio(numerator: float, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
 
 
+def _predicts_long(p_long: float, threshold: float) -> bool:
+    # Match the proxy's staging rule, which requires p_long above the bound.
+    return p_long > threshold
+
+
 def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[dict[str, Any]]:
-    # Bucket ties so every point implements the same inclusive comparison.
+    # Bucket ties, and record each point before adding its bucket, so a point
+    # counts only probabilities above its threshold, as in _predicts_long.
     bins: dict[float, list[int]] = defaultdict(lambda: [0, 0])
     for score in scores:
         bins[score.p_long][0] += 1
@@ -130,10 +136,6 @@ def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[di
     n_true_positive = 0
     points = []
     for threshold in sorted(bins.keys() | {0.0, 1.0, operating_point}, reverse=True):
-        n_at_threshold, n_long_at_threshold = bins[threshold]
-        n_positive += n_at_threshold
-        n_true_positive += n_long_at_threshold
-
         points.append(
             {
                 "threshold": threshold,
@@ -142,12 +144,16 @@ def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[di
                 "n_predicted_long": n_positive,
             }
         )
+
+        n_at_threshold, n_long_at_threshold = bins[threshold]
+        n_positive += n_at_threshold
+        n_true_positive += n_long_at_threshold
     return points
 
 
 def _metrics(scores: list[_Score], operating_point: float) -> dict[str, Any]:
     long = [score for score in scores if score.is_long]
-    predicted = [score for score in scores if score.p_long >= operating_point]
+    predicted = [score for score in scores if _predicts_long(score.p_long, operating_point)]
     n_true_positive = sum(score.is_long for score in predicted)
     return {
         "n_turns": len(scores),
@@ -286,8 +292,9 @@ def evaluate(
     splits and histories must match the trace, training IDs, planner inputs,
     and recorded history digests.
     Each workload starts with an independent predictor, updated only after
-    each replayable eval turn. Precision and recall score tool turns against
-    the inclusive probability cutoff; they do not model live admission.
+    each replayable eval turn. A tool turn is predicted long when its
+    probability exceeds the operating point, as in the proxy's staging rule.
+    The scores do not model live admission.
 
     Args:
         traces: Converted JSONL paths keyed by the two supported benchmarks.
