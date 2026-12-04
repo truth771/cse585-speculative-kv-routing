@@ -1,4 +1,8 @@
-"""Build and publish the pinned spec routing table consumed by the proxy."""
+"""Own the spec routing-table schema and publisher.
+
+The solver supplies token thresholds. This module aligns them to the exposure
+grid and writes the proxy's YAML format.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +20,14 @@ WORKED_PREFIX_CASES = ((0, 0), (8192, 0), (0, 8192))
 
 
 class _TransferRow(TypedDict):
-    """Describe the transfer inputs read by the proxy."""
+    """Describe the prefix transfer cost and cutoff.
+
+    Attributes:
+        tau_x_s: Fixed cost of a nonempty transfer.
+        b_x_bytes_per_s: Effective link bandwidth.
+        kappa_bytes_per_token: KV size per token.
+        theta_r_tokens: Minimum missing coverage worth pulling.
+    """
 
     tau_x_s: float
     b_x_bytes_per_s: float
@@ -25,14 +36,27 @@ class _TransferRow(TypedDict):
 
 
 class _RecomputeRow(TypedDict):
-    """Describe the linear recompute fit read by the proxy."""
+    """Describe the context-dependent per-token recompute fit.
+
+    Attributes:
+        t_rc0_s_per_token: Recompute time per token at zero context.
+        t_rc1_s_per_token_per_context_token: Increase in per-token cost for
+            each token already in context.
+    """
 
     t_rc0_s_per_token: float
     t_rc1_s_per_token_per_context_token: float
 
 
 class _LoadRow(TypedDict):
-    """Describe the thresholds and waste coefficients at one D load."""
+    """Describe the thresholds and waste coefficients at one D load.
+
+    Attributes:
+        b: Number of active decode victims.
+        l_star_tokens: Threshold at each exposure in the table's grid.
+        c_w_x: Objective seconds charged per second of unused transfer.
+        c_w_rc: Objective seconds charged per second of unused recompute.
+    """
 
     b: int
     l_star_tokens: list[int]
@@ -41,7 +65,18 @@ class _LoadRow(TypedDict):
 
 
 class RoutingTable(TypedDict):
-    """Describe the routing YAML consumed by the proxy."""
+    """Describe the routing YAML consumed by the proxy.
+
+    Attributes:
+        objective: Cost objective used to compute the thresholds.
+        params: Source of the serving parameters.
+        model_revision: Revision of the model snapshot.
+        x_eval_tokens: Fixed evaluation context in tokens.
+        transfer: Prefix transfer parameters.
+        recompute: Linear approximation for prefix recompute.
+        t_miss_grid_s: Sorted prefix exposure points in seconds.
+        by_b: Load rows with thresholds aligned to the exposure grid.
+    """
 
     objective: str
     params: str
@@ -85,6 +120,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
         cost.prefill_s(p, limit, 0),
         limit * max(rc0 + rc1 * x, p.model.kv_bytes_per_token / p.link_bytes_per_s) + p.transfer_overhead_s,
     )
+
     grid = sorted(
         set(
             [i / 1000 for i in range(0, ceil(max_miss * 1000), 5)]
@@ -92,6 +128,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
             + [cost.prefix_work(p, x, h, m).total_s for h, m in WORKED_PREFIX_CASES]
         )
     )
+
     by_b: list[_LoadRow] = []
     for victims in spec.LOADS:
         cw_x, cw_rc = spec.staging_waste_coefficients(victims)
@@ -104,6 +141,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
                 "c_w_rc": cw_rc,
             }
         )
+
     return {
         "objective": "completion_time",
         "params": "spec",

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
@@ -85,6 +86,7 @@ def _win_region(
             map(int, long[["handle_tokens", "recompute_tokens"]].median()) if not long.empty else (0, 8192)
         )
         reference_source = "Long-resume median" if not long.empty else "Assumed fallback"
+
         for j, (name, source, point, handle_tokens, recompute_tokens) in enumerate(
             (
                 (f"Qwen3 reference, b={b}", reference_source, p, median_handle_tokens, median_recompute_tokens),
@@ -96,6 +98,7 @@ def _win_region(
             prefix_tokens = max(spec.X_EVAL_TOKENS, handle_tokens + recompute_tokens)
             tail_tokens = prefix_tokens % point.block_tokens
             max_append_tokens = cost.max_append_tokens(point, prefix_tokens)
+
             title = (
                 f"{name}\nAssumed prefix: {prefix_tokens:,} tokens\n"
                 f"{source} missing: {handle_tokens:,} covered / {recompute_tokens:,} uncovered"
@@ -108,6 +111,7 @@ def _win_region(
             min_append_tokens = 10 if max_append_tokens >= 10 else 1
             append_tokens = np.unique(np.geomspace(min_append_tokens, max_append_tokens, 120).round().astype(int))
             waits_s = np.geomspace(0.001, max(30.0, prediction_s * 2), 100)
+
             miss = cost.prefix_work(point, prefix_tokens, handle_tokens, recompute_tokens)
             # Remove the partial block from the missing suffix, uncovered tokens first.
             warmup = cost.prefix_work(
@@ -141,21 +145,7 @@ def _win_region(
             ]
             image = ax.pcolormesh(wait_edges_s, append_edges_tokens, gain_s * 1000, cmap="Blues")
             fig.colorbar(image, ax=ax, label="Gain (ms)")
-
-            hist, _, _ = np.histogram2d(
-                load_rows["wait_s"], load_rows["append_tokens"], bins=(wait_edges_s, append_edges_tokens)
-            )
-            covered_share = hist.sum() / len(load_rows)
-            if hist.max() > 0:
-                ax.pcolormesh(
-                    wait_edges_s,
-                    append_edges_tokens,
-                    np.ma.masked_equal(hist.T, 0),
-                    alpha=0.25,
-                    cmap="Oranges",
-                    norm=LogNorm(vmin=1, vmax=max(2, hist.max())),
-                )
-            ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)
+            _plot_workload_density(ax, load_rows, wait_edges_s, append_edges_tokens)
 
     mode = "recompute" if force_recompute else "pull when eligible"
     fig.suptitle(
@@ -163,6 +153,26 @@ def _win_region(
         f"Launch delay: {prediction_s:g} s; orange = TraceLab density"
     )
     fig.savefig(out / _WIN_REGION, dpi=150)
+
+
+def _plot_workload_density(
+    ax: Axes, load_rows: pd.DataFrame, wait_edges_s: np.ndarray, append_edges_tokens: np.ndarray
+) -> None:
+    hist, _, _ = np.histogram2d(
+        load_rows["wait_s"], load_rows["append_tokens"], bins=(wait_edges_s, append_edges_tokens)
+    )
+    if hist.max() > 0:
+        ax.pcolormesh(
+            wait_edges_s,
+            append_edges_tokens,
+            np.ma.masked_equal(hist.T, 0),
+            alpha=0.25,
+            cmap="Oranges",
+            norm=LogNorm(vmin=1, vmax=max(2, hist.max())),
+        )
+
+    covered_share = hist.sum() / len(load_rows)
+    ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)
 
 
 def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losses: tuple[str, ...]) -> None:
@@ -182,6 +192,35 @@ def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losse
     fig.savefig(out / _POLICY_GAPS, dpi=150)
 
 
+def _plot_requirement_contours(ax: Axes, base_rate: float, benefit_s: float, waste_s: float) -> float | None:
+    """Plot feasible fixed-state gains and return the break-even precision."""
+    if not (isfinite(benefit_s) and isfinite(waste_s) and benefit_s > 0):
+        axes_note = (
+            "No positive mean staging gain"
+            if isfinite(benefit_s) and isfinite(waste_s)
+            else "Both target classes are required"
+        )
+        ax.text(0.5, 0.5, axes_note, ha="center", transform=ax.transAxes)
+        return None
+
+    precision = np.linspace(0.01, 1, 100)
+    recall = np.linspace(0, 1, 101)
+    false_per_true = (1 - precision) / precision
+    gain = recall[:, None] * (1 - false_per_true * waste_s / benefit_s)[None, :]
+
+    # The available negatives limit the feasible precision at each recall.
+    false_share = base_rate * recall[:, None] * false_per_true[None, :]
+    feasible_gain = np.ma.masked_where(false_share > 1 - base_rate + 1e-12, np.maximum(gain, 0))
+    levels = np.linspace(0, max(1.0, float(feasible_gain.max())), 11)
+
+    image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
+    ax.get_figure().colorbar(image, ax=ax, label="Projected net gain / positive-class staging gain")
+    pi_min = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
+    ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
+
+    return pi_min
+
+
 def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) -> None:
     """Plot fixed-state gains and overlay the stages executed by replay."""
     fig = Figure(figsize=(11, 5), layout="constrained")
@@ -197,27 +236,8 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         effect_s = frame["counterfactual_effect_s"]
         benefit_s = effect_s[target].mean()
         waste_s = -effect_s[~target].mean()
-        pi_min = None
-        if isfinite(benefit_s) and benefit_s > 0 and isfinite(waste_s):
-            pi_min = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
-            precision = np.linspace(0.01, 1, 100)
-            recall = np.linspace(0, 1, 101)
-            false_per_true = (1 - precision) / precision
-            gain = recall[:, None] * (1 - false_per_true * waste_s / benefit_s)[None, :]
-            # The available negatives limit the feasible precision at each recall.
-            false_share = base_rate * recall[:, None] * false_per_true[None, :]
-            feasible_gain = np.ma.masked_where(false_share > 1 - base_rate + 1e-12, np.maximum(gain, 0))
-            levels = np.linspace(0, max(1.0, float(feasible_gain.max())), 11)
-            image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
-            fig.colorbar(image, ax=ax, label="Projected net gain / positive-class staging gain")
-            ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
-        else:
-            reason = (
-                "No positive mean staging gain"
-                if isfinite(benefit_s) and isfinite(waste_s)
-                else "Both target classes are required"
-            )
-            ax.text(0.5, 0.5, reason, ha="center", transform=ax.transAxes)
+
+        pi_min = _plot_requirement_contours(ax, base_rate, benefit_s, waste_s)
         if base_rate > 0:
             ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
 

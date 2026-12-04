@@ -240,28 +240,48 @@ def _build_windows(
     return tuple(windows), dict(unmatched_pairs)
 
 
+def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Round]]) -> None:
+    index = _count(row.get("round_index"))
+    provider, session = row.get("provider"), row.get("session_id")
+    if index is None or not isinstance(provider, str) or not provider or not isinstance(session, str) or not session:
+        return
+
+    groups[provider, session].append(
+        _Round(
+            index=index,
+            prompt_tokens=_count(row.get("input_tokens_total")),
+            output_tokens=_count(row.get("output_tokens")),
+            tool_results=_count(row.get("current_tool_result_count")),
+            user_messages=_count(row.get("current_user_message_count")),
+            calls=_calls(row.get("tools")),
+            tool_result_ids=_tool_result_ids(row.get("timing_events")),
+        )
+    )
+
+
 def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: bool = True) -> TraceLab:
     """Read TraceLab v0.0.1 JSONL or JSONL.gz, validating records before modeling them.
 
     Args:
         path: Path to the sanitized release or a file with the same schema.
         context_limit_tokens: Positive integer maximum prompt plus output size
-            for an eligible round. A resume must have room for a first token.
+            for an eligible round. Replay reserves one output slot even if
+            the trace reports zero output tokens.
         include_windows: Build replay windows and count tool ID exclusions.
             If false, return only raw append aggregates.
 
     Returns:
         Counts and token sums for nonnegative integer ``newly_append_tokens``
         values, including zero and out-of-range appends, regardless of replay
-        eligibility. Replay windows omit session identifiers.
-        Missing or inconsistent timing or token fields and duplicate round
-        indices break windows but do not discard valid raw append counts.
-        Otherwise eligible pairs with unresolved tool IDs also break windows.
+        eligibility. Replay windows omit session identifiers. Invalid timing
+        or token fields, duplicate indices and unmatched tool IDs break windows.
 
     Raises:
         ValueError: If the input options are invalid, or if a nonblank input
             line is not a JSON object. Record errors include the line number.
         OSError: If the trace cannot be opened or read.
+        EOFError: If the gzip stream ends prematurely.
+        zlib.error: If the compressed data is corrupt.
     """
     if not isinstance(path, Path):
         raise ValueError("trace path must be a Path")
@@ -296,26 +316,7 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
                 bucket_tokens[bucket] += append_tokens
 
             if include_windows:
-                index = _count(row.get("round_index"))
-                provider, session = row.get("provider"), row.get("session_id")
-                if (
-                    index is not None
-                    and isinstance(provider, str)
-                    and isinstance(session, str)
-                    and provider
-                    and session
-                ):
-                    groups[provider, session].append(
-                        _Round(
-                            index,
-                            _count(row.get("input_tokens_total")),
-                            _count(row.get("output_tokens")),
-                            _count(row.get("current_tool_result_count")),
-                            _count(row.get("current_user_message_count")),
-                            _calls(row.get("tools")),
-                            _tool_result_ids(row.get("timing_events")),
-                        )
-                    )
+                _group_round(row, groups)
 
     windows, unmatched_pairs = _build_windows(groups, context_limit_tokens)
     return TraceLab(tuple(bucket_counts), tuple(bucket_tokens), windows, unmatched_pairs)

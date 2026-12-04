@@ -12,13 +12,17 @@ from tempfile import TemporaryDirectory
 def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> None:
     """Reject conflicting file paths before a report command writes anything.
 
+    Existing outputs must be regular files. No output may alias an input or
+    another output, or occupy a directory needed by either.
+
     Args:
         sources: Input paths the command must not overwrite.
         outputs: Paths the command intends to write.
 
     Raises:
-        ValueError: If an output is nonregular or conflicts with another path.
         OSError: If a path cannot be resolved or inspected.
+        ValueError: If a path is a directory, an output is not regular, paths
+            conflict, or a symbolic link loop prevents resolution.
     """
     seen: dict[Path, Path] = {}
     existing: dict[tuple[int, int], Path] = {}
@@ -30,6 +34,7 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
             resolved = path.resolve()
         except RuntimeError as exc:
             raise ValueError(f"{path} cannot be resolved") from exc
+
         if output:
             if resolved in seen:
                 raise ValueError(f"{path} and {seen[resolved]} refer to the same file")
@@ -100,4 +105,5 @@ def publish_output(staged: Path, destination: Path) -> None:
     mode = _output_mode(destination)
     if mode is not None:
         staged.chmod(mode)
+
     staged.replace(destination)

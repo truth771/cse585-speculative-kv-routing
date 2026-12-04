@@ -18,10 +18,12 @@ from analysis.model.cost import Model, Parameters, waste_coefficients
 MODEL_SNAPSHOT = Path(__file__).with_name("qwen3_1_7b.json")
 X_EVAL_TOKENS = 16_384
 LOADS = (4, 16)
+
 SPEC_UTILIZATION = 0.2
 SPEC_WASTE_SLOWDOWN = 0.046
 SPEC_LINK_UTILIZATION = 0.02
 SPEC_SERVICE_CV = 1.0
+
 SPEC_HANDLE_TTL_S = 450.0
 
 
@@ -87,6 +89,7 @@ def load_spec() -> tuple[Parameters, str]:
     config = json.loads(MODEL_SNAPSHOT.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("the Qwen snapshot must be a JSON object")
+
     revision = config.get("model_revision")
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise ValueError("model_revision must be a full lowercase Git commit hash in the Qwen snapshot")
@@ -107,6 +110,7 @@ def load_spec() -> tuple[Parameters, str]:
         p_capacity_tokens=350_000,
         transfer_slowdown=0.0,
     )
+
     return parameters, revision
 
 
@@ -133,8 +137,7 @@ def llama_h100_parameters(base: Parameters) -> Parameters:
     Returns:
         The comparison point with H100 compute, memory and link rates.
     """
-    # Use NanoFlow Table 1 for the H100 and one 400 Gbit/s NIC per GPU.
-    # https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
+    # Provision one 400 Gbit/s NIC per GPU.
     return replace(
         base,
         model=Model(7_500_000_000, 32, 32, 8, 128),
@@ -153,7 +156,6 @@ def comparison_points(base: Parameters) -> dict[str, Parameters]:
     Returns:
         Serving parameters keyed by model and hardware display name.
     """
-    # https://huggingface.co/Qwen/Qwen3-{0.6B,4B,8B}/tree/main
     return {
         "Qwen3-0.6B / A40": replace(base, model=Model(600_000_000, 28, 16, 8, 128)),
         "Qwen3-1.7B / A40": base,

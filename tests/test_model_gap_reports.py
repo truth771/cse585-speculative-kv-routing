@@ -143,6 +143,7 @@ def test_win_region_labels_assumptions_and_reserves_output(
 def test_write_reports_preserves_rows_and_aggregates_totals(tmp_path: Path) -> None:
     policies = ("reactive", "predictive")
     losses = ("misroute_s", "exposed_s", "wasted_s", "queue_s")
+
     samples = (
         ("codex", 1, 1.0, (0.25, 0.50, 0.25, 0.0)),
         ("claude", 2, 3.0, (1.0, 0.0, 0.5, 0.25)),
@@ -172,6 +173,7 @@ def test_write_reports_preserves_rows_and_aggregates_totals(tmp_path: Path) -> N
             for provider, append_tokens, bound_s, components in samples
         ]
     )
+
     point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + 4)
 
     write_reports(

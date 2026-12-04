@@ -25,6 +25,7 @@ def _round(
         call_ids = (f"read-{index}", f"search-{index}")
     if result_ids is None:
         result_ids = (f"search-{index - 1}", f"read-{index - 1}") if index else ()
+
     return {
         "provider": "claude",
         "session_id": "test",

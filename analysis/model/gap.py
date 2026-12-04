@@ -39,11 +39,15 @@ LOSSES = ("misroute_s", "exposed_s", "wasted_s", "queue_s")
 
 @dataclass(frozen=True)
 class _CacheEntry:
+    """Identify a session's current cache residency and its whole-block coverage."""
+
     tokens: int
     generation: int
 
 
 class _PrefixCache:
+    """Track P's block-aligned prefixes in least-recently-used order."""
+
     def __init__(self, p: cost.Parameters) -> None:
         self._block_tokens = p.block_tokens
         self._capacity_tokens = p.p_capacity_tokens
@@ -63,19 +67,24 @@ class _PrefixCache:
         aligned_tokens = max(prefix_tokens // self._block_tokens * self._block_tokens, previous_tokens)
         if not 0 < aligned_tokens <= self._capacity_tokens:
             return previous
+
         generation = previous.generation if previous is not None else next(self._generations)
         entry = _CacheEntry(aligned_tokens, generation)
         self._entries[session] = entry
         self._entries.move_to_end(session)
         self._used_tokens += entry.tokens - previous_tokens
+
         while self._used_tokens > self._capacity_tokens:
             _, evicted = self._entries.popitem(last=False)
             self._used_tokens -= evicted.tokens
+
         return entry
 
 
 @dataclass
 class _Handle:
+    """Track D's transferable prefix until the handle is consumed or expires."""
+
     tokens: int = 0
     expiry_s: float = 0.0
 
@@ -99,14 +108,18 @@ class _Stage:
 
 @dataclass
 class _Turn:
+    """Hold one turn's route costs and staging state across scheduled events."""
+
     window: ReplayWindow
     session: int
     index: int
+
     resume: cost.Resume
     inline: cost.Cost
     ready: cost.Cost
     aligned_tokens: int
     launch_elapsed_s: float
+
     stage: _Stage | None = None
     launch_work: cost.PrefixWork | None = None
 
@@ -130,22 +143,27 @@ class _Event(IntEnum):
 
 
 class _Row(TypedDict):
+    """Describe one completed replay observation before report aggregation."""
+
     provider: str
     b: int
     policy: str
     window: int
     turn: int
+
     append_tokens: int
     prefix_tokens: int
     wait_s: float
     handle_tokens: int
     recompute_tokens: int
     missing_s: float
+
     long: bool
     predictor_target: bool
     staged: bool
     staged_used: bool
     offload: bool
+
     resume_s: float
     victim_s: float
     cost_s: float
@@ -154,6 +172,7 @@ class _Row(TypedDict):
     exposed_s: float
     wasted_s: float
     queue_s: float
+
     counterfactual_gain_s: float
     counterfactual_waste_s: float
     counterfactual_effect_s: float
@@ -340,6 +359,7 @@ class _Replay:
         return effect_s > 0
 
     def _unexposed_gain_s(self, r: cost.Resume, miss: cost.PrefixWork, work: cost.PrefixWork) -> float | None:
+        """Return the gain before wait exposure, or ``None`` if staging would go unused."""
         inline_s = cost.inline_cost(self.p, r).total_s
         ready_s = cost.offload_cost(self.p, r).total_s
         if ready_s > inline_s:
@@ -391,10 +411,12 @@ class _Replay:
 
         r = turn.resume
         trace = turn.trace
+
         # The bound excludes queueing, refresh and waste, including any unaligned staged tail.
         base_offload = turn.ready.total_s - self.p.queue_s
         base = min(turn.inline.total_s, base_offload)
         gain_s, waste_s, effect_s = self._counterfactual(turn, chosen)
+
         self.rows.append(
             {
                 "provider": turn.window.provider,
@@ -474,6 +496,7 @@ def _finite_seconds(value: float) -> bool:
 def _validate_windows(p: cost.Parameters, windows: tuple[ReplayWindow, ...]) -> None:
     if not isinstance(windows, tuple) or not windows:
         raise ValueError("replay needs a nonempty tuple of windows")
+
     source_orders: set[int] = set()
     for window in windows:
         if (
@@ -485,45 +508,58 @@ def _validate_windows(p: cost.Parameters, windows: tuple[ReplayWindow, ...]) -> 
             or not window.resumes
         ):
             raise ValueError("replay windows need a provider, a finite start and a nonempty tuple of resumes")
+
         if window.source_order is not None:
             if type(window.source_order) is not int or window.source_order < 0 or window.source_order in source_orders:
                 raise ValueError("replay source orders must be unique nonnegative integers")
             source_orders.add(window.source_order)
+
         previous_end_tokens: int | None = None
         for turn in window.resumes:
-            if not isinstance(turn, ToolResume):
-                raise ValueError("replay windows must contain tool resumes")
-            counts = (turn.prefix_tokens, turn.append_tokens, turn.output_tokens)
-            if any(type(tokens) is not int or tokens < 0 for tokens in counts) or turn.append_tokens == 0:
-                raise ValueError("resume token counts must be nonnegative integers with a positive append")
-            end_tokens = sum(counts)
-            if (
-                end_tokens > p.context_limit_tokens
-                or turn.append_tokens > cost.max_append_tokens(p, turn.prefix_tokens)
-                or (previous_end_tokens is not None and turn.prefix_tokens != previous_end_tokens)
-            ):
-                raise ValueError("expected contiguous context-fitting tool resumes")
-            if not cost.is_nonnegative_seconds(turn.wait_s):
-                raise ValueError("tool waits must be finite and nonnegative")
-            if not cost.is_nonnegative_seconds(turn.prefix_ready_offset_s):
-                raise ValueError("prefix readiness offsets must be finite and nonnegative")
-            if (
-                not isinstance(turn.tools, tuple)
-                or not turn.tools
-                or any(not isinstance(tool, str) or not tool for tool in turn.tools)
-            ):
-                raise ValueError("tool resumes need a nonempty tuple of tool names")
-            offsets = turn.tool_emission_offsets_s
-            if not isinstance(offsets, tuple) or (
-                offsets
-                and (
-                    len(offsets) != len(turn.tools)
-                    or any(not cost.is_nonnegative_seconds(offset) or offset > turn.wait_s for offset in offsets)
-                    or min(offsets) != 0
-                )
-            ):
-                raise ValueError("tool emission offsets must match tool names and span from zero within the wait")
-            previous_end_tokens = end_tokens
+            previous_end_tokens = _validate_turn(p, turn, previous_end_tokens)
+
+
+def _validate_turn(p: cost.Parameters, turn: ToolResume, previous_end_tokens: int | None) -> int:
+    """Validate a tool resume and return the prefix length for the next turn."""
+    if not isinstance(turn, ToolResume):
+        raise ValueError("replay windows must contain tool resumes")
+
+    counts = (turn.prefix_tokens, turn.append_tokens, turn.output_tokens)
+    if any(type(tokens) is not int or tokens < 0 for tokens in counts) or turn.append_tokens == 0:
+        raise ValueError("resume token counts must be nonnegative integers with a positive append")
+
+    end_tokens = sum(counts)
+    if (
+        end_tokens > p.context_limit_tokens
+        or turn.append_tokens > cost.max_append_tokens(p, turn.prefix_tokens)
+        or (previous_end_tokens is not None and turn.prefix_tokens != previous_end_tokens)
+    ):
+        raise ValueError("expected contiguous context-fitting tool resumes")
+
+    if not cost.is_nonnegative_seconds(turn.wait_s):
+        raise ValueError("tool waits must be finite and nonnegative")
+    if not cost.is_nonnegative_seconds(turn.prefix_ready_offset_s):
+        raise ValueError("prefix readiness offsets must be finite and nonnegative")
+
+    if (
+        not isinstance(turn.tools, tuple)
+        or not turn.tools
+        or any(not isinstance(tool, str) or not tool for tool in turn.tools)
+    ):
+        raise ValueError("tool resumes need a nonempty tuple of tool names")
+
+    offsets = turn.tool_emission_offsets_s
+    if not isinstance(offsets, tuple) or (
+        offsets
+        and (
+            len(offsets) != len(turn.tools)
+            or any(not cost.is_nonnegative_seconds(offset) or offset > turn.wait_s for offset in offsets)
+            or min(offsets) != 0
+        )
+    ):
+        raise ValueError("tool emission offsets must match tool names and span from zero within the wait")
+
+    return end_tokens
 
 
 def _reference_threshold(p: cost.Parameters, b: int) -> int | None:
@@ -568,15 +604,18 @@ def replay(
     Returns:
         Rows in modeled return order, with source-ranked window and turn indices,
         token counts, route decisions, and cost, bound and loss in seconds.
-        Reactive rows price fixed launch work against the actual reactive
-        route, assuming the staged work survives without changing other replay
-        state. ``counterfactual_gain_s`` is the signed route savings when the
-        actual-prefix route would reuse the work (otherwise zero).
-        ``counterfactual_waste_s`` is the potential waste if not reused.
-        ``counterfactual_effect_s`` is the gain if reused or negative waste
-        otherwise. All three are zero if no work could launch.
+
         ``predictor_target`` is the fixed-context classifier label; ``long`` is
         the ready-route decision at the actual prefix.
+
+        Reactive rows price fixed launch work against the actual reactive
+        route, assuming the staged work survives without changing other replay
+        state. All three counterfactual fields are zero if no work could launch:
+
+        - ``counterfactual_gain_s``: Signed route savings if the actual-prefix
+          route reuses the work, otherwise zero.
+        - ``counterfactual_waste_s``: Potential waste if the work goes unused.
+        - ``counterfactual_effect_s``: The gain if reused, otherwise negative waste.
 
     Raises:
         ValueError: If replay inputs violate these constraints or the modeled

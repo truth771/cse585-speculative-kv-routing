@@ -667,8 +667,10 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
         for index, prompt_tokens in enumerate((8160, 12288, 12448))
     ]
     trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+
     out = tmp_path / "reports"
     monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(out)])
+
     exact_thresholds = gap.exact_thresholds
     computed = {}
 
@@ -679,6 +681,7 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
         return result
 
     monkeypatch.setattr(gap, "exact_thresholds", track)
+
     write_reports = gap.gap_reports.write_reports
 
     def check_thresholds(*args, reference_thresholds: dict[int, int | None], **kwargs) -> None:

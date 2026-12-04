@@ -14,10 +14,12 @@ uv run python -m analysis.model.thresholds
 uv run pytest tests/test_model_*.py
 ```
 
-The command writes `analysis/model/thresholds.yaml` for the proxy. Use
-`--thresholds PATH` to write the table elsewhere. Neither this command nor
-the tests require TraceLab. This table describes Qwen3-1.7B with a
-40,960-token context, not the Qwen2.5/32,768 deployment profiles.
+`thresholds` writes `analysis/model/thresholds.yaml` for the proxy. Use
+`--thresholds PATH` to write the table elsewhere. Generating the table and
+running the tests do not require TraceLab.
+
+The table applies to Qwen3-1.7B with a 40,960-token context. It does not apply
+to the Qwen2.5 deployment profiles with a 32,768-token context.
 
 ## Generate the TraceLab reports
 
@@ -33,8 +35,9 @@ uv run python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.json
 
 Both commands accept `--output-dir PATH` for reports, which default to
 `runs/model/`. `thresholds --tracelab` also writes the routing YAML.
-Each command finishes rendering before replacing any outputs. Files are
-replaced individually, so publication is not a transaction across the report set.
+
+Each command finishes rendering before it replaces any output. Replacement
+is atomic per file, not across the whole report set.
 
 Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
 (default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not
@@ -50,8 +53,5 @@ reactive prefix refreshes.
   shows executed stages. Use the per-resume and aggregate CSVs for replayed
   policy costs.
 
-Replay uses consecutive tool-only rounds with matched call and result IDs
-whose prompt and output fit the context limit. The observed wait spans the
-first tool call to the last result and may include approval or network time.
 These reports do not validate hardware gates or measure the serving
 predictor's operating point.

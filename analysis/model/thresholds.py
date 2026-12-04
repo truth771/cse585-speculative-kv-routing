@@ -41,12 +41,14 @@ def _heatmap(
     fig = Figure(figsize=(15, 6), layout="constrained")
     FigureCanvasAgg(fig)
     vmax = max(cutoff, max(value for panel in panels for row in panel for value in row))
+
     for i, (b, panel) in enumerate(zip(spec.LOADS, panels, strict=True)):
         ax = fig.add_subplot(1, len(spec.LOADS), i + 1)
         image = ax.imshow(panel, vmin=0, vmax=vmax, cmap="Blues", aspect="auto")
         ax.set_title(f"b = {b}")
         ax.set_xticks(range(len(columns)), columns)
         ax.set_yticks(range(len(rows)), rows if not i else [""] * len(rows))
+
         for y, row in enumerate(panel):
             for x, value in enumerate(row):
                 mark = "*" if value > cutoff else ""
@@ -58,6 +60,7 @@ def _heatmap(
                     va="center",
                     color="white" if value > 0.65 * vmax else "black",
                 )
+
     fig.colorbar(image, ax=fig.axes, shrink=0.8)
     fig.suptitle(title)
     fig.savefig(path, dpi=150)
@@ -71,6 +74,7 @@ def _render_heatmaps(
     labels = [name if point == p else f"{name}\n(extrapolation)" for name, point in points.items()]
     append_limit_tokens = min(cost.max_append_tokens(point, x) for point in points.values())
     total_steps, total_tokens = sum(trace.bucket_counts), sum(trace.bucket_tokens)
+
     for i, (low, high) in enumerate(zip(APPEND_EDGES_TOKENS, APPEND_EDGES_TOKENS[1:], strict=False)):
         appends.append(round(sqrt(low * min(high - 1, append_limit_tokens))))
         step_share = trace.bucket_counts[i] / total_steps
@@ -80,17 +84,21 @@ def _render_heatmaps(
     phi, rx = [], []
     for b in spec.LOADS:
         panel_phi, panel_rx = [], []
-        for p in points.values():
+        for point in points.values():
             rs = [cost.Resume(n, x, b, x) for n in appends]
-            panel_phi.append([cost.inline_cost(p, r).total_s / cost.offload_cost(p, r).total_s for r in rs])
+            panel_phi.append([cost.inline_cost(point, r).total_s / cost.offload_cost(point, r).total_s for r in rs])
+
             row_rx = []
             for n, h, m in _EXPOSURE_POINTS:
                 # Set X high enough to contain the missing suffix; victim context stays fixed.
                 r = cost.Resume(n, max(x, h + m), b, x)
-                row_rx.append(cost.prefix_work(p, r.prefix_tokens, h, m).total_s / cost.offload_cost(p, r).total_s)
+                work = cost.prefix_work(point, r.prefix_tokens, h, m)
+                row_rx.append(work.total_s / cost.offload_cost(point, r).total_s)
             panel_rx.append(row_rx)
+
         phi.append(panel_phi)
         rx.append(panel_rx)
+
     _heatmap(
         reports["phi"],
         phi,
@@ -100,6 +108,7 @@ def _render_heatmaps(
         f"{_EXTRAPOLATION_SCOPE} for non-reference points",
         1.0,
     )
+
     rx_columns = [f"{n // 1024}k\n{h // 1024}k, {m // 1024}k" for n, h, m in _EXPOSURE_POINTS]
     _heatmap(
         reports["exposure"],
@@ -110,6 +119,7 @@ def _render_heatmaps(
         f"{_EXTRAPOLATION_SCOPE} for non-reference points",
         0.1,
     )
+
     bucket_labels = [
         f"{low}–{high - 1}" for low, high in zip(APPEND_EDGES_TOKENS, APPEND_EDGES_TOKENS[1:], strict=False)
     ] + ["outside plotted buckets"]
@@ -153,20 +163,15 @@ def _project_staging(p: cost.Parameters, b: int, victim_context_tokens: int) -> 
     return rows
 
 
-def _write_projections(
-    reports: dict[str, Path],
+def _project_constants(
     p: cost.Parameters,
     points: dict[str, cost.Parameters],
     table: routing_table.RoutingTable,
-) -> None:
+) -> list[dict[str, int | float | str | None]]:
     x = table["x_eval_tokens"]
-    grid_s = table["t_miss_grid_s"]
-    ready_index = grid_s.index(0.0)
-    worked_indices = [
-        grid_s.index(cost.prefix_work(p, x, handle_tokens, recompute_tokens).total_s)
-        for handle_tokens, recompute_tokens in routing_table.WORKED_PREFIX_CASES
-    ]
-    constants, decode, staging, worked = [], [], [], []
+    ready_index = table["t_miss_grid_s"].index(0.0)
+    rows = []
+
     for name, point in points.items():
         is_reference = point == p
         rc0, rc1 = cost.recompute_fit(point)
@@ -176,6 +181,7 @@ def _write_projections(
             * point.peak_flops_per_s
             / (2 * point.model.parameters * point.link_bytes_per_s)
         )
+
         for row in table["by_b"]:
             b = row["b"]
             baseline = cost.Resume(0, x, b, x)
@@ -184,7 +190,8 @@ def _write_projections(
                 l_star = None if threshold_tokens == p.context_limit_tokens else threshold_tokens
             else:
                 (l_star,) = exact_thresholds(point, b, x, x, [0.0])
-            constants.append(
+
+            rows.append(
                 {
                     "model_hardware": name,
                     "projection_scope": "Reference roofline" if is_reference else _EXTRAPOLATION_SCOPE,
@@ -200,6 +207,23 @@ def _write_projections(
                 }
             )
 
+    return rows
+
+
+def _write_projections(
+    reports: dict[str, Path],
+    p: cost.Parameters,
+    points: dict[str, cost.Parameters],
+    table: routing_table.RoutingTable,
+) -> None:
+    x = table["x_eval_tokens"]
+    grid_s = table["t_miss_grid_s"]
+    worked_indices = [
+        grid_s.index(cost.prefix_work(p, x, handle_tokens, recompute_tokens).total_s)
+        for handle_tokens, recompute_tokens in routing_table.WORKED_PREFIX_CASES
+    ]
+
+    decode, staging, worked = [], [], []
     for row in table["by_b"]:
         b = row["b"]
         long = cost.Resume(x, x, b, x)
@@ -226,6 +250,7 @@ def _write_projections(
         )
 
         staging.extend(_project_staging(p, b, x))
+
         for (handle_tokens, recompute_tokens), index in zip(
             routing_table.WORKED_PREFIX_CASES, worked_indices, strict=True
         ):
@@ -244,7 +269,7 @@ def _write_projections(
             )
 
     for name, rows in (
-        ("constants", constants),
+        ("constants", _project_constants(p, points, table)),
         ("thresholds", worked),
         ("decode", decode),
         ("staging", staging),

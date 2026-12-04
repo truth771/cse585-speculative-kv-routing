@@ -118,13 +118,16 @@ class Parameters:
     peak_flops_per_s: float
     memory_bytes_per_s: float
     link_bytes_per_s: float
+
     overhead_s: float
     round_trip_s: float
+
     budget_tokens: int
     context_limit_tokens: int
     block_tokens: int
     recompute_threshold_tokens: int
     p_capacity_tokens: int
+
     eta_p: float = 1.0
     eta_d: float = 1.0
     transfer_overhead_s: float = 0.0
@@ -537,8 +540,8 @@ def offload_cost(
         raise ValueError("prefill_tail_tokens must fit inside the prefix")
 
     _validate_ttft_context(p, r)
-    baseline = _decode_baseline_s(p, r)
-    xfer = _transfer_s(p, r.append_tokens)
+    baseline_s = _decode_baseline_s(p, r)
+    append_transfer_s = _transfer_s(p, r.append_tokens)
     prefill_time_s = _prefill_s(p, r.append_tokens, r.prefix_tokens)
     if prefill_tail_tokens:
         # Rechunking can shift attention work into a memory-bound iteration.
@@ -546,8 +549,9 @@ def offload_cost(
         with_tail_s = _prefill_s(p, r.append_tokens + prefill_tail_tokens, r.prefix_tokens - prefill_tail_tokens)
         prefill_time_s = max(prefill_time_s, with_tail_s)
 
-    ttft = p.round_trip_s + p.queue_s + exposed_s + prefill_time_s + xfer + baseline
-    return Cost(ttft, r.victims * p.transfer_slowdown * (prefix_transfer_s + xfer))
+    ttft_s = p.round_trip_s + p.queue_s + exposed_s + prefill_time_s + append_transfer_s + baseline_s
+    victim_delay_s = r.victims * p.transfer_slowdown * (prefix_transfer_s + append_transfer_s)
+    return Cost(ttft_s, victim_delay_s)
 
 
 def staging_exposure_s(work: PrefixWork, wait_s: float, prediction_s: float = 0.0) -> float:
@@ -693,30 +697,37 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
     """
     # P and D can start chunks at different lengths, making their cost difference nonmonotone.
     append_limit_tokens = max_append_tokens(p, prefix_tokens)
-    baseline = decode_s(p, Resume(0, prefix_tokens, victims, victim_context_tokens))
+    baseline_s = decode_s(p, Resume(0, prefix_tokens, victims, victim_context_tokens))
     if append_limit_tokens < 1:
         return []
+
     _require_prefill_room(p, victims)
+    d_budget_tokens, p_budget_tokens = p.budget_tokens - victims, p.budget_tokens
 
-    d_budget, p_budget = p.budget_tokens - victims, p.budget_tokens
-    d_full = p_full = 0.0
-    d_offset = p_offset = d_count = 0
-    fixed_off = p.round_trip_s + p.queue_s + baseline
+    d_full_s = p_full_s = 0.0
+    d_offset_tokens = p_offset_tokens = d_count = 0
+    fixed_offload_s = p.round_trip_s + p.queue_s + baseline_s
 
-    advantages = []
-    for append in range(1, append_limit_tokens + 1):
-        d_chunk = _iteration(p, append - d_offset, prefix_tokens + d_offset, victims, victim_context_tokens, p.eta_d)
-        p_chunk = _iteration(p, append - p_offset, prefix_tokens + p_offset, 0, 0, p.eta_p)
-        inline = (1 + victims) * (d_full + d_chunk) - victims * (d_count + 1) * baseline
-        offload = fixed_off + p_full + p_chunk + (1 + victims * p.transfer_slowdown) * _transfer_s(p, append)
-        advantages.append(inline - offload)
+    advantages_s = []
+    for append_tokens in range(1, append_limit_tokens + 1):
+        d_chunk_tokens = append_tokens - d_offset_tokens
+        p_chunk_tokens = append_tokens - p_offset_tokens
+        d_chunk_s = _iteration(
+            p, d_chunk_tokens, prefix_tokens + d_offset_tokens, victims, victim_context_tokens, p.eta_d
+        )
+        p_chunk_s = _iteration(p, p_chunk_tokens, prefix_tokens + p_offset_tokens, 0, 0, p.eta_p)
 
-        if append - d_offset == d_budget:
-            d_full += d_chunk
-            d_offset = append
+        inline_s = (1 + victims) * (d_full_s + d_chunk_s) - victims * (d_count + 1) * baseline_s
+        transfer_s = _transfer_s(p, append_tokens)
+        offload_s = fixed_offload_s + p_full_s + p_chunk_s + (1 + victims * p.transfer_slowdown) * transfer_s
+        advantages_s.append(inline_s - offload_s)
+
+        if d_chunk_tokens == d_budget_tokens:
+            d_full_s += d_chunk_s
+            d_offset_tokens = append_tokens
             d_count += 1
-        if append - p_offset == p_budget:
-            p_full += p_chunk
-            p_offset = append
+        if p_chunk_tokens == p_budget_tokens:
+            p_full_s += p_chunk_s
+            p_offset_tokens = append_tokens
 
-    return advantages
+    return advantages_s
