@@ -9,8 +9,7 @@ uncovered. Undefined ratios and infinite append thresholds are JSON null.
 Pass the original, unfiltered traces and use the same planner settings and
 resource contents used to create the training histories.
 
-``uv run python -m analysis.predictor_eval --name NAME --swebench-traces SWE.jsonl
---browsecomp-traces BROWSE.jsonl``
+``uv run python -m analysis.predictor_eval --name NAME --swebench-traces SWE.jsonl --browsecomp-traces BROWSE.jsonl``
 """
 
 from __future__ import annotations
@@ -62,7 +61,15 @@ DEFAULT_SCENARIOS = (Scenario("pull", 8192, 0), Scenario("recompute", 0, 8192))
 
 @dataclass(frozen=True)
 class _Point:
-    """Cost-model operating point, using the field names in the reports."""
+    """Represent one cost-model operating point in the report.
+
+    Attributes:
+        l_star_0_tokens: Inclusive cutoff for long appends.
+        t_stage_s: Time to stage the missing prefix.
+        c_waste_s: Cost of a wasted warm-up, in equivalent seconds.
+        t_miss_s: Reactive missing-prefix time.
+        p_threshold: Break-even probability when the wait covers staging.
+    """
 
     l_star_0_tokens: float
     t_stage_s: float
@@ -73,7 +80,16 @@ class _Point:
 
 @dataclass(frozen=True)
 class _Score:
-    """Prediction and outcome for one tool turn at a single operating point."""
+    """Pair a prediction with its outcome for one tool turn.
+
+    Attributes:
+        p_long: Predicted probability of a long append.
+        is_long: Whether the actual append meets the length cutoff.
+        covered: Whether the predictor used category or global history.
+        has_wait: Whether the selected history provided any wait samples.
+        wait_covers: Whether the median predicted wait covers staging.
+        wait_cover_probability: Fraction of wait samples that cover staging.
+    """
 
     p_long: float
     is_long: bool
@@ -88,6 +104,7 @@ def _point(model: cost.CostModel, b: int, scenario: Scenario) -> _Point:
     l_star_0_tokens, _ = model.final_thresholds(b, m_h, m_r)
     t_stage_s, c_waste_s = model.staging_cost(b, m_h, m_r, mode=scenario.mode)
     t_miss_s, p_threshold = model.full_wait_bound(m_h, m_r, c_waste_s)
+
     if t_miss_s <= 0 or t_stage_s <= 0:
         raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
     return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, p_threshold)
@@ -111,6 +128,7 @@ def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[di
         n_at_threshold, n_long_at_threshold = bins[threshold]
         n_positive += n_at_threshold
         n_true_positive += n_long_at_threshold
+
         points.append(
             {
                 "threshold": threshold,
@@ -154,12 +172,14 @@ def _score_turns(
     scores = []
     by_category: dict[str, list[_Score]] = defaultdict(list)
     needed_wait_s = t_pred_s + point.t_stage_s
+
     for turn in turns:
         tool_categories = dict.fromkeys(key for key in turn.categories if key is not None)
         if tool_categories:
             estimate = estimator.predict(turn.categories, point.l_star_0_tokens)
             waits_s = estimate.waits_s
             has_wait = bool(waits_s)
+
             score = _Score(
                 p_long=estimate.p_long,
                 is_long=turn.append_tokens >= point.l_star_0_tokens,
@@ -170,6 +190,7 @@ def _score_turns(
                 if has_wait
                 else 0.0,
             )
+
             scores.append(score)
             for key in tool_categories:
                 by_category[key].append(score)
@@ -353,6 +374,7 @@ def evaluate(
         "default_p_long": default_p_long,
         "results": results,
     }
+
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_category_report(category_file, results)
     _predictor_traces.validate_output_paths([report_file], [category_file])

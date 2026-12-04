@@ -51,7 +51,9 @@ def test_preload_scales_waits_preserving_online_sample_counts(tmp_path: Path) ->
         "non_tool_turn_waits": [{"session_id": "one", "turn_idx": 3, "wait_s": 9}],
     }
 
-    def row(turn_idx: int, category: str, length_tokens: int, wait_s: float, **extra: int) -> dict:
+    def row(
+        turn_idx: int, category: str, length_tokens: int, wait_s: float, **extra: int
+    ) -> dict[str, str | int | float]:
         return {
             "session_id": "one",
             "turn_idx": turn_idx,
@@ -71,6 +73,7 @@ def test_preload_scales_waits_preserving_online_sample_counts(tmp_path: Path) ->
             row(2, "search", 30, 7, observation_count=2),
         ],
     )
+
     predictor = Predictor(min_history=0)
     assert predictor.preload(path, latency_scale=0.5) == {
         "history_file": str(path),
@@ -80,6 +83,7 @@ def test_preload_scales_waits_preserving_online_sample_counts(tmp_path: Path) ->
         "n_training_sessions": 2,
         "latency_scale": 0.5,
     }
+
     assert predictor.predict(["search"], 10) == Estimate(2 / 3, (1.0,), "category", 3)
     assert predictor.predict(["get_document"], 10) == Estimate(1, (), "category", 1)
     assert predictor.predict(["unknown"], 10) == Estimate(3 / 4, (1.0, 1.5, 3.5, 4.5), "global", 4)
@@ -96,7 +100,9 @@ def test_preload_rejects_non_training_session_without_partial_mutation(tmp_path:
             {**tool, "session_id": "eval"},
         ],
     )
+
     predictor = Predictor(min_history=0)
     with pytest.raises(ValueError, match="invalid training session"):
         predictor.preload(path)
+
     assert predictor.predict(["cat"], 10) == Estimate(0, (), "default", 0)

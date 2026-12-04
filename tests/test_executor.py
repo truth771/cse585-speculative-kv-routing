@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -31,7 +32,7 @@ D_EXPORT = {**P_EXPORT, "do_remote_prefill": False, "do_remote_decode": True, "r
         {"usage": {"prompt_tokens_details": {"cached_tokens": "16"}}},
     ],
 )
-def test_prefill_reports_malformed_reply_as_worker_failure(body):
+def test_prefill_reports_malformed_reply_as_worker_failure(body: object) -> None:
     async def run() -> None:
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
         executor = Executor("http://p", "http://d", 1, transport)
@@ -65,7 +66,7 @@ def test_prefill_reports_malformed_reply_as_worker_failure(body):
         ("remote_num_tokens", -1),
     ],
 )
-def test_prefill_rejects_malformed_exports_even_when_absence_is_allowed(field, value):
+def test_prefill_rejects_malformed_exports_even_when_absence_is_allowed(field: str, value: object) -> None:
     async def run() -> None:
         body = {"kv_transfer_params": {**P_EXPORT, field: value}}
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
@@ -83,7 +84,7 @@ def test_prefill_rejects_malformed_exports_even_when_absence_is_allowed(field, v
 
 
 @pytest.mark.parametrize("blocks", [[0, 1], [[0, 1], []], [[], []], []])
-def test_prefill_preserves_block_layout_without_coverage(blocks):
+def test_prefill_preserves_block_layout_without_coverage(blocks: list[int] | list[list[int]]) -> None:
     async def run() -> None:
         body = {"kv_transfer_params": {**P_EXPORT, "remote_block_ids": blocks}}
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
@@ -124,18 +125,20 @@ def test_prefill_requires_export_only_for_a_decode_handoff() -> None:
         {"kv_transfer_params": {**D_EXPORT, "remote_block_ids": [1, [2]]}},
     ],
 )
-def test_bad_sse_data_is_not_relayed_or_committed(data):
+def test_bad_sse_data_is_not_relayed_or_committed(data: dict[str, object]) -> None:
     async def run() -> None:
         stream = f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode()
         transport = httpx.MockTransport(lambda _: httpx.Response(200, content=stream))
         executor = Executor("http://p", "http://d", 1, transport)
         phase = WorkerPhase("D", "decode")
         capture = DecodeCapture()
+
         try:
             response = await executor.open_decode({"prompt": [1]}, "test", phase)
             relay = executor.relay(response, phase, capture)
             with pytest.raises(WorkerError, match="invalid decode event:") as failure:
                 await anext(relay)
+
             assert failure.value.phase is phase
             assert not capture.success
             assert capture.params is None
@@ -146,7 +149,7 @@ def test_bad_sse_data_is_not_relayed_or_committed(data):
     asyncio.run(run())
 
 
-def test_decode_accepts_missing_coverage_and_overrides_worker_host():
+def test_decode_accepts_missing_coverage_and_overrides_worker_host() -> None:
     async def run() -> None:
         export = {**D_EXPORT, "remote_host": "localhost"}
         stream = f"data: {json.dumps({'kv_transfer_params': export})}\n\ndata: [DONE]\n\n".encode()
@@ -154,6 +157,7 @@ def test_decode_accepts_missing_coverage_and_overrides_worker_host():
         executor = Executor("http://p", "http://d.host", 1, transport)
         phase = WorkerPhase("D", "decode")
         capture = DecodeCapture()
+
         try:
             response = await executor.open_decode({}, "test", phase)
             assert b"".join([chunk async for chunk in executor.relay(response, phase, capture)]) == stream
@@ -172,7 +176,7 @@ def test_terminal_marker_does_not_wait_for_worker_eof(line_end: bytes) -> None:
     class OpenStream(httpx.AsyncByteStream):
         closed = False
 
-        async def __aiter__(self):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
             for byte in event.replace(b"\n", line_end):
                 yield bytes([byte])
             await asyncio.Event().wait()
@@ -187,10 +191,12 @@ def test_terminal_marker_does_not_wait_for_worker_eof(line_end: bytes) -> None:
         )
         phase = WorkerPhase("D", "decode")
         capture = DecodeCapture()
+
         try:
             response = await executor.open_decode({"prompt": [1]}, "test", phase)
             async with asyncio.timeout(1):
                 assert b"".join([line async for line in executor.relay(response, phase, capture)]) == event
+
             assert capture.success
             assert stream.closed and executor.b == 0
         finally:

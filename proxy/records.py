@@ -1,4 +1,8 @@
-"""Define the proxy's JSONL event schema and machine-readable reasons."""
+"""Define the proxy's JSONL event schema and machine-readable reasons.
+
+The writer adds run and session metadata to the payload supplied by each
+producer. Infinite routing cutoffs are written as JSON null.
+"""
 
 from __future__ import annotations
 

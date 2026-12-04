@@ -110,15 +110,25 @@ If P omits `kv_transfer_params`, upstream forwards the original P-bound transfer
 
 ### Replay boundary
 
-[`proxy/server.py`](../proxy/server.py) owns validation for the `agentic` object and tool and session-end events. Stateful requests use token-ID prompts with one choice, no prompt echo or worker-side truncation, and returned token IDs. The server checks turn ordering and token counts and strips metadata before forwarding. Requests without `agentic`, including chat, are stateless. The extended proxy uses one P/D pair and adds `x-agentic-route` and `x-agentic-request-id` response headers.
+[`proxy/server.py`](../proxy/server.py) validates the `agentic` object and replay events.
+It checks turn order and token counts, then strips metadata before forwarding.
+Agentic requests use one token-ID prompt with returned token IDs and no echo or worker-side truncation.
+Requests without `agentic` are stateless.
 
-An agentic decode must finish one logical choice before a fully delimited `[DONE]` event. The executor validates the terminal frame and signals the server to commit before the frame reaches the client. A malformed or incomplete stream after HTTP 200 produces an SSE event with an `error` field and does not commit the prefix.
+For every policy, a tool event must match a committed turn's prefix length.
+The server waits up to `staging.response_wait_s` for the turn to commit, then checks turn ownership and rejects duplicates.
 
-Non-streaming agentic completions return token IDs for the next prompt. `upstream_offload` preserves the reference JSON shape without those IDs; clients that need them should stream.
+The executor requires one finished choice and a delimited `[DONE]` before signaling the server to commit.
+On a malformed or incomplete agentic stream after HTTP 200, the proxy sends an SSE error and does not commit the prefix.
+Non-streaming agentic responses include generated token IDs except under `upstream_offload`, which preserves the reference JSON shape.
+
+The extended proxy uses one P/D pair and adds the `x-agentic-route` and `x-agentic-request-id` response headers.
 
 ### Parity definition
 
-Parity covers normalized traffic for valid `/v1/completions` requests, not every upstream endpoint or error path. [`tests/test_parity.py`](../tests/test_parity.py) drives both proxies with the same scripted multi-turn sequence, streaming and non-streaming. It sends `conversation_id` to the reference and `agentic` to the extended proxy, then compares what each mock worker and client receive.
+Parity covers normalized traffic for valid `/v1/completions` requests.
+[`tests/test_parity.py`](../tests/test_parity.py) drives both proxies through the same multi-turn sequence in streaming
+and non-streaming modes and compares what the mock workers and clients receive.
 
 Equal after normalization:
 
@@ -129,7 +139,7 @@ Equal after normalization:
 
 Allowed differences: the `X-Request-Id` header, the metadata field name and the two response headers above.
 
-The same harness runs against real workers in [04_benchmarking.md](04_benchmarking.md).
+Real-worker validation belongs to [benchmarking](04_benchmarking.md).
 
 ## Policies
 
@@ -140,7 +150,7 @@ The same harness runs against real workers in [04_benchmarking.md](04_benchmarki
 - **Missing prefix `m_h` and `m_r`.** The tokens P lacks for the stored prefix, split by how they reach P. `p_len` is the prompt length of the session's last completed P request. `h` is the stored handle's `covered_tokens`, or 0 without a valid handle.
   - `m_h = max(0, h - p_len)`: tokens D's handle covers. P pulls them.
   - `m_r = len(prefix) - max(p_len, h)`: tokens appended during turns routed `D`. No handle covers them, so P recomputes them.
-  - Both are upper bounds, because P may have evicted blocks. The P call's `cached_tokens` shows the true value.
+  - Both are estimates. P may have evicted blocks since its last request. The worker's `cached_tokens` reports observed hits.
 - **Decode batch `b`.** The number of D requests past their first token and not yet finished. 01's thresholds are indexed by it.
 
 ### Route kinds
@@ -184,19 +194,9 @@ Every policy routes the initial request as `P>D`.
 
 ### Policy interface
 
-```python
-class Policy(ABC):
-    name: ClassVar[str]
-
-    @abstractmethod
-    def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the route for one completion request."""
-
-    def decide_staging(self, event: ToolEvent) -> StageDecision:
-        """Return whether to stage this turn. Default: StageDecision.no("policy")."""
-```
-
-`ValidatedRequest` and `ToolEvent` are immutable snapshots. Policies cannot access the live session. `ValidatedRequest` carries `n`, `m_h`, `m_r`, `b`, the request kind, the handle state and the staging record state. `ToolEvent` carries the validated event; its `oracle` field is `None` for every policy except `oracle`. `StageDecision` carries the decision, a reason code, the warm-up mode and the predictor outputs used.
+[`proxy/policies/base.py`](../proxy/policies/base.py) defines the policy interface and its immutable snapshots.
+`route` selects a worker sequence from the completion snapshot. `decide_staging` selects a warm-up from the event snapshot.
+The server owns the live session and supplies ground truth only to `oracle`.
 
 ## Predictor
 
@@ -238,12 +238,15 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 ### Update timing
 
 - **Length.** Updated when a matching resume arrives, from `agentic.observations[*].output_len_tokens`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
-- **Wait.** Updated when the resume arrives, as `t_recv(resume) - t_recv(tool_call event)` on the proxy clock. Every turn updates `W[*]`. Only single-observation turns update `W[f]`.
+- **Wait.** Use `t_recv(resume) - t_recv(tool_call event)` on the proxy clock.
+  Each matched turn updates `W[*]`. Only single-observation tool turns update `W[f]`.
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
 ### Train/eval split
 
-[`analysis/predictor_split.py`](../analysis/predictor_split.py) owns the deterministic session-ID hash split. The manifest binds both halves, the trace, the planner inputs, the training history, and any held-out export. It builds history only from replayable training turns. [`proxy/predictor.py`](../proxy/predictor.py) owns the history format and preload. Each replayable turn contributes one global wait; only single-observation turns contribute a category wait. Commit generated artifacts once captured traces are available.
+[`analysis/predictor_split.py`](../analysis/predictor_split.py) partitions sessions by a deterministic hash of their IDs.
+It builds history only from replayable training turns, using the [predictor's history format](../proxy/predictor.py).
+The manifest binds both halves to the source trace, planner inputs, training history, and any held-out export.
 
 Contract with [hardware benchmarking](04_benchmarking.md):
 
@@ -266,24 +269,27 @@ Contract with [hardware benchmarking](04_benchmarking.md):
 - **Report.** Per benchmark, per category and overall, at each `L*_0(b)`:
   - precision and recall at the operating point;
   - the base rate of long turns;
-  - the number of replayable resume turns, scored tool turns, and scored turns with wait estimates, plus the fraction using `category` or `global` history rather than `default`;
+  - scored tool turns, including how many have a wait estimate;
+  - the fraction using `category` or `global` history rather than `default`;
   - a precision-recall curve over the threshold;
   - how often the predicted wait covers the transfer time for true long turns.
 
-See [offline predictor evaluation](../README.md#offline-predictor-evaluation) for setup, planner settings and outputs.
+Report the number of replayable resume turns per workload, including non-tool turns.
+See [offline predictor evaluation](../README.md#offline-predictor-evaluation) for setup.
 
 ## KV staging
 
 ### Mechanism
 
-During the tool wait, the staging manager sends P a warm-up request for the session's current prefix. A long resume then routes `Pstaged>D`. P hits its prefix cache and prefills only the new tokens, and D pulls only the KV it lacks.
+During the tool wait, the staging manager sends P a warm-up request for the session's current prefix.
+A long resume can then route `Pstaged>D`. If the staged blocks are still cached, P avoids recomputing that portion of the prefix.
 
-Warm-up request body:
+The warm-up uses an `X-Request-Id` of the form `stage-<uuid>` to correlate the worker request with its staging record.
+The request body contains:
 
 - `model`, and `cache_salt` if the session's requests carry one;
 - `prompt`: the stored prefix, which is the last prompt plus the generated token IDs captured from D's stream;
 - `max_tokens: 1`, `stream: false`, `temperature: 0`;
-- `X-Request-Id: stage-<uuid>`; use the structured staging record to look up the session and turn.
 - `kv_transfer_params` by `staging.mode`:
   - `pull`: D's handle with `do_remote_decode=True` and `do_remote_prefill=False`. P pulls `m_h` from D and recomputes `m_r`.
   - `recompute`: none. P recomputes the whole missing prefix. Results are labeled `recompute`.
@@ -292,7 +298,7 @@ A `pull` warm-up consumes D's handle. Its returned P params go unread, so P hold
 
 Staging admission follows this sequence:
 
-1. For every policy, the server waits up to `staging.response_wait_s` for the turn to commit, then checks that the session still owns the turn, the event is not a duplicate, and `prefix_len` matches the committed prefix. Only an event with a tool observation can trigger staging.
+1. The server [matches the event to a committed turn](#replay-boundary). Only an event with a tool observation can trigger staging.
 2. The server computes `m_h` and `m_r` and asks the policy whether to stage. A `pull` needs a valid handle with `m_h > 0` and `m_h >= kv_recompute_threshold`; otherwise the warm-up uses `recompute`.
 3. If the policy elects to stage, the manager requires `m_h + m_r > 0` and room under `staging.p_inflight_cap`. Both active P requests and pending warm-up reservations count toward admission. The manager rechecks capacity before dispatch.
 
@@ -343,7 +349,13 @@ Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that s
 
 ## Decision log schema
 
-[`proxy/records.py`](../proxy/records.py) defines the typed records and reason codes for `proxy.jsonl`. Tool-call records retain ground truth for evaluation even when the policy cannot see it. They record the staging decision's decode load and the cutoff evaluated by `predictive` or `oracle`, which can differ from the resume's load and cutoff. The run-level `proxy_drained` event confirms shutdown drained warm-ups and closed worker I/O. Benchmarking must check it for the current run before accepting the final metrics snapshot; a process exit code alone is not confirmation.
+[`proxy/records.py`](../proxy/records.py) defines the `proxy.jsonl` schema and reason codes.
+Tool-call records keep ground truth for evaluation and record the load and cutoff at the staging decision.
+The load and cutoff can differ from the resume's.
+
+The run-level `proxy_drained` event confirms shutdown finished warm-ups and closed worker I/O.
+Benchmarking must check it for the current run before accepting final metrics.
+A process exit code alone does not confirm the drain.
 
 ## Test plan
 
@@ -372,7 +384,7 @@ Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware v
 - **Parity.** `upstream_offload` against the reference, as in [Parity definition](#parity-definition).
 - **Baseline flows.** `decode_inline` and `upstream_offload`, including pulls into a cold P cache.
 - **Reactive.** Short routes `D`. Long routes `D>P>D` with a valid handle and `P>D` with none or an expired one. A long append after short turns pulls only the covered tokens, and P recomputes the rest.
-- **Staging, driven by `oracle`.** Every state transition and every row of the case table, in both modes. Long appends route `Pstaged>D` with `cached_tokens` equal to the aligned prefix. A delayed warm-up ends `USED` with `late_wait_s > 0`.
+- **Staging, driven by `oracle`.** Tests cover pull and recompute, including admission, failure, and abandonment. On a successful warm-up, a long append routes `Pstaged>D` with `cached_tokens` equal to the aligned prefix. A delayed warm-up ends `USED` with `late_wait_s > 0`.
 - **Predictive.** A preloaded history that marks one category long stages that category only. A false long ends `UNUSED`, and a missed long routes as `reactive` would.
 - **Stage always.** Every `tool` observation stages when the checks pass.
 - **Output equivalence.** `analysis/equivalence.py` reports identical tokens across all policies with greedy decoding.

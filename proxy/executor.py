@@ -78,6 +78,7 @@ def summarize_kv(params: dict[str, Any] | None) -> dict[str, Any] | None:
     n_blocks = None
     if isinstance(blocks, list) and blocks:
         n_blocks = [len(group) for group in blocks] if all(isinstance(group, list) for group in blocks) else len(blocks)
+
     return {
         "do_remote_prefill": params.get("do_remote_prefill"),
         "do_remote_decode": params.get("do_remote_decode"),
@@ -284,6 +285,7 @@ class Executor:
             export = _export(data.get("kv_transfer_params"), from_prefill=True)
             if require_export and export is None:
                 raise ValueError("prefill did not export KV for decode")
+
             phase.kv_out = summarize_kv(export)
             _record_usage(phase, data.get("usage"))
             return data, phase
@@ -303,7 +305,19 @@ class Executor:
         """Open D's SSE response and record send time and status in ``phase``.
 
         The caller must pass the response to ``relay`` or close it. HTTP errors
-        become ``WorkerError`` after the executor closes any opened response.
+        close any opened response before returning control.
+
+        Args:
+            body: Worker request fields, excluding proxy metadata.
+            request_id: Request correlation ID.
+            phase: Decode timings and outcome to update.
+            endpoint: Completion endpoint on the worker.
+
+        Returns:
+            An open response with a successful HTTP status.
+
+        Raises:
+            WorkerError: If the request fails or the worker returns an error status.
         """
         payload = {**body, "stream": True}
         phase.kv_in = summarize_kv(payload.get("kv_transfer_params"))
@@ -319,6 +333,7 @@ class Executor:
         except (httpx.HTTPError, asyncio.CancelledError) as exc:
             phase.error = "cancelled" if isinstance(exc, asyncio.CancelledError) else str(exc)
             phase.t_done = now()
+
             if response is not None:
                 await response.aclose()
             if isinstance(exc, asyncio.CancelledError):
@@ -409,12 +424,14 @@ class Executor:
                 phase.t_done = now()
             if active:
                 self.b -= 1
+
             # HTTPX marks the response closed before awaiting the transport.
             # A later close cannot retry a close interrupted by a disconnect.
             with CancelScope(shield=True):
                 await response.aclose()
 
     def _capture_chunk(self, data: str, phase: WorkerPhase, capture: DecodeCapture, *, require_token_ids: bool) -> bool:
+        """Validate one data payload and report whether it contains generated output."""
         chunk = _object(json.loads(data), "decode event")
         if "error" in chunk:
             phase.error = str(chunk["error"])
@@ -431,6 +448,7 @@ class Executor:
             raise ValueError("choices must be a list")
         if require_token_ids and len(choices) > 1:
             raise ValueError("agentic decode allows only one choice per chunk")
+
         for item in choices:
             choice = _object(item, "choice")
             if require_token_ids:
@@ -440,6 +458,7 @@ class Executor:
                     raise ValueError("agentic decode requires choice index 0")
                 if capture.finish_reason is not None:
                     raise ValueError("agentic decode received a choice after its finish reason")
+
             delta = _optional_object(choice.get("delta"), "choice.delta") or {}
             text = (_text(choice.get("text"), "choice.text") or "") + (
                 _text(delta.get("content"), "delta.content") or ""

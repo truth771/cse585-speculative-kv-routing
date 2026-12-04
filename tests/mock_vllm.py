@@ -46,6 +46,15 @@ BLOCK = 16
 
 @dataclass
 class _PrefillFault:
+    """Inject one fault into the next matching P request.
+
+    Attributes:
+        predicate: Match on a request JSON object.
+        delay_s: Time to delay the response, if nonzero.
+        status_code: Failure status to return, if set.
+        gate: Test-controlled pause, if set.
+    """
+
     predicate: Callable[[dict[str, Any]], bool]
     delay_s: float = 0
     status_code: int | None = None
@@ -54,12 +63,18 @@ class _PrefillFault:
 
 @dataclass
 class PrefillGate:
-    """Pause one P request in a test running on the same event loop."""
+    """Pause one P request in a test running on the same event loop.
+
+    Attributes:
+        arrived: Signal set when the mock receives the matching request.
+        release: Signal that allows the paused request to continue.
+    """
 
     arrived: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def wait_for_arrival(self) -> None:
+        """Wait up to two seconds for the matching request to reach P."""
         await asyncio.wait_for(self.arrived.wait(), timeout=2)
 
 
@@ -133,6 +148,7 @@ class MockFabric:
         return fault.status_code
 
     def expire_handles(self) -> None:
+        """Drop expired D handles and release their accounting entries."""
         with self._lock:
             self._expire_handles()
 
@@ -144,6 +160,7 @@ class MockFabric:
                 held.pop(request_id, None)
 
     def issue_handle(self, request_id: str, held: dict[str, int], n_blocks: int) -> float:
+        """Track an exported D lease and return its monotonic expiry."""
         with self._lock:
             self._expire_handles()
             expiry = self.clock() + self.handle_ttl_s
@@ -152,6 +169,7 @@ class MockFabric:
             return expiry
 
     def consume_handle(self, request_id: str | None) -> bool:
+        """Consume an unexpired handle once and report whether it existed."""
         with self._lock:
             self._expire_handles()
             if request_id is None or (entry := self._handles.pop(request_id, None)) is None:
@@ -184,9 +202,9 @@ class MockState:
     """
 
     name: str
-    role: str  # producer | consumer | plain
+    role: str
     token_delay_s: float = 0.0
-    cache_enabled: bool = True  # False: a cold prefix cache (nothing is ever reused)
+    cache_enabled: bool = True
     recompute_threshold: int = 64
     engine_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     side_port: int = 5600
@@ -194,16 +212,20 @@ class MockState:
     block_hashes: set[bytes] = field(default_factory=set)
     prefix_queries: int = 0
     prefix_hits: int = 0
-    held: dict[str, int] = field(default_factory=dict)  # request id -> blocks held for a remote pull
+    held: dict[str, int] = field(default_factory=dict)
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
     omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None
 
     @property
     def block_size(self) -> int:
+        """Return the cache block size in tokens."""
+
         return self.fabric.cache_align_tokens if self.fabric is not None else BLOCK
 
     def cached_prefix(self, prompt: list[int], namespace: bytes = b"") -> int:
+        """Count cached prefix tokens in the namespace, excluding the last token."""
+
         if not self.cache_enabled:
             return 0
         h = namespace
@@ -218,6 +240,8 @@ class MockState:
         return hits * block
 
     def insert(self, tokens: list[int], namespace: bytes = b"") -> None:
+        """Cache complete token blocks in the namespace when caching is enabled."""
+
         if not self.cache_enabled:
             return
         h = namespace
@@ -228,11 +252,14 @@ class MockState:
 
 
 def gen_tokens(prompt: list[int], n: int) -> list[int]:
+    """Generate ``n`` deterministic token IDs using only the prompt length."""
+
     base = len(prompt)
     return [1000 + (base + i) % 5000 for i in range(n)]
 
 
 def create_app(state: MockState) -> FastAPI:
+    """Serve mock completion, health, and cache-metrics endpoints."""
     app = FastAPI()
     app.state.mock = state
 
@@ -264,9 +291,11 @@ def create_app(state: MockState) -> FastAPI:
         body = await request.json()
         if "agentic" in body:
             return JSONResponse({"error": "unknown field 'agentic' (proxy must strip it)"}, status_code=400)
+
         prompt = body.get("prompt")
         if not isinstance(prompt, list) or not all(isinstance(t, int) for t in prompt):
             return JSONResponse({"error": "mock only supports token-ID prompts"}, status_code=400)
+
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 16)
         kv_in = body.get("kv_transfer_params")
         req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
@@ -300,6 +329,7 @@ def create_app(state: MockState) -> FastAPI:
         rec["cached"] = cached
         state.prefix_queries += len(prompt)
         state.prefix_hits += cached
+
         block = state.block_size
         kv_out: dict[str, Any] | None = None
         remote_decode = state.role == "producer" and kv_in and kv_in.get("do_remote_decode")
@@ -334,6 +364,7 @@ def create_app(state: MockState) -> FastAPI:
         if state.role == "consumer" and kv_in and kv_in.get("do_remote_prefill"):
             rec["pulled_from"] = kv_in.get("remote_engine_id")
             rec["pulled_tokens"] = len(prompt) - cached
+
         out = gen_tokens(prompt, max_tokens)
         exports = state.role == "consumer" and (
             (kv_in and kv_in.get("do_remote_prefill"))
@@ -347,6 +378,7 @@ def create_app(state: MockState) -> FastAPI:
             else:
                 expiry = time.monotonic() + 480
                 state.held[req_id] = n_blocks
+
             lease = {
                 "do_remote_prefill": False,
                 "do_remote_decode": True,
@@ -370,6 +402,7 @@ def create_app(state: MockState) -> FastAPI:
             "prompt_tokens_details": {"cached_tokens": cached},
         }
         rid = f"cmpl-{req_id}"
+
         if not body.get("stream"):
             state.insert(prompt + out[:-1], namespace)
             if exports:
@@ -402,6 +435,7 @@ def create_app(state: MockState) -> FastAPI:
                     choice["token_ids"] = [tid]
                     if i == 0:
                         choice["prompt_token_ids"] = list(prompt)
+
                 chunk: dict[str, Any] = {
                     "id": rid,
                     "object": "text_completion",
@@ -414,6 +448,7 @@ def create_app(state: MockState) -> FastAPI:
                 if last:
                     state.insert(prompt + out[:-1], namespace)
                 yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
+
             if include_usage:
                 yield f"data: {json.dumps({'id': rid, 'choices': [], 'usage': usage}, separators=(',', ':'))}\n\n"
             yield "data: [DONE]\n\n"
@@ -424,6 +459,8 @@ def create_app(state: MockState) -> FastAPI:
 
 
 def main() -> None:
+    """Run one mock worker with the requested connector role."""
+
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--host", default="127.0.0.1")

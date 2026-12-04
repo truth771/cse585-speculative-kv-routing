@@ -89,15 +89,18 @@ async def test_decode_counter_and_stream_cleanup(finish: str) -> None:
     executor = Executor(P_URL, D_URL, 1, transport)
     phase = WorkerPhase("D", "generate")
     capture = DecodeCapture()
+
     try:
         response = await executor.open_decode({}, "request-id", phase)
         async with aclosing(executor.relay(response, phase, capture)) as chunks:
             # The chat role preamble does not count as a generated token.
             assert b'"role"' in await anext(chunks)
             assert executor.b == 0
+
             assert await anext(chunks) == b"\n"
             assert b'"token_ids":[2]' in await anext(chunks)
             assert executor.b == 1
+
             if finish == "done":
                 assert await anext(chunks) == b"\n"
                 assert await anext(chunks) == b"data: [DONE]\n"

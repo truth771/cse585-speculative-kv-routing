@@ -155,6 +155,7 @@ def write_split(
 
     partition, sessions = partition_sessions(trace_path, benchmark)
     planner = _predictor_traces.planner_provenance(sessions, settings)
+
     train_ids = set(partition["train"])
     train_sessions = [session for session in sessions if session.session_id in train_ids]
     tool_rows, non_tool_waits = _collect_history_rows(_predictor_traces.replay_turns(train_sessions, settings))
@@ -164,6 +165,7 @@ def write_split(
         "train_session_ids": partition["train"],
         "non_tool_turn_waits": non_tool_waits,
     }
+
     if eval_jsonl is not None:
         eval_ids = set(partition["eval"])
         schema.write_sessions(eval_jsonl, (session for session in sessions if session.session_id in eval_ids))

@@ -36,6 +36,7 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
     ):
         path = tmp_path / f"{benchmark}.jsonl"
         sessions = []
+
         for is_train, lengths in ((True, train_lengths), (False, eval_lengths)):
             args = {"command": "/bin/grep pattern file"} if benchmark == SWE else None
             turns = [
@@ -47,6 +48,7 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
                 )
                 for i, length in enumerate(lengths)
             ]
+
             session = helpers.synthetic_session(benchmark, is_train, turns)
             if benchmark == SWE:
                 session = session.model_copy(update={"source": "swe-bench/swe-agent"})
@@ -130,6 +132,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert recompute["t_stage_s"] == 0.5
     assert recompute["p_threshold"] == pytest.approx(1 / 3)
     assert recompute["by_benchmark"][SWE]["overall"]["wait_cover_rate_true_long"] == 0.5
+
     with (output / "per_category.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
     assert len(rows) == 2 * len(points)

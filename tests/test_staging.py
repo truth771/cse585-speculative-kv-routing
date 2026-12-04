@@ -189,11 +189,13 @@ async def test_long_resume_waits_and_checks_unaligned_warmup_reuse(
             ):
                 await _event(client, prefix)
                 await warmup_gate.wait_for_arrival()
+
                 resume = tasks.create_task(_resume(client, prefix, 24))
                 await waiting.wait()
                 assert not resume.done()
                 assert [rec["prompt"] for rec in p.requests] == [prefix[:32], prefix]
                 assert len(d.requests) == 1
+
                 warmup_gate.release.set()
                 await resume_gate.wait_for_arrival()
                 assert p.block_hashes
@@ -207,6 +209,7 @@ async def test_long_resume_waits_and_checks_unaligned_warmup_reuse(
         assert request["reuse_cached"] == (0 if evict_warmup else 128)
         assert request["reuse_miss"] is evict_warmup
         assert p.requests[-1]["prompt"] == d.requests[-1]["prompt"] == prompt
+
     [stage] = _records(path, "staging")
     assert stage["final_state"] == "USED"
     assert stage["mode"] == mode

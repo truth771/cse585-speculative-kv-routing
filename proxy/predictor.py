@@ -2,8 +2,8 @@
 
 A history JSONL begins with a benchmark, source SHA-256, and training session
 IDs. Each later row describes one tool observation. The optional
-``observation_count`` includes non-tool observations in the same turn; older
-files infer it from the row count. The optional header field
+``observation_count`` includes non-tool observations in the same turn. When
+omitted, the number of rows for the turn is used. The optional header field
 ``non_tool_turn_waits`` covers turns that have no observation rows.
 """
 
@@ -67,7 +67,12 @@ class Estimate:
 
 @dataclass
 class _History:
-    """Keep per-tool output lengths and the eligible per-turn waits."""
+    """Keep the observations available to an empirical distribution.
+
+    Attributes:
+        output_lengths_tokens: One length per recorded tool observation.
+        waits_s: One wait per turn eligible for this history.
+    """
 
     output_lengths_tokens: list[int] = field(default_factory=list)
     waits_s: list[float] = field(default_factory=list)
@@ -75,7 +80,13 @@ class _History:
 
 @dataclass
 class _TrainingTurn:
-    """Group rows for a turn before adding them to the histories."""
+    """Group rows for a turn before adding them to the histories.
+
+    Attributes:
+        wait_s: Unscaled tool wait in seconds.
+        observation_count: Total observations, including non-tools, if supplied.
+        tools: Recorded tool categories paired with their output lengths in tokens.
+    """
 
     wait_s: float
     observation_count: int | None
@@ -128,6 +139,7 @@ class Predictor:
         for category in dict.fromkeys(categories):
             if category is None:
                 continue
+
             history = self._categories.get(category)
             source: Source = "category"
             if history is None or len(history.output_lengths_tokens) <= self._min_history:
@@ -157,6 +169,7 @@ class Predictor:
         """
         if len(categories) != len(lengths):
             raise ValueError("categories and lengths must align")
+
         if any(category is not None and (not isinstance(category, str) or not category) for category in categories):
             raise ValueError("categories must be nonempty strings or None")
         _validate_wait(wait_s)
@@ -201,6 +214,7 @@ class Predictor:
         header = next(rows, None)
         if not isinstance(header, dict):
             raise ValueError(f"{path}: missing or invalid history header")
+
         benchmark, source_sha256, training_ids = (
             header.get(key) for key in ("benchmark", "source_sha256", "train_session_ids")
         )
@@ -214,6 +228,7 @@ class Predictor:
             or len(set(training_ids)) != len(training_ids)
         ):
             raise ValueError(f"{path}: invalid history header")
+
         training_ids = set(training_ids)
 
         def turn_key(row: Any) -> tuple[str, int]:
@@ -246,6 +261,7 @@ class Predictor:
         non_tool_rows = header.get("non_tool_turn_waits", [])
         if not isinstance(non_tool_rows, list):
             raise ValueError(f"{path}: non_tool_turn_waits must be a list")
+
         for row in non_tool_rows:
             key = turn_key(row)
             if key in turns:

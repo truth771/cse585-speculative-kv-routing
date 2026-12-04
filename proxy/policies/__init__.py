@@ -36,10 +36,12 @@ def make_policy(name: str, cost: CostModel | None = None, predictor: Predictor |
     cls = POLICIES.get(name)
     if cls is None:
         raise ValueError(f"unknown policy: {name}")
+
     if name not in COST_POLICIES:
         return cls()
     if cost is None:
         raise ValueError(f"{name} requires a cost model")
+
     if cls is Predictive:
         if predictor is None:
             raise ValueError("predictive requires a predictor")

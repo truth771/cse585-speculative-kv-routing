@@ -81,6 +81,7 @@ async def _drive(app: FastAPI, *, reference: bool) -> list[str | dict[str, Any]]
     responses = []
     prompt = INITIAL_PROMPT
     new_tokens = len(prompt)
+
     async with httpx.AsyncClient(base_url="http://proxy.test", transport=httpx.ASGITransport(app=app)) as client:
         for turn, (stream, max_tokens) in enumerate(TURN_SETTINGS):
             meta = {
@@ -92,6 +93,7 @@ async def _drive(app: FastAPI, *, reference: bool) -> list[str | dict[str, Any]]
                 "observations": [],
             }
             metadata = {"conversation_id": meta["session_id"]} if reference else {"agentic": meta}
+
             response = await client.post(
                 "/v1/completions",
                 json={
@@ -109,9 +111,11 @@ async def _drive(app: FastAPI, *, reference: bool) -> list[str | dict[str, Any]]
             )
             response.raise_for_status()
             responses.append(response.text if stream else response.json())
+
             append = list(range(200 + turn * 20, 220 + turn * 20))
             prompt = prompt + gen_tokens(prompt, max_tokens) + append
             new_tokens = len(append)
+
     return responses
 
 
@@ -123,6 +127,7 @@ def _normalize(
         rid = rec["request_id"]
         request_ids.setdefault(rid, f"request-{len(request_ids)}")
     ids = {f"cmpl-{rid}": f"cmpl-{label}" for rid, label in request_ids.items()}
+
     bodies = []
     for rec in fabric.requests:
         body = copy.deepcopy(rec["body"])
@@ -133,6 +138,7 @@ def _normalize(
                 params["remote_request_id"] = request_ids[params["remote_request_id"]]
                 params["remote_port"] = "<side-channel>"
         bodies.append((rec["instance"], rec["endpoint"], body))
+
     normalized_responses = []
     for response in responses:
         if isinstance(response, str):
@@ -143,6 +149,7 @@ def _normalize(
                     f'"remote_request_id":"{rid.removeprefix("cmpl-")}"',
                     f'"remote_request_id":"{label.removeprefix("cmpl-")}"',
                 )
+
             # The final SSE chunk carries the same transport-generated engine ID.
             for rec in fabric.requests:
                 params = rec["kv_in"]
@@ -152,6 +159,7 @@ def _normalize(
             normalized_responses.append(response)
         else:
             normalized_responses.append({**response, "id": ids[response["id"]]})
+
     return bodies, normalized_responses
 
 

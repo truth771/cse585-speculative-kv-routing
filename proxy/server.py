@@ -93,6 +93,8 @@ class _Call(_NamedObservation):
 
 
 class _Completion(_Metadata):
+    """Describe the submitted prompt before validating it against session state."""
+
     session_id: _NonEmpty
     source: _NonEmpty = ""
     turn_idx: _TokenCount
@@ -108,6 +110,8 @@ class _Truth(_Metadata):
 
 
 class _ToolCall(_Metadata):
+    """Identify a completed turn and the observations expected on its resume."""
+
     session_id: _NonEmpty
     turn_idx: _TokenCount
     prefix_len: _TokenCount
@@ -121,14 +125,30 @@ class _End(_Metadata):
 
 
 class _StagingSettings(_Metadata):
+    """Validate warm-up options for staging policies.
+
+    Attributes:
+        mode: Requested prefix pull or recompute.
+        p_inflight_cap: Maximum outstanding P requests at warm-up admission.
+        reuse_align_tokens: Optional compatibility field; if present, it must
+            match the worker block size.
+    """
+
     mode: Literal["pull", "recompute"]
     p_inflight_cap: Annotated[int, Field(gt=0)]
-
-    # Older saved configs carry this field; worker configuration determines the size.
     reuse_align_tokens: Annotated[int, Field(gt=0)] | None = None
 
 
 class _ProxySettings(_Metadata):
+    """Validate the proxy's policy and timing configuration.
+
+    Attributes:
+        policy: Policy selected for the life of the proxy process.
+        upstream_timeout_s: Positive worker HTTP timeout in seconds.
+        d_handle_ttl_s: Nonnegative proxy lifetime for a D handle in seconds.
+        load_log_s: Positive interval between worker load samples in seconds.
+    """
+
     policy: str = "upstream_offload"
     upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
     d_handle_ttl_s: _Seconds
@@ -161,6 +181,8 @@ def _bad_request(exc: ValueError) -> JSONResponse:
 
 
 class _DecodeResponse(StreamingResponse):
+    """Keep the upstream cleanup attached to the downstream stream."""
+
     def __init__(
         self, chunks: AsyncGenerator[bytes, None], cleanup: Callable[[], Awaitable[None]], headers: dict[str, str]
     ) -> None:
@@ -169,6 +191,7 @@ class _DecodeResponse(StreamingResponse):
         self._cleanup = cleanup
 
     async def stream_response(self, send: Send) -> None:
+        """Close the relay and worker response even when the client disconnects."""
         try:
             await super().stream_response(send)
         finally:
@@ -182,20 +205,25 @@ class _DecodeResponse(StreamingResponse):
 
 
 class _Service:
+    """Coordinate HTTP requests and replay events for one proxy process."""
+
     def __init__(self, cfg: dict[str, Any], log_path: str | Path | None, run_id: str) -> None:
         settings = cfg.get("proxy", {})
         vllm = cfg.get("vllm", {})
         kv = vllm.get("kv_transfer", {}).get("kv_connector_extra_config", {})
+
         worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
         if type(worker_ttl_s) not in (int, float) or not 0 < worker_ttl_s < float("inf"):
             raise ValueError("decoder_kv_blocks_ttl must be finite and positive")
         proxy_settings = _ProxySettings.model_validate({"d_handle_ttl_s": max(0, worker_ttl_s - 30), **settings})
         if proxy_settings.d_handle_ttl_s >= worker_ttl_s:
             raise ValueError("proxy.d_handle_ttl_s must be shorter than decoder_kv_blocks_ttl")
+
         policy_name = proxy_settings.policy
         self.ttl_s = proxy_settings.d_handle_ttl_s
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
+
         staging_settings = cfg.get("staging", {})
         self.response_wait_s = TypeAdapter(_Seconds).validate_python(
             staging_settings.get("response_wait_s", 1.0), strict=True
@@ -207,6 +235,7 @@ class _Service:
             if path is None or not path.is_file():
                 raise ValueError(f"{policy_name} requires a thresholds file: {path}")
             self.cost = CostModel.load(path)
+
         self.stage_config = None
         self.block_size = None
         if policy_name in STAGING_POLICIES:
@@ -215,6 +244,7 @@ class _Service:
             if validated.reuse_align_tokens is not None and validated.reuse_align_tokens != self.block_size:
                 raise ValueError("staging.reuse_align_tokens must match the worker block-size")
             self.stage_config = StagingConfig(validated.mode, validated.p_inflight_cap)
+
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
             raise ValueError("kv_recompute_threshold must be a nonnegative integer")
@@ -229,26 +259,31 @@ class _Service:
             if path := resolve_path(options.get("history_file")):
                 scale = cfg.get("replay", {}).get("latency_scale", 1.0)
                 self.preload = PredictorPreload(**self.predictor.preload(path, scale))
+
         self.policy = make_policy(policy_name, self.cost, self.predictor)
         self.sessions: dict[str, SessionState] = {}
         self.log_path = log_path
         self.run_id = run_id
 
     def start(self, executor: Executor, log: DecisionLog) -> None:
+        """Bind worker execution and logging for the application lifespan."""
         self.executor = executor
         self.log = log
         if self.preload is not None:
             self.log.write(self.preload)
+
         self.staging = None
         if self.stage_config is not None:
             self.staging = StagingManager(executor, self.log, self.stage_config, self.ttl_s, self.threshold_tokens)
 
     async def sample_load(self) -> None:
+        """Record worker load until the lifespan cancels this sampler."""
         while True:
             self.log.write(Load(self.executor.b, self.executor.p_inflight))
             await asyncio.sleep(self.load_log_s)
 
     async def stop(self) -> None:
+        """Close staging records and drain sent warm-ups before worker teardown."""
         if self.staging is not None:
             try:
                 for session in self.sessions.values():
@@ -260,6 +295,7 @@ class _Service:
         session.ended = True
         session.turn.finalized.set()
         session.d_handle = None
+
         count = 0
         if self.staging is not None:
             for warmup in (session.turn.staging, session.resuming_warmup):
@@ -269,16 +305,23 @@ class _Service:
         return count
 
     async def end(self, request: Request) -> JSONResponse:
+        """Validate a session-end event and close the session if it exists."""
         try:
             event = _End.model_validate(await _json_object(request))
         except ValueError as exc:
             return _bad_request(exc)
+
         session = self.sessions.pop(event.session_id, None)
         count = self._abandon(session) if session is not None else 0
         self.log.write(SessionEnd(event.status, session is not None, count), event.session_id)
         return JSONResponse({"ok": True})
 
     async def tool_call(self, request: Request) -> JSONResponse:
+        """Match a validated tool event to a committed turn and consider staging.
+
+        A well-formed but unmatched event is acknowledged and logged without
+        changing the session. Malformed events return HTTP 400.
+        """
         event_at = monotonic()
 
         try:
@@ -386,6 +429,11 @@ class _Service:
             stage.skip(session, turn, mode)
 
     async def complete(self, request: Request) -> Response:
+        """Validate, route, and relay one completion.
+
+        Agentic requests must describe one token-ID prompt. Only a completed
+        decode commits the generated IDs as part of the next reusable prefix.
+        """
         t_recv = now()
         recv_mono = monotonic()
 
@@ -402,6 +450,7 @@ class _Service:
         sid = meta.session_id if meta else None
         current = self.sessions.get(sid) if sid else None
         previous = current.turn if current is not None else None
+
         if current is not None and previous is not None and meta is not None:
             if meta.turn_idx != previous.idx + 1:
                 return _bad_request(ValueError("agentic.turn_idx must advance by one within a session"))
@@ -427,6 +476,7 @@ class _Service:
                 or current.cache_salt != body.get("cache_salt")
                 or prompt[: len(current.prefix)] != current.prefix
             )
+
             if not mismatch and current is not None:
                 n = len(prompt) - len(current.prefix)
                 if n != meta.new_tokens:
@@ -458,6 +508,7 @@ class _Service:
         snapshot = ValidatedRequest(
             kind, n, m_h, m_r, self.executor.b, state, warmup.progress if warmup else None, mismatch
         )
+
         plan = self.policy.route(snapshot)
         entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
         if current is not None and current.d_handle is not None:
@@ -535,6 +586,7 @@ class _Service:
 
     @staticmethod
     def _validate_prompt(meta: _Completion, body: dict[str, Any], endpoint: str) -> None:
+        """Require one unmodified token-ID prompt with consistent turn metadata."""
         prompt = body.get("prompt")
         if (
             endpoint != "/v1/completions"
@@ -553,6 +605,7 @@ class _Service:
             count = body.get(field, 1)
             if count is not None and (type(count) is not int or count != 1):
                 raise ValueError(f"agentic requests require {field}=1")
+
         if body.get("return_token_ids") is not True or body.get("echo", False) is not False:
             raise ValueError("agentic requests require return_token_ids=true and echo=false")
         if body.get("truncate_prompt_tokens") is not None:
@@ -654,6 +707,7 @@ class _Service:
             except WorkerError as exc:
                 entry.error = str(exc)
                 self._finish(entry, session, turn)
+
                 if not wants_stream:
                     raise
                 if needs_delimiter:
@@ -747,7 +801,7 @@ def create_app(
     (p_name, p), (d_name, d) = producer[0], consumer[0]
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         with ExitStack() as logs:
             async with AsyncExitStack() as cleanup:
                 executor = Executor(
@@ -759,6 +813,7 @@ def create_app(
                     d_name=d_name,
                 )
                 cleanup.push_async_callback(executor.aclose)
+
                 log = DecisionLog(service.log_path, service.run_id, service.policy.name)
                 logs.callback(log.close)
                 service.start(executor, log)

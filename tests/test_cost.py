@@ -92,12 +92,14 @@ def test_infinite_threshold_stays_infinite_between_grid_points(tmp_path: Path) -
         )
     )
     cost = _load(tmp_path, text)
+
     assert cost.final_thresholds(0, 0, 0) == (math.inf, math.inf)
     assert cost.final_thresholds(2, 0, 0) == (math.inf, math.inf)
     assert cost.final_thresholds(4, 0, 0) == (540, 540)
     assert cost.final_thresholds(4, 8192, 0) == (540, 690)
     assert cost.final_thresholds(4, 8193, 0) == (540, math.inf)
     assert cost.final_thresholds(16, 0, 0) == (1120, 1120)
+
     assert not cost.should_stage(StageInputs(0, 8192, 0, 1, (1.0,)))[0]
 
 

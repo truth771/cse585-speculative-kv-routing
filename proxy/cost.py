@@ -1,4 +1,9 @@
-"""Load routing thresholds and estimate the cost of staging."""
+"""Load routing thresholds and estimate the cost of staging.
+
+Live policies and offline evaluation consume the same validated table.
+Interpolation clamps inputs to the published grid and preserves unreachable
+thresholds.
+"""
 
 from __future__ import annotations
 
@@ -39,6 +44,15 @@ class StageInputs:
 
 @dataclass(frozen=True)
 class _BatchRow:
+    """Store the threshold grid and waste weights for one decode batch size.
+
+    Attributes:
+        b: Active D requests past their first token.
+        l_star_tokens: Append thresholds in missing-prefix time order.
+        c_w_x: Waste cost per second of transfer.
+        c_w_rc: Waste cost per second of recomputation.
+    """
+
     b: int
     l_star_tokens: tuple[float, ...]
     c_w_x: float

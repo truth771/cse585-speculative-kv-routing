@@ -47,6 +47,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
 ) -> None:
     benchmark = "swebench-verified"
     settings = helpers.synthetic_settings(monkeypatch, tmp_path, max_model_len=64)
+
     tool = schema.Observation(name="shell", args={"command": "cd /work && /bin/cat a"}, output_len_tokens=6)
     non_tool = schema.Observation(kind="scaffold", name="format_error", output_len_tokens=8)
     train = helpers.synthetic_session(
@@ -59,12 +60,14 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
             schema.Turn(turn_idx=3, assistant_len_tokens=1, observations=[tool], wait_s=99),
         ],
     )
+
     dropped = train.model_copy(update={"session_id": train.session_id + ":drop", "initial_len_tokens": 70})
     while not predictor_split.is_training_session(dropped.session_id):
         dropped.session_id += "x"
     evaluation = helpers.synthetic_session(
         benchmark, False, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=100)]
     )
+
     traces, output = tmp_path / "traces.jsonl", tmp_path / benchmark
     schema.write_sessions(traces, [evaluation, dropped, train])
 
@@ -75,12 +78,14 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
     assert split["eval"] == [evaluation.session_id]
     assert not set(split["train"]) & set(split["eval"])
     assert set(split["train"]) | set(split["eval"]) == {train.session_id, dropped.session_id, evaluation.session_id}
+
     header, *rows = util.read_jsonl(output / "history.jsonl")
     assert header["train_session_ids"] == split["train"]
     assert header["source_sha256"] == split["source_sha256"] == util.sha256_file(traces)
     assert header["benchmark"] == split["benchmark"] == benchmark
     assert split["history_sha256"] == util.sha256_file(output / "history.jsonl")
     assert "eval_sha256" not in split
+
     assert split["planner"] == {
         "category_source": "session.source",
         "max_model_len": 64,
@@ -91,6 +96,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
         "filler_corpus_sha256": None,
         "tokenizer": {"name": "synthetic", "revision": None, "chat_template_kwargs": None},
     }
+
     assert rows == [
         {
             "session_id": train.session_id,
@@ -103,6 +109,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
         for turn_idx, wait_s, observation_count in [(0, 4, 2), (2, 5, 1)]
     ]
     assert header["non_tool_turn_waits"] == [{"session_id": train.session_id, "turn_idx": 1, "wait_s": 3.0}]
+
     estimator = predictor.Predictor(min_history=0)
     estimator.preload(output / "history.jsonl")
     assert estimator.predict(["cat"], 6) == predictor.Estimate(1, (5,), "category", 2)

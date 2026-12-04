@@ -1,4 +1,9 @@
-"""Define pure routing and staging decisions shared by the six policies."""
+"""Define the inputs, outputs, and rules shared by the routing policies.
+
+Policies consume immutable snapshots and return decisions. The server owns
+session changes and executes the selected route. Warm-up predictions do not
+replace the actual append length used at resume.
+"""
 
 from __future__ import annotations
 
@@ -55,7 +60,7 @@ class ValidatedRequest:
         m_r: Remaining missing prefix tokens.
         b: Current decode batch.
         handle_state: D handle state.
-        staging_state: State of the previous turn's warm-up.
+        staging_state: Worker progress for the previous turn's warm-up, if any.
         prefix_mismatch: Whether reuse was invalidated.
     """
 
@@ -180,6 +185,7 @@ def estimated_decision(
     """Score empirical or oracle estimates using the same staging cost model."""
     if not waits_s:
         return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long, l_star_0=l_star_0)
+
     inputs = StageInputs(
         b=event.b,
         m_h=event.m_h,
@@ -190,8 +196,10 @@ def estimated_decision(
         t_pred_s=event.t_pred_s,
     )
     stage, reason = cost.should_stage(inputs)
+
     stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
     cover = sum(wait_s >= event.t_pred_s + stage_s for wait_s in waits_s) / len(waits_s)
+
     return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover, l_star_0)
 
 
@@ -199,6 +207,7 @@ def initial_route(req: ValidatedRequest) -> RoutePlan | None:
     """Return a compulsory fresh prefill for first or mismatched requests."""
     if req.prefix_mismatch:
         return RoutePlan("P>D", Reason.PREFIX_MISMATCH)
+
     if req.kind == "initial":
         return RoutePlan("P>D", Reason.INITIAL)
     return None
@@ -218,6 +227,7 @@ def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True)
 
     thresholds = cost.final_thresholds(req.b, req.m_h, req.m_r)
     l_star_0, l_star_m = thresholds
+
     if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
         if req.n < l_star_0:
             return RoutePlan("D", Reason.SHORT, thresholds)

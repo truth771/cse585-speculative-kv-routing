@@ -1,4 +1,8 @@
-"""Adapt converted traces to the same turn inputs the live proxy sees."""
+"""Adapt converted traces to the same turn inputs the live proxy sees.
+
+Split generation and offline evaluation share the replay planner, category
+mapping, and fingerprints for the inputs that affect token counts and waits.
+"""
 
 from __future__ import annotations
 

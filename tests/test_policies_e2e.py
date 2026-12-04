@@ -123,6 +123,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
 
     monkeypatch.setattr(replay_module, "ChatTokenizer", tokenizer)
     source = REPO_ROOT / "tests/fixtures/staging_sessions.jsonl"
+
     expectations = {
         "upstream_offload": ["P>D", "D>P>D", "D>P>D", "D>P>D"],
         "decode_inline": ["P>D", "D", "D", "D"],
@@ -131,6 +132,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         "stage_always": ["P>D", "D", "Pstaged>D", "Pstaged>D"],
         "oracle": ["P>D", "D", "Pstaged>D", "Pstaged>D"],
     }
+
     thresholds = REPO_ROOT / "tests/fixtures/staging_thresholds.yaml"
     history = tmp_path / "history.jsonl"
     _preload(history)
@@ -142,6 +144,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         p = MockState("P", "producer", fabric=fabric)
         d = MockState("D", "consumer", fabric=fabric)
         p_port, d_port, proxy_port = free_port(), free_port(), free_port()
+
         cfg = cfg_factory(
             "pd",
             {"P": p_port, "D": d_port},
@@ -156,6 +159,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         cfg["cost"]["thresholds_file"] = str(thresholds)
         cfg["vllm"]["serve_args"]["block-size"] = fabric.cache_align_tokens
         cfg["predictor"].update(min_history=0, history_file=str(history))
+
         planned = replay_module.build_plans(replay_module.ReplayOptions.from_config(cfg, "mock"))
         [session_plan] = planned[0]
         assert planned[1]["n_truncated"] == planned[1]["n_dropped"] == 0
@@ -167,11 +171,13 @@ def test_real_replayer_routes_and_equivalent_outputs(
             ServerThread(create_app(cfg, path), proxy_port),
         ):
             summary = asyncio.run(replay_module.replay(cfg, run_dir, "mock", planned))
+
         assert summary["n_failed"] == 0, policy
         records = list(read_jsonl(path))
         requests = [row for row in records if row["event"] == "request"]
         assert [row["route"] for row in requests] == routes, policy
         assert not any(row["reuse_miss"] for row in requests), policy
+
         instances = cfg["deployments"]["pd"]["instances"]
         _assert_worker_traffic(
             session_plan,
@@ -187,6 +193,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
             assert requests[2]["m_h"] == 95 and requests[2]["m_r"] == 98
             assert p.requests[1]["pulled_tokens"] == 95
             assert p.requests[1]["kv_in"]["remote_request_id"] == d.requests[0]["request_id"]
+
         if policy == "predictive":
             events = [row["event"] for row in records]
             assert events.count("predictor_preload") == 1
@@ -195,5 +202,6 @@ def test_real_replayer_routes_and_equivalent_outputs(
             assert [row["decision"] for row in tool] == [True, False, True]
             stages = [row for row in records if row["event"] == "staging"]
             assert [row["final_state"] for row in stages] == ["UNUSED", "SKIPPED", "USED"]
+
         if policy != "upstream_offload":
             assert compare(baseline, run_dir)["verdict"] == "ok"

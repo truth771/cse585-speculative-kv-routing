@@ -229,6 +229,7 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
 
     path = tmp_path / "proxy.jsonl"
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
@@ -237,14 +238,17 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
     ):
         initial = _initial()
         assert (await client.post("/v1/completions", json=initial)).content == TOKEN + FINISH + DONE
+
         other = tasks.create_task(client.post("/v1/completions", json={"prompt": "holds decode load", "stream": True}))
         await decoding.wait()
+
         tool = {"kind": "tool", "name": "search"}
         response = await client.post(
             "/agentic/tool_call",
             json={"session_id": "test", "turn_idx": 0, "prefix_len": 2, "tool_calls": [tool]},
         )
         assert response.status_code == 200
+
         release.set()
         assert (await other).content == TOKEN + FINISH + DONE
 
@@ -261,6 +265,7 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
     rows = list(read_jsonl(path))
     [decision] = [row for row in rows if row["event"] == "tool_call"]
     [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
+
     assert (decision["b"], decision["l_star_0"], decision["reason"]) == (1, 16, "cold_start")
     assert (resume["b"], resume["l_star_0"]) == (0, 8)
 
