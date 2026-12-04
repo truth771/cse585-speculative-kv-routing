@@ -228,9 +228,10 @@ def test_unconfirmed_proxy_does_not_snapshot_and_still_stops_workers(
         assert not final_snapshot
         return {"n_failed": 0}
 
-    monkeypatch.setattr(run, "load_config", lambda *args: cfg)
+    monkeypatch.setattr(run, "load_config", lambda *args, **kwargs: cfg)
     monkeypatch.setattr(run, "build_plans", lambda opts: ([], _EMPTY_PLAN_REPORT))
-    monkeypatch.setattr(run, "capture", lambda run_dir: None)
+    monkeypatch.setattr(run, "capture", lambda run_dir, env=None: {"version_mismatches": {}})
+    monkeypatch.setattr(run.workers, "prepare_fresh", lambda *args, **kwargs: run.workers.IsolationCheck("prepare"))
     monkeypatch.setattr(run, "replay", replay)
     monkeypatch.setattr(run, "snapshot_metrics", lambda *args: pytest.fail("must not scrape after failed drain"))
 
@@ -243,7 +244,10 @@ def test_unconfirmed_proxy_does_not_snapshot_and_still_stops_workers(
         main(["--run-id", "failed-drain"])
 
     assert stops == ["proxy", "P"]
-    assert not (Path(cfg["paths"]["runs_dir"]) / "failed-drain" / "analysis" / "summary.json").exists()
+    run_dir = Path(cfg["paths"]["runs_dir"]) / "failed-drain"
+    assert not (run_dir / "analysis" / "summary.json").exists()
+    status = json.loads((run_dir / "run_status.json").read_text())
+    assert status["ok"] is False and error in status["error"]
 
 
 _EMPTY_PLAN_REPORT = {
@@ -261,6 +265,8 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, "stage_always", metrics_poll_s=None)
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["staging"]["mode"] = "recompute"
+
+    cfg["vllm"]["launcher"] = "mock"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(cfg))
     run_dir = Path(cfg["paths"]["runs_dir"]) / "drain"
@@ -319,7 +325,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
             stop(processes, **kwargs)
 
     monkeypatch.setattr(run, "build_plans", lambda opts: ([], _EMPTY_PLAN_REPORT))
-    monkeypatch.setattr(run, "capture", lambda run_dir: None)
+    monkeypatch.setattr(run, "capture", lambda run_dir, env=None: {"version_mismatches": {}})
     monkeypatch.setattr(Replayer, "run", send_warmup)
     monkeypatch.setattr(launch, "up", lambda *args: workers)
     monkeypatch.setattr(launch, "stop", stop_after_snapshot)
@@ -335,7 +341,10 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
             release.set()
         assert finished.result(timeout=15) == 0
 
-    assert snapshots_at_worker_stop == {"P_before": 0, "D_before": 0, "P_after": 2, "D_after": 1}
+    # Two fixed isolation warm-ups per worker precede the initial counters.
+    assert snapshots_at_worker_stop == {"P_before": 2, "D_before": 2, "P_after": 4, "D_after": 3}
+    status = json.loads((run_dir / "run_status.json").read_text())
+    assert status["ok"] and status["drained"] and status["isolation"]["prepare"]["warmup_requests"] == 2
     [stage] = [row for row in read_jsonl(run_dir / "proxy.jsonl") if row["event"] == "staging"]
     assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
 

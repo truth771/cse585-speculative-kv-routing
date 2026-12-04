@@ -1,7 +1,13 @@
-"""Config loading shared by deploy, proxy, replayer and analysis.
+"""Config loading shared by deploy, proxy, replayer, bench and analysis.
 
-One YAML file (deploy/config.yaml) drives everything. Sweeps override single
-keys on the command line with dotted paths: ``--set replay.latency_scale=0.5``.
+One YAML file (deploy/config.yaml) holds the shared settings. An environment
+overlay, ``deploy/env/NAME.yaml`` selected with ``--env NAME``, is merged over
+it before command-line ``--set`` overrides. Overlays hold machine-specific GPUs,
+ports, per-instance memory settings and paths. The resolved configuration
+records the overlay name under ``env``, so a saved run configuration reloads
+without the overlay.
+
+Sweeps override single keys with dotted paths: ``--set replay.latency_scale=0.5``.
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "deploy" / "config.yaml"
+ENV_DIR = REPO_ROOT / "deploy" / "env"
 VERSIONS_LOCK = REPO_ROOT / "deploy" / "versions.lock"
 
 # Response header the proxy sets to say where a request ran (e.g. "P>D").
@@ -92,9 +99,45 @@ def apply_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[st
     return out
 
 
-def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> dict[str, Any]:
-    """Load the settings, apply overrides, and resolve the pinned model."""
-    return resolve(apply_overrides(load_yaml(path or DEFAULT_CONFIG), overrides))
+def env_names() -> list[str]:
+    """Return the environment overlays shipped in ``deploy/env``."""
+    return sorted(path.stem for path in ENV_DIR.glob("*.yaml"))
+
+
+def load_env_overlay(name: str) -> dict[str, Any]:
+    """Read one environment overlay by name.
+
+    Raises:
+        ValueError: If no overlay of that name exists.
+    """
+    path = ENV_DIR / f"{name}.yaml"
+    if not path.is_file():
+        raise ValueError(f"unknown environment {name!r}; available: {env_names()}")
+    return load_yaml(path)
+
+
+def load_config(
+    path: str | Path | None = None, overrides: list[str] | None = None, env: str | None = None
+) -> dict[str, Any]:
+    """Load the settings, merge an environment overlay, apply overrides, and resolve the model.
+
+    Args:
+        path: Base configuration, defaulting to ``deploy/config.yaml``.
+        overrides: ``key.path=value`` overrides applied after the overlay.
+        env: Overlay name under ``deploy/env``, or None for no overlay.
+
+    Returns:
+        The resolved configuration, with ``env`` set when an overlay was applied.
+
+    Raises:
+        ValueError: If the overlay is unknown, an override is malformed, or the
+            model identity or instance settings are invalid.
+    """
+    cfg = load_yaml(path or DEFAULT_CONFIG)
+    if env is not None:
+        cfg = deep_merge(cfg, load_env_overlay(env))
+        cfg["env"] = env
+    return resolve(apply_overrides(cfg, overrides))
 
 
 def resolve(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -107,7 +150,41 @@ def resolve(cfg: dict[str, Any]) -> dict[str, Any]:
     for key, value in (("name", name), ("revision", revision)):
         if model.setdefault(key, value) != value:
             raise ValueError(f"model.{key} must match {VERSIONS_LOCK.name}")
+
+    for deployment in (out.get("deployments") or {}).values():
+        for inst in (deployment.get("instances") or {}).values():
+            instance_serve_args(out, inst)
     return out
+
+
+# Settings that must stay identical on every worker: the proxy reads the block
+# size, and per-instance flags must not change the served model.
+_SHARED_SERVE_ARGS = frozenset({"block-size", "model", "revision", "tokenizer", "tokenizer-revision"})
+
+
+def instance_serve_args(cfg: dict[str, Any], inst: dict[str, Any]) -> dict[str, Any]:
+    """Return ``vllm.serve_args`` with the instance's ``serve_args`` merged over it.
+
+    Args:
+        cfg: Configuration with an optional ``vllm.serve_args`` mapping.
+        inst: Deployment instance with an optional ``serve_args`` mapping.
+
+    Returns:
+        A new mapping of flag names (without dashes) to values.
+
+    Raises:
+        ValueError: If either mapping is malformed or the instance overrides a
+            shared setting such as the block size.
+    """
+    base = (cfg.get("vllm") or {}).get("serve_args") or {}
+    local = inst.get("serve_args") or {}
+    if not isinstance(base, dict) or not isinstance(local, dict):
+        raise ValueError("serve_args must be mappings")
+
+    shared = sorted(key for key in local if str(key).replace("_", "-") in _SHARED_SERVE_ARGS)
+    if shared:
+        raise ValueError(f"instance serve_args cannot override shared settings: {shared}")
+    return {**base, **local}
 
 
 def deployment_instances(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:

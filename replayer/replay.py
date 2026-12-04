@@ -9,6 +9,12 @@ The run directory contains ``requests.jsonl`` and ``sessions.jsonl`` for timing
 and outcomes. ``plan_report.json`` summarizes truncation and drops.
 ``metrics/*.prom`` contains worker snapshots.
 
+``replay_summary.json`` records the arrival interval on the run clock. For
+open-loop replay it is the planned interval: the first and last planned
+arrival times, ``t0 + offset``, which depend only on the seed, rate and session
+count. Analysis takes the load window from this interval, so runs with the
+same seed share the window rule regardless of how their sessions progress.
+
 Run ``python -m replayer.replay --sessions FILE --run-dir runs/x``.
 Use ``--plan-only`` to check the trace without contacting workers.
 """
@@ -179,6 +185,7 @@ class Replayer:
         self.sess_log = JsonlWriter(run_dir / "sessions.jsonl")
         self.client = CompletionClient(opts)
         self._bg: set[asyncio.Task] = set()
+        self.arrival_interval: dict[str, Any] | None = None
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -203,7 +210,9 @@ class Replayer:
             **kw,
         }
 
-    async def run_session(self, plan: SessionPlan, t_arrival: float) -> dict[str, Any]:
+    async def run_session(
+        self, plan: SessionPlan, t_arrival: float, planned_offset_s: float | None = None
+    ) -> dict[str, Any]:
         """Replay one session in order and return its logged outcome."""
         opts = self.opts
         t_start = now()
@@ -323,6 +332,7 @@ class Replayer:
             "error": error,
             "n_requests": n_req,
             "t_arrival": t_arrival,
+            "planned_offset_s": planned_offset_s,
             "t_start": t_start,
             "t_end": t_end,
             "admission_delay_s": t_start - t_arrival,
@@ -341,6 +351,12 @@ class Replayer:
         else:
             raise ValueError(f"unknown replay.mode {self.opts.mode!r}")
         t1 = now()
+        arrivals = [r["t_arrival"] for r in results]
+        interval = self.arrival_interval or {
+            "planned": False,
+            "t_first": min(arrivals, default=t0),
+            "t_last": max(arrivals, default=t0),
+        }
         return {
             "run_id": self.opts.run_id,
             "mode": self.opts.mode,
@@ -350,6 +366,7 @@ class Replayer:
             "t_start": t0,
             "t_end": t1,
             "duration_s": t1 - t0,
+            "arrival_interval": interval,
         }
 
     async def _open_loop(self, plans: list[SessionPlan]) -> list[dict[str, Any]]:
@@ -360,14 +377,21 @@ class Replayer:
         offsets = np.concatenate([[0.0], np.cumsum(gaps[:-1])])
         sem = asyncio.Semaphore(self.opts.max_in_flight) if self.opts.max_in_flight else None
         t0 = now()
+        self.arrival_interval = {
+            "planned": True,
+            "t_first": t0 + float(offsets[0]) if len(plans) else t0,
+            "t_last": t0 + float(offsets[-1]) if len(plans) else t0,
+            "rate": self.opts.rate,
+            "n_sessions": len(plans),
+        }
 
         async def one(plan: SessionPlan, offset: float) -> dict[str, Any]:
             await asyncio.sleep(max(0.0, t0 + offset - now()))
             t_arrival = now()
             if sem is None:
-                return await self.run_session(plan, t_arrival)
+                return await self.run_session(plan, t_arrival, offset)
             async with sem:
-                return await self.run_session(plan, t_arrival)
+                return await self.run_session(plan, t_arrival, offset)
 
         return list(await asyncio.gather(*(one(p, float(o)) for p, o in zip(plans, offsets, strict=True))))
 

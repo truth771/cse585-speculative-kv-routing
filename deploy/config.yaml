@@ -12,14 +12,17 @@ model:
 vllm:
   # Passed to `vllm serve` on every instance. Must be identical across
   # policies: the chunk size sets how much a long append interferes with decodes.
+  # An instance's own serve_args mapping (set by deploy/env overlays) overrides
+  # these keys for that instance, except block-size and the model identity.
   serve_args:
-    max-num-batched-tokens: 2048        # chunked-prefill budget per step (0.34 default on A40/A100)
+    max-num-batched-tokens: 2048        # chunked-prefill chunk size; explicit to remove the device-dependent default
     block-size: 16
-    gpu-memory-utilization: 0.90
+    gpu-memory-utilization: 0.90        # overlays set the per-instance value
     generation-config: vllm             # ignore the model's sampling defaults (Qwen: T=0.7, rep. penalty 1.05)
+    enable-prefix-caching: true
+    enable-extensible-kv-cache: false   # fixed KV capacity; lets two instances share one GPU
     enable-prompt-tokens-details: true  # per-request cached_tokens in usage
     enable-per-request-metrics: true    # server-side queue/TTFT in the final chunk
-    # Prefix caching and chunked prefill are on by default in 0.34.
   extra_args: []                        # e.g. ["--enforce-eager"] to start faster while debugging; never for timing runs
   # Used only by instances that have a kv_role (the pd deployment).
   kv_transfer:
@@ -28,11 +31,11 @@ vllm:
     kv_connector_extra_config:
       bidirectional_kv_xfer: true
       kv_recompute_threshold: 64        # vLLM default: P recomputes instead of pulling < 64 tokens
-      decoder_kv_blocks_ttl: 480        # vLLM default. TODO(team): longest scaled tool wait + margin, once traces exist
+      decoder_kv_blocks_ttl: 480        # vLLM default; deploy.run checks it covers the longest planned wait + 60 s
       kv_lease_duration: 30             # vLLM default
   env:
     UCX_NET_DEVICES: all
-    VLLM_SERVER_DEV_MODE: "1"           # enables POST /reset_prefix_cache (used by --reuse-servers)
+    VLLM_SERVER_DEV_MODE: "1"           # enables POST /reset_prefix_cache (fresh-run isolation)
     # Set UCX_PROTO_INFO to "y" during bring-up to log the KV transport.
     # The expected transport is cuda_ipc. Set UCX_TLS to cuda_ipc,cuda_copy,tcp only if needed.
 
@@ -92,8 +95,10 @@ replay:
   metrics_poll_s: 2.0                   # poll KV usage / queue gauges during the run; null to disable
 
 analysis:
+  append_bucket_tokens: null           # calibrated L*_0(b) at the target load; bench.matrix sets it for the policy matrix
+  # Fixed per-run targets. analysis.compare derives paired targets from each baseline run instead.
   slo:
-    resume_ttft_s: null                 # TODO(team): from an unloaded baseline (plan: 2x its p50)
+    resume_ttft_s: null
     tpot_s: null
 
 paths:

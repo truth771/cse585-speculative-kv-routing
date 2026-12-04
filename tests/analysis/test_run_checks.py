@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from analysis import run_checks
+from tests.support.runs import proxy_event, write_jsonl
+
+D_CFG = {
+    "deployment": "pd",
+    "deployments": {"pd": {"instances": {"P": {"kv_role": "kv_producer"}, "D": {"kv_role": "kv_consumer"}}}},
+    "cost": {"thresholds_file": "tests/fixtures/staging_thresholds.yaml"},
+    "proxy": {"policy": "reactive"},
+    "replay": {"seed": 0},
+}
+
+
+def test_time_average_holds_each_sample_until_the_next() -> None:
+    samples = [(0.0, 0.0), (10.0, 4.0), (20.0, 8.0)]
+
+    assert run_checks.time_average(samples) == pytest.approx(2.0)
+    assert run_checks.time_average(samples, 5.0, 25.0) == pytest.approx((5 * 0 + 10 * 4 + 5 * 8) / 20)
+
+
+def test_run_checks_use_the_middle_half_of_the_planned_interval(tmp_path: Path) -> None:
+    (tmp_path / "replay_summary.json").write_text(
+        json.dumps({"arrival_interval": {"planned": True, "t_first": 0.0, "t_last": 40.0}})
+    )
+    loads = [proxy_event("load", t=float(t), b=b, p_inflight=0) for t, b in [(0, 0), (10, 16), (30, 2), (40, 0)]]
+    requests = [proxy_event("request", b=b) for b in (0, 1, 20)]
+    write_jsonl(
+        tmp_path / "metrics" / "poll.jsonl",
+        [
+            {"t": 0, "server": "D", "vllm:kv_cache_usage_perc": 0.2},
+            {"t": 5, "server": "D", "vllm:kv_cache_usage_perc": 0.9},
+        ],
+    )
+
+    checks = run_checks.run_checks(tmp_path, D_CFG, loads + requests, {"D": {"vllm:num_preemptions_total": 0.0}})
+
+    assert checks["load_window"] == [10.0, 30.0]
+    assert checks["mean_b_window"] == pytest.approx(16.0)
+    assert checks["mean_b_full"] == pytest.approx((10 * 0 + 20 * 16 + 10 * 2) / 40)
+    assert checks["share_above_table_b"] == pytest.approx(2 / 3)
+    assert checks["d_kv_usage_peak"] == 0.9 and checks["capacity_ok"] is True
+
+
+def test_capacity_check_fails_on_full_kv_or_preemption(tmp_path: Path) -> None:
+    write_jsonl(tmp_path / "metrics" / "poll.jsonl", [{"t": 0, "server": "D", "vllm:kv_cache_usage_perc": 0.5}])
+
+    assert (
+        run_checks.run_checks(tmp_path, D_CFG, [], {"D": {"vllm:num_preemptions_total": 3.0}})["capacity_ok"] is False
+    )

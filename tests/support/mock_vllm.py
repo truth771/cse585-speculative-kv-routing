@@ -43,6 +43,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 BLOCK = 16
+# Bytes per transferred token reported in the mock NIXL byte counter.
+MOCK_KV_BYTES = 1000
 
 
 @dataclass
@@ -188,6 +190,8 @@ class MockState:
         prefix_queries: Number of input tokens checked for prefix hits.
         prefix_hits: Number of cached input tokens reported.
         held: Connector request IDs mapped to the number of held blocks.
+        sources: Prompt tokens by source, as ``vllm:prompt_tokens_by_source_total`` reports them.
+        running: Requests currently being served.
         fabric: Shared lease state, if testing both workers together.
         report_decode_coverage: Include the optional token count in D's lease.
         omit_prefill_export: Omit P's KV response field on matching requests.
@@ -206,6 +210,10 @@ class MockState:
     prefix_queries: int = 0
     prefix_hits: int = 0
     held: dict[str, int] = field(default_factory=dict)
+    sources: dict[str, int] = field(
+        default_factory=lambda: {"local_compute": 0, "local_cache_hit": 0, "external_kv_transfer": 0}
+    )
+    running: int = 0
 
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
@@ -270,15 +278,24 @@ def create_app(state: MockState) -> FastAPI:
             f'vllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {state.prefix_hits}',
             f'vllm:request_success_total{{engine="0",finished_reason="length"}} {len(state.requests)}',
             f'vllm:kv_cache_usage_perc{{engine="0"}} {min(1.0, len(state.held) / 100):.3f}',
-            'vllm:num_requests_running{engine="0"} 0',
+            f'vllm:num_requests_running{{engine="0"}} {state.running}',
             'vllm:num_requests_waiting{engine="0"} 0',
+            'vllm:num_preemptions_total{engine="0"} 0',
+            f'vllm:nixl_bytes_transferred_sum{{engine="0"}} {state.sources["external_kv_transfer"] * MOCK_KV_BYTES}',
+            f'vllm:nixl_xfer_time_seconds_sum{{engine="0"}} {state.sources["external_kv_transfer"] * 1e-6}',
+            'vllm:nixl_num_failed_transfers_total{engine="0"} 0',
+            'vllm:nixl_num_kv_expired_reqs_total{engine="0"} 0',
+        ]
+        lines += [
+            f'vllm:prompt_tokens_by_source_total{{engine="0",source="{source}"}} {count}'
+            for source, count in state.sources.items()
         ]
         return PlainTextResponse("\n".join(lines) + "\n")
 
     @app.post("/reset_prefix_cache")
     async def reset() -> Response:
         state.block_hashes.clear()
-        return PlainTextResponse("")
+        return JSONResponse({"success": True})
 
     @app.post("/v1/completions")
     async def completions(request: Request) -> Response:
@@ -359,6 +376,11 @@ def create_app(state: MockState) -> FastAPI:
             rec["pulled_from"] = kv_in.get("remote_engine_id")
             rec["pulled_tokens"] = len(prompt) - cached
 
+        local_hit = min(cached, len(prompt))
+        state.sources["local_cache_hit"] += local_hit
+        state.sources["external_kv_transfer"] += rec["pulled_tokens"]
+        state.sources["local_compute"] += max(0, len(prompt) - local_hit - rec["pulled_tokens"])
+
         out = gen_tokens(prompt, max_tokens)
         exports = state.role == "consumer" and (
             (kv_in and kv_in.get("do_remote_prefill"))
@@ -416,6 +438,14 @@ def create_app(state: MockState) -> FastAPI:
         echo_prompt = bool(body.get("return_token_ids"))
 
         async def stream() -> AsyncIterator[str]:
+            state.running += 1
+            try:
+                async for line in _chunks():
+                    yield line
+            finally:
+                state.running -= 1
+
+        async def _chunks() -> AsyncIterator[str]:
             for i, tid in enumerate(out):
                 if state.token_delay_s:
                     await asyncio.sleep(state.token_delay_s)

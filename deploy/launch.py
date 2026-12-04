@@ -1,12 +1,17 @@
 """Start and stop the vLLM instances of a deployment (pd | single).
 
-    python -m deploy.launch up --deployment pd --run-dir runs/debug [--foreground]
-    python -m deploy.launch up --deployment pd --dry-run        # print commands only
+    python -m deploy.launch up --env 4090 --deployment pd --run-dir runs/debug [--foreground]
+    python -m deploy.launch up --env runpod --deployment pd --dry-run    # print commands only
     python -m deploy.launch down --run-dir runs/debug
 
 Each instance's `gpu` indexes the GPUs visible to the launcher. Enumeration
 uses `CUDA_VISIBLE_DEVICES` when set and otherwise falls back to `nvidia-smi`,
 without creating a CUDA context.
+
+Workers that share a GPU start one at a time: each waits for the previous
+worker's ``/health`` so its startup profiler sees the earlier allocation.
+With ``vllm.launcher: mock`` (the ``mock`` environment), each instance runs
+``tests.support.mock_vllm`` instead of vLLM for local smoke runs.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -30,11 +36,14 @@ from common.config import (
     REPO_ROOT,
     deployment_instances,
     instance_host,
+    instance_serve_args,
     instance_url,
     load_config,
     proxy_url,
     resolve_runs_dir,
 )
+
+_MOCK_ROLES = {"kv_producer": "producer", "kv_consumer": "consumer"}
 
 
 @dataclass
@@ -46,12 +55,14 @@ class Launched:
         url: HTTP base URL used for readiness checks.
         proc: Child process, or None when no process was started.
         log_path: Path to the instance's combined output.
+        gpu: Physical GPU the worker runs on, or None for the proxy.
     """
 
     name: str
     url: str
     proc: subprocess.Popen | None
     log_path: Path
+    gpu: str | None = None
 
 
 def allocated_gpus() -> list[str]:
@@ -86,9 +97,15 @@ def kv_transfer_config(cfg: dict[str, Any], kv_role: str) -> dict[str, Any]:
 def serve_command(
     cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: list[str]
 ) -> tuple[list[str], dict[str, str]]:
-    """Build the worker command without allowing flags to override model identity."""
+    """Build the worker command without allowing flags to override model identity.
+
+    The instance's ``serve_args`` override ``vllm.serve_args`` for that worker.
+    """
+    if cfg["vllm"].get("launcher") == "mock":
+        return mock_command(cfg, name, inst)
+
     model = cfg["model"]
-    serve_args = cfg["vllm"].get("serve_args") or {}
+    serve_args = instance_serve_args(cfg, inst)
     extra_args = [str(arg) for arg in cfg["vllm"].get("extra_args") or []]
     identity_flags = {"--model", "--revision", "--tokenizer", "--tokenizer-revision", "--served-model-name"}
     for arg in (*(f"--{key}" for key in serve_args), *extra_args):
@@ -143,6 +160,24 @@ def serve_command(
     return argv, env
 
 
+def mock_command(cfg: dict[str, Any], name: str, inst: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """Build the command for a local mock worker with the instance's connector role."""
+    argv = [
+        sys.executable,
+        "-m",
+        "tests.support.mock_vllm",
+        "--host",
+        instance_host(cfg, inst),
+        "--port",
+        str(inst["port"]),
+        "--role",
+        _MOCK_ROLES.get(inst.get("kv_role") or "", "plain"),
+        "--name",
+        name,
+    ]
+    return argv, {"CUDA_VISIBLE_DEVICES": str(inst["gpu"])}
+
+
 def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
     """Wait for every instance to become healthy or report its failure."""
     deadline = time.time() + timeout_s
@@ -167,25 +202,51 @@ def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
                 time.sleep(2.0)
 
 
-def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launched]:
-    """Prepare all worker commands, then launch and register them as a group."""
+def up(
+    cfg: dict[str, Any], run_dir: Path, dry_run: bool = False, extra_env: dict[str, str] | None = None
+) -> list[Launched]:
+    """Prepare all worker commands, then launch and register them as a group.
+
+    A worker that shares a GPU with an earlier one starts only after the earlier
+    worker is healthy. Call ``wait_healthy`` on the result for the remaining workers.
+
+    Args:
+        cfg: Resolved configuration naming the active deployment.
+        run_dir: Directory for ``logs/`` and the process registry.
+        dry_run: Print the commands instead of starting processes.
+        extra_env: Environment added to every worker, such as ``UCX_PROTO_INFO``.
+
+    Returns:
+        The launched workers in start order.
+    """
     gpus = allocated_gpus()
     logs = run_dir / "logs"
     commands = []
     for name, inst in deployment_instances(cfg).items():
         argv, env = serve_command(cfg, name, inst, gpus)
-        commands.append((Launched(name, instance_url(cfg, inst), None, logs / f"{name}.log"), argv, env))
+        env.update(extra_env or {})
+        worker = Launched(name, instance_url(cfg, inst), None, logs / f"{name}.log", env["CUDA_VISIBLE_DEVICES"])
+        commands.append((worker, argv, env))
 
     launched: list[Launched] = []
     if not dry_run:
+        # A health check could otherwise pass against another task's server on the same port.
+        busy = [w.url for w, _, _ in commands if port_in_use(w.url)]
+        if busy:
+            raise RuntimeError(f"worker ports already in use: {busy}")
         logs.mkdir(parents=True, exist_ok=True)
     try:
         for worker, argv, env in commands:
+            sharing = [other for other in launched if other.gpu == worker.gpu]
             if dry_run:
+                if sharing:
+                    print(f"# start {worker.name} after {', '.join(o.name for o in sharing)} reports /health 200")
                 env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
                 print(f"# {worker.name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
                 launched.append(worker)
                 continue
+            if sharing:
+                wait_healthy(sharing)
             with worker.log_path.open("ab") as log:
                 worker.proc = subprocess.Popen(
                     argv, env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
@@ -204,6 +265,14 @@ def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launch
     return launched
 
 
+def port_in_use(url: str) -> bool:
+    """Return whether something already accepts connections at the URL's host and port."""
+    parsed = httpx.URL(url)
+    with socket.socket() as sock:
+        sock.settimeout(1.0)
+        return sock.connect_ex((parsed.host, parsed.port or 80)) == 0
+
+
 def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
     """Start and register the proxy process for a run.
 
@@ -217,6 +286,8 @@ def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
     """
     cfg = load_config(config_path)
     url = proxy_url(cfg)
+    if port_in_use(url):
+        raise RuntimeError(f"proxy port already in use: {url}")
     pids = _read_pids(run_dir)
 
     log_path = run_dir / "logs" / "proxy.log"
@@ -283,11 +354,11 @@ def reset_prefix_caches(cfg: dict[str, Any]) -> None:
 
     The endpoint requires server development mode from the vLLM environment.
     """
+    from deploy.workers import reset_prefix_caches as reset
+    from deploy.workers import worker_urls
+
     with httpx.Client(timeout=60.0) as http:
-        for name, inst in deployment_instances(cfg).items():
-            r = http.post(f"{instance_url(cfg, inst)}/reset_prefix_cache")
-            if r.status_code != 200:
-                raise RuntimeError(f"reset_prefix_cache on {name} failed: HTTP {r.status_code} {r.text[:200]}")
+        reset(http, worker_urls(cfg))
 
 
 def _signal_group(pid: int, sig: int) -> None:
@@ -340,7 +411,9 @@ def main(argv: list[str] | None = None) -> int:
 
     u = sub.add_parser("up")
     u.add_argument("--config", default=None)
+    u.add_argument("--env", default=None, help="overlay in deploy/env")
     u.add_argument("--deployment", default=None)
+
     u.add_argument("--run-dir", default=None)
     u.add_argument("--dry-run", action="store_true")
     u.add_argument("--foreground", action="store_true", help="stay attached; Ctrl-C stops the instances")
@@ -355,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     overrides = list(args.set) + ([f"deployment={args.deployment}"] if args.deployment else [])
-    cfg = load_config(args.config, overrides)
+    cfg = load_config(args.config, overrides, env=args.env)
     run_dir = Path(args.run_dir) if args.run_dir else resolve_runs_dir(cfg) / f"servers-{cfg['deployment']}"
 
     launched = up(cfg, run_dir, dry_run=args.dry_run)

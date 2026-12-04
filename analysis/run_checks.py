@@ -1,0 +1,138 @@
+"""Check a run's decode load and D's capacity from proxy load records and metric polls.
+
+The mean decode batch ``b`` is a time average of the proxy's ``load`` records.
+The load window is the middle half of the run's planned arrival interval, so
+runs with the same seed, rate and session count share the window rule. The
+full-run mean is reported separately. The capacity check passes when D's
+peak KV usage stays below 1.0 and D reports no preemptions.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from common.util import read_jsonl
+
+
+def consumer_name(cfg: dict[str, Any]) -> str | None:
+    """Return the decode worker's instance name: the ``kv_consumer``, or the only instance."""
+    deployment = (cfg.get("deployments") or {}).get(cfg.get("deployment")) or {}
+    instances = deployment.get("instances") or {}
+    consumers = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
+    if consumers:
+        return consumers[0]
+    return next(iter(instances), None) if len(instances) == 1 else None
+
+
+def load_window(run_dir: Path) -> tuple[float, float] | None:
+    """Return the middle half of the run's recorded arrival interval on the run clock.
+
+    The replayer records the planned interval for open-loop runs, so runs with
+    the same seed, rate and session count share the window rule.
+    """
+    path = Path(run_dir) / "replay_summary.json"
+    if not path.exists():
+        return None
+    interval = json.loads(path.read_text()).get("arrival_interval") or {}
+    t_first, t_last = interval.get("t_first"), interval.get("t_last")
+    if t_first is None or t_last is None or t_last <= t_first:
+        return None
+    span = t_last - t_first
+    return t_first + span / 4, t_first + 3 * span / 4
+
+
+def time_average(
+    samples: list[tuple[float, float]], start: float | None = None, end: float | None = None
+) -> float | None:
+    """Average a step function that holds each sample's value until the next sample.
+
+    Args:
+        samples: ``(time, value)`` pairs in any order.
+        start: Window start, defaulting to the first sample time.
+        end: Window end, defaulting to the last sample time.
+
+    Returns:
+        The time-weighted mean over the window, or None when the window has no samples.
+    """
+    points = sorted(samples)
+    if not points:
+        return None
+    start = points[0][0] if start is None else start
+    end = points[-1][0] if end is None else end
+    if end <= start:
+        inside = [v for t, v in points if start <= t <= end] or [points[-1][1]]
+        return float(np.mean(inside))
+
+    total = 0.0
+    for (t, value), (t_next, _) in zip(points, [*points[1:], (end, 0.0)], strict=True):
+        lo, hi = max(t, start), min(t_next, end)
+        if hi > lo:
+            total += value * (hi - lo)
+    # The last sample holds until the window end; nothing is known before the first sample.
+    covered = end - max(start, points[0][0])
+    return total / covered if covered > 0 else None
+
+
+def _poll_series(run_dir: Path, server: str, metric: str) -> list[tuple[float, float]]:
+    path = Path(run_dir) / "metrics" / "poll.jsonl"
+    if not path.exists():
+        return []
+    return [(row["t"], float(row[metric])) for row in read_jsonl(path) if row.get("server") == server and metric in row]
+
+
+def table_max_b(cfg: dict[str, Any]) -> int | None:
+    """Return the largest decode batch in the configured thresholds table, if it loads."""
+    from common.config import resolve_path
+    from proxy.cost import CostModel
+
+    path = resolve_path((cfg.get("cost") or {}).get("thresholds_file"))
+    if path is None or not path.is_file():
+        return None
+    try:
+        return CostModel.load(path).batch_sizes[-1]
+    except (OSError, ValueError):
+        return None
+
+
+def run_checks(
+    run_dir: Path, cfg: dict[str, Any], events: list[dict[str, Any]], deltas: dict[str, dict[str, float]]
+) -> dict[str, Any]:
+    """Compute decode load, D capacity, expiries and preemptions for one run.
+
+    Returns:
+        ``mean_b_window`` (middle half of the arrival interval), ``mean_b_full``,
+        ``share_above_table_b``, ``d_kv_usage_avg``, ``d_kv_usage_peak``,
+        ``d_expired_reqs``, ``d_preemptions`` and ``capacity_ok``. Values the
+        run did not record are None; ``capacity_ok`` is None without KV samples.
+    """
+    loads = [(row["t"], float(row["b"])) for row in events if row["event"] == "load"]
+    window = load_window(run_dir)
+    max_b = table_max_b(cfg)
+    decisions = [row for row in events if row["event"] == "request"]
+
+    d_name = consumer_name(cfg)
+    usage = _poll_series(run_dir, d_name, "vllm:kv_cache_usage_perc") if d_name else []
+    d_delta = deltas.get(d_name or "", {})
+    preemptions = d_delta.get("vllm:num_preemptions_total", d_delta.get("vllm:num_preemptions", 0.0))
+    peak = max((v for _, v in usage), default=None)
+
+    return {
+        "load_window": list(window) if window else None,
+        "mean_b_window": time_average(loads, *window) if window and loads else None,
+        "mean_b_full": time_average(loads) if loads else None,
+        "n_load_samples": len(loads),
+        "table_max_b": max_b,
+        "share_above_table_b": (
+            float(np.mean([row.get("b", 0) > max_b for row in decisions])) if max_b is not None and decisions else None
+        ),
+        "d_instance": d_name,
+        "d_kv_usage_avg": time_average(usage) if usage else None,
+        "d_kv_usage_peak": peak,
+        "d_expired_reqs": d_delta.get("vllm:nixl_num_kv_expired_reqs_total", 0.0),
+        "d_preemptions": preemptions,
+        "capacity_ok": None if peak is None else bool(peak < 1.0 and preemptions == 0),
+    }

@@ -1,0 +1,13 @@
+# Local smoke runs against the mock workers in tests/support/mock_vllm.py.
+# deploy.launch starts one mock process per instance instead of vLLM. The mocks
+# report the counters the run isolation checks need; nothing here is timed.
+vllm:
+  launcher: mock
+deployments:
+  pd:
+    instances:
+      P: {gpu: 0}
+      D: {gpu: 0}
+  single:
+    instances:
+      S0: {gpu: 0}

@@ -6,7 +6,7 @@ producer. Infinite routing cutoffs are written as JSON null.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from math import isinf
 from pathlib import Path
@@ -369,3 +369,46 @@ class DecisionLog:
     def close(self) -> None:
         """Close the underlying log file."""
         self._writer.close()
+
+
+_ENVELOPE = frozenset({"event", "t", "run_id", "policy", "session_id"})
+_ENUM_FIELDS: dict[str, type[StrEnum]] = {
+    "route_reason": Reason,
+    "reason": Reason,
+    "handle_state": HandleState,
+    "staging_state": StageState,
+    "final_state": StageState,
+}
+
+
+def validate_row(row: object) -> list[str]:
+    """Check one logged JSON row against the decision-log schema.
+
+    A valid row has the writer's envelope fields, a known ``event``, exactly the
+    fields of that event's record type, and valid enum values where the schema
+    uses enums.
+
+    Args:
+        row: One parsed line of ``proxy.jsonl``.
+
+    Returns:
+        Problems found; empty when the row matches the schema.
+    """
+    if not isinstance(row, dict):
+        return ["row is not an object"]
+    by_name = {name: record for record, name in _EVENTS.items()}
+    record_type = by_name.get(str(row.get("event")))
+    if record_type is None:
+        return [f"unknown event {row.get('event')!r}"]
+
+    expected = _ENVELOPE | {f.name for f in fields(record_type)}
+    problems = []
+    if missing := sorted(expected - row.keys()):
+        problems.append(f"{row['event']}: missing {missing}")
+    if extra := sorted(row.keys() - expected):
+        problems.append(f"{row['event']}: unexpected {extra}")
+    for key, enum in _ENUM_FIELDS.items():
+        value = row.get(key)
+        if key in expected and value is not None and value not in {member.value for member in enum}:
+            problems.append(f"{row['event']}: {key}={value!r} is not a {enum.__name__}")
+    return problems

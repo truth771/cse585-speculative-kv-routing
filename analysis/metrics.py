@@ -9,6 +9,22 @@ Throughput uses the replay window. Prefix hit ratio divides cached tokens by
 prefix length on resume requests. The summary also reports SLO attainment
 and per-server Prometheus deltas between snapshots.
 
+Benchmark measurements, from ``analysis.run_checks`` and ``analysis.decision_metrics``:
+
+- Resume TTFT is split at ``analysis.append_bucket_tokens``. It is the
+  calibrated ``L*_0(b)`` at the target load, fixed per experiment.
+
+- Run checks give the time-averaged decode batch ``b`` from the proxy's
+  ``load`` records. The window is the middle half of the planned arrival
+  interval; the full-run mean is reported too.
+
+- Run checks also give the share of decisions above the table's maximum
+  ``b``, D's KV usage (average and peak), expiries and preemptions. The
+  capacity check passes when D's peak usage stays below 1.0 with no preemptions.
+
+- The summary adds NIXL bytes per worker, wasted staging, live predictor
+  precision and recall, and victim inter-token gaps during D prefills.
+
 Usage:
     python -m analysis.metrics RUN_DIR                    # writes RUN_DIR/analysis/summary.json
     python -m analysis.metrics RUN_A RUN_B RUN_C --compare  # side by side + coefficient of variation
@@ -31,6 +47,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from analysis.decision_metrics import bytes_transferred, predictor_live, staging_summary, victim_gaps
+from analysis.run_checks import run_checks
+from analysis.stats import quantiles
 from common.util import read_jsonl
 
 RESUME_KINDS = ("resume", "final")
@@ -117,21 +136,6 @@ def add_request_metrics(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def quantiles(values: pd.Series | np.ndarray) -> dict[str, float | int | None]:
-    """Summarize numeric values with their count, mean, quantiles and maximum."""
-    v = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy()
-    if len(v) == 0:
-        return {"n": 0, "mean": None, "p50": None, "p90": None, "p99": None, "max": None}
-    return {
-        "n": int(len(v)),
-        "mean": float(v.mean()),
-        "p50": float(np.percentile(v, 50)),
-        "p90": float(np.percentile(v, 90)),
-        "p99": float(np.percentile(v, 99)),
-        "max": float(v.max()),
-    }
-
-
 def slo_attainment(df: pd.DataFrame, slo: dict[str, float | None]) -> dict[str, Any]:
     """Report the share of successful requests meeting the configured targets."""
     out: dict[str, Any] = {"targets": slo}
@@ -146,6 +150,18 @@ def slo_attainment(df: pd.DataFrame, slo: dict[str, float | None]) -> dict[str, 
         both = (resume["resume_ttft_s"] <= slo["resume_ttft_s"]) & (resume["tpot_s"].fillna(0) <= slo["tpot_s"])
         out["both_on_resume"] = float(both.mean())
     return out
+
+
+def resume_buckets(resume: pd.DataFrame, cutoff_tokens: float | None) -> dict[str, Any] | None:
+    """Split resume TTFT at a fixed append-length cutoff; None without a cutoff."""
+    if cutoff_tokens is None or resume.empty:
+        return None
+    short = resume["new_tokens"] < cutoff_tokens
+    return {
+        "cutoff_tokens": cutoff_tokens,
+        "short": quantiles(resume.loc[short, "resume_ttft_s"]),
+        "long": quantiles(resume.loc[~short, "resume_ttft_s"]),
+    }
 
 
 def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> dict[str, Any]:
@@ -165,9 +181,12 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
         "rate": (cfg.get("replay") or {}).get("rate"),
         "seed": (cfg.get("replay") or {}).get("seed"),
     }
-    event_counts = Counter(row["event"] for row in load_proxy_events(run_dir))
+    events = list(load_proxy_events(run_dir))
+    event_counts = Counter(row["event"] for row in events)
     if event_counts:
         out["proxy_events"] = dict(event_counts)
+    deltas = prom_deltas(run_dir)
+    out["run_checks"] = run_checks(run_dir, cfg, events, deltas)
     if req.empty:
         out["error"] = "no requests logged"
         return out
@@ -190,6 +209,11 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
         window_s=window,
         throughput_output_tok_s=float(ok["output_len"].sum() / window) if window and window > 0 else None,
         slo=slo_attainment(req, slo),
+        resume_ttft_by_bucket=resume_buckets(resume, (cfg.get("analysis") or {}).get("append_bucket_tokens")),
+        bytes_transferred=bytes_transferred(deltas),
+        staging=staging_summary(events),
+        predictor_live=predictor_live(events),
+        victim_gaps=victim_gaps(ok, events),
     )
 
     if not sess.empty:
@@ -202,7 +226,7 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
             "jct_from_arrival_s": quantiles(done["t_end"] - done["t_arrival"]),
             "throughput_sessions_s": float(len(done) / window) if window and window > 0 else None,
         }
-    out["prometheus_deltas"] = prom_deltas(run_dir)
+    out["prometheus_deltas"] = deltas
     return out
 
 
@@ -226,6 +250,44 @@ def prom_parse(text: str) -> dict[str, float]:
         except ValueError:
             continue
     return out
+
+
+_PROM_SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+(\S+)")
+_PROM_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+PromSamples = dict[tuple[str, tuple[tuple[str, str], ...]], float]
+
+
+def prom_samples(text: str) -> PromSamples:
+    """Parse every sample with its labels, keyed by name and sorted label pairs.
+
+    Histogram buckets and ``_created`` series are skipped. Use ``prom_value``
+    to sum samples that match a label filter.
+    """
+    out: PromSamples = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_SAMPLE.match(line)
+        if not m or m.group(1).endswith(("_bucket", "_created")):
+            continue
+        try:
+            value = float(m.group(3))
+        except ValueError:
+            continue
+        labels = tuple(sorted(_PROM_LABEL.findall(m.group(2) or "")))
+        out[(m.group(1), labels)] = value
+    return out
+
+
+def prom_value(samples: PromSamples, name: str, **labels: str) -> float | None:
+    """Sum the samples of one metric whose labels include ``labels``; None if absent."""
+    found = [
+        value
+        for (metric, pairs), value in samples.items()
+        if metric == name and all((key, want) in pairs for key, want in labels.items())
+    ]
+    return sum(found) if found else None
 
 
 def prom_deltas(run_dir: Path) -> dict[str, dict[str, float]]:
@@ -271,7 +333,7 @@ def compare_runs(summaries: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def slo_from_baseline(baseline_dir: Path, multiplier: float) -> dict[str, float | None]:
-    """SLO targets = multiplier x the unloaded baseline's p50 (the plan's rule)."""
+    """SLO targets = multiplier x the unloaded baseline's p50 (the attainment rule)."""
     s = summarize_run(baseline_dir, slo={})
     return {
         "resume_ttft_s": s["resume_ttft_s"]["p50"] * multiplier if s.get("resume_ttft_s", {}).get("p50") else None,

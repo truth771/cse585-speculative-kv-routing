@@ -1,0 +1,14 @@
+# RunPod pod with two A40 GPUs (48 GB each). Every timed measurement runs here.
+# The network volume is mounted at /workspace; bootstrap.sh exports HF_HOME,
+# UV_CACHE_DIR and VLLM_CACHE_ROOT there, so these paths only name the cache.
+deployments:
+  pd:
+    instances:
+      P: {gpu: 0, serve_args: {gpu-memory-utilization: 0.90}}
+      D: {gpu: 1, serve_args: {gpu-memory-utilization: 0.90}}
+  single:
+    instances:
+      S0: {gpu: 0, serve_args: {gpu-memory-utilization: 0.90}}
+
+paths:
+  hf_home: /workspace/hf
