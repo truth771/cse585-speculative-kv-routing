@@ -20,6 +20,7 @@ from time import monotonic
 from typing import Any
 
 import httpx
+from anyio import CancelScope
 
 from common.util import now
 from proxy.records import WorkerPhase
@@ -69,7 +70,7 @@ class DecodeCapture:
         token_ids: Generated IDs, excluding any echoed prompt IDs.
         params: D's transfer params with D's configured host, if issued.
         t_issued: Local monotonic clock when D's handle arrived.
-        success: Whether the relay reached the SSE completion marker.
+        success: Whether the relay accepted the SSE completion marker.
         text_parts: Generated text for non-streaming response assembly.
         finish_reason: Last reported finish reason.
         response_id: First reported completion ID.
@@ -166,11 +167,15 @@ def _export(value: Any, *, from_prefill: bool) -> dict[str, Any] | None:
     return params
 
 
-def nonstream_body(body: dict[str, Any], request_id: str, capture: DecodeCapture) -> dict[str, Any]:
-    """Build the upstream-style JSON response after draining the decode relay."""
+def nonstream_body(
+    body: dict[str, Any], request_id: str, capture: DecodeCapture, *, include_token_ids: bool = False
+) -> dict[str, Any]:
+    """Build the JSON response, adding generated IDs only when requested by the caller."""
     text = "".join(capture.text_parts)
     is_chat = "messages" in body
     content = {"message": {"role": "assistant", "content": text}} if is_chat else {"text": text, "logprobs": None}
+    if include_token_ids:
+        content["token_ids"] = capture.token_ids
     return {
         "id": capture.response_id or request_id,
         "object": "chat.completion" if is_chat else "text_completion",
@@ -299,8 +304,8 @@ class Executor:
         """Yield SSE lines and close the worker response at the terminal event.
 
         Preserve valid lines and mark ``capture`` successful before yielding
-        ``[DONE]``. Agentic callers require IDs on the choice itself, where
-        the replayer reads them, whenever the choice generates output.
+        ``[DONE]``. ``require_token_ids`` selects the agentic contract: one
+        completed choice with IDs on the choice itself for any output.
 
         Raises:
             WorkerError: If an event is malformed or the stream ends without
@@ -311,6 +316,8 @@ class Executor:
         try:
             async for line in response.aiter_lines():
                 if line == "data: [DONE]":
+                    if require_token_ids and capture.finish_reason is None:
+                        raise ValueError("agentic decode requires one completed choice before [DONE]")
                     phase.t_done = now()
                     if active:
                         self.b -= 1
@@ -350,7 +357,10 @@ class Executor:
                 phase.t_done = now()
             if active:
                 self.b -= 1
-            await response.aclose()
+            # HTTPX marks the response closed before awaiting the transport.
+            # A later close cannot retry a close interrupted by a disconnect.
+            with CancelScope(shield=True):
+                await response.aclose()
 
     def _capture_chunk(self, data: str, phase: WorkerPhase, capture: DecodeCapture, *, require_token_ids: bool) -> bool:
         chunk = _object(json.loads(data), "decode event")
@@ -367,8 +377,17 @@ class Executor:
         choices = chunk.get("choices", [])
         if not isinstance(choices, list):
             raise ValueError("choices must be a list")
+        if require_token_ids and len(choices) > 1:
+            raise ValueError("agentic decode allows only one choice per chunk")
         for item in choices:
             choice = _object(item, "choice")
+            if require_token_ids:
+                # An omitted index denotes the only choice.
+                index = choice.get("index", 0)
+                if type(index) is not int or index != 0:
+                    raise ValueError("agentic decode requires choice index 0")
+                if capture.finish_reason is not None:
+                    raise ValueError("agentic decode received a choice after its finish reason")
             delta = _optional_object(choice.get("delta"), "choice.delta") or {}
             text = (_text(choice.get("text"), "choice.text") or "") + (
                 _text(delta.get("content"), "delta.content") or ""

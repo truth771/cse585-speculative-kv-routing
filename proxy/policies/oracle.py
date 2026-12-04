@@ -1,4 +1,4 @@
-"""Use true append length and wait for an upper-bound staging policy."""
+"""Apply the staging heuristic with true append length and wait."""
 
 from __future__ import annotations
 
@@ -7,7 +7,12 @@ from proxy.records import Reason
 
 
 class Oracle(StagingPolicy):
-    """Stage true long tool turns when the wait covers enough work."""
+    """Use ground truth with the shared staging rule, not an optimal routing bound.
+
+    The staged append threshold qualifies the turn, and the wait is scored
+    against unstaged offload. This does not compare the residual warm-up
+    cost with inline decode at the actual append length.
+    """
 
     name = "oracle"
 

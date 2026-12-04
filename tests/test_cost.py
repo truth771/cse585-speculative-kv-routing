@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 from proxy.cost import CostModel, StageInputs
+from proxy.policies.base import OracleTruth, ToolEvent, ValidatedRequest
+from proxy.policies.oracle import Oracle
+from proxy.records import StageState
 
 _WORKED_TABLE = """\
 objective: completion_time
@@ -141,6 +144,25 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
     assert cost.should_stage(replace(inputs, waits_s=(recompute_s,), p_long=0.5)) == (False, "below_threshold")
 
 
+def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) -> None:
+    oracle = Oracle(cost)
+    m_h = 8192
+    staged, unstaged = cost.final_thresholds(4, m_h, 0)
+    assert staged == 540 < unstaged
+    stage_s, _ = cost.staging_cost(4, m_h, 0)
+    truth = OracleTruth(staged, stage_s / 2)
+    event = ToolEvent(0, m_h, ("cat",), 4, m_h, 0, "pull", truth)
+
+    # At the staged break-even length, exposed warm-up favors inline decode,
+    # but the specified heuristic compares staging against unstaged offload.
+    decision = oracle.decide_staging(event)
+    assert decision.stage and decision.reason == "staged"
+    assert decision.p_long == 1 and decision.wait_cover_prob == 0
+    req = ValidatedRequest("resume", truth.new_tokens, m_h=m_h, b=4)
+    assert oracle.route(req).label == "D"
+    assert oracle.route(replace(req, staging_state=StageState.INFLIGHT)).label == "Pstaged>D"
+
+
 @pytest.mark.parametrize(
     ("old", "new", "error"),
     [
@@ -149,6 +171,9 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
         ("[0.0, 0.029, 0.252]", "[0.001, 0.029, 0.252]", "start at zero"),
         ("[540, 690, 2690]", "[540, 690]", "match t_miss_grid_s"),
         ("[540, 690, 2690]", "[540, .nan, 2690]", "l_star_tokens"),
+        ("[540, 690, 2690]", "{540: a, 690: b, 2690: c}", "l_star_tokens must be a sequence"),
+        ("[0.0, 0.029, 0.252]", "{0.0: a, 0.029: b, 0.252: c}", "t_miss_grid_s must be a sequence"),
+        ("by_b:\n  - b: 4", "by_b:\n  - 0\n  - b: 4", "by_b must be a sequence of mappings"),
         ("b_x_bytes_per_s: 3.2e10", "b_x_bytes_per_s: 0", "must be positive"),
     ],
 )

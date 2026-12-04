@@ -112,7 +112,9 @@ If P omits `kv_transfer_params`, upstream forwards the original P-bound transfer
 
 [`proxy/server.py`](../proxy/server.py) owns validation for the `agentic` object and tool and session-end events. Stateful requests use token-ID prompts with one choice, no prompt echo, and returned token IDs. The server checks turn ordering and token counts and strips metadata before forwarding. Requests without `agentic`, including chat, are stateless. The extended proxy uses one P/D pair and adds `x-agentic-route` and `x-agentic-request-id` response headers.
 
-If a decode stream is malformed or incomplete after HTTP 200, the proxy sends an SSE event with an `error` field instead of `[DONE]`. The replayer treats the request as failed, and the proxy does not commit its prefix.
+An agentic decode must finish one logical choice before `[DONE]`. If the stream is malformed or incomplete after HTTP 200, the proxy sends an SSE event with an `error` field instead of `[DONE]` and does not commit the prefix.
+
+Non-streaming agentic completions return token IDs for the next prompt. `upstream_offload` preserves the reference JSON shape without those IDs; clients that need them should stream.
 
 ### Parity definition
 

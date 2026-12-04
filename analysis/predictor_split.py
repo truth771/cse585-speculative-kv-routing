@@ -66,7 +66,7 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
 
     sessions = schema.load_sessions(trace_path)
     for session in sessions:
-        source_benchmark = session.source.partition("/")[0]
+        source_benchmark = category.source_benchmark(session.source)
         declared_benchmark = session.meta.get("benchmark")
         if (source_benchmark in category.BENCHMARKS and source_benchmark != benchmark) or (
             declared_benchmark is not None and declared_benchmark != benchmark

@@ -97,6 +97,8 @@ def serve_command(cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: li
 
     env = {k: str(v) for k, v in (cfg["vllm"].get("env") or {}).items()}
     idx = int(inst["gpu"])
+    if idx < 0:
+        raise ValueError(f"instance {name} wants GPU index {idx}, which must be nonnegative")
     if gpus:
         if idx >= len(gpus):
             raise ValueError(f"instance {name} wants GPU index {idx} but the job has {len(gpus)} GPU(s): {gpus}")
@@ -134,25 +136,39 @@ def wait_healthy(launched: list[Launched], timeout_s: float = 1200.0) -> None:
 
 
 def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launched]:
+    """Prepare all worker commands, then launch and register them as a group."""
     gpus = allocated_gpus()
     logs = run_dir / "logs"
+    commands = []
+    for name, inst in deployment_instances(cfg).items():
+        argv, env = serve_command(cfg, name, inst, gpus)
+        commands.append((Launched(name, instance_url(cfg, inst), None, logs / f"{name}.log"), argv, env))
+
     launched: list[Launched] = []
     if not dry_run:
         logs.mkdir(parents=True, exist_ok=True)
-    for name, inst in deployment_instances(cfg).items():
-        argv, env = serve_command(cfg, name, inst, gpus)
-        log_path = logs / f"{name}.log"
-        if dry_run:
-            env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
-            print(f"# {name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
-            launched.append(Launched(name, instance_url(cfg, inst), None, log_path))
-            continue
-        f = open(log_path, "ab")
-        proc = subprocess.Popen(argv, env={**os.environ, **env}, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
-        print(f"[launch] {name}: pid {proc.pid}, GPU {env['CUDA_VISIBLE_DEVICES']}, log {log_path}", flush=True)
-        launched.append(Launched(name, instance_url(cfg, inst), proc, log_path))
-    if not dry_run:
-        _write_pids(run_dir, {l.name: l.proc.pid for l in launched if l.proc})
+    try:
+        for worker, argv, env in commands:
+            if dry_run:
+                env_str = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+                print(f"# {worker.name}\n{env_str} \\\n  " + " ".join(_quote(a) for a in argv) + "\n")
+                launched.append(worker)
+                continue
+            with worker.log_path.open("ab") as log:
+                worker.proc = subprocess.Popen(
+                    argv, env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+                )
+                launched.append(worker)
+            print(
+                f"[launch] {worker.name}: pid {worker.proc.pid}, "
+                f"GPU {env['CUDA_VISIBLE_DEVICES']}, log {worker.log_path}",
+                flush=True,
+            )
+        if not dry_run:
+            _write_pids(run_dir, {worker.name: worker.proc.pid for worker in launched if worker.proc is not None})
+    except BaseException:
+        stop(launched)
+        raise
     return launched
 
 

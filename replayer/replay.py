@@ -564,8 +564,15 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
     writer.close()
 
 
-async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
-                 planned: tuple[list[SessionPlan], dict[str, Any]] | None = None) -> dict[str, Any]:
+async def replay(
+    cfg: dict[str, Any],
+    run_dir: Path,
+    run_id: str,
+    planned: tuple[list[SessionPlan], dict[str, Any]] | None = None,
+    *,
+    final_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Replay sessions and capture metrics unless the caller owns the final snapshot."""
     opts = ReplayOptions.from_config(cfg, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     plans, report = planned if planned is not None else build_plans(opts)
@@ -584,7 +591,8 @@ async def replay(cfg: dict[str, Any], run_dir: Path, run_id: str,
         stop.set()
         if poller is not None:
             await poller
-    await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
+    if final_snapshot:
+        await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
     summary["plan"] = {k: report[k] for k in ("n_planned", "n_truncated", "n_dropped")}
     (run_dir / "replay_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

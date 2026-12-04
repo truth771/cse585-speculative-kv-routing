@@ -58,7 +58,6 @@ def test_duplicate_successful_replay_turn_is_rejected(tmp_path: Path) -> None:
     [
         ([_request("trace#1")], "0 in both"),
         ([_request(), _request(turn_idx=1)], "successful request coverage differs"),
-        ([_request(error="length_mismatch")], "no successful requests"),
         ([], "no successful requests"),
     ],
 )
@@ -72,16 +71,19 @@ def test_rejects_empty_or_inexact_successful_request_coverage(
         equivalence.compare(ref, other)
 
 
-def test_failed_request_with_tokens_does_not_count_toward_coverage(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("failed_in", ["reference", "other", "both"])
+def test_logged_failure_prevents_equivalence_even_with_matching_successes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failed_in: str
 ) -> None:
-    ref = _run(tmp_path / "ref", [_request(), _request(turn_idx=1)])
-    other = _run(tmp_path / "other", [_request(), _request(turn_idx=1, error="length_mismatch")])
+    success = _request(turn_idx=1)
+    failed = {"trace_session_id": "trace", "turn_idx": 1, "output_token_ids": [1], "error": "length_mismatch"}
+    ref = _run(tmp_path / "ref", [_request(), failed if failed_in in ("reference", "both") else success])
+    other = _run(tmp_path / "other", [_request(), failed if failed_in in ("other", "both") else success])
 
     assert equivalence.main([str(ref), str(other)]) == 1
     captured = capsys.readouterr()
     assert not captured.out
-    assert "successful request coverage differs" in captured.err
+    assert "failed request ('trace', 1): 'length_mismatch'" in captured.err
 
 
 def test_coverage_includes_turns_after_first_divergence(tmp_path: Path) -> None:

@@ -30,9 +30,18 @@ def test_browsecomp_uses_tool_name(name: str) -> None:
     assert category_key("browsecomp-plus", {"kind": "tool", "name": name, "args": {"command": "ignored"}}) == name
 
 
-def test_live_trace_source_uses_same_category_as_benchmark_slug() -> None:
-    observation = {"kind": "tool", "name": "cd", "args": {"command": "cd /work && /bin/cat a"}}
-    assert category_key("swebench-verified/mini-swe-agent/host", observation) == "cat"
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("swebench-verified/mini-swe-agent/host", "cat"),
+        ("swe-bench/swe-agent", "cat"),
+        ("swe-bench/another-agent", "shell"),
+        ("other", "shell"),
+    ],
+)
+def test_trace_source_selects_category_rule(source: str, expected: str) -> None:
+    observation = {"kind": "tool", "name": "shell", "args": {"command": "cd /work && /bin/cat a"}}
+    assert category_key(source, observation) == expected
 
 
 @pytest.mark.parametrize("kind", ["scaffold", "user"])

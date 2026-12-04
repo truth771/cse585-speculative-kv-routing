@@ -8,17 +8,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from analysis.equivalence import compare
 from common.config import REPO_ROOT, instance_host
 from common.util import read_jsonl
 from proxy.server import create_app
-from replayer.latency import LatencyModel
-from replayer.replay import replay
-from replayer.session import SessionPlan, plan_session
+from replayer import replay as replay_module
+from replayer.session import SessionPlan
 from tests.conftest import ServerThread, free_port
 from tests.mock_vllm import MockFabric, MockState, gen_tokens
 from tests.mock_vllm import create_app as mock_app
-from traces.schema import Observation, Session, iter_sessions
+from traces.schema import Observation, Session
 
 
 class FixtureTokenizer:
@@ -114,13 +115,14 @@ def _assert_worker_traffic(
 
 
 def test_real_replayer_routes_and_equivalent_outputs(
-    cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path
+    cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    latency = LatencyModel.from_file(cfg_factory("pd", {})["replay"]["latency_model"])
-    source = REPO_ROOT / "traces/fixtures/staging_sessions.jsonl"
-    [session] = iter_sessions(source)
-    planned = [plan_session(session, FixtureTokenizer(), latency, 40960, 512)]
-    plan_report = {"n_planned": 1, "n_truncated": 0, "n_dropped": 0}
+    def tokenizer(name: str, filler_corpus: Path | None, filler_seed: int) -> FixtureTokenizer:
+        assert name == "synthetic"
+        return FixtureTokenizer()
+
+    monkeypatch.setattr(replay_module, "ChatTokenizer", tokenizer)
+    source = REPO_ROOT / "tests/fixtures/staging_sessions.jsonl"
     expectations = {
         "upstream_offload": ["P>D", "D>P>D", "D>P>D", "D>P>D"],
         "decode_inline": ["P>D", "D", "D", "D"],
@@ -145,20 +147,26 @@ def test_real_replayer_routes_and_equivalent_outputs(
             {"P": p_port, "D": d_port},
             policy,
             proxy_port=proxy_port,
+            sessions_file=str(source),
             latency_scale=1,
             log_token_ids=True,
             metrics_poll_s=None,
         )
+        cfg["model"]["tokenizer"] = "synthetic"
         cfg["cost"]["thresholds_file"] = str(thresholds)
         cfg["staging"]["reuse_align_tokens"] = fabric.cache_align_tokens
         cfg["predictor"].update(min_history=0, history_file=str(history))
+        planned = replay_module.build_plans(replay_module.ReplayOptions.from_config(cfg, "mock"))
+        [session_plan] = planned[0]
+        assert planned[1]["n_truncated"] == planned[1]["n_dropped"] == 0
+
         path = run_dir / "proxy.jsonl"
         with (
             ServerThread(mock_app(p), p_port),
             ServerThread(mock_app(d), d_port),
             ServerThread(create_app(cfg, path), proxy_port),
         ):
-            summary = asyncio.run(replay(cfg, run_dir, "mock", (planned, plan_report)))
+            summary = asyncio.run(replay_module.replay(cfg, run_dir, "mock", planned))
         assert summary["n_failed"] == 0, policy
         records = list(read_jsonl(path))
         requests = [row for row in records if row["event"] == "request"]
@@ -166,7 +174,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         assert not any(row["reuse_miss"] for row in requests), policy
         instances = cfg["deployments"]["pd"]["instances"]
         _assert_worker_traffic(
-            planned[0],
+            session_plan,
             run_dir,
             p,
             d,

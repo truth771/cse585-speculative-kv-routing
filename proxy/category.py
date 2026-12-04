@@ -15,11 +15,19 @@ _CD = re.compile(rf"cd\s+{_WORD_PART}+\s*(?:&&|;)\s*")
 _ASSIGNMENTS = re.compile(rf"(?:[A-Za-z_][A-Za-z0-9_]*={_WORD_PART}*(?:\s+|$))+")
 
 
+def source_benchmark(source: str) -> str:
+    """Return the benchmark prefix, recognizing the legacy ``swe-bench/swe-agent`` source."""
+    if source == "swe-bench/swe-agent":
+        return "swebench-verified"
+    return source.partition("/")[0]
+
+
 def category_key(benchmark: str, observation: Mapping[str, Any]) -> str | None:
     """Return a tool's category, or ``None`` for a non-tool or unnamed tool.
 
-    SWE-bench categories use the executable basename after ignoring directory
-    changes and environment assignments. Commands are never expanded or run.
+    Recognized SWE-bench sources use the executable basename after ignoring
+    directory changes and environment assignments. Commands are never expanded
+    or run. Other sources use the tool name.
 
     Args:
         benchmark: Benchmark slug or slash-delimited trace source.
@@ -33,7 +41,7 @@ def category_key(benchmark: str, observation: Mapping[str, Any]) -> str | None:
 
     name = observation.get("name")
     fallback = name if isinstance(name, str) and name else None
-    if benchmark.partition("/")[0] != "swebench-verified":
+    if source_benchmark(benchmark) != "swebench-verified":
         return fallback
 
     args = observation.get("args")

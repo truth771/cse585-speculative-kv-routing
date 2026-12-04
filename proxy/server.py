@@ -550,6 +550,41 @@ class _Service:
     def _headers(entry: RequestRecord) -> dict[str, str]:
         return {ROUTE_HEADER: entry.route, "x-agentic-request-id": entry.request_id}
 
+    async def _prefill_for_decode(
+        self, body: dict[str, Any], endpoint: str, plan: RoutePlan, entry: RequestRecord, session: SessionState | None
+    ) -> dict[str, Any]:
+        """Run the planned prefill and return the transfer params D should use."""
+        params = fresh_remote_decode_params()
+        if plan.label == "D>P>D" and session is not None:
+            handle = session.take_handle(monotonic(), self.ttl_s)
+            if handle is not None:
+                params = pull_from_d_params(handle.params)
+                entry.handle_state = HandleState.TAKEN
+            else:
+                entry.handle_state = HandleState.EXPIRED
+                entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
+
+        try:
+            response, prefill = await self.executor.prefill(
+                body, params, entry.request_id, endpoint, require_export=self.policy.name != "upstream_offload"
+            )
+        except (WorkerError, asyncio.CancelledError):
+            if plan.label == "Pstaged>D" and session is not None:
+                session.p_len = 0
+            raise
+
+        entry.phases.append(prefill)
+        if session is not None:
+            if plan.label == "Pstaged>D" and self.stage_config is not None:
+                block = self.stage_config.reuse_align_tokens
+                entry.reuse_expected = len(session.prefix) // block * block
+                entry.reuse_cached = prefill.cached_tokens
+                entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
+            session.p_len = len(body["prompt"])
+
+        p_params = response.get("kv_transfer_params")
+        return {**p_params, "remote_host": self.executor.p_host} if p_params else params
+
     async def _execute(
         self,
         body: dict[str, Any],
@@ -560,40 +595,12 @@ class _Service:
         turn: Turn | None,
     ) -> Response:
         wants_stream = body.get("stream", False)
+        agentic = turn is not None
 
-        if Phase.PREFILL not in plan.phases:
-            body.pop("kv_transfer_params", None)
+        if Phase.PREFILL in plan.phases:
+            body["kv_transfer_params"] = await self._prefill_for_decode(body, endpoint, plan, entry, session)
         else:
-            params = fresh_remote_decode_params()
-            if plan.label == "D>P>D" and session is not None:
-                handle = session.take_handle(monotonic(), self.ttl_s)
-                if handle is not None:
-                    params = pull_from_d_params(handle.params)
-                    entry.handle_state = HandleState.TAKEN
-                else:
-                    entry.handle_state = HandleState.EXPIRED
-                    entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
-
-            try:
-                response, prefill = await self.executor.prefill(
-                    body, params, entry.request_id, endpoint, require_export=self.policy.name != "upstream_offload"
-                )
-            except (WorkerError, asyncio.CancelledError):
-                if plan.label == "Pstaged>D" and session is not None:
-                    session.p_len = 0
-                raise
-
-            entry.phases.append(prefill)
-            if session is not None:
-                if plan.label == "Pstaged>D" and self.stage_config is not None:
-                    block = self.stage_config.reuse_align_tokens
-                    entry.reuse_expected = len(session.prefix) // block * block
-                    entry.reuse_cached = prefill.cached_tokens
-                    entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
-                session.p_len = len(body["prompt"])
-
-            p_params = response.get("kv_transfer_params")
-            body["kv_transfer_params"] = {**p_params, "remote_host": self.executor.p_host} if p_params else params
+            body.pop("kv_transfer_params", None)
 
         phase = WorkerPhase(self.executor.d_name, "decode")
         entry.phases.append(phase)
@@ -603,7 +610,7 @@ class _Service:
         async def chunks() -> AsyncGenerator[bytes, None]:
             needs_delimiter = False
             try:
-                relay = self.executor.relay(upstream, phase, capture, require_token_ids=session is not None)
+                relay = self.executor.relay(upstream, phase, capture, require_token_ids=agentic)
                 async with aclosing(relay) as lines:
                     async for chunk in lines:
                         if chunk == b"data: [DONE]\n":
@@ -643,7 +650,9 @@ class _Service:
         async for _ in chunks():
             pass
 
-        return JSONResponse(nonstream_body(body, entry.request_id, capture), headers=self._headers(entry))
+        include_token_ids = agentic and self.policy.name != "upstream_offload"
+        result = nonstream_body(body, entry.request_id, capture, include_token_ids=include_token_ids)
+        return JSONResponse(result, headers=self._headers(entry))
 
     def _commit_decode(
         self,

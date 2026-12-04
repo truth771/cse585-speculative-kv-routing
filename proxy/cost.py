@@ -131,6 +131,16 @@ class CostModel:
         try:
             transfer = data["transfer"]
             recompute = data["recompute"]
+            if not isinstance(transfer, dict) or not isinstance(recompute, dict):
+                raise ValueError("transfer and recompute must be mappings")
+            grid_values = data["t_miss_grid_s"]
+            batch_rows = data["by_b"]
+            if not isinstance(grid_values, list):
+                raise ValueError("t_miss_grid_s must be a sequence")
+            if not isinstance(batch_rows, list) or any(not isinstance(row, dict) for row in batch_rows):
+                raise ValueError("by_b must be a sequence of mappings")
+            if any(not isinstance(row["l_star_tokens"], list) for row in batch_rows):
+                raise ValueError("l_star_tokens must be a sequence")
 
             theta_r_tokens = _count(transfer["theta_r_tokens"], "theta_r_tokens")
             tau_x_s = _number(transfer["tau_x_s"], "tau_x_s")
@@ -143,7 +153,7 @@ class CostModel:
             t_rc0 = _number(recompute["t_rc0_s_per_token"], "t_rc0_s_per_token")
             t_rc1 = _number(recompute["t_rc1_s_per_token_per_context_token"], "t_rc1_s_per_token_per_context_token")
 
-            grid = tuple(_number(t, "t_miss_grid_s") for t in data["t_miss_grid_s"])
+            grid = tuple(_number(t, "t_miss_grid_s") for t in grid_values)
             rows = tuple(
                 _BatchRow(
                     b=_count(row["b"], "b"),
@@ -151,7 +161,7 @@ class CostModel:
                     c_w_x=_number(row["c_w_x"], "c_w_x"),
                     c_w_rc=_number(row["c_w_rc"], "c_w_rc"),
                 )
-                for row in data["by_b"]
+                for row in batch_rows
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"invalid thresholds table in {path}: {exc}") from exc
@@ -239,6 +249,25 @@ class CostModel:
         c_w_rc = _lerp(left.c_w_rc, right.c_w_rc, fraction)
         return t_x_s + t_rc_s, c_w_x * t_x_s + c_w_rc * t_rc_s
 
+    def full_wait_bound(self, m_h: int, m_r: int, c_waste_s: float) -> tuple[float, float]:
+        """Return the maximum possible gain and its break-even probability.
+
+        If the wait hides the entire warm-up, the gain is the reactive
+        missing-prefix time, even when staging uses a different mode.
+        With no gain, staging cannot pay at any probability.
+
+        Args:
+            m_h: Missing tokens covered by the handle.
+            m_r: Missing tokens not covered by the handle.
+            c_waste_s: Waste cost from ``staging_cost`` for the chosen warm-up.
+
+        Returns:
+            ``(t_miss_s, p_threshold)``; staging needs ``p_long > p_threshold``.
+        """
+        t_miss_s = sum(self._prefix_times(m_h, m_r))
+        p_threshold = c_waste_s / (c_waste_s + t_miss_s) if t_miss_s > 0 else 1.0
+        return t_miss_s, p_threshold
+
     def should_stage(self, inputs: StageInputs) -> tuple[bool, Reason]:
         """Decide whether expected savings during the wait exceed staging waste.
 
@@ -267,12 +296,12 @@ class CostModel:
 
         # The append length is not known yet. Estimate gain against an
         # unstaged offload, counting only warm-up time hidden by the tool wait.
-        t_miss_s = sum(self._prefix_times(inputs.m_h, inputs.m_r))
+        t_miss_s, p_threshold = self.full_wait_bound(inputs.m_h, inputs.m_r, c_waste_s)
         hidden_s = fmean(min(t_stage_s, max(0.0, wait_s - t_pred_s)) for wait_s in waits_s)
         gain_s = hidden_s - (t_stage_s - t_miss_s)
 
         # Staging pays when p_long * gain exceeds (1 - p_long) * waste.
-        if t_miss_s <= 0 or p_long <= c_waste_s / (c_waste_s + t_miss_s):
+        if p_long <= p_threshold:
             return False, Reason.BELOW_THRESHOLD
         if gain_s <= 0 or p_long <= c_waste_s / (c_waste_s + gain_s):
             return False, Reason.WAIT_TOO_SHORT

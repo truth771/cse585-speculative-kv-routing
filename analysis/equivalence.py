@@ -1,7 +1,7 @@
 """Compare generated tokens across replay runs.
 
 Inputs are ``requests.jsonl`` files with token IDs recorded for the same
-nonempty set of successful requests. Policy labels come from each run's
+nonempty set of requests, with no logged failures. Policy labels come from each run's
 resolved configuration when present. Early mismatches can indicate misplaced
 KV; later mismatches can come from numeric differences.
 
@@ -31,8 +31,8 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
         One list of nonnegative integer token IDs per successful request.
 
     Raises:
-        ValueError: If a row is not an object, a successful request is invalid
-            or duplicated, or the file has no successful requests.
+        ValueError: If a request is invalid, failed, or duplicated, or the
+            file has no successful requests.
     """
     path = Path(run_dir) / "requests.jsonl"
     outputs: dict[tuple[str, int], list[int]] = {}
@@ -40,8 +40,6 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
         location = f"{path}: record {row_index}"
         if not isinstance(row, dict):
             raise ValueError(f"{location}: expected a request object")
-        if row.get("error") is not None:
-            continue
 
         id_field = "trace_session_id" if row.get("session_id") is None else "session_id"
         session_id = row.get(id_field)
@@ -53,6 +51,8 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
             raise ValueError(f"{location}: turn_idx must be a nonnegative integer")
 
         key = (session_id, turn_idx)
+        if row.get("error") is not None:
+            raise ValueError(f"{location}: failed request {key!r}: {row['error']!r}")
         if key in outputs:
             raise ValueError(f"{location}: duplicate successful request {key!r}")
 
@@ -138,7 +138,7 @@ def compare(ref_dir: Path, other_dir: Path, early_tokens: int = 8) -> dict[str, 
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Report each comparison and fail on invalid coverage or early divergence."""
+    """Report each comparison and fail on invalid runs or early divergence."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference", type=Path)
     parser.add_argument("others", nargs="+", type=Path)

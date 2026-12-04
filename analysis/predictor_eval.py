@@ -83,12 +83,10 @@ def _point(model: cost.CostModel, b: int, scenario: Scenario) -> _Point:
     m_h, m_r = scenario.m_h, scenario.m_r
     l_star_0_tokens, _ = model.final_thresholds(b, m_h, m_r)
     t_stage_s, c_waste_s = model.staging_cost(b, m_h, m_r, mode=scenario.mode)
-    t_miss_s, _ = model.staging_cost(b, m_h, m_r, mode="pull")
+    t_miss_s, p_threshold = model.full_wait_bound(m_h, m_r, c_waste_s)
     if t_miss_s <= 0 or t_stage_s <= 0:
         raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
-    # A full wait hides the unstaged missing-prefix time, which can differ
-    # from the warm-up duration when staging recomputes the prefix.
-    return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, c_waste_s / (c_waste_s + t_miss_s))
+    return _Point(l_star_0_tokens, t_stage_s, c_waste_s, t_miss_s, p_threshold)
 
 
 def _ratio(numerator: float, denominator: int) -> float | None:

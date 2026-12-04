@@ -325,21 +325,33 @@ async def test_turn_is_committed_before_sending_done(cfg_factory: ConfigFactory,
 
 
 @pytest.mark.parametrize(
-    ("maximum", "prefix_delta", "kind", "reason"),
-    [(1, 0, "tool", "staged"), (96, 1, "tool", "prefix_mismatch"), (96, 0, "user", "non_tool")],
+    ("prefix_delta", "kind", "reason"),
+    [(1, "tool", "prefix_mismatch"), (0, "user", "non_tool")],
 )
-async def test_stage_admission_and_pull_fallback(
-    cfg_factory: ConfigFactory, tmp_path: Path, maximum: int, prefix_delta: int, kind: str, reason: str
+async def test_ineligible_event_does_not_dispatch_warmup(
+    cfg_factory: ConfigFactory, tmp_path: Path, prefix_delta: int, kind: str, reason: str
 ) -> None:
     async with _pair(cfg_factory, tmp_path) as (client, _, p, _, path):
-        prefix = await _initial(client, maximum=maximum)
+        prefix = await _initial(client)
         await _event(client, prefix, kind=kind, name=None if kind == "user" else "search", prefix_delta=prefix_delta)
+
         [decision] = _records(path, "tool_call")
         assert decision["reason"] == reason
-        if decision["decision"]:
-            assert decision["mode"] == "recompute"
-            assert len(p.requests) == 2
-            assert p.requests[-1]["kv_in"] is None
+        assert not decision["decision"]
+        assert len(p.requests) == 1
+
+
+async def test_warmup_recomputes_when_handle_coverage_is_below_cutoff(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    async with _pair(cfg_factory, tmp_path) as (client, _, p, _, path):
+        prefix = await _initial(client, maximum=1)
+        await _event(client, prefix)
+
+        [decision] = _records(path, "tool_call")
+        assert decision["decision"] and decision["mode"] == "recompute"
+        assert len(p.requests) == 2
+        assert p.requests[-1]["kv_in"] is None
 
 
 async def test_p_cap_counts_existing_prefills(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

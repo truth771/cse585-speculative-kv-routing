@@ -63,7 +63,7 @@ uv sync --group serve                            # vllm 0.34.0, nixl 1.5.2, torc
      --set replay.latency_model=traces/fixtures/latency_smoke.yaml
    ```
 4. Correctness checks before any timing run:
-   - **Output equivalence:** run the policies on the same 5 sessions with `--set replay.ignore_eos=false --set replay.log_token_ids=true`, then `uv run python -m analysis.equivalence RUN_UPSTREAM RUN_DECODE_INLINE [OTHER_RUNS ...]`. The successful replay session and turn IDs must match across runs. Divergence in the first tokens of a resume is a signal to check KV placement.
+   - **Output equivalence:** run the policies on the same 5 sessions with `--set replay.ignore_eos=false --set replay.log_token_ids=true`, then `uv run python -m analysis.equivalence RUN_UPSTREAM RUN_DECODE_INLINE [OTHER_RUNS ...]`. The replay session and turn IDs must match across runs, and no logged request may have failed. Divergence in the first tokens of a resume is a signal to check KV placement.
    - **Prefix hits:** `analysis/summary.json` → `prefix_hit_ratio_resume` near 1. On P under `upstream_offload`, `vllm:prompt_tokens_by_source` in `prometheus_deltas` shows how much P computed locally versus loaded.
    - **TTL and failures:** `kv_load_failure_policy` is `fail`, so expired or failed pulls show up as errors in `requests.jsonl` and in `vllm:nixl_num_kv_expired_reqs`, never as silent recomputes.
 
@@ -120,6 +120,8 @@ See [`proxy/policies/base.py`](proxy/policies/base.py) for policy interfaces and
 
 Use the original converted traces for both workloads. The offline planner uses the tokenizer declared in each trace, while live replay uses the selected profile's `model.tokenizer` (or `model.name` if unset). Use traces converted with the same tokenizer and chat template as live replay so token lengths and truncation agree.
 
+These commands support the current session schema and tokenizer interface. Traces that require a pinned tokenizer revision or per-session chat-template options are not supported by this checkout.
+
 Before running the evaluator, obtain the completion-time thresholds YAML for the live setup. The configured default, `analysis/model/thresholds.yaml`, is not shipped with this repository. Pass the file used by `cost.thresholds_file` to `--thresholds`. Its `theta_r_tokens` must match the workers' `kv_recompute_threshold`.
 
 Run from the repository root. This example uses a 32,768-token context and a thresholds file at the configured default path:
@@ -134,7 +136,7 @@ uv run python -m analysis.predictor_eval --name NAME \
 
 Set `--max-model-len` to the live model profile's `max_model_len`. Match `--margin-tokens`, `--latency-model`, `--seed`, `--filler-corpus`, and `--filler-seed` to the corresponding `replay.*` settings in both split commands and the evaluator. Match the evaluator's `--latency-scale` to `replay.latency_scale`.
 
-Each split command writes `history.jsonl` and `split.json` under `analysis/predictor/<benchmark>/`. The evaluator verifies those artifacts against the original traces and planner inputs, then writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Offline and live replay both categorize tools using `Session.source`. Regenerate any history whose manifest does not record `planner.category_source: session.source` before evaluating or preloading it.
+Each split command writes `history.jsonl` and `split.json` under `analysis/predictor/<benchmark>/`. The evaluator verifies those artifacts against the original traces and planner inputs, then writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Offline and live replay both categorize tools using `Session.source`. Regenerate older histories if their manifest lacks `planner.category_source: session.source` or if their source trace uses the legacy `swe-bench/swe-agent` label.
 
 For live held-out replay, add `--eval-jsonl EVAL.jsonl` to the split command for the workload, then run with `--sessions EVAL.jsonl --set replay.num_sessions=null`. To preload the same workload's training history, use `--policy predictive --set predictor.history_file=analysis/predictor/<benchmark>/history.jsonl`. Leave `predictor.history_file` null for a cold start.
 

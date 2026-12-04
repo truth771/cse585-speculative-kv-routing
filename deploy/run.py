@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import logging
+import signal
 import sys
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ from common.util import git_commit, now
 from deploy import launch
 from deploy.capture_env import capture
 from proxy.server import create_app
-from replayer.replay import ReplayOptions, build_plans, replay
+from replayer.replay import ReplayOptions, build_plans, replay, snapshot_metrics
 
 
 def make_run_id(cfg: dict[str, Any]) -> str:
@@ -76,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Plan first: a bad trace or an unfilled latency placeholder fails here,
     # before any GPU time is spent.
-    planned = build_plans(ReplayOptions.from_config(cfg, run_id))
+    opts = ReplayOptions.from_config(cfg, run_id)
+    planned = build_plans(opts)
     print(
         f"[run] {run_id}: {planned[1]['n_planned']} sessions planned "
         f"({planned[1]['n_truncated']} truncated, {planned[1]['n_dropped']} dropped)",
@@ -108,22 +110,29 @@ def main(argv: list[str] | None = None) -> int:
 
     servers: list[launch.Launched] = []
     proxy_proc: launch.Launched | None = None
-    rc = 1
     try:
         if args.reuse_servers:
             launch.reset_prefix_caches(cfg)
         else:
             servers = launch.up(cfg, run_dir)
             launch.wait_healthy(servers)
-        if cfg["replay"].get("target", "proxy") == "proxy":
-            proxy_proc = launch.start_proxy(config_path, run_dir, run_id)
-            launch.wait_healthy([proxy_proc], timeout_s=60)
-        summary = asyncio.run(replay(cfg, run_dir, run_id, planned))
-        rc = 0 if summary["n_failed"] == 0 else 1
-    finally:
+
+        try:
+            if opts.target == "proxy":
+                proxy_proc = launch.start_proxy(config_path, run_dir, run_id)
+                launch.wait_healthy([proxy_proc], timeout_s=60)
+            summary = asyncio.run(replay(cfg, run_dir, run_id, planned, final_snapshot=proxy_proc is None))
+        finally:
+            if proxy_proc is not None:
+                # Keep P and D up while the proxy drains any sent warm-ups.
+                launch.stop([proxy_proc], grace_s=float(cfg["proxy"].get("upstream_timeout_s", 900)) + 30)
+
         if proxy_proc is not None:
-            # Keep P and D up while the proxy drains any sent warm-ups.
-            launch.stop([proxy_proc], grace_s=float(cfg["proxy"].get("upstream_timeout_s", 900)) + 30)
+            # Uvicorn can re-raise SIGTERM even after a clean lifespan shutdown.
+            if proxy_proc.proc is None or proxy_proc.proc.returncode not in (0, -signal.SIGTERM):
+                raise RuntimeError(f"proxy did not exit gracefully; see {proxy_proc.log_path}")
+            asyncio.run(snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after"))
+    finally:
         if servers and not args.keep_up:
             launch.stop(servers)
         if not args.keep_up:
@@ -137,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     summary_path.write_text(json.dumps(summarize_run(run_dir), indent=2, default=float) + "\n")
     plot_run(run_dir)
     print(f"[run] done: {run_dir} (summary: {summary_path})", flush=True)
-    return rc
+    return 0 if summary["n_failed"] == 0 else 1
 
 
 if __name__ == "__main__":

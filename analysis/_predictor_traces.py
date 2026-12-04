@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,6 +222,9 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
 
     Yields:
         Turns that fit the replay context, with unscaled waits.
+
+    Raises:
+        ValueError: If a planned wait is negative or not finite.
     """
     _validate_settings(settings)
     identity = _trace_tokenizer(sessions)
@@ -239,6 +243,10 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
             continue
 
         for turn in plan.turns:
+            if not math.isfinite(turn.wait_s) or turn.wait_s < 0:
+                raise ValueError(
+                    f"session {trace_session.session_id!r}, turn {turn.turn_idx}: wait_s must be finite and nonnegative"
+                )
             yield ReplayTurn(
                 trace_session.session_id,
                 turn.turn_idx,

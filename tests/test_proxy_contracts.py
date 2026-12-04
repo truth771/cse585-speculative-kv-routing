@@ -17,6 +17,8 @@ from replayer.replay import CompletionClient, ReplayOptions, RequestFailed
 pytestmark = pytest.mark.anyio
 
 TOKEN = b'data: {"choices":[{"text":"x","token_ids":[2]}]}\n\n'
+FINISH = b'data: {"choices":[{"index":0,"text":"","finish_reason":"stop"}]}\n\n'
+USAGE = b'data: {"choices":[],"usage":{"prompt_tokens":1}}\n\n'
 DONE = b"data: [DONE]\n\n"
 P_EXPORT = {
     "do_remote_prefill": True,
@@ -59,6 +61,13 @@ class _TrackingTransport(httpx.MockTransport):
     ("stream", "error"),
     [
         (TOKEN, "ended without"),
+        (DONE, "requires one completed choice"),
+        (USAGE + DONE, "requires one completed choice"),
+        (TOKEN + DONE, "requires one completed choice"),
+        (TOKEN + b'data: {"choices":[{"index":0},{"index":1}]}\n\n' + FINISH + DONE, "one choice per chunk"),
+        (TOKEN + b'data: {"choices":[{"index":1,"finish_reason":"stop"}]}\n\n' + DONE, "choice index 0"),
+        (TOKEN + FINISH + TOKEN + DONE, "after its finish reason"),
+        (TOKEN + FINISH + FINISH + DONE, "after its finish reason"),
         (TOKEN + b"data: [BROKEN]\n\n" + DONE, "invalid decode event"),
         (TOKEN + b"data:[DONE]\n\n", "invalid decode event"),
         (TOKEN + b"data: {incomplete\n\n" + DONE, "invalid decode event"),
@@ -88,7 +97,8 @@ async def test_existing_replayer_raises_request_failed_for_unsuccessful_stream(c
                 await replay.generate([1], 2, _meta(), 0, None)
 
             response = await replay.http.post("/v1/completions", json=_initial("raw"))
-            assert response.content.startswith(TOKEN)
+            if stream.startswith(TOKEN):
+                assert response.content.startswith(TOKEN)
             assert DONE not in response.content
             assert error in json.loads(response.content.splitlines()[-2][6:])["error"]
 
@@ -102,6 +112,142 @@ async def test_existing_replayer_raises_request_failed_for_unsuccessful_stream(c
     for row in requests:
         assert error in row["error"] and error in row["phases"][-1]["error"]
         assert row["t_done"] is not None
+
+
+@pytest.mark.parametrize(
+    ("policy", "agentic", "output", "expected_ids"),
+    [
+        ("decode_inline", True, TOKEN, [2]),
+        ("decode_inline", True, b"", []),
+        ("decode_inline", False, TOKEN, None),
+        ("upstream_offload", True, TOKEN, None),
+    ],
+)
+async def test_completed_choice_accepts_usage_chunk_and_returns_ids_only_for_agentic_nonlegacy_json(
+    cfg_factory, policy, agentic, output, expected_ids
+):
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy=policy)
+    stream = output + FINISH + USAGE + DONE
+
+    def workers(request):
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=stream)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    body = _initial()
+    if not agentic:
+        body.pop("agentic")
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=body)
+        assert response.content == stream
+        if agentic:
+            body["agentic"] = _meta("json")
+        response = await client.post("/v1/completions", json={**body, "stream": False})
+        assert response.status_code == 200
+
+        [choice] = response.json()["choices"]
+        expected_choice = {"index": 0, "text": "x" if output else "", "logprobs": None, "finish_reason": "stop"}
+        if expected_ids is not None:
+            expected_choice["token_ids"] = expected_ids
+        assert choice == expected_choice
+
+        if expected_ids is not None:
+            prompt = [*body["prompt"], *choice["token_ids"], 42]
+            meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": len(prompt)}
+            resumed = await client.post("/v1/completions", json={**body, "prompt": prompt, "agentic": meta})
+
+            assert resumed.status_code == 200
+            assert resumed.headers["x-agentic-route"] == "D"
+
+
+@pytest.mark.parametrize("stream", [DONE, b'data: {"choices":[{},{}]}\n\n' + DONE])
+async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory, stream: bytes) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="decode_inline")
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        output = stream if json.loads(request.content)["prompt"] == [1] else FINISH + DONE
+        return httpx.Response(200, content=output)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=_initial())
+        assert b'"error"' in response.content
+
+        body = _initial()
+        meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": 2}
+        resumed = await client.post("/v1/completions", json={**body, "prompt": [1, 42], "agentic": meta})
+
+        assert resumed.content == FINISH + DONE
+        assert resumed.headers["x-agentic-route"] == "P>D"
+
+
+async def test_client_disconnect_during_worker_read_shields_transport_close(cfg_factory, tmp_path):
+    class OpenStream(httpx.AsyncByteStream):
+        read_pending = asyncio.Event()
+        close_calls = 0
+        closed = False
+
+        async def __aiter__(self):
+            yield TOKEN
+            self.read_pending.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.close_calls += 1
+            await asyncio.sleep(0)
+            self.closed = True
+
+    stream = OpenStream()
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+
+    def workers(request):
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, stream=stream)
+
+    path = tmp_path / "decisions.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    request_sent = False
+    sent = []
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": json.dumps(_initial()).encode()}
+        await stream.read_pending.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"spec_version": "2.3"},
+        "method": "POST",
+        "path": "/v1/completions",
+        "headers": [(b"content-type", b"application/json")],
+        "query_string": b"",
+    }
+    async with app.router.lifespan_context(app), asyncio.timeout(2):
+        await app(scope, receive, send)
+        assert stream.closed and stream.close_calls == 1
+
+    assert b"".join(msg.get("body", b"") for msg in sent) == TOKEN
+    [request] = [row for row in read_jsonl(path) if row["event"] == "request"]
+    decode = request["phases"][-1]
+    assert request["error"] and request["t_done"] is not None
+    assert decode["error"] == "cancelled" and decode["t_done"] is not None
 
 
 async def test_worker_disconnect_after_valid_text_emits_framed_error_and_closes_response(cfg_factory):
@@ -155,7 +301,7 @@ async def test_prefill_handoff_distinguishes_absence_from_malformed_export(
         calls.append(json.loads(request.content))
         if request.url.port == 8100:
             return httpx.Response(200, json={"kv_transfer_params": export})
-        return httpx.Response(200, content=TOKEN + DONE)
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
     async with (
@@ -167,7 +313,7 @@ async def test_prefill_handoff_distinguishes_absence_from_malformed_export(
     assert response.status_code == expected_status
     if expected_status == 200:
         assert calls[1]["kv_transfer_params"] == calls[0]["kv_transfer_params"]
-        assert response.content == TOKEN + DONE
+        assert response.content == TOKEN + FINISH + DONE
     else:
         assert len(calls) == 1
 
@@ -220,7 +366,7 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(cfg_factory,
 
     async def workers(request):
         if request.url.port == 8200:
-            return httpx.Response(200, content=TOKEN + DONE)
+            return httpx.Response(200, content=TOKEN + FINISH + DONE)
         if json.loads(request.content)["prompt"] == [1, 2]:
             warmup_ids.append(request.headers["X-Request-Id"])
             warmup_sent.set()
@@ -239,7 +385,7 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(cfg_factory,
             app.router.lifespan_context(app),
             httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
         ):
-            assert (await client.post("/v1/completions", json=_initial(sid))).content == TOKEN + DONE
+            assert (await client.post("/v1/completions", json=_initial(sid))).content == TOKEN + FINISH + DONE
             response = await client.post(
                 "/agentic/tool_call",
                 json={

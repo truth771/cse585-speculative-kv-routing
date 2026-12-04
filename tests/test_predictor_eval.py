@@ -11,6 +11,7 @@ import pytest
 
 from analysis import _predictor_traces, predictor_eval, predictor_split
 from common import util
+from replayer import latency
 from tests import predictor_helpers as helpers
 from traces import schema
 
@@ -22,6 +23,7 @@ EvalInputs = tuple[dict[str, Path], Path, Path, _predictor_traces.ReplaySettings
 @pytest.fixture
 def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
     settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings.latency_model.write_text("default: {dist: constant, value_s: 1}\n", encoding="utf-8")
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("synthetic filler", encoding="utf-8")
     settings = replace(settings, filler_corpus=corpus)
@@ -41,7 +43,7 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
                     turn_idx=i,
                     assistant_len_tokens=1,
                     observations=[schema.Observation(name=tool, args=args, output_len_tokens=length)],
-                    wait_s=0.25 if is_train else 1.0,
+                    wait_s=0.25 if is_train else None,
                 )
                 for i, length in enumerate(lengths)
             ]
@@ -128,7 +130,7 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     with (output / "per_category.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
     assert len(rows) == 2 * len(points)
-    assert {(row["benchmark"], row["category"]) for row in rows} == {(SWE, "cat"), (BROWSE, "search")}
+    assert {(row["benchmark"], row["category"]) for row in rows} == {(SWE, "grep"), (BROWSE, "search")}
 
 
 def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: EvalInputs, tmp_path: Path) -> None:
@@ -160,6 +162,19 @@ def test_rejects_split_with_wrong_source_hash(eval_inputs: EvalInputs, tmp_path:
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="split does not match"):
         predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
+    assert not output.exists()
+
+
+def test_invalid_modeled_wait_prevents_eval_artifacts(
+    eval_inputs: EvalInputs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    monkeypatch.setattr(latency.Dist, "sample", lambda *_args: float("inf"))
+    output = tmp_path / "report"
+
+    with pytest.raises(ValueError, match=r"turn 0: wait_s must be finite and nonnegative"):
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
+
     assert not output.exists()
 
 

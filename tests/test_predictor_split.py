@@ -199,20 +199,44 @@ def test_replay_forwards_tokenizer_options_when_supported(monkeypatch: pytest.Mo
     assert received == [("pinned", {"enable_thinking": False})]
 
 
-def test_training_categories_follow_trace_source(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("source", "expected"), [("swe-bench/swe-agent", "cat"), ("custom/swe-agent", "shell")])
+def test_training_categories_follow_trace_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, expected: str
+) -> None:
     benchmark = "swebench-verified"
     settings = helpers.synthetic_settings(monkeypatch, tmp_path)
     tool = schema.Observation(name="shell", args={"command": "/bin/cat a"}, output_len_tokens=6)
     train = helpers.synthetic_session(
         benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=1)]
-    ).model_copy(update={"source": "swe-bench/swe-agent"})
+    ).model_copy(update={"source": source})
     traces, output = tmp_path / "source.jsonl", tmp_path / "split"
     schema.write_sessions(traces, [train])
 
     predictor_split.write_split(traces, benchmark, output, settings)
 
     _, row = util.read_jsonl(output / "history.jsonl")
-    assert row["category"] == "shell"
+    assert row["category"] == expected
+
+
+@pytest.mark.parametrize("value", ["-1", ".inf", ".nan"])
+def test_invalid_modeled_wait_prevents_split_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    benchmark = "swebench-verified"
+    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings.latency_model.write_text(f"default: {{dist: constant, value_s: {value}}}\n", encoding="utf-8")
+    tool = schema.Observation(name="shell", output_len_tokens=4)
+    train = helpers.synthetic_session(
+        benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool])]
+    )
+    traces, output, evaluation = (tmp_path / name for name in ("source.jsonl", "split", "eval.jsonl"))
+    schema.write_sessions(traces, [train])
+
+    with pytest.raises(ValueError, match=r"turn 0: wait_s must be finite and nonnegative"):
+        predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=evaluation)
+
+    assert not output.exists()
+    assert not evaluation.exists()
 
 
 @pytest.mark.parametrize("filename", ["history.jsonl", "split.json", "eval.jsonl"])
