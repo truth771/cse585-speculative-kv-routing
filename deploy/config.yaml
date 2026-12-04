@@ -41,7 +41,7 @@ network:
   host: 127.0.0.1                       # everything runs on one node
 
 deployments:
-  # `gpu` indexes the GPUs Slurm allocated to the job (its CUDA_VISIBLE_DEVICES list).
+  # `gpu` indexes the GPUs visible to the launcher.
   pd:
     instances:
       P: {gpu: 0, port: 8100, kv_role: kv_producer, side_channel_port: 5600}
@@ -93,4 +93,4 @@ analysis:
 
 paths:
   runs_dir: runs
-  hf_home: null                         # e.g. /scratch/engin1_root/engin1/<uniqname>/hf ; null = Hugging Face default
+  hf_home: null                         # null leaves Hugging Face cache settings unchanged
