@@ -39,8 +39,8 @@ class FixtureTokenizer:
 def _preload(path: Path) -> None:
     rows = [
         {"benchmark": "browsecomp-plus", "source_sha256": "e" * 64, "train_session_ids": ["training"]},
-        {"session_id": "training", "turn_idx": 0, "category": "search", "output_len_tokens": 24, "wait_s": 0.3},
-        {"session_id": "training", "turn_idx": 1, "category": "get_document", "output_len_tokens": 1, "wait_s": 0.3},
+        {"session_id": "training", "turn_idx": 0, "wait_s": 0.3, "append_tokens": 24, "categories": ["search"]},
+        {"session_id": "training", "turn_idx": 1, "wait_s": 0.3, "append_tokens": 1, "categories": ["get_document"]},
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
@@ -200,7 +200,11 @@ def test_real_replayer_routes_and_equivalent_outputs(
         if policy == "predictive":
             events = [row["event"] for row in records]
             assert events.count("predictor_preload") == 1
-            assert events.count("predictor_update") == 3
+            updates = [row for row in records if row["event"] == "predictor_update"]
+            n_by_turn = {row["turn_idx"]: row["n"] for row in requests}
+            assert len(updates) == 3
+            # Each update records the routed append of the resume after its tool call.
+            assert [row["append_tokens"] for row in updates] == [n_by_turn[row["turn_idx"] + 1] for row in updates]
             tool = [row for row in records if row["event"] == "tool_call"]
             assert [row["decision"] for row in tool] == [True, False, True]
             stages = [row for row in records if row["event"] == "staging"]

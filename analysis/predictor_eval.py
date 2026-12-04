@@ -180,7 +180,7 @@ def _score_turns(
     latency_scale: float,
     t_pred_s: float,
 ) -> tuple[list[_Score], dict[str, list[_Score]]]:
-    """Score each tool turn before recording its raw outputs and scaled wait."""
+    """Score each tool turn before recording its append length and scaled wait."""
     scores = []
     by_category: dict[str, list[_Score]] = defaultdict(list)
     needed_wait_s = t_pred_s + point.t_stage_s
@@ -207,7 +207,7 @@ def _score_turns(
             for key in tool_categories:
                 by_category[key].append(score)
 
-        estimator.update(turn.categories, turn.output_lengths_tokens, turn.wait_s * latency_scale)
+        estimator.update(turn.categories, turn.append_tokens, turn.wait_s * latency_scale)
 
     return scores, by_category
 

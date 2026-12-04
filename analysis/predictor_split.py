@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from collections.abc import Iterable
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -92,33 +91,14 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
     }, sessions
 
 
-def _collect_history_rows(
-    turns: Iterable[_predictor_traces.ReplayTurn],
-) -> tuple[list[predictor.HistoryRow], list[predictor.TurnWaitRow]]:
-    """Collect tool rows and waits for turns that have no tool rows."""
-    tool_rows: list[predictor.HistoryRow] = []
-    non_tool_waits: list[predictor.TurnWaitRow] = []
-    for turn in turns:
-        wait: predictor.TurnWaitRow = {"session_id": turn.session_id, "turn_idx": turn.turn_idx, "wait_s": turn.wait_s}
-        tools = [
-            (key, length_tokens)
-            for key, length_tokens in zip(turn.categories, turn.output_lengths_tokens, strict=True)
-            if key is not None
-        ]
-        if not tools:
-            non_tool_waits.append(wait)
-
-        for key, length_tokens in tools:
-            tool_rows.append(
-                {
-                    **wait,
-                    "category": key,
-                    "output_len_tokens": length_tokens,
-                    "observation_count": len(turn.categories),
-                }
-            )
-
-    return tool_rows, non_tool_waits
+def _history_row(turn: _predictor_traces.ReplayTurn) -> predictor.HistoryRow:
+    return {
+        "session_id": turn.session_id,
+        "turn_idx": turn.turn_idx,
+        "wait_s": turn.wait_s,
+        "append_tokens": turn.append_tokens,
+        "categories": turn.categories,
+    }
 
 
 def write_split(
@@ -158,12 +138,11 @@ def write_split(
 
     train_ids = set(partition["train"])
     train_sessions = [session for session in sessions if session.session_id in train_ids]
-    tool_rows, non_tool_waits = _collect_history_rows(_predictor_traces.replay_turns(train_sessions, settings))
+    rows = [_history_row(turn) for turn in _predictor_traces.replay_turns(train_sessions, settings)]
     header: predictor.HistoryHeader = {
         "benchmark": benchmark,
         "source_sha256": partition["source_sha256"],
         "train_session_ids": partition["train"],
-        "non_tool_turn_waits": non_tool_waits,
     }
 
     if eval_jsonl is not None:
@@ -172,7 +151,7 @@ def write_split(
         # A newly created file can reveal aliases on a case-insensitive filesystem.
         _predictor_traces.validate_output_paths([history_file, split_file], [eval_jsonl])
 
-    util.write_jsonl(history_file, [dict(header), *(dict(row) for row in tool_rows)])
+    util.write_jsonl(history_file, [dict(header), *(dict(row) for row in rows)])
     _predictor_traces.validate_output_paths([split_file], [history_file])
     split: Split = {**partition, "planner": planner, "history_sha256": util.sha256_file(history_file)}
     if eval_jsonl is not None:

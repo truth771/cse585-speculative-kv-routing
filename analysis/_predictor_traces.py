@@ -204,7 +204,6 @@ class ReplayTurn:
         session_id: Trace session ID.
         turn_idx: Zero-based index in the trace session.
         categories: One entry per observation, with ``None`` for non-tools.
-        output_lengths_tokens: Raw output lengths aligned with ``categories``.
         append_tokens: Full appended segment length, including template tokens.
         wait_s: Unscaled replay wait, in seconds.
     """
@@ -212,7 +211,6 @@ class ReplayTurn:
     session_id: str
     turn_idx: int
     categories: list[str | None]
-    output_lengths_tokens: list[int]
     append_tokens: int
     wait_s: float
 
@@ -256,7 +254,6 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
                 session_id=trace_session.session_id,
                 turn_idx=turn.turn_idx,
                 categories=[category.category_key(trace_session.source, call) for call in turn.tool_calls],
-                output_lengths_tokens=[observation["output_len_tokens"] for observation in turn.observations],
                 append_tokens=len(turn.segment_ids),
                 wait_s=turn.wait_s,
             )

@@ -209,7 +209,7 @@ The server owns the live session and supplies ground truth only to `oracle`.
 
 ## Predictor
 
-The predictor applies Continuum's (arXiv 2511.02230) per-tool online history, category key and cold-start rule to tool output length and tool wait. Argument-derived features are out of scope.
+The predictor applies Continuum's (arXiv 2511.02230) per-tool online history, category key and cold-start rule to the append length `n` and the tool wait. Argument-derived features are out of scope.
 
 ### Category key
 
@@ -228,15 +228,15 @@ Unit tests cover each category rule with synthetic observations.
 
 ### History and estimate
 
-For each category `f`, the predictor keeps online histories `L[f]` of output lengths in tokens and `W[f]` of tool waits in seconds. It also keeps global histories `L[*]` and `W[*]`. `F(x, f)` is the empirical CDF: the fraction of history entries at or below `x`.
+For each category `f`, the predictor keeps online histories `L[f]` of append lengths `n` in tokens and `W[f]` of tool waits in seconds. `n` includes the chat template tokens around the tool output, so the history holds the same quantity routing compares with `L*_0`. It also keeps global histories `L[*]` and `W[*]`. `F(x, f)` is the empirical CDF: the fraction of history entries at or below `x`.
 
 Selection with `K = predictor.min_history`:
 
-1. If the total history has `K` or fewer entries, use `predictor.default_p_long` with no wait estimate. The policy does not stage.
+1. If `|L[*]| <= K`, or the turn has no tool observation, use `predictor.default_p_long` with no wait estimate. The policy does not stage.
 2. Else, if `|L[f]| <= K`, use the global distribution.
 3. Else, use the per-category distribution.
 
-Outputs for one observation:
+Outputs for each tool category `f` in the turn:
 
 - `p_long = 1 - F_L(L*_0(b) - 1, f)`, the fraction of history at or above `L*_0(b)`;
 - the wait CDF `F_W(f)`, which `should_stage` reads;
@@ -246,9 +246,9 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 
 ### Update timing
 
-- **Length.** Updated when a matching resume arrives, from `agentic.observations[*].output_len_tokens`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
+- **Length.** Updated when a matching resume arrives, with its validated `n`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
 - **Wait.** Use `t_recv(resume) - t_recv(tool_call event)` on the proxy clock.
-  Each matched turn updates `W[*]`. Only single-observation tool turns update `W[f]`.
+- **Histories.** Each matched turn updates `W[*]`, and each matched tool turn updates `L[*]`. A turn whose only observation is a tool also updates that tool's `L[f]` and `W[f]`. A turn with several observations updates only the global histories, because its `n` and wait cannot be attributed to one tool. mini-SWE-agent turns have one observation ([02_agent_traces.md](02_agent_traces.md)), so in both captured workloads every tool turn updates its category.
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
 ### Train/eval split
@@ -383,8 +383,8 @@ Unit and mock end-to-end tests run locally with `tests/mock_vllm.py`. Hardware v
 ### Unit tests
 
 - `test_category.py`: `cd` stripping, environment assignments, paths, fallback to `name`, BrowseComp-Plus names.
-- `test_predictor.py`: the CDF formula, the three selection branches at `K` and `K+1`, multi-observation turns, update after routing, preload scaling by `latency_scale`.
-- `test_predictor_split.py`: the hash is stable across processes; the halves are disjoint and cover every session; the history file holds only `train` sessions; the header matches `split.json`.
+- `test_predictor.py`: the CDF formula, the three selection branches at `K` and `K+1`, only single-tool turns training `L[f]` and `W[f]`, update after routing, preload scaling by `latency_scale`, and rejection of invalid turns.
+- `test_predictor_split.py`: the hash is stable across processes; the halves are disjoint and cover every session; the history file holds one row per replayable `train` turn, with its append length; the header matches `split.json`.
 - `test_predictor_eval.py`: report coverage across both workloads and all preload configurations; reject split and history artifacts that do not match the trace and planner inputs.
 - `test_cost.py`: `final_thresholds` and `should_stage` against 01's worked examples; rejection of a wrong `objective`.
 - `test_staging.py`, with an httpx mock transport: single-owner handle use, each staging check and shutdown draining.

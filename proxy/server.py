@@ -623,9 +623,8 @@ class _Service:
             return
 
         wait_s = max(0.0, recv_mono - event.received_at_s)
-        lengths = [observation.output_len_tokens for observation in meta.observations]
-        self.predictor.update(event.categories, lengths, wait_s)
-        self.log.write(PredictorUpdate(previous_idx, list(event.categories), lengths, wait_s), meta.session_id)
+        self.predictor.update(event.categories, meta.new_tokens, wait_s)
+        self.log.write(PredictorUpdate(previous_idx, list(event.categories), meta.new_tokens, wait_s), meta.session_id)
 
     @staticmethod
     def _headers(entry: RequestRecord) -> dict[str, str]:

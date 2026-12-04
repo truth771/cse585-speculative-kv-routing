@@ -252,12 +252,13 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
         release.set()
         assert (await other).content == TOKEN + FINISH + DONE
 
+        # The appended token is template only, so n differs from the raw output length.
         meta = {
             **initial["agentic"],
             "turn_idx": 1,
             "request_kind": "resume",
             "prompt_len": 3,
-            "observations": [{**tool, "output_len_tokens": 1}],
+            "observations": [{**tool, "output_len_tokens": 0}],
         }
         response = await client.post("/v1/completions", json={**initial, "prompt": [1, 2, 42], "agentic": meta})
         assert response.content == TOKEN + FINISH + DONE
@@ -265,6 +266,8 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
     rows = list(read_jsonl(path))
     [decision] = [row for row in rows if row["event"] == "tool_call"]
     [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
+    [update] = [row for row in rows if row["event"] == "predictor_update"]
+    assert update["append_tokens"] == resume["n"] == 1
 
     assert (decision["b"], decision["l_star_0"], decision["reason"]) == (1, 16, "cold_start")
     assert (resume["b"], resume["l_star_0"]) == (0, 8)

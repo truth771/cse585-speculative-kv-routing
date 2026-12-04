@@ -42,7 +42,7 @@ def test_split_rejects_a_mislabeled_workload(tmp_path: Path) -> None:
         predictor_split.partition_sessions(traces, "swebench-verified")
 
 
-def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
+def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     benchmark = "swebench-verified"
@@ -97,23 +97,26 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
         "tokenizer": {"name": "synthetic", "revision": None, "chat_template_kwargs": None},
     }
 
+    # The synthetic tokenizer appends five template tokens to the outputs.
     assert rows == [
         {
             "session_id": train.session_id,
             "turn_idx": turn_idx,
             "wait_s": wait_s,
-            "category": "cat",
-            "output_len_tokens": 6,
-            "observation_count": observation_count,
+            "append_tokens": append_tokens,
+            "categories": categories,
         }
-        for turn_idx, wait_s, observation_count in [(0, 4, 2), (2, 5, 1)]
+        for turn_idx, wait_s, append_tokens, categories in [
+            (0, 4, 6 + 8 + 5, ["cat", None]),
+            (1, 3, 8 + 5, [None]),
+            (2, 5, 6 + 5, ["cat"]),
+        ]
     ]
-    assert header["non_tool_turn_waits"] == [{"session_id": train.session_id, "turn_idx": 1, "wait_s": 3.0}]
 
     estimator = predictor.Predictor(min_history=0)
     estimator.preload(output / "history.jsonl")
-    assert estimator.predict(["cat"], 6) == predictor.Estimate(1, (5,), "category", 2)
-    assert sorted(estimator.predict(["unknown"], 6).waits_s) == [3, 4, 5]
+    assert estimator.predict(["cat"], 11) == predictor.Estimate(1, (5,), "category", 1)
+    assert estimator.predict(["unknown"], 12) == predictor.Estimate(1 / 2, (4, 3, 5), "global", 2)
 
 
 def test_replay_defaults_match_shipped_config() -> None:
@@ -232,7 +235,7 @@ def test_training_categories_follow_trace_source(
     predictor_split.write_split(traces, benchmark, output, settings)
 
     _, row = util.read_jsonl(output / "history.jsonl")
-    assert row["category"] == expected
+    assert row["categories"] == [expected]
 
 
 @pytest.mark.parametrize("value", ["-1", ".inf", ".nan"])

@@ -237,18 +237,18 @@ class StagingLog:
 
 @dataclass(frozen=True)
 class PredictorUpdate:
-    """Record training observations available after the resume's decision.
+    """Record the turn outcome available after the resume's decision.
 
     Attributes:
         turn_idx: Tool event's response index.
         categories: Position-matched categories.
-        lengths: Observation lengths in tokens.
+        append_tokens: Tokens the resume appended to the stored prefix.
         wait_s: Observed tool wait.
     """
 
     turn_idx: int
     categories: list[str | None]
-    lengths: list[int]
+    append_tokens: int
     wait_s: float
 
 
@@ -260,7 +260,7 @@ class PredictorPreload:
         history_file: Path to the history JSONL.
         benchmark: Training workload.
         source_sha256: Digest of the source traces.
-        n_observations: Number of training observations loaded.
+        n_turns: Number of training turns loaded.
         n_training_sessions: Number of sessions in the training split.
         latency_scale: Multiplier applied to training waits.
     """
@@ -268,7 +268,7 @@ class PredictorPreload:
     history_file: str
     benchmark: str
     source_sha256: str
-    n_observations: int
+    n_turns: int
     n_training_sessions: int
     latency_scale: float
 

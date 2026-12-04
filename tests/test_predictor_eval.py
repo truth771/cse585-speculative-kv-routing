@@ -116,9 +116,10 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert points[16, "pull", "in_domain"]["p_threshold"] == pytest.approx(3 / 7)
 
     swe_cross = cross["by_benchmark"][SWE]["overall"]
-    assert swe_cross["base_rate"] == pytest.approx(2 / 3)  # 45 raw + 5 wrapper reaches L*_0.
-    assert swe_cross["precision"] == 0.5
-    assert swe_cross["recall"] == 0.5
+    # The 45-token output plus 5 template tokens reaches L*_0, and the history records it as long.
+    assert swe_cross["base_rate"] == pytest.approx(2 / 3)
+    assert swe_cross["precision"] == pytest.approx(2 / 3)
+    assert swe_cross["recall"] == 1
     assert swe_cross["coverage"] == 1
     assert swe_cross["wait_cover_rate_true_long"] == 1
     curve = swe_cross["precision_recall_curve"]
@@ -126,8 +127,9 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
 
     cold = points[4, "pull", "cold_start"]["by_benchmark"][SWE]["overall"]
     assert cold["coverage"] == pytest.approx(2 / 3)
-    assert cold["recall"] == 0  # Predict before observing a turn's own output.
-    assert cold["n_predicted_long"] == 1
+    # The first long turn has no history yet; the second sees the first's append length.
+    assert cold["recall"] == 0.5
+    assert cold["n_predicted_long"] == 2
     assert cold["n_turns_with_wait_estimate"] == 2
     assert cold["n_long_with_wait_estimate"] == 1
     assert cold["wait_cover_probability_true_long"] == 0.5
