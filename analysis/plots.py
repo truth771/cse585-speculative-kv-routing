@@ -29,7 +29,14 @@ import pandas as pd  # noqa: E402
 
 from analysis.metrics import RESUME_KINDS, load_requests, run_config, run_policy  # noqa: E402
 
-SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]  # fixed order, never cycled
+# Fixed categorical order, never cycled. Slots 5 and 6 extend the validated
+# set for the six routing policies; three slots sit below 3:1 contrast on the
+# surface, so report figures ship with a CSV table of the plotted values.
+SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#ee7fac", "#008a17"]
+# Each policy keeps its color in every figure, whichever subset is plotted.
+POLICY_COLORS = dict(
+    zip(["upstream_offload", "decode_inline", "reactive", "stage_always", "predictive", "oracle"], SERIES, strict=True)
+)
 
 SURFACE = "#fcfcfb"
 INK = "#0b0b0b"
@@ -42,7 +49,8 @@ DPI = 150
 LINE_W = 2 * 72 / DPI  # 2px lines, in points
 
 
-def _style(ax: plt.Axes, title: str, xlabel: str, ylabel: str = "Fraction of requests") -> None:
+def style_axes(ax: plt.Axes, title: str, xlabel: str, ylabel: str = "Fraction of requests") -> None:
+    """Apply the shared surface, recessive axes and hairline grid; the y-axis spans 0 to 1."""
     ax.set_facecolor(SURFACE)
     ax.figure.set_facecolor(SURFACE)
     ax.set_title(title, color=INK, loc="left", fontsize=12, pad=10)
@@ -78,12 +86,13 @@ def plot_cdfs(
         raise ValueError(f"at most {len(SERIES)} series per chart; facet the rest")
 
     fig, ax = plt.subplots(figsize=(7, 4.2), dpi=DPI)
-    _style(ax, title, xlabel)
+    style_axes(ax, title, xlabel)
     for i, (label, values) in enumerate(series):
         x, y = _cdf(values)
         if logx:
             x = np.maximum(x, 1e-9)
-        ax.step(x, y, where="post", color=SERIES[i], linewidth=LINE_W, label=label)
+        color = POLICY_COLORS.get(label, SERIES[i])
+        ax.step(x, y, where="post", color=color, linewidth=LINE_W, label=label)
         if len(series) > 1:
             # Label each line at its own height so overlapping lines (the
             # expected case when replay matches the trace) keep readable labels.
