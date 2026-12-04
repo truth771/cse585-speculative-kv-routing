@@ -632,6 +632,54 @@ def _load_profile(path: Path) -> dict[str, Any]:
     return profile
 
 
+def _capture_on_host(
+    ledger: Ledger,
+    profile: dict[str, Any],
+    inputs: dict[str, Any],
+    images: dict[str, str],
+    tasks: dict[str, list[Task]],
+    prompts: dict[str, dict[str, str]],
+    configs: dict[str, Any],
+    until: str,
+) -> None:
+    """Run service preflight and capture stages, then check host cleanup."""
+    run_dir = ledger.root
+    owner = f"{profile['host_label']}-{run_dir.name}"
+
+    try:
+        with _server(run_dir, inputs, profile["vllm_port"]) as api_base:
+            _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
+
+            with retrieval(
+                profile,
+                Path(inputs["paths"]["index"]) / "bm25",
+                images["retrieval"],
+                owner,
+            ) as service:
+                ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner)
+                _probe_sandbox(run_dir, configs[BCP], profile, BCP, images[BCP], owner)
+
+            image = tasks[SWE][0].image
+            already_pulled = bool(docker("image", "inspect", "--format", "{{.Id}}", image, check=False))
+            try:
+                if not already_pulled:
+                    docker("pull", image)
+                _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
+                _stages(ledger, profile, inputs, images, tasks, prompts, configs, api_base, owner, until)
+            finally:
+                if not already_pulled:
+                    docker("image", "rm", image, check=False)
+    finally:
+        for container in docker("ps", "-q", "--filter", f"label=cse585.capture={owner}").split():
+            docker("rm", "-f", container)
+
+        deadline = time.monotonic() + 30
+        while _compute_processes() and time.monotonic() < deadline:
+            time.sleep(1)
+        if _compute_processes() or docker("ps", "-q").strip():
+            raise RuntimeError("capture cleanup did not leave agent-box idle")
+
+
 def main() -> None:
     """Run capture and acceptance through the requested stage under the host lock."""
     for name in ("agent", "minisweagent.environment", "httpx"):
@@ -660,7 +708,6 @@ def main() -> None:
     if args.resume and not run_dir.is_dir():
         parser.error(f"run directory does not exist: {run_dir}")
 
-    owner = f"{profile['host_label']}-{run_id}"
     with HOST_LOCK.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -690,40 +737,7 @@ def main() -> None:
 
             try:
                 _write_run_metadata(run_dir, manifest, configs, host)
-                try:
-                    with _server(run_dir, inputs, profile["vllm_port"]) as api_base:
-                        _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
-
-                        with retrieval(
-                            profile,
-                            Path(inputs["paths"]["index"]) / "bm25",
-                            images["retrieval"],
-                            owner,
-                        ) as service:
-                            ensure_retrieval(service, images[BCP], list(WARMUPS[:1]), owner)
-                            _probe_sandbox(run_dir, configs[BCP], profile, BCP, images[BCP], owner)
-
-                        image = tasks[SWE][0].image
-                        already_pulled = bool(docker("image", "inspect", "--format", "{{.Id}}", image, check=False))
-                        try:
-                            if not already_pulled:
-                                docker("pull", image)
-                            _probe_sandbox(run_dir, configs[SWE], profile, SWE, image, owner)
-                            _stages(
-                                ledger, profile, inputs, images, tasks, prompts, configs, api_base, owner, args.until
-                            )
-                        finally:
-                            if not already_pulled:
-                                docker("image", "rm", image, check=False)
-                finally:
-                    for container in docker("ps", "-q", "--filter", f"label=cse585.capture={owner}").split():
-                        docker("rm", "-f", container)
-
-                    deadline = time.monotonic() + 30
-                    while _compute_processes() and time.monotonic() < deadline:
-                        time.sleep(1)
-                    if _compute_processes() or docker("ps", "-q").strip():
-                        raise RuntimeError("capture cleanup did not leave agent-box idle")
+                _capture_on_host(ledger, profile, inputs, images, tasks, prompts, configs, args.until)
             except KeyboardInterrupt as error:
                 _finish(run_dir, profile["host_label"], {"status": "interrupted", "until": args.until}, error)
                 raise

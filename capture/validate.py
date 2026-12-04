@@ -1,7 +1,7 @@
 """Check the raw event joins, token continuity and replay acceptance contract.
 
 Validation reports errors per attempt and keeps the raw data for investigation.
-Coverage consumes the actual plan-only replay results for the converted file.
+Coverage consumes only the plans that pass both raw and replay checks.
 """
 
 from __future__ import annotations
@@ -177,10 +177,18 @@ def validate(
     converter: MiniSweAgentConverter,
     conversion_errors: dict[str, str],
 ) -> tuple[dict[str, Any], list[SessionPlan]]:
-    """Check closed attempts and plan the converted file with replay's normal entry point.
+    """Check closed attempts and plan the converted file with the normal replay planner.
+
+    Args:
+        run_dir: Directory containing the converted candidates and raw attempts.
+        benchmark: Capture benchmark whose attempts to validate.
+        ledger: Locked ledger containing this benchmark's attempt histories.
+        profile: Validated profile that supplied the sandbox constraints.
+        converter: Converter configured with this run's tokenizer and manifest.
+        conversion_errors: Diagnostics keyed by the raw attempt paths used in conversion.
 
     Returns:
-        The written validation report and the plans eligible for coverage.
+        The validation report and plans that passed all attempt and replay checks.
     """
     path = run_dir / "converted" / f"{benchmark}.jsonl"
     errors: list[dict[str, str]] = []

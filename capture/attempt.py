@@ -28,7 +28,11 @@ from capture.sandbox import assert_isolated, docker, run_args
 from capture.tasks import BCP
 
 CONFIGS = Path(__file__).with_name("configs")
-_OUTCOMES = {"Submitted": "submitted", "LimitsExceeded": "step_limit", "RepeatedFormatError": "format_errors"}
+_OUTCOMES = {
+    "Submitted": "submitted",
+    "LimitsExceeded": "step_limit",
+    "RepeatedFormatError": "format_errors",
+}
 
 
 def request_sampling(pins: dict[str, Any]) -> dict[str, float | int]:
@@ -70,7 +74,22 @@ def run_attempt(
     owner: str,
     retrieval: str | None = None,
 ) -> str:
-    """Run a numbered attempt with a fresh container and write its result."""
+    """Run a numbered attempt and persist its result before the ledger closes it.
+
+    Args:
+        path: Private directory for the attempt's result, trajectory, and events.
+        identity: Attempt identifiers already allocated and persisted by the ledger.
+        config: Merged agent configuration before per-attempt overrides.
+        profile: Validated host and sandbox settings.
+        prompt: Benchmark task text.
+        image: Pinned sandbox image reference.
+        api_base: Host-local vLLM API base URL.
+        owner: Label used by the runner to find resources it owns.
+        retrieval: Running retrieval container ID for BrowseComp-Plus.
+
+    Returns:
+        The termination reason written to ``result.json``.
+    """
     benchmark = identity["benchmark"]
     events = AttemptEvents(path / "events.jsonl")
     events.record("attempt_start", **identity, wall_clock_ns=time.time_ns(), image_digest=image)

@@ -35,10 +35,22 @@ class Ledger:
 
     Starts and ends are serialized within the process. The ledger owns
     attempt numbering and the retry budget for infrastructure failures.
+
+    Attributes:
+        root: Run directory containing the ledger and attempt artifacts.
+        path: Append-only journal under the run directory.
+        resume: Whether entry may recover attempts from an existing run.
     """
 
     def __init__(self, root: Path, *, resume: bool = False, verify_resume: Callable[[], None] | None = None) -> None:
-        """Prepare a ledger, optionally verifying resume under lock before recovery."""
+        """Prepare a ledger without acquiring the run lock yet.
+
+        Args:
+            root: Directory for this run's artifacts.
+            resume: Recover an existing journal on context entry.
+            verify_resume: Optional check called under the lock before recovery.
+                If it raises, no attempt records are changed.
+        """
         self.root = root
         self.path = root / "ledger.jsonl"
         self.resume = resume
@@ -116,7 +128,12 @@ class Ledger:
         return self.root / "attempts" / attempt["benchmark"] / attempt["task_id"] / attempt["attempt_id"]
 
     def start(self, benchmark: str, task_id: str, stage: str) -> dict[str, Any] | None:
-        """Allocate and persist an attempt, or return None for a completed task."""
+        """Allocate and persist an attempt, unless the task cannot start again.
+
+        An open attempt, a terminal agent outcome, or three infrastructure
+        failures prevent another start. Interrupted attempts do not consume
+        the retry budget.
+        """
         with self._guard:
             history = self._attempts[benchmark, task_id]
             reasons = [attempt.get("termination") for attempt in history]
@@ -125,6 +142,7 @@ class Ledger:
                 or reasons.count("infra_failed") >= 3
             ):
                 return None
+
             row = {
                 "event": "start",
                 "benchmark": benchmark,

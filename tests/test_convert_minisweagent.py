@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 from traces.convert_base import SkipSession
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
-from traces.schema import Session
+from traces.schema import Observation, Session
 
 
 class SyntheticTokenizer:
@@ -21,12 +22,14 @@ class SyntheticTokenizer:
     def initial_prompt_ids(self, session: Session) -> list[int]:
         return [1] * session.initial_len_tokens
 
-    def observation_segment_ids(self, observations, _key):
+    def observation_segment_ids(
+        self, observations: Sequence[Observation], _key: Sequence[object]
+    ) -> tuple[list[int], list[int]]:
         return [1] * (observations[0].output_len_tokens + 5), [observations[0].output_len_tokens]
 
 
 @pytest.fixture
-def converter():
+def converter() -> MiniSweAgentConverter:
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
     converter.tok = SyntheticTokenizer()
     converter.source = "swebench-verified/mini-swe-agent/linux-4090"
@@ -43,7 +46,7 @@ def converter():
 
 
 @pytest.fixture
-def attempt(tmp_path):
+def attempt(tmp_path: Path) -> RawAttempt:
     return RawAttempt(
         path=tmp_path,
         start={
@@ -95,10 +98,13 @@ def attempt(tmp_path):
     )
 
 
-def test_uses_delivered_output_and_records_trailing_execution(converter, attempt):
+def test_uses_delivered_output_and_records_trailing_execution(
+    converter: MiniSweAgentConverter, attempt: RawAttempt
+) -> None:
     session = converter.convert_one(attempt)
     turn = session.turns[0]
     observation = turn.observations[0]
+
     assert (observation.role, observation.name, observation.output_len_tokens) == ("user", "ls", 3)
     assert observation.latency_s == 1.0
     assert turn.wait_s == 3.0
@@ -106,15 +112,16 @@ def test_uses_delivered_output_and_records_trailing_execution(converter, attempt
     assert session.final_len_tokens == session.meta["n_clamped_empty_turns"] == 1
 
 
-def test_format_error_becomes_scaffold(converter, attempt):
+def test_format_error_becomes_scaffold(converter: MiniSweAgentConverter, attempt: RawAttempt) -> None:
     attempt = replace(attempt, observations={0: {"kind": "format_error", "content": "format error"}})
     session = converter.convert_one(attempt)
     observation = session.turns[0].observations[0]
+
     assert (observation.kind, observation.name, observation.latency_s) == ("scaffold", "format_error", 0.0)
     assert session.meta["context_drift"]["format_errors"] == 10
 
 
-def test_skips_interrupted_attempt_without_trajectory(tmp_path):
+def test_skips_interrupted_attempt_without_trajectory(tmp_path: Path) -> None:
     (tmp_path / "result.json").write_text('{"termination":"interrupted"}')
     with pytest.raises(SkipSession, match="interrupted"):
         RawAttempt.read(tmp_path)
@@ -143,7 +150,7 @@ def test_conversion_reports_malformed_attempt_and_keeps_good_one(
 def test_conversion_preserves_previous_file_if_input_scan_aborts(
     converter: MiniSweAgentConverter, attempt: RawAttempt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken_input(_):
+    def broken_input(_inputs: list[Path]) -> Iterator[RawAttempt]:
         yield attempt
         raise ValueError("unreadable ledger")
 

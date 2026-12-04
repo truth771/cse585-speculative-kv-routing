@@ -34,7 +34,15 @@ SANDBOX_FILES = Path(__file__).with_suffix("")
 
 
 def docker(*args: str, check: bool = True) -> str:
-    """Run Docker and return stdout or raise an error with its diagnostic."""
+    """Run Docker and return stdout.
+
+    Args:
+        *args: Docker subcommand and arguments, passed without a shell.
+        check: Raise on nonzero exit; false allows probes for absent resources.
+
+    Raises:
+        RuntimeError: If Docker exits nonzero and checking is enabled.
+    """
     result = subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
     if check and result.returncode:
         raise RuntimeError(f"docker {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
@@ -126,7 +134,18 @@ def assert_isolated(
     profile: dict[str, Any],
     expected_env: list[str],
 ) -> None:
-    """Reject a sandbox that differs from its configured isolation contract."""
+    """Check that the task sandbox matches the configured isolation constraints.
+
+    Args:
+        inspect: Docker inspection of the running task container.
+        benchmark: Capture benchmark that determines the expected network.
+        profile: Validated profile supplying network, CPU, and memory settings.
+        expected_env: Environment entries from the pinned image.
+
+    Raises:
+        ValueError: If the container has host access or differs from its configured
+            network, resource limits, or image environment.
+    """
     host = inspect["HostConfig"]
     network = profile["networks"][benchmark]
     if (

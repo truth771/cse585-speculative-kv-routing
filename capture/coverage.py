@@ -1,7 +1,7 @@
 """Report representative tool outputs and decide when to expand capture.
 
-Only turns kept by the replay planner count toward the long-output gate.
-The JSON report also retains whole-trace distributions and lost long outputs.
+Only kept turns in accepted plans count toward the long-output gate.
+The report also retains distributions over all converted candidates.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from traces.schema import load_sessions
 from traces.stats import stats
 
 LONG_OUTPUT_TOKENS = 2048
+MIN_SESSION_TURNS = 3
+MAX_LONG_OUTPUTS_PER_SESSION = 5
 TARGET_SESSIONS = 40
 TARGET_OUTPUTS = 30
 
@@ -50,35 +52,38 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
     path = run_dir / "converted" / f"{benchmark}.jsonl"
     sessions = load_sessions(path)
     kept_turns = {plan.session_id: len(plan.turns) for plan in plans}
-    lengths: dict[str, list[float]] = defaultdict(list)
+
+    output_tokens_by_command: dict[str, list[float]] = defaultdict(list)
     contributing: dict[int, set[str]] = {threshold: set() for threshold in (512, 2048, 8192)}
     reached: Counter[int] = Counter()
-    waits: list[float] = []
-    tool_latencies: list[float] = []
+    waits_s: list[float] = []
+    tool_latencies_s: list[float] = []
     long_outputs = dropped_long_outputs = 0
+
     for session in sessions:
         kept_long = 0
         for turn in session.turns:
             if turn.wait_s is not None:
-                waits.append(turn.wait_s)
+                waits_s.append(turn.wait_s)
             for obs in turn.observations:
                 if obs.kind != "tool":
                     continue
-                length = obs.output_len_tokens
-                lengths[obs.name].append(length)
-                tool_latencies.append(obs.latency_s)
+                output_tokens = obs.output_len_tokens
+                output_tokens_by_command[obs.name].append(output_tokens)
+                tool_latencies_s.append(obs.latency_s)
+
                 for threshold in contributing:
-                    if length >= threshold:
+                    if output_tokens >= threshold:
                         reached[threshold] += 1
                         contributing[threshold].add(session.session_id)
-                if length >= LONG_OUTPUT_TOKENS and session.session_id in kept_turns:
+                if output_tokens >= LONG_OUTPUT_TOKENS and session.session_id in kept_turns:
                     if turn.turn_idx < kept_turns[session.session_id]:
                         kept_long += 1
                     else:
                         dropped_long_outputs += 1
-        long_outputs += min(5, kept_long)
+        long_outputs += min(MAX_LONG_OUTPUTS_PER_SESSION, kept_long)
 
-    replayable_sessions = sum(len(plan.turns) >= 3 for plan in plans)
+    replayable_sessions = sum(len(plan.turns) >= MIN_SESSION_TURNS for plan in plans)
     result = stats(str(path), max_model_len=40960) | {
         "replayable_sessions": replayable_sessions,
         "long_outputs": long_outputs,
@@ -101,11 +106,17 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
             for plan in plans
         ],
     }
+
     target = run_dir / "coverage" / benchmark
     target.mkdir(parents=True, exist_ok=True)
-    top = sorted(lengths, key=lambda name: (-len(lengths[name]), name))[:15]
-    other = [length for name, values in lengths.items() if name not in top for length in values]
-    _cdf(target / "tool_output_tokens.png", {name: lengths[name] for name in top} | {"other": other}, "Output tokens")
-    _cdf(target / "latencies_s.png", {"Tool latency": tool_latencies, "Between-turn wait": waits}, "Seconds")
+    top = sorted(output_tokens_by_command, key=lambda name: (-len(output_tokens_by_command[name]), name))[:15]
+    other = [tokens for name, values in output_tokens_by_command.items() if name not in top for tokens in values]
+
+    _cdf(
+        target / "tool_output_tokens.png",
+        {name: output_tokens_by_command[name] for name in top} | {"other": other},
+        "Output tokens",
+    )
+    _cdf(target / "latencies_s.png", {"Tool latency": tool_latencies_s, "Between-turn wait": waits_s}, "Seconds")
     write_json(target.with_suffix(".json"), result)
     return result

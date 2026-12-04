@@ -11,7 +11,7 @@ from capture.tasks import BCP, SWE, freeze
 
 
 @pytest.mark.parametrize(("benchmark", "pilot", "expansion"), [(SWE, 10, 90), (BCP, 20, 80)])
-def test_hash_order_and_stage_boundaries(benchmark, pilot, expansion):
+def test_hash_order_and_stage_boundaries(benchmark: str, pilot: int, expansion: int) -> None:
     ids = [str(i) for i in range(200)]
     tasks = freeze(benchmark, iter(reversed(ids)), "cse585-v1")
     assert [task.task_id for task in tasks] == sorted(
@@ -22,6 +22,6 @@ def test_hash_order_and_stage_boundaries(benchmark, pilot, expansion):
 
 
 @pytest.mark.parametrize("ids", [["x", "x"], ["../x"], ["."], [""]])
-def test_rejects_invalid_task_ids(ids):
+def test_rejects_invalid_task_ids(ids: list[str]) -> None:
     with pytest.raises(ValueError, match="task IDs"):
         freeze(SWE, ids, "cse585-v1")

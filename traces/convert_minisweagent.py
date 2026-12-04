@@ -53,7 +53,21 @@ class RawAttempt:
 
     @classmethod
     def read(cls, path: Path) -> RawAttempt:
-        """Load a closed attempt and reject inconsistent or ambiguous event joins."""
+        """Load the terminal result, event journal, and trajectory for an attempt.
+
+        A loaded attempt has matching terminal outcomes, one tool and
+        observation record at most per call, and consecutively numbered
+        successful model calls. The capture validator checks event contents.
+
+        Args:
+            path: Directory holding one attempt's raw artifacts.
+
+        Raises:
+            SkipSession: If the attempt was interrupted, failed in infrastructure,
+                or made no successful model call.
+            ValueError: If event boundaries, call indices, or initial messages
+                violate the raw capture contract.
+        """
         result = json.loads((path / "result.json").read_text())
         if result["termination"] in {"interrupted", "infra_failed"}:
             raise SkipSession(result["termination"])
@@ -183,7 +197,15 @@ class MiniSweAgentConverter(Converter):
         return drift
 
     def convert_one(self, raw: Path | RawAttempt) -> Session:
-        """Convert one closed attempt and skip non-replayable outcomes."""
+        """Convert a closed attempt to one candidate replay session.
+
+        Args:
+            raw: Attempt directory, or an already loaded attempt.
+
+        Raises:
+            SkipSession: If loading an attempt with a non-replayable outcome.
+            InvalidSession: If a directory's artifacts cannot produce a session.
+        """
         if isinstance(raw, RawAttempt):
             return self._convert_attempt(raw)
         try:

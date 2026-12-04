@@ -5,11 +5,52 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
+from capture.ledger import Ledger
+from capture.tasks import BCP, SWE, Task
 from common.util import sha256_file
+
+
+def test_host_cleanup_when_capture_stages_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("minisweagent")
+    from capture import run
+
+    commands: list[tuple[str, ...]] = []
+    owner_filter = ("ps", "-q", "--filter", f"label=cse585.capture=linux-4090-{tmp_path.name}")
+
+    def docker(*args: str, check: bool = True) -> str:
+        commands.append(args)
+        return "owned-container" if args == owner_filter else ""
+
+    def fail_stage(*_args: object) -> None:
+        raise RuntimeError("stage failed")
+
+    monkeypatch.setattr(run, "docker", docker)
+    monkeypatch.setattr(run, "_compute_processes", lambda: "")
+    monkeypatch.setattr(run, "_server", lambda *_: nullcontext("http://127.0.0.1:8000/v1"))
+    monkeypatch.setattr(run, "retrieval", lambda *_: nullcontext("retrieval"))
+    monkeypatch.setattr(run, "_probe_model", lambda *_, **_options: None)
+    monkeypatch.setattr(run, "_probe_sandbox", lambda *_: None)
+    monkeypatch.setattr(run, "ensure_retrieval", lambda *_: None)
+    monkeypatch.setattr(run, "_stages", fail_stage)
+
+    with Ledger(tmp_path) as ledger, pytest.raises(RuntimeError, match="stage failed"):
+        run._capture_on_host(
+            ledger,
+            {"host_label": "linux-4090", "vllm_port": 8000},
+            {"paths": {"index": str(tmp_path)}},
+            {"retrieval": "retrieval-image", BCP: "browsecomp-image"},
+            {SWE: [Task("task", "smoke", "swe-image")]},
+            {},
+            {SWE: {}, BCP: {}},
+            "smoke",
+        )
+
+    assert commands[-4:] == [("image", "rm", "swe-image"), owner_filter, ("rm", "-f", "owned-container"), ("ps", "-q")]
 
 
 def test_archive_failure_is_distinct_from_capture_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
