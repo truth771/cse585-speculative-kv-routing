@@ -1,6 +1,6 @@
 """Summary statistics for a session JSONL file (any source).
 
-    python -m traces.stats FILE [--max-model-len 32768]
+    python -m traces.stats FILE [--max-model-len 40960]
 
 Prints session/turn counts, token-length quantiles (recorded lengths, no
 chat-template overhead), tool-call counts, observation output lengths and

@@ -18,8 +18,8 @@ uv run pytest tests/test_model_*.py
 `--thresholds PATH` to write the table elsewhere. Generating the table and
 running the tests do not require TraceLab.
 
-The table applies to Qwen3-1.7B with a 40,960-token context. It does not apply
-to the Qwen2.5 deployment profiles with a 32,768-token context.
+The table applies to the Qwen3-1.7B revision in `deploy/versions.lock` with
+a 40,960-token context.
 
 ## Generate the TraceLab reports
 
@@ -36,8 +36,10 @@ uv run python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.json
 Both commands accept `--output-dir PATH` for reports, which default to
 `runs/model/`. `thresholds --tracelab` also writes the routing YAML.
 
-Each command finishes rendering before it replaces any output. Replacement
-is atomic per file, not across the whole report set.
+Each command finishes rendering before it replaces any output. Use separate
+output directories to keep multiple runs. Replacement is atomic per file, not
+across the whole report set. `thresholds_run.json` and `gap_run.json` record
+the input digest, model and code revisions, settings, and report hashes.
 
 Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
 (default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not
@@ -46,6 +48,8 @@ reactive prefix refreshes.
 - `thresholds` writes heatmaps for ready-prefix offload advantage (F-M2)
   and missing-prefix exposure (F-M3), model constants and worked thresholds
   (T-M2 and T-M4), append bucket shares, and decode and staging projections.
+  The worked thresholds use exact-model exposure; the proxy estimates exposure
+  and interpolates the YAML grid.
 - `gap` writes the append and wait distributions (F-M1), staging win region
   (F-M4), policy gaps (F-M5), and predictor requirement (F-M6). The win
   region labels the share of resumes within each panel's plotted range.

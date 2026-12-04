@@ -311,9 +311,15 @@ def test_full_decode_budget_allows_zero_append(p: cost.Parameters) -> None:
     assert cost.decode_slowdown(p, r) == 1.0
 
 
-def test_full_decode_budget_leaves_prefill_on_p_available(p: cost.Parameters) -> None:
-    r = cost.Resume(1, 0, p.budget_tokens, 0)
-    assert cost.offload_cost(p, r).resume_s > cost.decode_s(p, r)
+@pytest.mark.parametrize("append_tokens", [0, 1])
+def test_offload_requires_first_decode_slot_even_when_p_can_prefill(p: cost.Parameters, append_tokens: int) -> None:
+    r = cost.Resume(append_tokens, 0, p.budget_tokens, 0)
+    with pytest.raises(ValueError, match="D iteration budget must leave room for the first output token"):
+        cost.offload_cost(p, r)
+
+    assert cost.decode_s(p, r) > 0
+    assert cost.prefill_s(p, append_tokens, 0) >= 0
+    assert cost.offload_cost(p, replace(r, victims=r.victims - 1)).resume_s > 0
 
 
 @pytest.mark.parametrize("invalid_count", [nan, 2.5, True, -1])

@@ -517,8 +517,8 @@ def offload_cost(
 
     Args:
         p: Serving point.
-        r: Resume whose append runs on P and leaves an output slot for the
-            first decode step on D.
+        r: Resume whose append runs on P. Both context and D's iteration
+            budget must leave a slot for the first output token.
         exposed_s: Finite nonnegative prefix refresh time on the critical path, in seconds.
         prefix_transfer_s: Finite nonnegative total duration of the prefix transfer, in seconds.
         prefill_tail_tokens: Number of trailing prefix tokens recomputed with the append on P.
@@ -529,9 +529,9 @@ def offload_cost(
         TTFT and total victim delay in seconds.
 
     Raises:
-        ValueError: If context or decode budget is exceeded, or either duration
-            is not a finite nonnegative real number, or the tail is not a
-            nonnegative integer within the prefix.
+        ValueError: If context or D's budget has no first-token slot, either
+            duration is not a finite nonnegative real number, or the tail is
+            not a nonnegative integer within the prefix.
     """
     if not (is_nonnegative_seconds(exposed_s) and is_nonnegative_seconds(prefix_transfer_s)):
         raise ValueError("exposure and prefix transfer must be finite and nonnegative")
@@ -540,6 +540,8 @@ def offload_cost(
         raise ValueError("prefill_tail_tokens must fit inside the prefix")
 
     _validate_ttft_context(p, r)
+    if r.victims >= p.budget_tokens:
+        raise ValueError("D iteration budget must leave room for the first output token")
     baseline_s = _decode_baseline_s(p, r)
     append_transfer_s = _transfer_s(p, r.append_tokens)
     prefill_time_s = _prefill_s(p, r.append_tokens, r.prefix_tokens)

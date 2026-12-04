@@ -603,20 +603,22 @@ Replay requires room for a first output token.
 
 #### Replay clock
 
-The observed wait spans the first emission to the last result. The last
-emission is a lower bound on when the full response prefix is ready.
-Staging starts no earlier than that bound and the configured prediction
-delay.
+The observed wait spans the first emission to the last result. The latest
+tool emission or timestamped assistant text or reasoning event gives a lower
+bound on when the full response prefix is ready. Staging starts no earlier
+than that bound and the configured prediction delay.
 
 Subsequent turns anchor prefix readiness at modeled response completion and
 use only the remaining observed wait. The replay approximates post-first-token
 decode time using the final context length.
 
-When already queued events share a timestamp, replay applies cache updates and
-turn transitions before tool returns, then launches warm-ups. A return can
-therefore inform a prediction made at the same time. Within a kind, ties use
-source window order, independent of turn outcomes. Events cannot precede
-their own causes.
+Trace timestamps retain their integer microseconds. The replay uses finer
+integer ticks for modeled durations so Unix timestamp rounding does not
+reorder events. When already queued events share a tick, replay applies cache
+updates and turn transitions before tool returns, then launches warm-ups. A
+return can therefore inform a prediction made at the same time. Within a
+kind, ties use source window order, independent of turn outcomes. Events
+cannot precede their own causes.
 
 #### Routing, prediction, and F-M6
 
@@ -625,7 +627,8 @@ fixed-context threshold labels history and evaluates classifier performance;
 it does not choose the route.
 
 The reference predictor uses past observations from the same provider and
-falls back to provider-wide history when a tool has too few observations.
+falls back to provider-wide history when a tool has too few observations or
+the fixed-context threshold is unreachable.
 It uses only tools emitted by launch and does not see the current append or
 result time. It scores past append and wait pairs against the launch state:
 the gain over the cheaper unstaged route, or negative waste if unused.
@@ -636,11 +639,15 @@ handle state available at launch.
 F-M6 prices hypothetical staging on the reactive timeline. It assumes the
 launch state survives and does not model changes to other resumes. It prices
 the reactive route at tool return, after any handle expiry or cache eviction.
-The projection uses the mean signed cost change in each target class.
+The projection uses the mean signed cost change in each target class. If
+both classes are present but the positive-class mean cannot normalize the
+gain, F-M6 shows signed gain in seconds.
 
 In the CSV, `mean_waste_s` is the negative of the mean gain for the negative
-class, so it can be negative. The overlay measures executed stages against
-the same target. It is not a measurement of the serving predictor.
+class, so it can be negative. If staging hurts positives and helps negatives,
+gain requires precision below the reported break-even point. The overlay
+measures executed stages against the same target. It is not a measurement of
+the serving predictor.
 
 #### Staging and cache assumptions
 
@@ -671,7 +678,7 @@ later prefix costs without a separate retention penalty.
 | F-M2 | $\Phi$ heatmap (section 3.2) | `thresholds.py` |
 | F-M3 | $R_x$ heatmap (section 3.2) | `thresholds.py` |
 | T-M3 | Projected, calibrated and measured costs (section 4.2; deferred) | `calibrate.py` |
-| T-M4 | Values handed to plan 03 in `thresholds.yaml` (section 7.1) | `thresholds.py` |
+| T-M4 | Routing grid and exact-model worked thresholds (section 7.1) | `thresholds.py` |
 | F-M4 | Win region over $W$ x $L$ (section 7.4) | `gap.py` |
 | F-M5 | Gap to optimal for each policy, stacked by loss term (section 6) | `gap.py` |
 | F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |

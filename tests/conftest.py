@@ -11,10 +11,10 @@ import pytest
 import uvicorn
 import yaml
 
-from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, resolve
+from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, read_model_pin, resolve
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
-TOKENIZER = "Qwen/Qwen2.5-0.5B-Instruct"
+TOKENIZER, TOKENIZER_REVISION = read_model_pin()
 
 # Test-only latency model: small constants so replays finish fast. Not data.
 TEST_LATENCY = {
@@ -56,7 +56,7 @@ def tokenizer_available() -> bool:
     try:
         from replayer.tokens import ChatTokenizer
 
-        ChatTokenizer(TOKENIZER)
+        ChatTokenizer(TOKENIZER, revision=TOKENIZER_REVISION)
         return True
     except Exception:  # noqa: BLE001
         return False

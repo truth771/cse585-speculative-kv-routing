@@ -21,12 +21,21 @@ def test_rejects_an_existing_hard_link_to_the_trace(tmp_path: Path) -> None:
         validate_output_paths((tmp_path / "model.json", source), (destination,))
 
 
-def test_rejects_an_output_needed_as_a_directory(tmp_path: Path) -> None:
-    destination = tmp_path / "output"
-    report = destination / "report.csv"
+@pytest.mark.parametrize("top_level_first", [False, True])
+@pytest.mark.parametrize("dirname", ["output", "OUTPUT"])
+def test_rejects_an_output_needed_as_a_directory(tmp_path: Path, dirname: str, top_level_first: bool) -> None:
+    paths = (tmp_path / "output", tmp_path / dirname / "nested" / "report.csv")
 
     with pytest.raises(ValueError, match="directory needed"):
-        validate_output_paths((), (destination, report))
+        validate_output_paths((), paths if top_level_first else reversed(paths))
+
+
+@pytest.mark.parametrize(("name", "alias"), [("report.csv", "REPORT.csv"), ("réport.csv", "re\u0301port.csv")])
+def test_rejects_missing_output_path_aliases(tmp_path: Path, name: str, alias: str) -> None:
+    with pytest.raises(ValueError, match="same file"):
+        validate_output_paths((), (tmp_path / "New" / "reports" / name, tmp_path / "new" / "Reports" / alias))
+
+    assert not list(tmp_path.iterdir())
 
 
 def test_allows_distinct_reports_in_the_same_directory(tmp_path: Path) -> None:

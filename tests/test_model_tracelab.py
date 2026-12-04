@@ -78,10 +78,12 @@ def test_manually_constructed_replay_inputs_keep_their_defaults() -> None:
     assert resume.tool_emission_offsets_s == ()
     assert resume.prefix_ready_offset_s == 0.0
     assert resume.tools_at(0.0) == resume.tools_at(3.0) == ("Read", "Read")
-    assert ReplayWindow("claude", 0.0, (resume,)).source_order is None
+    window = ReplayWindow("claude", 0.0, (resume,))
+    assert window.source_order is None
+    assert window.start_us is None
 
 
-def test_adapter_subtracts_datetimes_before_converting_to_seconds(tmp_path: Path) -> None:
+def test_adapter_subtracts_integer_microseconds_before_converting_to_seconds(tmp_path: Path) -> None:
     prev = _round(0, 1000, 50, 1000)
     tools = prev["tools"]
     assert isinstance(tools, list)
@@ -93,11 +95,53 @@ def test_adapter_subtracts_datetimes_before_converting_to_seconds(tmp_path: Path
     (window,) = read_tracelab(path, 40960).windows
     (resume,) = window.resumes
 
+    assert window.start_us == 1767225599999999
     assert resume.wait_s == 6e-6
     assert resume.tool_emission_offsets_s == (2e-6, 0.0)
     assert resume.prefix_ready_offset_s == 2e-6
     assert resume.tools_at(1.999e-6) == ("Search",)
     assert resume.tools_at(2e-6) == ("Read", "Search")
+
+
+def test_prefix_readiness_uses_only_previous_round_assistant_output_times(tmp_path: Path) -> None:
+    first = _round(0, 1000, 50, 1000)
+    first["timing_events"] = [
+        {"event_type": "text", "timestamp": "2026-01-01T00:00:02.500001Z"},
+        {"event_type": "reasoning", "timestamp": "2025-12-31T23:59:59Z"},
+        {"event_type": "user_message", "timestamp": "2026-01-01T00:00:10Z"},
+    ]
+    second = _round(1, 1500, 10, 450, emitted_second=5)
+    third = _round(2, 2000, 100, 490, emitted_second=15)
+    for row, event in (
+        (second, {"event_type": "reasoning", "timestamp": "2026-01-01T01:00:12.000001+01:00"}),
+        (third, {"event_type": "text", "timestamp": "2026-01-01T00:00:19Z"}),
+    ):
+        events = row["timing_events"]
+        assert isinstance(events, list)
+        events.append(event)
+
+    path = tmp_path / "test.jsonl"
+    path.write_text("\n".join(map(json.dumps, (first, second, third))), encoding="utf-8")
+    (window,) = read_tracelab(path, 40960).windows
+
+    assert [(r.wait_s, r.prefix_ready_offset_s) for r in window.resumes] == [(3.0, 2.500001), (3.0, 7.000001)]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [None, "invalid", [None, {"event_type": "text"}, {"event_type": "reasoning", "timestamp": "invalid"}]],
+)
+def test_invalid_optional_assistant_timings_keep_last_tool_emission_as_lower_bound(
+    events: object, tmp_path: Path
+) -> None:
+    first = _round(0, 1000, 50, 1000)
+    first["timing_events"] = events
+    path = tmp_path / "test.jsonl"
+    path.write_text("\n".join(map(json.dumps, (first, _round(1, 1500, 10, 450)))), encoding="utf-8")
+
+    (window,) = read_tracelab(path, 40960).windows
+    (resume,) = window.resumes
+    assert resume.prefix_ready_offset_s == 1.0
 
 
 def test_adapter_splits_overlapping_waits_without_dropping_resumes(tmp_path: Path) -> None:

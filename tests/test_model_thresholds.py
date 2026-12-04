@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import yaml
 
 from analysis.model import cost, routing_table, spec, thresholds
+from common.util import sha256_file
 from deploy.capture_env import read_model_pin
 
 ROOT = Path(__file__).parents[1]
@@ -27,6 +29,7 @@ REPORT_NAMES = (
     "projected_decode.csv",
     "projected_staging.csv",
     "T-M4_grid.yaml",
+    "thresholds_run.json",
 )
 TRACE = b'{"newly_append_tokens": 128}\n'
 
@@ -134,6 +137,11 @@ def test_cli_publishes_identical_yaml_with_or_without_reports(
     if with_trace:
         assert {file.name for file in out.iterdir()} == set(REPORT_NAMES)
         assert (out / "T-M4_grid.yaml").read_bytes() == PUBLISHED_TABLE.read_bytes()
+        manifest = json.loads((out / "thresholds_run.json").read_text())
+        assert manifest["input"] == {"name": trace.name, "sha256": sha256_file(trace)}
+        assert manifest["model_revision"] == read_model_pin()[1]
+        assert manifest["settings"] == {"command": "thresholds", "params": "spec"}
+        assert set(manifest["reports_sha256"]) == set(REPORT_NAMES) - {"thresholds_run.json"}
     else:
         assert not out.exists()
 
@@ -176,6 +184,7 @@ def test_cli_worked_report_values(worked_reports: Path) -> None:
         (16, 8192, 0, 1152),
         (16, 0, 8192, 1559),
     ]
+    assert {row["calculation_scope"] for row in rows} == {"Exact model exposure and crossing; not proxy routing"}
     assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.029360128, 0.3545493960593187] * 2)
     assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
     assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
@@ -289,6 +298,26 @@ def test_cli_rejects_yaml_destination_matching_report_before_writing(
 
     assert source.read_bytes() == TRACE
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("destination", "message"),
+    [
+        ("REPORTS/t-m4_GRID.YAML", "same file"),
+        ("REPORTS/T-M4_GRID.YAML/nested/thresholds.yaml", "directory needed"),
+        ("REPORTS", "directory needed"),
+    ],
+)
+def test_cli_rejects_case_alias_conflicts_before_creating_destinations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], destination: str, message: str
+) -> None:
+    source = tmp_path / "trace.jsonl"
+    source.write_bytes(TRACE)
+    _run_cli(monkeypatch, source, tmp_path / destination, tmp_path / "reports")
+
+    assert message in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [source]
+    assert source.read_bytes() == TRACE
 
 
 @pytest.mark.parametrize("filename", REPORT_NAMES)

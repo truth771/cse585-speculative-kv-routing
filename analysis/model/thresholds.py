@@ -19,10 +19,11 @@ import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from analysis.model import cost, routing_table, spec
+from analysis.model import cost, provenance, routing_table, spec
 from analysis.model.paths import publish_output, stage_outputs, validate_output_paths
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
+from common.util import sha256_file
 
 _EXPOSURE_POINTS = (
     (1024, 8192, 0),
@@ -261,6 +262,7 @@ def _write_projections(
                     "recompute_tokens": recompute_tokens,
                     "t_miss_s": grid_s[index],
                     "l_star_tokens": row["l_star_tokens"][index],
+                    "calculation_scope": "Exact model exposure and crossing; not proxy routing",
                     "c_w_x": row["c_w_x"],
                     "c_w_rc": row["c_w_rc"],
                     "p_min_pull": row["c_w_x"] / (1 + row["c_w_x"]),
@@ -290,6 +292,7 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.output_dir
+    manifest = out / "thresholds_run.json"
     sources = [spec.MODEL_SNAPSHOT]
     reports: dict[str, Path] = {}
     if args.tracelab is not None:
@@ -304,36 +307,46 @@ def main() -> None:
             "staging": out / "projected_staging.csv",
             "grid": out / "T-M4_grid.yaml",
         }
+    outputs = (*reports.values(), manifest) if reports else ()
     try:
-        validate_output_paths(sources, (args.thresholds, *reports.values()))
+        validate_output_paths(sources, (args.thresholds, *outputs))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
     p, revision = spec.load_spec()
-    trace = None
-    if args.tracelab is not None:
-        try:
-            trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
-        except (OSError, EOFError, ValueError, zlib.error) as exc:
-            parser.error(f"could not read TraceLab input {args.tracelab}: {exc}")
-        if not sum(trace.bucket_tokens):
-            parser.error("TraceLab input contains no positive raw append counts")
-
     table = routing_table.build_routing_table(p, revision)
-    if trace is None:
+    if args.tracelab is None:
         routing_table.publish_table(args.thresholds, table)
         return
+
+    try:
+        trace_sha256 = sha256_file(args.tracelab)
+        trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
+    except (OSError, EOFError, ValueError, zlib.error) as exc:
+        parser.error(f"could not read TraceLab input {args.tracelab}: {exc}")
+    if not sum(trace.bucket_tokens):
+        parser.error("TraceLab input contains no positive raw append counts")
 
     points = spec.comparison_points(p)
     with stage_outputs(out) as directory:
         staged = {name: directory / destination.name for name, destination in reports.items()}
         _render_heatmaps(staged, p, points, trace)
         _write_projections(staged, p, points, table)
+        staged_manifest = directory / manifest.name
+        provenance.write_manifest(
+            staged_manifest,
+            trace=args.tracelab,
+            trace_sha256=trace_sha256,
+            model_revision=revision,
+            settings={"command": "thresholds", "params": table["params"]},
+            reports=staged.values(),
+        )
 
         out.mkdir(parents=True, exist_ok=True)
         routing_table.publish_table(args.thresholds, table)
         for name, destination in reports.items():
             publish_output(staged[name], destination)
+        publish_output(staged_manifest, manifest)
 
 
 if __name__ == "__main__":

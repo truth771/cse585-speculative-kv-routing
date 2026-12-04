@@ -8,11 +8,9 @@ appending, so every request's prompt is an exact token prefix of the next one
     after each turn: + generated IDs (from vLLM) + observation segment
     observation segment = end-of-turn + wrapped observations + assistant header
 
-The wrapper text is discovered by rendering the tokenizer's own chat template
-with placeholder strings, so nothing here is specific to one model family.
-For Qwen2.5 a tool result segment is:
-
-    <|im_end|>\\n<|im_start|>user\\n<tool_response>\\n{output}\\n</tool_response><|im_end|>\\n<|im_start|>assistant\\n
+The wrapper text comes from the tokenizer's chat template with thinking
+disabled. Keep each generation prompt in the token history: rerendering a
+completed conversation can remove earlier generation-only template tokens.
 """
 
 from __future__ import annotations
@@ -78,11 +76,21 @@ class FillerSource:
 
 
 class ChatTokenizer:
-    def __init__(self, name_or_path: str, filler_corpus: str | Path | None = None, filler_seed: int = 0):
+    """Render append-only prompts with the serving model's tokenizer."""
+
+    def __init__(
+        self,
+        name_or_path: str,
+        filler_corpus: str | Path | None = None,
+        filler_seed: int = 0,
+        *,
+        revision: str | None = None,
+    ) -> None:
+        """Load the tokenizer from a repository revision or a local path."""
         from transformers import AutoTokenizer
 
         self.name = name_or_path
-        self.hf = AutoTokenizer.from_pretrained(name_or_path)
+        self.hf = AutoTokenizer.from_pretrained(name_or_path, revision=revision)
         if not getattr(self.hf, "chat_template", None):
             raise ValueError(f"tokenizer {name_or_path} has no chat template")
         self.filler = FillerSource(self.hf, filler_corpus, filler_seed)
@@ -101,9 +109,11 @@ class ChatTokenizer:
         out |= set(getattr(self.hf, "added_tokens_decoder", {}).keys())
         return out
 
-    def _render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool) -> str:
+    def _render(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
+    ) -> str:
         return self.hf.apply_chat_template(
-            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt
+            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
         )
 
     # ---- initial prompt ---------------------------------------------------

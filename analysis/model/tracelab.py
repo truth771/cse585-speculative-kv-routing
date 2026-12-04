@@ -13,12 +13,14 @@ import gzip
 import json
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
 APPEND_EDGES_TOKENS = (10, 100, 1_000, 10_000, 40_961)
+MICROSECONDS_PER_SECOND = 1_000_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -35,8 +37,9 @@ class ToolResume:
             of the wait, aligned with ``tools``. Empty means all names are known
             at the start of the wait.
         prefix_ready_offset_s: Lower bound on response readiness in seconds
-            from the start of the wait. TraceLab uses the last tool emission;
-            the release does not provide a reliable response-finalization event.
+            from the start of the wait. TraceLab uses the latest observed tool
+            emission or timestamped assistant text or reasoning. This is not a
+            response-finalization timestamp.
     """
 
     prefix_tokens: int
@@ -75,12 +78,15 @@ class ReplayWindow:
         resumes: Ordered, context-fitting resumes.
         source_order: Opaque ordinal in sorted provider, session, and round
             order. None means no source ordinal was supplied.
+        start_us: Exact Unix microseconds, if available. ``start_s`` is then
+            the corresponding projection to seconds.
     """
 
     provider: str
     start_s: float
     resumes: tuple[ToolResume, ...]
     source_order: int | None = None
+    start_us: int | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -102,8 +108,8 @@ class TraceLab:
 class _ToolTiming:
     name: str
     call_id: str | None
-    emitted: datetime
-    result: datetime
+    emitted_us: int
+    result_us: int
 
 
 @dataclass(frozen=True)
@@ -115,6 +121,7 @@ class _Round:
     user_messages: int | None
     calls: tuple[_ToolTiming, ...]
     tool_result_ids: tuple[str | None, ...]
+    last_assistant_output_us: int | None
 
 
 def _count(value: object) -> int | None:
@@ -125,14 +132,36 @@ def _tool_id(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _tool_result_ids(events: object) -> tuple[str | None, ...]:
+def _timestamp_us(value: object) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if timestamp.tzinfo is None:
+        return None
+    elapsed = timestamp - _EPOCH
+    return (elapsed.days * 86_400 + elapsed.seconds) * MICROSECONDS_PER_SECOND + elapsed.microseconds
+
+
+def _round_events(events: object) -> tuple[tuple[str | None, ...], int | None]:
+    """Extract tool result IDs and the latest available assistant text or reasoning time."""
     if not isinstance(events, list):
-        return ()
-    return tuple(
-        _tool_id(event.get("tool_call_id"))
-        for event in events
-        if isinstance(event, dict) and event.get("event_type") == "tool_result"
-    )
+        return (), None
+    result_ids = []
+    latest_us = None
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event_type")
+        if kind == "tool_result":
+            result_ids.append(_tool_id(event.get("tool_call_id")))
+        elif kind in ("text", "reasoning"):
+            timestamp_us = _timestamp_us(event.get("timestamp"))
+            if timestamp_us is not None and (latest_us is None or timestamp_us > latest_us):
+                latest_us = timestamp_us
+    return tuple(result_ids), latest_us
 
 
 def _calls(tools: object) -> tuple[_ToolTiming, ...]:
@@ -146,20 +175,15 @@ def _calls(tools: object) -> tuple[_ToolTiming, ...]:
         if not isinstance(name, str) or not name:
             return ()
 
-        try:
-            emitted = datetime.fromisoformat(tool["emitted_at"])
-            result = datetime.fromisoformat(tool["result_at"])
-        except (KeyError, TypeError, ValueError):
+        emitted_us = _timestamp_us(tool.get("emitted_at"))
+        result_us = _timestamp_us(tool.get("result_at"))
+        if emitted_us is None or result_us is None or result_us < emitted_us:
             return ()
-        if emitted.tzinfo is None or result.tzinfo is None or result < emitted:
-            return ()
-        calls.append(_ToolTiming(name, _tool_id(tool.get("tool_call_id")), emitted, result))
+        calls.append(_ToolTiming(name, _tool_id(tool.get("tool_call_id")), emitted_us, result_us))
     return tuple(calls)
 
 
-def _resume_candidate(
-    prev: _Round, current: _Round, context_limit_tokens: int
-) -> tuple[datetime, datetime, ToolResume] | None:
+def _resume_candidate(prev: _Round, current: _Round, context_limit_tokens: int) -> tuple[int, int, ToolResume] | None:
     """Build a timed candidate before checking the call and result identities."""
     if (
         current.index != prev.index + 1
@@ -178,19 +202,22 @@ def _resume_candidate(
     if append_tokens <= 0 or current.prompt_tokens + max(1, current.output_tokens) > context_limit_tokens:
         return None
 
-    first_emission = min(call.emitted for call in prev.calls)
-    last_result = max(call.result for call in prev.calls)
-    emission_offsets_s = tuple((call.emitted - first_emission).total_seconds() for call in prev.calls)
+    first_emission_us = min(call.emitted_us for call in prev.calls)
+    last_result_us = max(call.result_us for call in prev.calls)
+    ready_us = max(call.emitted_us for call in prev.calls)
+    if prev.last_assistant_output_us is not None:
+        ready_us = max(ready_us, prev.last_assistant_output_us)
+
     resume = ToolResume(
         prefix_tokens,
         append_tokens,
         current.output_tokens,
-        (last_result - first_emission).total_seconds(),
+        (last_result_us - first_emission_us) / MICROSECONDS_PER_SECOND,
         tuple(call.name for call in prev.calls),
-        emission_offsets_s,
-        prefix_ready_offset_s=max(emission_offsets_s),
+        tuple((call.emitted_us - first_emission_us) / MICROSECONDS_PER_SECOND for call in prev.calls),
+        prefix_ready_offset_s=(ready_us - first_emission_us) / MICROSECONDS_PER_SECOND,
     )
-    return first_emission, last_result, resume
+    return first_emission_us, last_result_us, resume
 
 
 def _tool_ids_match(calls: tuple[_ToolTiming, ...], result_ids: tuple[str | None, ...]) -> bool:
@@ -205,8 +232,8 @@ def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_to
         rounds.sort(key=lambda row: row.index)
         index_counts = Counter(row.index for row in rounds)
         resumes: list[ToolResume] = []
-        start_s = 0.0
-        last_result: datetime | None = None
+        start_us = 0
+        last_result_us: int | None = None
 
         for prev, current in pairwise(rounds):
             # A duplicate index makes both neighboring pairs ambiguous.
@@ -215,22 +242,26 @@ def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_to
             if observed is not None and not _tool_ids_match(prev.calls, current.tool_result_ids):
                 observed = None
 
-            if last_result is not None and (observed is None or observed[0] < last_result):
-                windows.append(ReplayWindow(provider, start_s, tuple(resumes), source_order=len(windows)))
+            if last_result_us is not None and (observed is None or observed[0] < last_result_us):
+                windows.append(_window(provider, start_us, resumes, len(windows)))
                 resumes = []
-                last_result = None
+                last_result_us = None
             if observed is None:
                 continue
 
-            first_emission, last_result, resume = observed
+            first_emission_us, last_result_us, resume = observed
             if not resumes:
-                start_s = first_emission.timestamp()
+                start_us = first_emission_us
             resumes.append(resume)
 
         if resumes:
-            windows.append(ReplayWindow(provider, start_s, tuple(resumes), source_order=len(windows)))
+            windows.append(_window(provider, start_us, resumes, len(windows)))
 
     return tuple(windows)
+
+
+def _window(provider: str, start_us: int, resumes: list[ToolResume], source_order: int) -> ReplayWindow:
+    return ReplayWindow(provider, start_us / MICROSECONDS_PER_SECOND, tuple(resumes), source_order, start_us=start_us)
 
 
 def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Round]]) -> None:
@@ -239,6 +270,7 @@ def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Rou
     if index is None or not isinstance(provider, str) or not provider or not isinstance(session, str) or not session:
         return
 
+    result_ids, last_output_us = _round_events(row.get("timing_events"))
     groups[provider, session].append(
         _Round(
             index=index,
@@ -247,7 +279,8 @@ def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Rou
             tool_results=_count(row.get("current_tool_result_count")),
             user_messages=_count(row.get("current_user_message_count")),
             calls=_calls(row.get("tools")),
-            tool_result_ids=_tool_result_ids(row.get("timing_events")),
+            tool_result_ids=result_ids,
+            last_assistant_output_us=last_output_us,
         )
     )
 

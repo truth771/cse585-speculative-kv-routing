@@ -41,10 +41,18 @@ def report_paths(out: Path) -> tuple[Path, ...]:
     return tuple(out / name for name in names)
 
 
+def _wait_plot_end_s(reactive: pd.DataFrame, prediction_s: float) -> float:
+    # Keep far-future predictions from stretching the figures beyond the workload.
+    # TraceLab waits come from datetime differences and bound the display only.
+    observed_horizon_s = max(30.0, reactive["wait_s"].max())
+    return max(30.0, 2 * min(prediction_s, observed_horizon_s))
+
+
 def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int | None], prediction_s: float) -> None:
     fig = Figure(figsize=(11, 6), layout="constrained")
     FigureCanvasAgg(fig)
     appends_ax, waits_ax = fig.subplots(1, 2)
+    prediction_in_range = prediction_s < _wait_plot_end_s(reactive, prediction_s)
 
     for provider, rows in reactive.loc[reactive["b"] == spec.LOADS[0]].groupby("provider"):
         append_tokens, append_counts = np.unique(rows["append_tokens"], return_counts=True)
@@ -57,14 +65,17 @@ def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int 
         threshold_tokens = reference_thresholds[b]
         if threshold_tokens is not None:
             appends_ax.axvline(threshold_tokens, ls=linestyle, label=f"$L^*_0$, b={b}")
-        long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
-        if not long.empty:
-            refresh_s = long["missing_s"].median()
-            waits_ax.axvline(prediction_s + refresh_s, ls=linestyle, label=f"Prediction + median refresh, b={b}")
+        if prediction_in_range:
+            long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
+            if not long.empty:
+                refresh_s = long["missing_s"].median()
+                waits_ax.axvline(prediction_s + refresh_s, ls=linestyle, label=f"Prediction + median refresh, b={b}")
 
     appends_ax.set(xscale="log", xlabel="Net append (tokens)", ylabel="Cumulative share", title="Appends")
     waits_ax.set(xscale="symlog", xlabel="Tool wall wait (s)", title="Waits")
     waits_ax.set_xlim(left=0)
+    if not prediction_in_range:
+        waits_ax.text(0.02, 0.95, f"Launch delay off scale: {prediction_s:g} s", va="top", transform=waits_ax.transAxes)
     for ax in (appends_ax, waits_ax):
         ax.legend(fontsize=8)
     fig.suptitle("F-M1: TraceLab reference windows within the context limit")
@@ -78,6 +89,8 @@ def _win_region(
     FigureCanvasAgg(fig)
     axes = fig.subplots(len(spec.LOADS), 3, squeeze=False)
     llama = spec.llama_h100_parameters(p)
+    waits_s = np.geomspace(0.001, _wait_plot_end_s(reactive, prediction_s), 100)
+    warmup_time_s = np.maximum(0, waits_s - prediction_s)
 
     for i, b in enumerate(spec.LOADS):
         load_rows = reactive.loc[reactive["b"] == b]
@@ -110,7 +123,6 @@ def _win_region(
 
             min_append_tokens = 10 if max_append_tokens >= 10 else 1
             append_tokens = np.unique(np.geomspace(min_append_tokens, max_append_tokens, 120).round().astype(int))
-            waits_s = np.geomspace(0.001, max(30.0, prediction_s * 2), 100)
 
             miss = cost.prefix_work(point, prefix_tokens, handle_tokens, recompute_tokens)
             # Remove the partial block from the missing suffix, uncovered tokens first.
@@ -132,7 +144,7 @@ def _win_region(
                 ).total_s
                 advantage_s.append(reactive_s - staged_ready_s)
 
-            exposed_s = np.maximum(0, prediction_s + warmup.total_s - waits_s)
+            exposed_s = np.maximum(0, warmup.total_s - warmup_time_s)
             gain_s = np.maximum(0, np.asarray(advantage_s)[:, None] - exposed_s[None, :])
             gain_s[:, waits_s <= prediction_s] = 0.0
             if not warmup.total_s or prefix_tokens - tail_tokens > point.p_capacity_tokens:
@@ -148,9 +160,10 @@ def _win_region(
             _plot_workload_density(ax, load_rows, wait_edges_s, append_edges_tokens)
 
     mode = "recompute" if force_recompute else "pull when eligible"
+    outside_range = " (at or beyond plotted waits)" if prediction_s >= waits_s[-1] else ""
     fig.suptitle(
         f"F-M4: Best unstaged route versus staged offload ({mode})\n"
-        f"Launch delay: {prediction_s:g} s; orange = TraceLab density"
+        f"Launch delay: {prediction_s:g} s{outside_range}; orange = TraceLab density"
     )
     fig.savefig(out / _WIN_REGION, dpi=150)
 
@@ -192,33 +205,52 @@ def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losse
     fig.savefig(out / _POLICY_GAPS, dpi=150)
 
 
-def _plot_requirement_contours(ax: Axes, base_rate: float, benefit_s: float, waste_s: float) -> float | None:
-    """Plot feasible fixed-state gains and return the break-even precision."""
-    if not (isfinite(benefit_s) and isfinite(waste_s) and benefit_s > 0):
-        axes_note = (
-            "No positive mean staging gain"
-            if isfinite(benefit_s) and isfinite(waste_s)
-            else "Both target classes are required"
-        )
-        ax.text(0.5, 0.5, axes_note, ha="center", transform=ax.transAxes)
+def _plot_requirement_contours(
+    ax: Axes, base_rate: float, positive_count: int, benefit_s: float, waste_s: float
+) -> float | None:
+    """Plot feasible fixed-state gains and return any break-even precision.
+
+    A positive mean benefit defines the normalization. Otherwise, show total
+    gain in seconds. A break-even point is an upper precision bound when
+    staging hurts target positives but helps target negatives.
+    """
+    if not (isfinite(benefit_s) and isfinite(waste_s)):
+        ax.text(0.5, 0.5, "Both target classes are required", ha="center", transform=ax.transAxes)
         return None
 
     precision = np.linspace(0.01, 1, 100)
     recall = np.linspace(0, 1, 101)
     false_per_true = (1 - precision) / precision
-    gain = recall[:, None] * (1 - false_per_true * waste_s / benefit_s)[None, :]
-
     # The available negatives limit the feasible precision at each recall.
     false_share = base_rate * recall[:, None] * false_per_true[None, :]
-    feasible_gain = np.ma.masked_where(false_share > 1 - base_rate + 1e-12, np.maximum(gain, 0))
-    levels = np.linspace(0, max(1.0, float(feasible_gain.max())), 11)
+    infeasible = false_share > 1 - base_rate + 1e-12
 
-    image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
-    ax.get_figure().colorbar(image, ax=ax, label="Projected net gain / positive-class staging gain")
-    pi_min = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
-    ax.axvline(pi_min, label=f"Break-even {pi_min:.2f}", ls="--", color="black")
+    break_even = None
+    if benefit_s > 0:
+        gain = recall[:, None] * (1 - false_per_true * waste_s / benefit_s)[None, :]
+        feasible_gain = np.ma.masked_where(infeasible, np.maximum(gain, 0))
+        levels = np.linspace(0, max(1.0, float(feasible_gain.max())), 11)
+        image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
+        label = "Projected net gain / positive-class staging gain"
+        break_even = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
+        ax.axvline(break_even, label=f"Break-even {break_even:.2f}", ls="--", color="black")
+    else:
+        gain_s = positive_count * recall[:, None] * (benefit_s - false_per_true * waste_s)[None, :]
+        feasible_gain_s = np.ma.masked_where(infeasible, gain_s)
+        bound_s = float(np.ma.abs(feasible_gain_s).max()) or 1.0
+        levels = np.linspace(-bound_s, bound_s, 11)
+        image = ax.contourf(precision, recall, feasible_gain_s, levels, cmap="RdBu")
+        label = "Projected net gain (s)"
+        if benefit_s < 0 and waste_s < 0:
+            # False positives help and true positives hurt: precision is capped for a gain.
+            break_even = waste_s / (benefit_s + waste_s)
+            max_recall = min(1.0, ((1 - base_rate) / base_rate) * (waste_s / benefit_s))
+            ax.axvline(
+                break_even, ymax=max_recall, label=f"Break-even {break_even:.2f} (gain below)", ls="--", color="black"
+            )
 
-    return pi_min
+    ax.get_figure().colorbar(image, ax=ax, label=label)
+    return break_even
 
 
 def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) -> None:
@@ -237,7 +269,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
         benefit_s = effect_s[target].mean()
         waste_s = -effect_s[~target].mean()
 
-        pi_min = _plot_requirement_contours(ax, base_rate, benefit_s, waste_s)
+        break_even = _plot_requirement_contours(ax, base_rate, int(target.sum()), benefit_s, waste_s)
         if base_rate > 0:
             ax.scatter([base_rate], [1], label="Always-positive classifier", color="orange", clip_on=False)
 
@@ -259,7 +291,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
                 "p_long": base_rate,
                 "mean_gain_s": benefit_s,
                 "mean_waste_s": waste_s,
-                "break_even_precision": pi_min,
+                "break_even_precision": break_even,
                 "reference_precision": pi,
                 "reference_recall": rho,
             }
@@ -267,7 +299,7 @@ def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) ->
 
     pd.DataFrame(rows).to_csv(out / _REQUIREMENT, index=False)
     fig.suptitle(
-        "F-M6: Fixed-state predictor projection (negative gains shown as zero)\n"
+        "F-M6: Fixed-state predictor projection (only normalized gains are floored at zero)\n"
         "Uses the mean effect for each label class and assumes the launch snapshot survives."
     )
     fig.savefig(out / _REQUIREMENT_FIGURE, dpi=150)

@@ -7,13 +7,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from stat import S_IMODE, S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
+from unicodedata import normalize
 
 
 def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> None:
     """Reject conflicting file paths before a report command writes anything.
 
     Existing outputs must be regular files. No output may alias an input or
-    another output, or occupy a directory needed by either.
+    another output, or occupy a directory needed by either. Resolved path
+    names are compared without case or Unicode normalization differences
+    even when they do not exist yet, on all filesystems.
 
     Args:
         sources: Input paths the command must not overwrite.
@@ -24,7 +27,7 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
         ValueError: If a path is a directory, an output is not regular, paths
             conflict, or a symbolic link loop prevents resolution.
     """
-    seen: dict[Path, Path] = {}
+    seen: dict[tuple[str, ...], Path] = {}
     existing: dict[tuple[int, int], Path] = {}
     protected = tuple(sources)
 
@@ -35,12 +38,13 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
         except RuntimeError as exc:
             raise ValueError(f"{path} cannot be resolved") from exc
 
+        parts = tuple(normalize("NFC", normalize("NFD", part).casefold()) for part in resolved.parts)
         if output:
-            if resolved in seen:
-                raise ValueError(f"{path} and {seen[resolved]} refer to the same file")
-            if any(previous in resolved.parents or resolved in previous.parents for previous in seen):
+            if parts in seen:
+                raise ValueError(f"{path} and {seen[parts]} refer to the same file")
+            if any(previous[: len(parts)] == parts or parts[: len(previous)] == previous for previous in seen):
                 raise ValueError(f"{path} conflicts with a directory needed by another file")
-        seen[resolved] = path
+        seen[parts] = path
 
         try:
             info = resolved.stat()

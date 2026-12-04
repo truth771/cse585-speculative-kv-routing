@@ -60,6 +60,7 @@ class ReplayOptions:
     target_url: str
     served_model: str
     tokenizer: str
+    tokenizer_revision: str
     max_model_len: int
     margin_tokens: int
     mode: str  # "open" | "closed"
@@ -94,7 +95,8 @@ class ReplayOptions:
             target=target,
             target_url=target_url.rstrip("/"),
             served_model=cfg["model"]["served_name"],
-            tokenizer=cfg["model"].get("tokenizer") or cfg["model"]["name"],
+            tokenizer=cfg["model"]["name"],
+            tokenizer_revision=cfg["model"]["revision"],
             max_model_len=int(cfg["model"]["max_model_len"]),
             margin_tokens=int(r.get("margin_tokens", 512)),
             mode=r.get("mode", "open"),
@@ -143,7 +145,7 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     sessions = load_sessions(opts.sessions_file)
     if not sessions:
         raise ValueError(f"{opts.sessions_file} has no sessions")
-    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed)
+    tok = ChatTokenizer(opts.tokenizer, opts.filler_corpus, opts.filler_seed, revision=opts.tokenizer_revision)
     latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
     mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
     if mismatched:
@@ -183,6 +185,8 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     report = {
         "sessions_file": str(opts.sessions_file),
         "sessions_file_sha256": sha256_file(opts.sessions_file),
+        "tokenizer": opts.tokenizer,
+        "tokenizer_revision": opts.tokenizer_revision,
         "n_in_file": len(sessions),
         "n_planned": len(plans),
         "n_dropped": len(dropped),

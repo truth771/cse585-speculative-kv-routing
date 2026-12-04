@@ -15,7 +15,8 @@ import pandas as pd
 import pytest
 
 from analysis.model import cost, gap, spec
-from analysis.model.tracelab import ReplayWindow, ToolResume, TraceLab
+from analysis.model.tracelab import ReplayWindow, ToolResume, TraceLab, read_tracelab
+from common.util import sha256_file
 
 
 def _window(*turns: tuple[int, int, float], prefix_tokens: int = 8192, start_s: float = 0.0) -> ReplayWindow:
@@ -342,16 +343,16 @@ def test_eviction_and_refill_do_not_revive_unjoined_warmup(
     window = _window((4096, 32, return_fraction * duration_s))
     engine.cache.put(0, 4096)
 
-    def evict_and_refill(_: float) -> None:
+    def evict_and_refill(_: int) -> None:
         engine.cache.put(1, 8192)
         assert engine.cache.get(0) is None
         engine.cache.put(0, refill_tokens)
 
-    engine.tool_call(window, 0, 0, 0.0)
-    engine.schedule(eviction_fraction * duration_s, gap._Event.CACHE_UPDATE, 1, evict_and_refill)
+    engine.tool_call(window, 0, 0, 0)
+    engine.schedule(gap._event_ticks(eviction_fraction * duration_s), gap._Event.CACHE_UPDATE, 1, evict_and_refill)
     while engine.pending:
-        time_s, _, _, _, event = heappop(engine.pending)
-        event(time_s)
+        tick, _, _, _, event = heappop(engine.pending)
+        event(tick)
 
     assert engine.rows[0]["staged_used"] is used
     entry = engine.cache.get(0)
@@ -461,21 +462,86 @@ def test_predictor_matches_historical_waits_to_effective_launch_delay() -> None:
     assert not gap.replay(p, (*history, delayed), 4, "predictive").iloc[-1]["staged"]
 
 
-def test_equal_time_tool_return_is_visible_to_predictor_launch() -> None:
+@pytest.mark.parametrize(
+    ("epoch_s", "probe_offset_s", "staged"),
+    [(0, 200.3, True), (1767225600, 200.3, True), (0, 200.2999999999, False), (0, 200.3000000001, True)],
+)
+def test_tool_return_visibility_at_predictor_launch(epoch_s: int, probe_offset_s: float, staged: bool) -> None:
     p = spec.spec_parameters()
-    history = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(21))
-    probe = _window((4096, 32, 1), start_s=201)
+    history = tuple(_window((4096, 32, 1), start_s=epoch_s + 10 * i) for i in range(20))
+    latest = _window((4096, 32, 0.1), start_s=epoch_s + 200.2)
+    probe = _window((4096, 32, 1), start_s=epoch_s + probe_offset_s)
 
-    rows = gap.replay(p, (probe, *history), 4, "predictive")
+    rows = gap.replay(p, (probe, *history, latest), 4, "predictive")
+
+    assert rows["staged"].tolist() == [False] * 21 + [staged]
+
+
+def test_rounded_launch_dependency_does_not_hide_return_from_independent_launch() -> None:
+    p = spec.spec_parameters()
+    history = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(20))
+    latest = _window((4096, 32, 0.25), start_s=200)
+    probe = _window((4096, 32, 1), start_s=200)
+
+    rows = gap.replay(p, (probe, *history, latest), 4, "predictive", prediction_s=nextafter(0.25, 0))
 
     assert rows["staged"].tolist() == [False] * 21 + [True]
 
 
-def test_reference_predictor_never_stages_if_long_threshold_is_unreachable() -> None:
+def test_replay_preserves_source_microseconds_when_start_s_cannot_distinguish_them(tmp_path: Path) -> None:
+    rows = []
+    for session, microseconds in (("a", "000004"), ("z", "000003")):
+        timestamp = f"2300-01-01T00:00:00.{microseconds}Z"
+        row = dict(provider="test", session_id=session, current_user_message_count=0, output_tokens=32)
+        rows.extend(
+            [
+                dict(
+                    row,
+                    round_index=0,
+                    input_tokens_total=8160,
+                    current_tool_result_count=0,
+                    tools=[
+                        dict(tool_name="Read", tool_call_id="call", emitted_at=timestamp, result_at=timestamp),
+                    ],
+                ),
+                dict(
+                    row,
+                    round_index=1,
+                    input_tokens_total=12288,
+                    current_tool_result_count=1,
+                    timing_events=[dict(event_type="tool_result", tool_call_id="call")],
+                ),
+            ]
+        )
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    p = spec.spec_parameters()
+    later, earlier = read_tracelab(trace, p.context_limit_tokens).windows
+
+    assert later.start_s == earlier.start_s
+    replayed = gap.replay(p, (later, earlier), 4, "reactive")
+    assert replayed["window"].tolist() == [1, 0]
+
+
+def test_predictor_does_not_stage_when_actual_prefix_has_no_gains() -> None:
     p = spec.spec_parameters()
     windows = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(22))
     rows = gap.replay(p, windows, 0, "predictive")
     assert not rows["staged"].any()
+
+
+def test_predictor_uses_provider_samples_when_reference_crossing_is_unreachable() -> None:
+    p = replace(spec.spec_parameters(), context_limit_tokens=16484)
+    history = tuple(_window((4096, 32, 1), prefix_tokens=8192, start_s=10 * i) for i in range(21))
+    probe = _window((4096, 32, 1), prefix_tokens=8192, start_s=210)
+    probe = replace(probe, resumes=(replace(probe.resumes[0], tools=("Unseen",)),))
+
+    assert gap._reference_threshold(p, 4) is None
+    rows = gap.replay(p, (*history, probe), 4, "predictive")
+
+    assert not rows["predictor_target"].any()
+    assert rows["long"].all()
+    assert rows["staged_used"].tolist() == [False] * 21 + [True]
 
 
 def test_replay_rejects_discontinuous_token_prefix() -> None:
@@ -599,8 +665,10 @@ def test_cli_report_generation_failure_does_not_publish_partial_reports(
     out.mkdir()
     previous = out / "resumes_tracelab.csv"
     previous.write_text("previous")
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("{}\n")
     monkeypatch.setattr(gap, "read_tracelab", lambda *_: TraceLab((), (), (_window((4096, 32, 1)),)))
-    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(tmp_path / "trace.jsonl"), "--output-dir", str(out)])
+    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(out)])
 
     def fail(staged: Path, *_: object, **__: object) -> None:
         (staged / previous.name).write_text("new")
@@ -669,7 +737,14 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
     trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
 
     out = tmp_path / "reports"
-    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(out)])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gap", "--tracelab", str(trace), "--output-dir", str(out),
+            "--stage-mode", "recompute", "--prediction-s", "0.5",
+        ],
+    )
 
     exact_thresholds = gap.exact_thresholds
     computed = {}
@@ -701,4 +776,10 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
         "F-M5_policy_gaps.png",
         "predictor_requirement_tracelab.csv",
         "F-M6_predictor_requirement.png",
+        "gap_run.json",
     }
+    manifest = json.loads((out / "gap_run.json").read_text())
+    assert manifest["input"] == {"name": trace.name, "sha256": sha256_file(trace)}
+    assert manifest["model_revision"] == spec.load_spec()[1]
+    assert manifest["settings"] == {"command": "gap", "params": "spec", "stage_mode": "recompute", "prediction_s": 0.5}
+    assert manifest["reports_sha256"] == {p.name: sha256_file(p) for p in gap.gap_reports.report_paths(out)}

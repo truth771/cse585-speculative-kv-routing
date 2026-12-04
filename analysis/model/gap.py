@@ -17,24 +17,41 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import IntEnum
+from fractions import Fraction
 from functools import partial
 from heapq import heappop, heappush
 from itertools import count
 from math import isfinite
 from numbers import Real
 from pathlib import Path
+from sys import float_info
 from typing import TypedDict
 from zlib import error as ZlibError
 
 import numpy as np
 import pandas as pd
 
-from analysis.model import cost, gap_reports, paths, spec
+from analysis.model import cost, gap_reports, paths, provenance, spec
 from analysis.model.solver import exact_thresholds
-from analysis.model.tracelab import ReplayWindow, ToolResume, read_tracelab
+from analysis.model.tracelab import MICROSECONDS_PER_SECOND, ReplayWindow, ToolResume, read_tracelab
+from common.util import sha256_file
 
 POLICIES = ("upstream_offload", "decode_inline", "reactive", "stage_always", "predictive", "oracle")
 LOSSES = ("misroute_s", "exposed_s", "wasted_s", "queue_s")
+
+_TICKS_PER_SECOND = 10**15
+_TICKS_PER_MICROSECOND = _TICKS_PER_SECOND // MICROSECONDS_PER_SECOND
+
+
+def _event_ticks(seconds: float) -> int:
+    if not isfinite(seconds):
+        raise ValueError("replay event time exceeds the finite clock range")
+    # Interpret floats using their shortest decimal representation before subtracting starts.
+    value = seconds if isinstance(seconds, (int, Fraction)) else float(seconds)
+    return round(Fraction(str(value)) * _TICKS_PER_SECOND)
+
+
+_MAX_CLOCK_TICKS = _event_ticks(float_info.max)
 
 
 @dataclass(frozen=True)
@@ -86,7 +103,7 @@ class _Handle:
     """Track D's transferable prefix until the handle is consumed or expires."""
 
     tokens: int
-    expiry_s: float
+    expiry_tick: int
 
 
 @dataclass
@@ -189,8 +206,11 @@ class _History:
         self._by_tool: dict[str, deque[tuple[int, float]]] = defaultdict(lambda: deque(maxlen=256))
 
     def samples(self, tools: tuple[str, ...]) -> Collection[tuple[int, float]]:
-        if not tools or len(self._global) <= 20 or self._threshold_tokens is None:
+        if not tools or len(self._global) <= 20:
             return ()
+        if self._threshold_tokens is None:
+            # There is no reference label for choosing among tool histories.
+            return self._global
 
         candidates = [self._by_tool[tool] if len(self._by_tool[tool]) > 20 else self._global for tool in tools]
         # Use the same tool history for the length class and its paired wait.
@@ -226,24 +246,24 @@ class _Replay:
         self.force_recompute = force_recompute
         self.cache = _PrefixCache(p)
         self.handles: dict[int, _Handle] = {}
-        self.pending: list[tuple[float, _Event, int, int, Callable[[float], None]]] = []
+        self.pending: list[tuple[int, _Event, int, int, Callable[[int], None]]] = []
         self.order = count()
         self.rows: list[_Row] = []
         self.waste_weights = spec.staging_waste_coefficients(b)
         self.history: dict[str, _History] = {}
         self.threshold_tokens = threshold_tokens
 
-    def schedule(self, time_s: float, kind: _Event, session: int, event: Callable[[float], None]) -> None:
-        if not isfinite(time_s):
+    def schedule(self, tick: int, kind: _Event, session: int, event: Callable[[int], None]) -> None:
+        if tick > _MAX_CLOCK_TICKS:
             raise ValueError("replay event time exceeds the finite clock range")
         # A newly scheduled same-time event still runs after the event that caused it.
-        heappush(self.pending, (time_s, kind, session, next(self.order), event))
+        heappush(self.pending, (tick, kind, session, next(self.order), event))
 
-    def missing(self, session: int, prefix_tokens: int, now_s: float) -> tuple[int, int]:
+    def missing(self, session: int, prefix_tokens: int, now: int) -> tuple[int, int]:
         entry = self.cache.get(session)
         cached_tokens = min(prefix_tokens, entry.tokens) if entry is not None else 0
         handle = self.handles.get(session)
-        covered_tokens = min(prefix_tokens, handle.tokens) if handle and now_s < handle.expiry_s else 0
+        covered_tokens = min(prefix_tokens, handle.tokens) if handle and now < handle.expiry_tick else 0
         return max(0, covered_tokens - cached_tokens), prefix_tokens - max(cached_tokens, covered_tokens)
 
     def _staged_cost(self, r: cost.Resume, work: cost.PrefixWork, exposed_s: float = 0.0) -> cost.Cost:
@@ -255,7 +275,7 @@ class _Replay:
             prefix_transfer_s=work.transfer_s,
         )
 
-    def tool_call(self, window: ReplayWindow, session: int, index: int, now_s: float) -> None:
+    def tool_call(self, window: ReplayWindow, session: int, index: int, now: int) -> None:
         trace = window.resumes[index]
         r = cost.Resume(trace.append_tokens, trace.prefix_tokens, self.b, spec.X_EVAL_TOKENS)
         ready_s = trace.prefix_ready_offset_s
@@ -271,31 +291,31 @@ class _Replay:
             launch_elapsed_s,
         )
         # A window starts at first emission; subsequent calls start at modeled
-        # response completion, so the observed emission span has already elapsed.
-        elapsed_s = ready_s if index else 0.0
-        returns_s = now_s + (max(trace.wait_s, ready_s) - elapsed_s)
+        # response completion, so the observed time to prefix readiness has elapsed.
+        elapsed_ticks = _event_ticks(ready_s) if index else 0
+        return_tick = now + _event_ticks(max(trace.wait_s, ready_s)) - elapsed_ticks
         on_return = partial(self._return, turn)
         if self.policy in ("reactive", "stage_always", "predictive", "oracle") and launch_elapsed_s < trace.wait_s:
-            launch_s = now_s + (launch_elapsed_s - elapsed_s)
-            if launch_s == returns_s:
-                # The queue clock rounded a strictly earlier launch to the return tick.
-                def launch_then_return(time_s: float) -> None:
-                    self._launch(turn, time_s)
-                    self.schedule(time_s, _Event.TOOL_RETURN, session, on_return)
+            launch_tick = now + _event_ticks(launch_elapsed_s) - elapsed_ticks
+            if launch_tick == return_tick:
+                # Preserve the launch dependency in the return's queue slot.
+                def launch_then_return(tick: int) -> None:
+                    self._launch(turn, tick)
+                    self.schedule(tick, _Event.TOOL_RETURN, session, on_return)
 
-                self.schedule(launch_s, _Event.STAGE_LAUNCH, session, launch_then_return)
+                self.schedule(launch_tick, _Event.TOOL_RETURN, session, launch_then_return)
                 return
-            self.schedule(launch_s, _Event.STAGE_LAUNCH, session, partial(self._launch, turn))
-        self.schedule(returns_s, _Event.TOOL_RETURN, session, on_return)
+            self.schedule(launch_tick, _Event.STAGE_LAUNCH, session, partial(self._launch, turn))
+        self.schedule(return_tick, _Event.TOOL_RETURN, session, on_return)
 
-    def _launch(self, turn: _Turn, now_s: float) -> None:
+    def _launch(self, turn: _Turn, now: int) -> None:
         if not 0 < turn.aligned_tokens <= self.p.p_capacity_tokens:
             return
 
         work = cost.prefix_work(
             self.p,
             turn.aligned_tokens,
-            *self.missing(turn.session, turn.aligned_tokens, now_s),
+            *self.missing(turn.session, turn.aligned_tokens, now),
             force_recompute=self.force_recompute,
         )
         if not (work.pulled_tokens or work.recompute_s):
@@ -303,7 +323,7 @@ class _Replay:
         if self.policy == "reactive":
             turn.launch_work = work
             return
-        if self.policy == "predictive" and not self._should_predict_stage(turn, work, now_s):
+        if self.policy == "predictive" and not self._should_predict_stage(turn, work, now):
             return
         if self.policy == "oracle":
             if not turn.long:
@@ -312,7 +332,7 @@ class _Replay:
             miss = cost.prefix_work(
                 self.p,
                 turn.resume.prefix_tokens,
-                *self.missing(turn.session, turn.resume.prefix_tokens, now_s),
+                *self.missing(turn.session, turn.resume.prefix_tokens, now),
             )
             unstaged = cost.offload_cost(self.p, turn.resume, miss.total_s, prefix_transfer_s=miss.transfer_s)
             staged = self._staged_cost(turn.resume, work, turn.exposure_s(work))
@@ -323,9 +343,10 @@ class _Replay:
             self.handles.pop(turn.session, None)
         entry = self.cache.get(turn.session, touch=True)
         turn.stage = _Stage(work, entry.generation if entry is not None else None)
-        self.schedule(now_s + work.total_s, _Event.CACHE_UPDATE, turn.session, partial(self._finish_stage, turn))
+        done_tick = now + _event_ticks(work.total_s)
+        self.schedule(done_tick, _Event.CACHE_UPDATE, turn.session, partial(self._finish_stage, turn))
 
-    def _should_predict_stage(self, turn: _Turn, work: cost.PrefixWork, now_s: float) -> bool:
+    def _should_predict_stage(self, turn: _Turn, work: cost.PrefixWork, now: int) -> bool:
         history = self.history.get(turn.window.provider)
         if history is None:
             return False
@@ -336,7 +357,7 @@ class _Replay:
 
         prefix_tokens = turn.resume.prefix_tokens
         max_append_tokens = cost.max_append_tokens(self.p, prefix_tokens)
-        miss = cost.prefix_work(self.p, prefix_tokens, *self.missing(turn.session, prefix_tokens, now_s))
+        miss = cost.prefix_work(self.p, prefix_tokens, *self.missing(turn.session, prefix_tokens, now))
         waste_s = cost.staging_waste_s(work, *self.waste_weights)
         # Repeated appends have the same route costs but may expose different waits.
         gain_by_append_s: dict[int, float | None] = {}
@@ -368,7 +389,7 @@ class _Replay:
         unstaged_s = cost.offload_cost(self.p, r, miss.total_s, prefix_transfer_s=miss.transfer_s).total_s
         return min(inline_s, unstaged_s) - self._staged_cost(r, work).total_s
 
-    def _finish_stage(self, turn: _Turn, _: float) -> None:
+    def _finish_stage(self, turn: _Turn, _: int) -> None:
         stage = turn.stage
         assert stage is not None
         if stage.joined or stage.survives(self.cache.get(turn.session)):
@@ -376,13 +397,13 @@ class _Replay:
             assert entry is not None
             stage.generation = entry.generation
 
-    def _return(self, turn: _Turn, now_s: float) -> None:
+    def _return(self, turn: _Turn, now: int) -> None:
         r = turn.resume
-        handle_tokens, recompute_tokens = self.missing(turn.session, r.prefix_tokens, now_s)
+        handle_tokens, recompute_tokens = self.missing(turn.session, r.prefix_tokens, now)
         miss = cost.prefix_work(self.p, r.prefix_tokens, handle_tokens, recompute_tokens)
         chosen, offload = self._select_route(turn, miss)
         self._record_return(turn, chosen, offload, handle_tokens, recompute_tokens, miss.total_s)
-        self._schedule_response(turn, offload, now_s + chosen.resume_s)
+        self._schedule_response(turn, offload, now + _event_ticks(chosen.resume_s))
 
     def _select_route(self, turn: _Turn, miss: cost.PrefixWork) -> tuple[cost.Cost, bool]:
         r, stage, session = turn.resume, turn.stage, turn.session
@@ -454,15 +475,15 @@ class _Replay:
                 self.history[turn.window.provider] = _History(self.threshold_tokens)
             self.history[turn.window.provider].observe(trace)
 
-    def _schedule_response(self, turn: _Turn, offload: bool, response_s: float) -> None:
+    def _schedule_response(self, turn: _Turn, offload: bool, response_tick: int) -> None:
         r, trace, session = turn.resume, turn.trace, turn.session
         prompt_tokens = r.prefix_tokens + r.append_tokens
         end_tokens = prompt_tokens + trace.output_tokens
         decode_s = cost.decode_s(self.p, cost.Resume(0, end_tokens, self.b, spec.X_EVAL_TOKENS))
-        done_s = response_s + max(0, trace.output_tokens - 1) * decode_s
+        done_tick = response_tick + _event_ticks(max(0, trace.output_tokens - 1) * decode_s)
         if offload:
-            self.schedule(response_s, _Event.CACHE_UPDATE, session, lambda _: self.cache.put(session, prompt_tokens))
-        self.schedule(done_s, _Event.TURN_START, session, partial(self._finish_turn, turn, offload, end_tokens))
+            self.schedule(response_tick, _Event.CACHE_UPDATE, session, lambda _: self.cache.put(session, prompt_tokens))
+        self.schedule(done_tick, _Event.TURN_START, session, partial(self._finish_turn, turn, offload, end_tokens))
 
     def _counterfactual(self, turn: _Turn, reactive: cost.Cost) -> tuple[float, float, float]:
         work = turn.launch_work
@@ -475,13 +496,13 @@ class _Replay:
         gain_s = reactive.total_s - staged.total_s
         return gain_s, waste_s, gain_s
 
-    def _finish_turn(self, turn: _Turn, offload: bool, end_tokens: int, now_s: float) -> None:
+    def _finish_turn(self, turn: _Turn, offload: bool, end_tokens: int, now: int) -> None:
         if turn.index + 1 == len(turn.window.resumes):
             self.handles.pop(turn.session, None)
             return
         if offload:
-            self.handles[turn.session] = _Handle(end_tokens, now_s + spec.SPEC_HANDLE_TTL_S)
-        self.tool_call(turn.window, turn.session, turn.index + 1, now_s)
+            self.handles[turn.session] = _Handle(end_tokens, now + _event_ticks(spec.SPEC_HANDLE_TTL_S))
+        self.tool_call(turn.window, turn.session, turn.index + 1, now)
 
 
 def _finite_seconds(value: float) -> bool:
@@ -508,6 +529,13 @@ def _validate_windows(p: cost.Parameters, windows: tuple[ReplayWindow, ...]) -> 
             or not window.resumes
         ):
             raise ValueError("replay windows need a provider, a finite start and a nonempty tuple of resumes")
+
+        if window.start_us is not None and (
+            type(window.start_us) is not int
+            or not _finite_seconds(window.start_us)
+            or window.start_us / MICROSECONDS_PER_SECOND != window.start_s
+        ):
+            raise ValueError("replay start microseconds must be an integer matching the start in seconds")
 
         if window.source_order is not None:
             if type(window.source_order) is not int or window.source_order < 0 or window.source_order in source_orders:
@@ -579,9 +607,11 @@ def replay(
 
     Windows start at their first tool emission. On continuation, modeled
     response completion represents prefix readiness and only the remaining
-    observed wait elapses. At equal times, ready cache updates and turn starts
-    precede tool returns, which precede independent stage launches. Source rank
-    breaks ties within an event kind; unranked windows follow in input order.
+    observed wait elapses. The event clock preserves exact source microseconds
+    and rounds direct times and modeled durations to the nearest femtosecond.
+    Within a tick, ready cache updates and turn starts precede tool returns,
+    which precede independent stage launches. Causes still precede their effects.
+    Source rank breaks ties within an event kind; unranked windows follow in input order.
     The free-staging bound excludes prefix refresh, staging waste and queueing.
 
     Args:
@@ -647,14 +677,16 @@ def _run_replay(
 ) -> pd.DataFrame:
     engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens)
     ranked_windows = sorted(windows, key=lambda window: (window.source_order is None, window.source_order))
-    origin_s = min(w.start_s for w in windows)
-    for session, window in enumerate(ranked_windows):
-        engine.schedule(
-            window.start_s - origin_s, _Event.TURN_START, session, partial(engine.tool_call, window, session, 0)
-        )
+    starts = [
+        _event_ticks(window.start_s) if window.start_us is None else window.start_us * _TICKS_PER_MICROSECOND
+        for window in ranked_windows
+    ]
+    origin = min(starts)
+    for session, (window, start) in enumerate(zip(ranked_windows, starts, strict=True)):
+        engine.schedule(start - origin, _Event.TURN_START, session, partial(engine.tool_call, window, session, 0))
     while engine.pending:
-        time_s, _, _, _, event = heappop(engine.pending)
-        event(time_s)
+        tick, _, _, _, event = heappop(engine.pending)
+        event(tick)
     return pd.DataFrame(engine.rows)
 
 
@@ -669,13 +701,15 @@ def main() -> None:
     if not cost.is_nonnegative_seconds(args.prediction_s):
         parser.error("--prediction-s must be finite and nonnegative")
     outputs = gap_reports.report_paths(args.output_dir)
+    manifest = args.output_dir / "gap_run.json"
     try:
-        paths.validate_output_paths((spec.MODEL_SNAPSHOT, args.tracelab), outputs)
+        paths.validate_output_paths((spec.MODEL_SNAPSHOT, args.tracelab), (*outputs, manifest))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    p = spec.spec_parameters()
+    p, revision = spec.load_spec()
     try:
+        trace_sha256 = sha256_file(args.tracelab)
         trace = read_tracelab(args.tracelab, p.context_limit_tokens)
     except (OSError, EOFError, ValueError, ZlibError) as exc:
         parser.error(f"cannot read TraceLab input {args.tracelab}: {exc}")
@@ -708,9 +742,25 @@ def main() -> None:
             force_recompute=force_recompute,
             reference_thresholds=reference_thresholds,
         )
+        staged_reports = gap_reports.report_paths(staged)
+        staged_manifest = staged / manifest.name
+        provenance.write_manifest(
+            staged_manifest,
+            trace=args.tracelab,
+            trace_sha256=trace_sha256,
+            model_revision=revision,
+            settings={
+                "command": "gap",
+                "params": "spec",
+                "stage_mode": args.stage_mode,
+                "prediction_s": args.prediction_s,
+            },
+            reports=staged_reports,
+        )
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        for source, destination in zip(gap_reports.report_paths(staged), outputs, strict=True):
+        for source, destination in zip(staged_reports, outputs, strict=True):
             paths.publish_output(source, destination)
+        paths.publish_output(staged_manifest, manifest)
 
 
 if __name__ == "__main__":
