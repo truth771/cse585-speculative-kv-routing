@@ -104,7 +104,8 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
         assert provenance["n_replayable_resume_turns"] == 3
 
     points = {(r["b"], r["mode"], r["configuration"]): r for r in report["results"]}
-    assert len(points) == 3 * 2 * 3
+    assert len(points) == 2 * 2 * 3
+    assert {b for b, _, _ in points} == {4, 16}  # b=0 never offloads.
     cross = points[4, "pull", "cross_workload"]
     assert cross["by_benchmark"][SWE]["preload_benchmark"] == BROWSE
     assert cross["by_benchmark"][BROWSE]["preload_benchmark"] == SWE
@@ -113,7 +114,6 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert cross["overall"]["n_turns"] == 6
     assert cross["overall"]["n_long"] == 3
     assert points[16, "pull", "in_domain"]["p_threshold"] == pytest.approx(3 / 7)
-    assert points[0, "pull", "in_domain"]["l_star_0_tokens"] is None
 
     swe_cross = cross["by_benchmark"][SWE]["overall"]
     assert swe_cross["base_rate"] == pytest.approx(2 / 3)  # 45 raw + 5 wrapper reaches L*_0.

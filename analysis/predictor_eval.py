@@ -4,7 +4,8 @@ Scores are for tool turns; non-tool turns still update the global wait history.
 A multi-tool turn contributes once to each distinct category on that turn.
 The wait-cover rate uses the empirical median; the report also gives the mean
 empirical probability of covering the warm-up. No wait estimate counts as
-uncovered. Undefined ratios and infinite append thresholds are JSON null.
+uncovered. Undefined ratios are JSON null. Loads where offload never pays
+are omitted.
 Both reports keep the requested ``mode`` and show the actual staging method
 as ``effective_mode``.
 
@@ -333,8 +334,11 @@ def evaluate(
     model = cost.CostModel.load(thresholds_file)
     turns, inputs = _load_eval_turns(traces, manifests, histories, settings)
 
+    # No append is long where offload never pays, and live staging never runs there.
+    loads = [b for b in model.batch_sizes if not math.isinf(model.final_thresholds(b, 0, 0)[0])]
+
     results = []
-    for b in model.batch_sizes:
+    for b in loads:
         for scenario in scenarios:
             point = _point(model, b, scenario)
             for configuration in ("in_domain", "cross_workload", "cold_start"):
@@ -361,14 +365,11 @@ def evaluate(
                         },
                     }
 
-                point_fields = asdict(point)
-                if math.isinf(point.l_star_0_tokens):
-                    point_fields["l_star_0_tokens"] = None
                 results.append(
                     {
                         "b": b,
                         **asdict(scenario),
-                        **point_fields,
+                        **asdict(point),
                         "configuration": configuration,
                         "overall": _metrics(pooled, point.p_threshold),
                         "by_benchmark": by_benchmark,

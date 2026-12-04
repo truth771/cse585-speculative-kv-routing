@@ -268,7 +268,7 @@ Contract with [hardware benchmarking](04_benchmarking.md):
 
 `analysis/predictor_eval.py` replays the predictor over trace files in session and turn order, with the proxy's update timing.
 
-- **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file. `n` is the exact appended segment from `replayer.session.plan_session`.
+- **Labels.** A turn is long if `n >= L*_0(b)` at each `b` in the thresholds file where `L*_0(b)` is finite. `n` is the exact appended segment from `replayer.session.plan_session`.
 - **Decision.** A turn is predicted long if `p_long` is strictly above the threshold, as in `should_stage`. The operating point and every precision-recall curve point use this rule. The operating point is the `p` bound from 01's staging condition when the wait covers the staging time. These are classifier metrics, not live staging outcomes.
 - **Staging scenarios.** Offline traces do not record P cache coverage or D handles. The evaluator reports the operating point for explicit pull and recompute scenarios with configurable missing-prefix counts. Non-tool turns update the global wait history but do not enter the classifier scores.
 - **Configurations.** Each evaluates online on the `eval` half:
@@ -354,7 +354,7 @@ Shutdown waits for sent warm-ups before closing the worker clients.
 
 [`deploy/config.yaml`](../deploy/config.yaml) owns the shipped configuration. `reactive`, `predictive`, `stage_always` and `oracle` need the thresholds file from the [cost model](01_math_model.md). [`proxy/cost.py`](../proxy/cost.py) evaluates the final-route and staging thresholds and rejects objectives other than `completion_time`. The table's `theta_r_tokens` must match the workers' `kv_recompute_threshold`. The three staging policies also need a complete `staging` section.
 
-Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The thresholds file must describe the pinned serving profile and define the desired low-load behavior; the proxy does not infer a missing idle row.
+Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The thresholds file must describe the pinned serving profile and follow the [format in plan 01](01_math_model.md#71-offload-thresholds). The proxy rejects a file whose rows do not start at `b = 0`.
 
 ## Decision log schema
 

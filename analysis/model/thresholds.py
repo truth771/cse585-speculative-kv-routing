@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 import zlib
-from math import sqrt
+from math import isinf, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +34,15 @@ _EXPOSURE_POINTS = (
     (4096, 0, 32768),
 )
 _EXTRAPOLATION_SCOPE = "Roofline extrapolation; VRAM fit not modeled"
+
+
+def _modeled_rows(table: routing_table.RoutingTable) -> list[routing_table.LoadRow]:
+    # Reports cover the modeled loads; the table adds rows for the proxy.
+    return [row for row in table["by_b"] if row["b"] in spec.LOADS]
+
+
+def _reachable(tokens: int | float) -> int | None:
+    return None if isinf(tokens) else int(tokens)
 
 
 def _heatmap(
@@ -183,12 +192,11 @@ def _project_constants(
             / (2 * point.model.parameters * point.link_bytes_per_s)
         )
 
-        for row in table["by_b"]:
+        for row in _modeled_rows(table):
             b = row["b"]
             baseline = cost.Resume(0, x, b, x)
             if is_reference:
-                threshold_tokens = row["l_star_tokens"][ready_index]
-                l_star = None if threshold_tokens == p.context_limit_tokens else threshold_tokens
+                l_star = _reachable(row["l_star_tokens"][ready_index])
             else:
                 (l_star,) = exact_thresholds(point, b, x, x, [0.0])
 
@@ -225,7 +233,7 @@ def _write_projections(
     ]
 
     decode, staging, worked = [], [], []
-    for row in table["by_b"]:
+    for row in _modeled_rows(table):
         b = row["b"]
         long = cost.Resume(x, x, b, x)
         long_inline = cost.inline_cost(p, long)
@@ -261,7 +269,7 @@ def _write_projections(
                     "handle_tokens": handle_tokens,
                     "recompute_tokens": recompute_tokens,
                     "t_miss_s": grid_s[index],
-                    "l_star_tokens": row["l_star_tokens"][index],
+                    "l_star_tokens": _reachable(row["l_star_tokens"][index]),
                     "calculation_scope": "Exact model exposure and crossing; not proxy routing",
                     "c_w_x": row["c_w_x"],
                     "c_w_rc": row["c_w_rc"],
@@ -276,7 +284,11 @@ def _write_projections(
         ("decode", decode),
         ("staging", staging),
     ):
-        pd.DataFrame(rows).to_csv(reports[name], index=False)
+        frame = pd.DataFrame(rows)
+        if "l_star_tokens" in frame:
+            # Keep token counts integral when an unreachable crossing leaves a blank.
+            frame["l_star_tokens"] = frame["l_star_tokens"].astype("Int64")
+        frame.to_csv(reports[name], index=False)
 
     reports["grid"].write_text(routing_table.table_yaml(table), encoding="utf-8", newline="\n")
 

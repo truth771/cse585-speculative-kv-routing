@@ -1,6 +1,7 @@
 """Load routing thresholds and estimate the cost of staging.
 
 Live policies and offline evaluation consume the same validated table.
+The table starts at b = 0 and encodes unreachable thresholds as infinity.
 Interpolation clamps inputs to the published grid and preserves unreachable
 thresholds.
 """
@@ -122,7 +123,9 @@ class CostModel:
     theta_r_tokens: int
     _tau_x_s: float
     _t_x_s_per_token: float
-    _t_rc_s_per_token: float
+    _x_eval_tokens: int
+    _t_rc0_s_per_token: float
+    _t_rc1_s_per_token_per_context_token: float
     _t_miss_grid_s: tuple[float, ...]
     _rows: tuple[_BatchRow, ...]
 
@@ -137,7 +140,8 @@ class CostModel:
             Model with ordered grids and one threshold per time point in each batch row.
 
         Raises:
-            ValueError: If the objective is not ``completion_time`` or the table is invalid.
+            ValueError: If the objective is not ``completion_time``, the rows do
+                not start at b = 0, or the table is otherwise invalid.
             OSError: If the file cannot be read.
         """
         with Path(path).open(encoding="utf-8") as file:
@@ -188,6 +192,8 @@ class CostModel:
 
         batch_sizes = tuple(row.b for row in rows)
         _ordered(batch_sizes, "by_b batch sizes")
+        if batch_sizes[0] != 0:
+            raise ValueError("by_b must start at b=0 so the table defines idle routing")
         _ordered(grid, "t_miss_grid_s")
         if grid[0] != 0:
             raise ValueError("t_miss_grid_s must start at zero")
@@ -199,8 +205,13 @@ class CostModel:
                 raise ValueError(f"l_star_tokens at b={row.b} must be nondecreasing")
 
         t_x_s_per_token = _number(kappa / bandwidth, "transfer seconds per token")
-        t_rc_s_per_token = _number(t_rc0 + t_rc1 * x_eval_tokens, "recompute seconds per token")
-        return cls(batch_sizes, theta_r_tokens, tau_x_s, t_x_s_per_token, t_rc_s_per_token, grid, rows)
+        return cls(batch_sizes, theta_r_tokens, tau_x_s, t_x_s_per_token, x_eval_tokens, t_rc0, t_rc1, grid, rows)
+
+    def _recompute_s(self, recompute_tokens: int, prefix_tokens: int) -> float:
+        # Integrate the per-token fit over the recomputed suffix, which ends
+        # at the prefix and starts recompute_tokens before it.
+        context_tokens = prefix_tokens - recompute_tokens / 2
+        return recompute_tokens * (self._t_rc0_s_per_token + self._t_rc1_s_per_token_per_context_token * context_tokens)
 
     def _prefix_times(self, m_h: int, m_r: int, mode: str = "pull") -> tuple[float, float]:
         if type(m_h) is not int or type(m_r) is not int or m_h < 0 or m_r < 0:
@@ -208,10 +219,13 @@ class CostModel:
         if mode not in ("pull", "recompute"):
             raise ValueError("mode must be pull or recompute")
 
+        # The table assumes the reference prefix; a longer missing span implies a longer prefix.
+        prefix_tokens = max(self._x_eval_tokens, m_h + m_r)
+
         # A pull pays a fixed transfer cost; below the worker cutoff, all missing tokens are recomputed.
         if effective_stage_mode(mode, m_h, self.theta_r_tokens) == "recompute":
-            return 0.0, (m_h + m_r) * self._t_rc_s_per_token
-        return self._tau_x_s + m_h * self._t_x_s_per_token, m_r * self._t_rc_s_per_token
+            return 0.0, self._recompute_s(m_h + m_r, prefix_tokens)
+        return self._tau_x_s + m_h * self._t_x_s_per_token, self._recompute_s(m_r, prefix_tokens)
 
     def final_thresholds(self, b: float, m_h: int, m_r: int) -> tuple[int | float, int | float]:
         """Return the staged and critical-path thresholds in tokens.

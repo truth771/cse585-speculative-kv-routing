@@ -202,11 +202,11 @@ Under `upstream_offload`, $M_h$ is about the last assistant output and $M_r$ is 
 
 **Transfer.** A transfer of $n > 0$ tokens costs $T_x(n) = \tau_x + \kappa n / B_x$. With no transfer, $T_x(0) = 0$.
 
-**Recompute.** P recomputes the $M_r$ tokens at their place in the context, from prefix $X - M_r$ to $X$. Its time is P's chunked prefill with $b = 0$ and $\eta_P$, as in section 2.2. The model uses that exact cost; the [proxy lookup](#71-offload-thresholds) uses a linear per-token fit:
+**Recompute.** P recomputes the $M_r$ tokens at their place in the context, from prefix $X - M_r$ to $X$. Its time is P's chunked prefill with $b = 0$ and $\eta_P$, as in section 2.2. The model uses that exact cost; the [proxy lookup](#71-offload-thresholds) integrates a linear per-token fit over the recomputed positions:
 
-$$T^P_{rc}(m) \approx m\,(t_{rc,0} + t_{rc,1} X)$$
+$$T^P_{rc}(m) \approx m\,\left(t_{rc,0} + t_{rc,1}\left(X - \frac{m}{2}\right)\right)$$
 
-The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$: 24.5 us and 1.53 ns per token of prefix at the experiment point.
+The fit equals the exact cost when $m$ is a whole number of compute-bound prefill chunks, because the attention term sums exactly over any split of the suffix. Otherwise it underestimates. It charges a partial final chunk only its share of one iteration's overhead, and a suffix below about 160 tokens runs memory-bound, where the exact cost is near one full iteration (about 11 ms at the experiment point). The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$: 24.5 us and 1.53 ns per token of prefix at the experiment point.
 
 At a fixed ending context, increasing the recomputed suffix can shift chunk
 boundaries and slightly lower the roofline estimate. The replay keeps that
@@ -476,7 +476,11 @@ recompute:
   t_rc0_s_per_token: 2.45e-5
   t_rc1_s_per_token_per_context_token: 1.53e-9
 t_miss_grid_s: [0.0, 0.02936, 0.35455]
-by_b:
+by_b:                           # One row per integer b from 0 to 16; b = 0, 4 and 16 shown.
+  - b: 0
+    l_star_tokens: [.inf, .inf, .inf]
+    c_w_x: 0.02
+    c_w_rc: 0.31
   - b: 4
     l_star_tokens: [537, 690, 2691]
     c_w_x: 0.20
@@ -487,11 +491,12 @@ by_b:
     c_w_rc: 0.31
 ```
 
-- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as the context limit, which lies outside the legal append range at the evaluation context.
-- The grid covers both the exact time to recompute 40,960 tokens and the proxy's linear approximation on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
+- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as `.inf`. In the spec table every crossing at $b = 0$ is unreachable, so the proxy keeps every resume on D.
+- Rows start at $b = 0$ and cover every integer $b$ up to the largest modeled load, so the proxy reads an observed $b$ from its own row.
+- The grid covers both the exact time to recompute 40,960 tokens and the proxy's recompute estimate on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
 - The spec table uses $\rho_P = 0.2$ for the recompute waste coefficient (section 7.2).
 
-The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $T^P_{rc}(m) = m\,(t_{rc,0} + t_{rc,1} X_{eval})$. It then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, clamping $b$ at the grid ends. The sustained-crossing guarantee applies to exact grid entries at their modeled load and exposure. Interpolation and the linear recompute fit are approximations; in particular, interpolating across a chunk boundary can underestimate the exact threshold.
+The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $X = \max(X_{eval}, m_h + m_r)$: the table assumes the reference prefix, and a longer missing span implies a longer prefix. At the worked points this reproduces the grid's exact times. The proxy then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, and uses the last row for any larger $b$. The sustained-crossing guarantee applies to exact grid entries at their modeled load and exposure. Interpolation and the integrated recompute fit are approximations; in particular, interpolating across a chunk boundary can underestimate the exact threshold.
 
 ### 7.2 Staging condition
 
@@ -518,7 +523,7 @@ When the wait covers the staging time, it reduces to $p > \bar c_w/(1 + \bar c_w
 
 At $\rho_P = 0.5$, $c_{w,rc} = 2.0$ and the recompute bound rises to $p > 0.67$.
 
-The spec table uses $\rho_P = 0.2$ for the staging waste coefficient at both load points. The calibrated table will use $\rho_P$ from `gap.py`'s project replay under `reactive`.
+The spec table uses $\rho_P = 0.2$ for the staging waste coefficient in every row. The calibrated table will use $\rho_P$ from `gap.py`'s project replay under `reactive`.
 
 ### 7.3 Required precision and recall
 
