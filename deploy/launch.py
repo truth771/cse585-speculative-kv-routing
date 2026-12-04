@@ -71,19 +71,28 @@ def kv_transfer_config(cfg: dict[str, Any], kv_role: str) -> dict[str, Any]:
     }
 
 
-def serve_command(cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: list[str]) -> tuple[list[str], dict[str, str]]:
+def serve_command(
+    cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: list[str]
+) -> tuple[list[str], dict[str, str]]:
+    """Build the worker command without allowing flags to override model identity."""
     model = cfg["model"]
+    serve_args = cfg["vllm"].get("serve_args") or {}
+    extra_args = [str(arg) for arg in cfg["vllm"].get("extra_args") or []]
+    identity_flags = {"--model", "--revision", "--tokenizer", "--tokenizer-revision", "--served-model-name"}
+    for arg in (*(f"--{key}" for key in serve_args), *extra_args):
+        if arg.split("=", 1)[0].replace("_", "-") in identity_flags:
+            raise ValueError(f"{arg} conflicts with the configured model identity")
+
     host = instance_host(cfg, inst)
     argv = vllm_executable() + [
         "serve", model["name"],
+        "--revision", model["revision"],
+        "--tokenizer-revision", model["revision"],
         "--host", host,
         "--port", str(inst["port"]),
         "--served-model-name", model["served_name"],
-        "--max-model-len", str(model["max_model_len"]),
     ]
-    if revision := model.get("revision"):
-        argv += ["--revision", revision]
-    for key, value in (cfg["vllm"].get("serve_args") or {}).items():
+    for key, value in serve_args.items():
         if value is None:
             continue
         if value is True:
@@ -92,7 +101,7 @@ def serve_command(cfg: dict[str, Any], name: str, inst: dict[str, Any], gpus: li
             argv.append(f"--no-{key}")
         else:
             argv += [f"--{key}", str(value)]
-    argv += [str(a) for a in cfg["vllm"].get("extra_args") or []]
+    argv += extra_args
     if inst.get("kv_role"):
         argv += ["--kv-transfer-config", json.dumps(kv_transfer_config(cfg, inst["kv_role"]), separators=(",", ":"))]
 

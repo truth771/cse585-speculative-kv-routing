@@ -19,10 +19,11 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from common.config import REPO_ROOT
+from common.config import VERSIONS_LOCK
+from common.config import read_model_pin as read_model_pin
 from common.util import git_commit
 
-LOCK = REPO_ROOT / "deploy" / "versions.lock"
+LOCK = VERSIONS_LOCK
 
 
 def _run(cmd: list[str]) -> str | None:
@@ -40,31 +41,6 @@ def read_lock(path: Path = LOCK) -> dict[str, str]:
             name, version = line.split("==", 1)
             pins[name.strip()] = version.strip()
     return pins
-
-
-def read_model_pin(path: Path = LOCK) -> tuple[str, str]:
-    """Return the model pinned in the versions lock.
-
-    The lock holds one line ``model: <repo_id>@<revision>``. ``read_lock``
-    ignores it because it has no ``==``.
-
-    Args:
-        path: The versions lock file.
-
-    Returns:
-        ``(repo_id, revision)``, such as ``("Qwen/Qwen3-1.7B", "70d244cc...")``.
-
-    Raises:
-        ValueError: If the lock has no model line, or the line lacks a repo or a revision.
-    """
-    for line in path.read_text().splitlines():
-        line = line.split("#", 1)[0].strip()
-        if line.startswith("model:"):
-            repo_id, sep, revision = line.removeprefix("model:").strip().partition("@")
-            if not sep or not repo_id or not revision:
-                raise ValueError(f"malformed model pin in {path}: {line!r}")
-            return repo_id, revision
-    raise ValueError(f"no model pin in {path}")
 
 
 def installed(name: str) -> str | None:

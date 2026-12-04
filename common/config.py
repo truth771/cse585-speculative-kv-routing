@@ -14,9 +14,32 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "deploy" / "config.yaml"
+VERSIONS_LOCK = REPO_ROOT / "deploy" / "versions.lock"
 
 # Response header the proxy sets to say where a request ran (e.g. "P>D").
 ROUTE_HEADER = "x-agentic-route"
+
+
+def read_model_pin(path: Path = VERSIONS_LOCK) -> tuple[str, str]:
+    """Return the model repository and revision from the versions lock.
+
+    Args:
+        path: The lock containing a ``model: <repo_id>@<revision>`` entry.
+
+    Returns:
+        The repository ID and revision as a pair.
+
+    Raises:
+        ValueError: If the model entry is missing or malformed.
+    """
+    for line in path.read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("model:"):
+            repo_id, sep, revision = line.removeprefix("model:").strip().partition("@")
+            if not sep or not repo_id or not revision:
+                raise ValueError(f"malformed model pin in {path}: {line!r}")
+            return repo_id, revision
+    raise ValueError(f"no model pin in {path}")
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
@@ -66,29 +89,20 @@ def apply_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[st
 
 
 def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> dict[str, Any]:
-    """Load, apply overrides, resolve the model profile. Overrides of
-    ``model.*`` apply after the profile is resolved, so they win over it."""
-    overrides = list(overrides or [])
-    late = [o for o in overrides if o.strip().startswith("model.")]
-    early = [o for o in overrides if o not in late]
-    cfg = resolve(apply_overrides(load_yaml(path or DEFAULT_CONFIG), early))
-    return apply_overrides(cfg, late)
+    """Load the settings, apply overrides, and resolve the pinned model."""
+    return resolve(apply_overrides(load_yaml(path or DEFAULT_CONFIG), overrides))
 
 
 def resolve(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Fill derived fields: the active model profile becomes ``cfg['model']``.
-    A config that already has a resolved ``model`` for its profile (a run's
-    saved config.yaml) keeps it, including any ``model.*`` overrides."""
+    """Apply the model lock and validate the model identity in resolved configs."""
     out = copy.deepcopy(cfg)
-    profiles = out.get("models", {})
-    profile = out.get("profile")
-    if isinstance(out.get("model"), dict) and out["model"].get("profile") == profile:
-        return out
-    if profile is not None:
-        if profile not in profiles:
-            raise KeyError(f"profile {profile!r} not in models: {sorted(profiles)}")
-        out["model"] = copy.deepcopy(profiles[profile])
-        out["model"]["profile"] = profile
+    model = out.get("model")
+    if not isinstance(model, dict):
+        raise ValueError("configuration must contain a model mapping")
+    name, revision = read_model_pin()
+    for key, value in (("name", name), ("revision", revision)):
+        if model.setdefault(key, value) != value:
+            raise ValueError(f"model.{key} must match {VERSIONS_LOCK.name}")
     return out
 
 

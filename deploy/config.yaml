@@ -1,14 +1,13 @@
 # One config for deploy, proxy, replayer and analysis.
-# Override any key on the command line: --set replay.latency_scale=0.5
+# Override run settings on the command line: --set replay.latency_scale=0.5
 # Every run writes the resolved copy to runs/<run_id>/config.yaml.
 
 deployment: pd          # pd | colocated | single
 
 model:
-  name: Qwen/Qwen3-1.7B
-  revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+  # Repository and revision come from versions.lock.
   served_name: qwen
-  max_model_len: 40960
+  max_model_len: 40960                 # replay budget; workers use the model default
 
 vllm:
   # Passed to `vllm serve` on every instance. Must be identical across

@@ -394,7 +394,7 @@ The validator asserts:
 
 ### Qwen3 continuity tests
 
-Tokenizer tests in `tests/test_tokens_plan.py` use `Qwen/Qwen3-1.7B` at the pinned revision.
+Tokenizer tests in `tests/test_tokens_plan.py` use `Qwen/Qwen3-1.7B` at the revision pinned in `deploy/versions.lock`.
 
 | Test | Property |
 |---|---|

@@ -187,6 +187,8 @@ def build_plans(opts: ReplayOptions) -> tuple[list[SessionPlan], dict[str, Any]]
     report = {
         "sessions_file": str(opts.sessions_file),
         "sessions_file_sha256": sha256_file(opts.sessions_file),
+        "tokenizer": opts.tokenizer,
+        "tokenizer_revision": opts.tokenizer_revision,
         "n_in_file": len(sessions),
         "n_planned": len(plans),
         "n_dropped": len(dropped),

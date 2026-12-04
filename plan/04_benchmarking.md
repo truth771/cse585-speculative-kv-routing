@@ -152,7 +152,7 @@ Pod time:
 | `deploy/slurm/run.sbatch`, `deploy/launch_colocated.sh` | Delete. |
 | `deploy/launch_pd.sh` | Remove the `srun` instructions from the header comment. |
 | `deploy/launch.py` | Stop passing `--max-model-len`. Apply per-instance `serve_args`. Start the instances of a deployment in order, each after the previous one is healthy. Add a `restart` helper. Add a GPU telemetry poller (`nvidia-smi dmon` to `metrics/gpu.csv`). Point `start_router` at plan 03's proxy. Remove the Exclusive Process mode text. |
-| `deploy/config.yaml` | One pinned `Qwen/Qwen3-1.7B` model entry. Keep `max_model_len: 40960` only as the replayer's truncation budget. Deployments `pd` and `single`. Apply [Server settings](#server-settings). Move machine-specific values into overlays. |
+| `deploy/config.yaml` | Read the serving model from `deploy/versions.lock`. Use `max_model_len: 40960` as the replayer's truncation budget. Apply [Server settings](#server-settings) to the `pd` and `single` deployments. Keep machine-specific values in overlays. |
 | `common/config.py` | Add `--env NAME` and per-instance `serve_args`. |
 | `deploy/run.py` | Add `--env`, the state reset and the experiment and workload tags in the run ID. |
 | `deploy/capture_env.py` | Replace `slurm_job_id` with the env name, `RUNPOD_POD_ID`, `BENCH_IMAGE` and the hardware facts above. Parse effective vLLM settings from worker logs: block size, KV capacity, maximum model length, prefix caching, extensible KV cache, `max-num-batched-tokens` and UCX transport. |
@@ -198,7 +198,7 @@ In bidirectional mode, D keeps a finished request's blocks so P can pull them la
 | flashinfer-python | 0.7.3 | Required by vLLM 0.34.0 |
 | NIXL | 1.5.2 | vLLM does not pin it. Use the `nixl-cu12` or `nixl-cu13` variant that matches torch's CUDA build. |
 | Python | 3.12 | |
-| `Qwen/Qwen3-1.7B` | `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` | The line `model: Qwen/Qwen3-1.7B@<revision>`, read by `deploy.capture_env.read_model_pin()` |
+| `Qwen/Qwen3-1.7B` | `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` | The line `model: Qwen/Qwen3-1.7B@<revision>`, read by `common.config.read_model_pin()` |
 
 ### Bring-up check
 

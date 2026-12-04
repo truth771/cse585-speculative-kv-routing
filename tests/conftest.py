@@ -11,8 +11,7 @@ import pytest
 import uvicorn
 import yaml
 
-from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, resolve
-from deploy.capture_env import read_model_pin
+from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, read_model_pin, resolve
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
 TOKENIZER, TOKENIZER_REVISION = read_model_pin()

@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from analysis.metrics import prom_parse
+from analysis.model.spec import load_spec
 from common.config import REPO_ROOT, apply_overrides, load_config
 from common.util import read_jsonl
 from deploy import launch, run
@@ -46,9 +47,11 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles():
 
     assert p_env["CUDA_VISIBLE_DEVICES"] == "3" and d_env["CUDA_VISIBLE_DEVICES"] == "5"
     assert (p_env["VLLM_NIXL_SIDE_CHANNEL_PORT"], d_env["VLLM_NIXL_SIDE_CHANNEL_PORT"]) == ("5600", "5601")
-    model, revision = read_model_pin()
-    assert model in p_argv and model in d_argv
-    assert _args_after(p_argv, "--revision") == _args_after(d_argv, "--revision") == revision
+    name, revision = read_model_pin()
+    for argv in (p_argv, d_argv):
+        assert argv[argv.index("serve") + 1] == name
+        assert _args_after(argv, "--revision") == _args_after(argv, "--tokenizer-revision") == revision
+        assert "--max-model-len" not in argv
     p_kv = json.loads(_args_after(p_argv, "--kv-transfer-config"))
     d_kv = json.loads(_args_after(d_argv, "--kv-transfer-config"))
     assert (p_kv["kv_role"], d_kv["kv_role"]) == ("kv_producer", "kv_consumer")
@@ -57,13 +60,7 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles():
         assert kv["kv_load_failure_policy"] == "fail"
         assert kv["kv_connector_extra_config"]["bidirectional_kv_xfer"] is True
     # Identical serving knobs on both instances.
-    for flag in (
-        "--max-num-batched-tokens",
-        "--block-size",
-        "--gpu-memory-utilization",
-        "--generation-config",
-        "--max-model-len",
-    ):
+    for flag in ("--max-num-batched-tokens", "--block-size", "--gpu-memory-utilization", "--generation-config"):
         assert _args_after(p_argv, flag) == _args_after(d_argv, flag)
     assert "--enable-prompt-tokens-details" in p_argv and "--enable-per-request-metrics" in d_argv
 
@@ -80,6 +77,15 @@ def test_gpu_index_beyond_allocation_is_an_error():
     cfg = load_config(overrides=["deployment=pd"])
     with pytest.raises(ValueError, match="GPU index 1"):
         launch.serve_command(cfg, "D", cfg["deployments"]["pd"]["instances"]["D"], ["0"])
+
+
+@pytest.mark.parametrize(
+    "override", ["vllm.extra_args=['--tokenizer-revision=other']", "vllm.serve_args.revision=other"]
+)
+def test_worker_args_cannot_override_the_model_identity(override):
+    cfg = load_config(overrides=[override])
+    with pytest.raises(ValueError, match="conflicts with the configured model identity"):
+        launch.serve_command(cfg, "P", cfg["deployments"]["pd"]["instances"]["P"], ["0", "1"])
 
 
 @pytest.mark.parametrize(("gpus", "index"), [(["0"], 1), (["0", "1"], -1), ([], -1)])
@@ -331,10 +337,15 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
     assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
 
 
-def test_default_model_matches_pin():
-    model = load_config()["model"]
-    assert (model["name"], model["revision"]) == read_model_pin()
-    assert model["max_model_len"] == 40960
+def test_deployment_defaults_match_spec_model():
+    cfg = load_config()
+    spec, revision = load_spec()
+    assert cfg["model"]["revision"] == revision
+    assert cfg["model"]["max_model_len"] == spec.context_limit_tokens
+    assert cfg["vllm"]["serve_args"]["max-num-batched-tokens"] == spec.budget_tokens
+    assert cfg["vllm"]["serve_args"]["block-size"] == spec.block_tokens
+    connector = cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]
+    assert connector["kv_recompute_threshold"] == spec.recompute_threshold_tokens
 
 
 def test_capture_env_never_needs_a_gpu(tmp_path):
@@ -405,6 +416,12 @@ def test_model_override_survives_saving_resolved_config(tmp_path: Path) -> None:
     saved = tmp_path / "config.yaml"
     saved.write_text(yaml.safe_dump(cfg))
     assert load_config(saved)["model"]["max_model_len"] == 4096
+
+
+@pytest.mark.parametrize("key", ["name", "revision"])
+def test_model_identity_must_match_lock(key):
+    with pytest.raises(ValueError, match=rf"model\.{key} must match"):
+        load_config(overrides=[f"model.{key}=different"])
 
 
 def test_model_pin_is_read_with_trailing_comment(tmp_path):

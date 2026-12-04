@@ -8,9 +8,9 @@ appending, so every request's prompt is an exact token prefix of the next one
     after each turn: + generated IDs (from vLLM) + observation segment
     observation segment = end-of-turn + wrapped observations + assistant header
 
-The wrapper text is discovered by rendering the tokenizer's own chat template
-with placeholder strings. Replay keeps past generation prompts unchanged,
-including the empty reasoning block that Qwen3 adds when thinking is off.
+The wrapper text comes from the tokenizer's chat template with thinking
+disabled. Keep each generation prompt in the token history: rerendering a
+completed conversation can remove earlier generation-only template tokens.
 """
 
 from __future__ import annotations
@@ -76,13 +76,17 @@ class FillerSource:
 
 
 class ChatTokenizer:
-    """Render append-only replay prompts and count tokens with thinking off."""
+    """Render append-only prompts with the serving model's tokenizer."""
 
     def __init__(
-        self, name_or_path: str, filler_corpus: str | Path | None = None, filler_seed: int = 0,
-        *, revision: str | None = None,
+        self,
+        name_or_path: str,
+        filler_corpus: str | Path | None = None,
+        filler_seed: int = 0,
+        *,
+        revision: str | None = None,
     ) -> None:
-        """Load the selected tokenizer revision and initialize deterministic filler."""
+        """Load the tokenizer from a repository revision or a local path."""
         from transformers import AutoTokenizer
 
         self.name = name_or_path
@@ -106,7 +110,9 @@ class ChatTokenizer:
         out |= set(getattr(self.hf, "added_tokens_decoder", {}).keys())
         return out
 
-    def _render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool) -> str:
+    def _render(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
+    ) -> str:
         return self.hf.apply_chat_template(
             messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=False
         )
