@@ -28,7 +28,7 @@ flowchart LR
     C -.-> CAL
     CAL -.->|fitted parameters| TH
     CAL -.->|fitted parameters| G
-    PT[(Project traces, 02)] -.-> G
+    PT[(Held-out project traces, 03)] -.-> G
     G -.->|project reactive replay| TH
     EX[(Experiment results, 04)] -.-> G
 ```
@@ -81,11 +81,11 @@ A resume is the request that follows a tool return.
 | $Q_P, \rho_P$ | Queueing delay and utilization of P | Section 2.6 |
 | $\epsilon_x$ | Fractional slowdown of D's iterations while a NIXL transfer reads or writes D's memory | Measured (04) |
 | **Workload, per resume $i$** | | |
-| $L_i$ | Append tokens: the tool output plus its chat-template wrapper | Traces |
-| $W_i$ | Tool wait: from the end of the tool call to the tool return | Traces |
+| $L_i$ | Tokens in the replayed observation segment, including its chat-template wrapper | Section 8.1 |
+| $W_i$ | Wait applied between an assistant turn and its resume | Section 8.1 |
 | $X_i$ | Session context held by D at the tool call | Traces |
 | $d_i$ | Tokens of the next assistant output | Traces |
-| $b$ | Decode batch on D: requests past their first token, excluding the resuming session (the victims) | Plan 03's `load` records |
+| $b$ | Decode batch on D: requests past their first token, excluding the resuming session (the victims) | Plan 03's decision logs |
 | $\bar X$ | Mean context length of the victims | Replay logs |
 | $p_L$ | Share of resumes with $L \ge L^*_0$ | Traces |
 | **Prefix state, per resume $i$** | | |
@@ -345,24 +345,22 @@ The hardware gate must measure the actual route comparison.
 
 ## 4 Validation against measurements
 
-Plan 04 owns how each quantity is measured. Validation uses the A40 measurements only.
+Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validation uses the A40 measurements.
 
 ### 4.1 Parameters that must be measured
 
-Grid points satisfy $X + n \le 40{,}960$ and $b \bar X \le K_D$.
-
-| Symbol | Quantity | Points the fit needs |
+| Symbol | Quantity | Source |
 |---|---|---|
-| $T_{dec}(b, \bar X)$ | Decode iteration time | $b \in \{1, 4, 16, 32, 64\}$, $\bar X \in \{2\text{k}, 8\text{k}, 32\text{k}\}$ |
-| $T_{it}(n, X, b)$ | Mixed iteration time | $n \in \{64, 256, 1\text{k}, C-b\}$, the same $b$ and $X$ |
-| $T^P_{it}(n, X, 0)$, $t_{rc,0}$, $t_{rc,1}$ | Prefill with a prefix hit, and the recompute fit | $n \in \{256, 2\text{k}, 8\text{k}, 16\text{k}, 32\text{k}\}$, $X \in \{0, 8\text{k}, 24\text{k}\}$ |
+| $T_{dec}(b, \bar X)$ | Decode iteration time | Decode sweep |
+| $T_{it}(n, X, b)$ | Mixed iteration time | Interference sweep |
+| $T^P_{it}(n, X, 0)$, $t_{rc,0}$, $t_{rc,1}$ | Prefill with a prefix hit and the recompute fit | Prefill sweep |
 | $\beta$, $K_P$, $K_D$ | Block size and KV capacity | Startup log |
-| $\tau_x, B_x$ | Transfer time in both directions | $n \in \{64, 1\text{k}, 8\text{k}, 32\text{k}\}$ tokens |
+| $\tau_x, B_x$ | Transfer time in both directions | Transfer sweep |
 | $T_{rt}$ | Extra time of the two-hop offload path | Offload of a tiny append |
-| $\epsilon_x$ | Slowdown of D's iterations during a transfer | $b = 16$, transfers of 8k and 32k |
-| $T_{miss}(M_h, M_r)$ | Resume TTFT of a pull on return after `D`-routed turns, and of the staged route | $M_h \approx 1\text{k}$; $M_r \in \{0, 4\text{k}, 16\text{k}\}$; $b \in \{0, 16\}$ |
-| $Q_P(\rho_P)$, $v_S$ | P queueing delay against utilization | $\rho_P$ from 0.2 to 0.9 |
-| Retention | Whether a staged prefix is still reused after a wait $W$ | $W \in \{1, 10, 60\}$ s |
+| $\epsilon_x$ | Slowdown of D's iterations during a transfer | Transfer interference sweep |
+| $T_{miss}(M_h, M_r)$ | Exposed prefix refresh on the resume path | Resume-by-route sweep |
+| $Q_P(\rho_P)$, $v_S$ | P queueing delay against utilization | P queueing sweep |
+| Retention | Whether a staged prefix is still reused after a wait $W$ | Retention sweep |
 | $t_{pred}$ | Predictor latency | From plan 03 |
 
 ### 4.2 Comparisons
@@ -491,7 +489,7 @@ by_b:                           # One row per integer b from 0 to 16; b = 0, 4 a
     c_w_rc: 0.31
 ```
 
-- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as `.inf`. In the spec table every crossing at $b = 0$ is unreachable, so the proxy keeps every resume on D.
+- `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as `.inf`. Every spec crossing at $b = 0$ is unreachable, so threshold-based policies keep valid resumes on D at that load.
 - Rows start at $b = 0$ and cover every integer $b$ up to the largest modeled load, so the proxy reads an observed $b$ from its own row.
 - The grid covers both the exact time to recompute 40,960 tokens and the proxy's recompute estimate on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
 - The spec table uses $\rho_P = 0.2$ for the recompute waste coefficient (section 7.2).
@@ -523,7 +521,7 @@ When the wait covers the staging time, it reduces to $p > \bar c_w/(1 + \bar c_w
 
 At $\rho_P = 0.5$, $c_{w,rc} = 2.0$ and the recompute bound rises to $p > 0.67$.
 
-The spec table uses $\rho_P = 0.2$ for the staging waste coefficient in every row. The calibrated table will use $\rho_P$ from `gap.py`'s project replay under `reactive`.
+The spec table uses $\rho_P = 0.2$ for the staging waste coefficient in every row. For calibration, use the measured parameters and provisional coefficients to replay `reactive` on the project workload. Replace the provisional staging waste coefficients using the resulting $\rho_P$. The reactive route uses the routing thresholds alone, so it can run before the staging coefficients are finalized.
 
 ### 7.3 Required precision and recall
 
@@ -573,16 +571,16 @@ Workload data enters aggregates as weights and figures as overlays.
 
 ### 8.1 Project traces
 
-Plan 02's session JSONL (`traces/schema.py`) is the only source of workload values at the experiment point:
+Use [plan 04's verified held-out replay inputs](04_benchmarking.md#replay) for the project workloads.
 
 | Quantity | Source |
 |---|---|
 | $L$ | The turn's appended segment from `replayer.session.plan_session`, the same value plan 03 uses as `n` |
-| $W$ | The wait the replayer applies, from `replayer/latency.py` |
-| $d$ | `Turn.assistant_len_tokens` |
-| $X$ | `initial_len_tokens` plus the appended segments and assistant outputs before the tool call |
+| $W$ | Recorded between-call wait from the accepted trace, applied at the experiment's replay scale |
+| $d$ | The next request's generation length in the replay plan, including the final request when applicable |
+| $X$ | The planned prompt length before the observation segment, including the assistant generation that caused the tool call |
 | $M_h$, $M_r$ | `gap.py`'s replay through each policy's routing (section 6) |
-| $b$, $\bar X$ | Plan 04's `load` records at the load points $b = 4$ and $b = 16$ |
+| $b$, $\bar X$ | Decode load from proxy decision and load records, and mean context length from overlapping victim requests |
 
 SWE-bench Verified and BrowseComp-Plus are analysed separately, on the evaluation halves of plan 03's split.
 
@@ -704,9 +702,9 @@ The project evaluation still needs:
 
 1. Fit `runs/model/params_a40.yaml` using the A40 microbenchmarks. Check the
    fit against section 4.2 and document any interpolation used.
-2. Replay project traces, including the serving predictor scores. Regenerate
-   the routing YAML with the calibrated parameters and the replayed $\rho_P$.
-   Restate the gate predictions with calibrated values.
+2. Replay the held-out traces under `reactive` and publish the calibrated
+   routing table with the resulting $\rho_P$. Evaluate the serving predictor
+   against the published table and restate the gate predictions with calibrated values.
 3. Use E1 results to compare predicted and measured policy costs and rankings.
 
 ## Open questions

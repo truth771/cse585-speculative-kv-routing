@@ -43,27 +43,7 @@ Docstrings use the Google style. Code inside a docstring uses double backticks, 
 
 **Class docstrings.** They state what an instance represents and its invariants. Dataclasses and configuration classes list public fields under `Attributes:`.
 
-```python
-def final_thresholds(b: float, m_h: int, m_r: int) -> tuple[int, int]:
-    """Return the offload thresholds for one resume.
-
-    Implements the thresholds in ``plan/01_math_model.md`` from the loaded
-    thresholds file. ``b`` is interpolated linearly on the file's grid and
-    clamped at its ends.
-
-    Args:
-        b: D requests past their first token at the routing decision.
-        m_h: Missing tokens that D's handle covers, which P pulls.
-        m_r: Missing tokens without a handle, which P recomputes.
-
-    Returns:
-        ``(L*_0, L*)`` in tokens: the threshold for a staged prefix and the
-        threshold when ``m_h`` and ``m_r`` are on the critical path.
-
-    Raises:
-        ValueError: If ``m_h`` or ``m_r`` is negative.
-    """
-```
+The proxy cost module's `CostModel.final_thresholds` documents units, return values and validation. [Proxy cost module](../proxy/cost.py)
 
 ### Comments
 

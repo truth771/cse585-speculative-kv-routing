@@ -10,7 +10,7 @@ This plan states the problem, the global decisions, and how the workstreams fit 
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
 | [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
 
-The proposal is [proposal/proposal.md](proposal/proposal.md).
+The [original proposal](proposal/proposal.md) records the initial scope. The workstream plans define the current scope.
 
 ## Problem and thesis
 
@@ -27,15 +27,19 @@ An agent session alternates model turns with tool calls, and each tool result is
 ```mermaid
 flowchart LR
     subgraph capture["Trace capture on the 4090 host (02)"]
-        T[Benchmark tasks] --> H[mini-SWE-agent in sandbox]
+        T[Benchmark tasks] --> H[mini-SWE-agent on host]
+        H -->|tool commands| SB[Task sandbox]
         H <--> V1[Single vLLM instance]
         H --> R[Raw traces]
-        R --> C[Converter]
+        R --> C[Converter and validator]
     end
 
-    C --> J[(Session trace JSONL)]
+    C --> J[(Accepted session JSONL)]
+    J --> SP["Train/eval split (03)"]
+    SP --> E[(Held-out sessions)]
+    SP -->|training history| PO
 
-    subgraph experiment["Experiments on the 4090 host and RunPod 2xA40 (04)"]
+    subgraph experiment["Replay benchmarks on 2xA40 (04)"]
         RP[Replayer] --> PX
         subgraph policies["Proxy (03)"]
             PX[Extended vLLM proxy] --- PO[Policy and predictor]
@@ -46,10 +50,11 @@ flowchart LR
         PX --> L[Logs and metrics]
     end
 
-    J --> RP
-    J --> M["Cost model (01)"]
+    E --> RP
+    E --> M["Cost model (01)"]
     M -->|thresholds and staging condition| PO
-    L -->|measured parameters| M
+    MIC["A40 microbenchmarks (04)"] -->|calibration measurements| M
+    L -->|observed routes and timing| M
 ```
 
 Tools run only during capture. Experiments replay recorded token lengths and tool waits.
@@ -57,7 +62,7 @@ Tools run only during capture. Experiments replay recorded token lengths and too
 ## Global decisions
 
 - **Model:** `Qwen/Qwen3-1.7B`, pinned to a Hugging Face revision. It is the only model, used for capture, gates and every experiment.
-- **Thinking:** off on every request (`enable_thinking: false`).
+- **Thinking:** capture disables thinking with `enable_thinking: false`. Replay uses token-ID prompts with the matching chat template.
 - **Context:** vLLM's default maximum model length, 40,960 tokens, with no rope scaling.
 - **Workloads:** SWE-bench Verified and BrowseComp-Plus, each a deterministic subset.
 - **Inference engine:** vLLM 0.34.0. Serving versions and the model revision are pinned in `deploy/versions.lock`. Capture uses the same version.
@@ -68,7 +73,7 @@ Tools run only during capture. Experiments replay recorded token lengths and too
 
 ## Workstreams and interfaces
 
-The math model, traces and policies proceed in parallel. Benchmarking needs the policies and the traces.
+The model, trace capture, proxy, and synthetic benchmarks can be developed in parallel. Project replay uses accepted traces and the policy split. Timed E1 runs use calibrated thresholds from the A40 microbenchmarks.
 
 | Plan | Goal |
 |---|---|
@@ -82,8 +87,9 @@ Each artifact has one owner, whose plan or code defines its format.
 | Artifact | Owner | Consumers |
 |---|---|---|
 | Cost equations, parameter list, `analysis/model/thresholds.yaml` | 01 | 03, 04 |
-| Session trace JSONL and coverage report | 02 | 01, 03, 04 |
-| Proxy, policies, predictor, history files | 03 | 04 |
+| Accepted session JSONL, validation and coverage reports | 02 | 03, 04 |
+| Train/eval manifest, held-out sessions and training history | 03 | 01, 04 |
+| Proxy, policies and decision logs | 03 | 04 |
 | Microbenchmark measurements, gate verdicts, experiment results | 04 | 01, 03 |
 
 ## Gates
@@ -94,8 +100,9 @@ A gate failure stops dependent work. A fallback that changes a global decision n
 |---|---|
 | P/D transfer in both directions, prefix caching across turns, and early-staged reuse under load on the A40s | [04](04_benchmarking.md) |
 | Decode interference from long appends is measurable on the A40s | [04](04_benchmarking.md), predicted in [01](01_math_model.md) |
-| Staging during the tool wait beats `reactive` measurably | [04](04_benchmarking.md), predicted in [01](01_math_model.md) |
-| Captured traces contain enough replayable long tool outputs | [02](02_agent_traces.md) |
+| G3: Captured traces contain enough replayable long tool outputs | [02](02_agent_traces.md#coverage-and-expansion) |
+
+The [staging-gain check](04_benchmarking.md#g5-staging-gain) tests a model prediction. Its verdict is reported either way and E1 proceeds when the blocking gates pass.
 
 ## Priorities
 

@@ -257,10 +257,10 @@ A turn with several tool observations takes the maximum `p_long` and the wait CD
 It builds history only from replayable training turns, using the [predictor's history format](../proxy/predictor.py).
 The manifest binds both halves to the source trace, planner inputs, training history, and any held-out export.
 
-Contract with [hardware benchmarking](04_benchmarking.md):
+Contract for project workload runs with [hardware benchmarking](04_benchmarking.md#replay):
 
-- Every run must replay the `eval` half from `split.json`, for every policy. Benchmarking must verify the export against `eval_sha256`.
-- A preloaded `predictive` run uses the same manifest's `history.jsonl`. Benchmarking must verify `history_sha256` and record the applicable input digests with the run.
+- Generate the held-out export with `--eval-jsonl`. The split tool requires unique session IDs in the accepted source. The manifest binds the export and training history to the same source and planner settings.
+- Every policy replays the `eval` half from `split.json`. A preloaded `predictive` run uses the same manifest's `history.jsonl`. Plan 04 owns verification and run provenance.
 - Preloaded waits are multiplied by `replay.latency_scale`, matching the replayer's wait scaling.
 - With `predictor.history_file` unset, the predictor starts empty and learns online.
 
@@ -360,9 +360,9 @@ Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that s
 
 [`proxy/records.py`](../proxy/records.py) defines the `proxy.jsonl` schema and reason codes.
 Tool-call records keep ground truth for evaluation and record the load and cutoff at the staging decision.
-The load and cutoff can differ from the resume's.
+Use the tool-call values when evaluating that decision. The load and cutoff can differ from the resume's.
 Staging records report unused local compute separately from unused transfer. Worker cache-hit usage combines local hits
-and external KV transfers, so it cannot attribute waste to a specific pull.
+and external KV transfers, so it cannot attribute waste to a specific pull. An unavailable transfer count is recorded as null.
 
 The run-level `proxy_drained` event confirms shutdown finished warm-ups and closed worker I/O.
 Benchmarking must check it for the current run before accepting final metrics.
