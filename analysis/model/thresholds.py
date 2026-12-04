@@ -14,15 +14,17 @@ from math import ceil, sqrt
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
 
+import numpy as np
+import pandas as pd
 import yaml
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 
 from analysis.model import cost, spec
 from analysis.model.solver import exact_thresholds
-
-if TYPE_CHECKING:
-    from analysis.model.tracelab import TraceLab
+from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
 
 _EXPOSURE_POINTS = (
     (1024, 8192, 0),
@@ -150,9 +152,6 @@ def _waste_coefficients(victims: int) -> tuple[float, float]:
 def _heatmap(
     path: Path, panels: list[list[list[float]]], rows: list[str], columns: list[str], title: str, cutoff: float
 ) -> None:
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-
     fig = Figure(figsize=(15, 6), layout="constrained")
     FigureCanvasAgg(fig)
     vmax = max(cutoff, max(value for panel in panels for row in panel for value in row))
@@ -179,11 +178,6 @@ def _heatmap(
 
 
 def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: TraceLab) -> None:
-    import numpy as np
-    import pandas as pd
-
-    from analysis.model.tracelab import APPEND_EDGES_TOKENS
-
     x = spec.X_EVAL_TOKENS
     columns, appends = [], []
     max_append_tokens = min(p.context_limit_tokens for p in points.values()) - x
@@ -240,8 +234,6 @@ def _render_heatmaps(out: Path, points: dict[str, cost.Parameters], trace: Trace
 
 
 def _write_projections(out: Path, p: cost.Parameters, points: dict[str, cost.Parameters], table: _RoutingTable) -> None:
-    import pandas as pd
-
     x = spec.X_EVAL_TOKENS
     constants, decode, staging, worked = [], [], [], []
     for name, point in points.items():
@@ -375,8 +367,6 @@ def main() -> None:
 
     table = routing_table()
     if args.tracelab is not None:
-        from analysis.model.tracelab import read_tracelab
-
         p = spec.spec_parameters()
         trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
         if not sum(trace.bucket_tokens):
