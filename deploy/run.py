@@ -72,6 +72,14 @@ def main(argv: list[str] | None = None) -> int:
             overrides.append(f"{key}={flag}")
     cfg = load_config(args.config, overrides)
     check_policy_deployment(cfg)
+    if cfg["replay"].get("target", "proxy") == "proxy":
+        from proxy.server import create_app
+
+        # App construction validates policy inputs without opening worker clients.
+        try:
+            create_app(cfg)
+        except (ValueError, OSError) as exc:
+            p.error(f"invalid proxy configuration: {exc}")
     run_id = args.run_id or make_run_id(cfg)
     cfg["run_id"] = run_id
 

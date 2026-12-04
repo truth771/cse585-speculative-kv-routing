@@ -11,11 +11,13 @@ from pathlib import Path
 import pytest
 
 from analysis import _predictor_traces
-from analysis._predictor_traces import ReplaySettings
+from analysis._predictor_traces import ReplaySettings, replay_turns
 from analysis.predictor_split import is_training_session, partition_sessions, write_split
+from analysis.predictor_split import main as split_main
+from common.config import load_config, resolve_path
 from common.util import read_jsonl, sha256_file
 from proxy.predictor import Estimate, Predictor
-from traces.schema import Observation, Session, Turn, write_sessions
+from traces.schema import Observation, Session, Turn, load_sessions, write_sessions
 
 
 class SyntheticTokenizer:
@@ -109,6 +111,16 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
     assert header["train_session_ids"] == split["train"]
     assert header["source_sha256"] == split["source_sha256"] == sha256_file(traces)
     assert header["benchmark"] == split["benchmark"] == benchmark
+    assert split["history_sha256"] == sha256_file(output / "history.jsonl")
+    assert split["planner"] == {
+        "max_model_len": 64,
+        "margin_tokens": 0,
+        "seed": 0,
+        "filler_seed": 0,
+        "latency_model_sha256": sha256_file(settings.latency_model),
+        "filler_corpus_sha256": None,
+        "tokenizer": {"name": "synthetic", "revision": None, "chat_template_kwargs": None},
+    }
     assert [(row["session_id"], row["turn_idx"], row["category"], row["wait_s"]) for row in rows] == [
         (train.session_id, 0, "cat", 4),
         (train.session_id, 2, "cat", 5),
@@ -118,3 +130,96 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
     predictor.preload(output / "history.jsonl")
     assert predictor.predict(["cat"], 6) == Estimate(1, (5,), "category", 2)
     assert sorted(predictor.predict(["unknown"], 6).waits_s) == [3, 4, 5]
+
+
+def test_replay_defaults_match_shipped_config() -> None:
+    config = load_config()
+    replay = config["replay"]
+    assert ReplaySettings() == ReplaySettings(
+        max_model_len=config["model"]["max_model_len"],
+        margin_tokens=replay["margin_tokens"],
+        latency_model=resolve_path(replay["latency_model"]),
+        seed=replay["seed"],
+        filler_seed=replay["filler_seed"],
+        filler_corpus=resolve_path(replay["filler_corpus"]),
+    )
+
+
+def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    benchmark = "browsecomp-plus"
+    settings = synthetic_settings(monkeypatch, tmp_path)
+    train = synthetic_session(benchmark, True, [])
+    held_out_ids = [sid for i in reversed(range(10)) if not is_training_session(sid := f"held-out:{i}")]
+    first, second = [
+        synthetic_session(benchmark, False, []).model_copy(
+            update={"session_id": session_id, "initial_len_tokens": 99_999}
+        )
+        for session_id in held_out_ids[:2]
+    ]
+    traces, output, filtered = tmp_path / "source.jsonl", tmp_path / "split", tmp_path / "held-out" / "eval.jsonl"
+    write_sessions(traces, [first, train, second])
+    args = [
+        str(traces),
+        "--benchmark",
+        benchmark,
+        "--latency-model",
+        str(settings.latency_model),
+        "--output-dir",
+        str(output),
+        "--eval-jsonl",
+    ]
+
+    assert split_main([*args, str(filtered)]) == 0
+    assert load_sessions(filtered) == [first, second]
+    with pytest.raises(SystemExit) as exc:
+        split_main([*args, str(traces)])
+    assert exc.value.code == 2
+    assert load_sessions(traces) == [first, train, second]
+
+
+def test_cli_reports_ws02_requirement_for_revised_trace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class LegacyTokenizer:
+        def __init__(self, _name: str, _filler_corpus: Path | None, _filler_seed: int) -> None:
+            pytest.fail("unsupported tokenizer options must be rejected before construction")
+
+    monkeypatch.setattr(_predictor_traces, "ChatTokenizer", LegacyTokenizer)
+    benchmark = "swebench-verified"
+    session = synthetic_session(benchmark, True, [])
+    session.meta["tokenizer_revision"] = "pinned"
+    traces = tmp_path / "traces.jsonl"
+    write_sessions(traces, [session])
+
+    with pytest.raises(SystemExit) as exc:
+        split_main([str(traces), "--benchmark", benchmark, "--output-dir", str(tmp_path / "split")])
+    assert exc.value.code == 2
+    message = capsys.readouterr().err
+    assert "revision" in message and "WS02" in message
+    assert not (tmp_path / "split").exists()
+
+
+def test_replay_forwards_ws02_options_when_supported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class FutureSession(Session):
+        chat_template_kwargs: dict[str, bool]
+
+    class FutureTokenizer(SyntheticTokenizer):
+        def __init__(self, _name: str, *_args: object, revision: str, chat_template_kwargs: dict[str, bool]) -> None:
+            received.append((revision, chat_template_kwargs))
+
+    benchmark = "swebench-verified"
+    settings = synthetic_settings(monkeypatch, tmp_path)
+    received = []
+    monkeypatch.setattr(_predictor_traces, "ChatTokenizer", FutureTokenizer)
+    session = synthetic_session(benchmark, True, [])
+    session.meta["tokenizer_revision"] = "pinned"
+    future = FutureSession(**{**session.model_dump(), "chat_template_kwargs": {"enable_thinking": False}})
+
+    provenance = _predictor_traces.planner_provenance([future], settings)
+    list(replay_turns(benchmark, [future], settings))
+    assert provenance["tokenizer"] == {
+        "name": "synthetic",
+        "revision": "pinned",
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    assert received == [("pinned", {"enable_thinking": False})]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from proxy.cost import CostModel
-from proxy.policies.base import Policy
+from proxy.policies.base import Policy, StagingPolicy
 from proxy.policies.decode_inline import DecodeInline
 from proxy.policies.oracle import Oracle
 from proxy.policies.predictive import Predictive
@@ -15,7 +15,7 @@ from proxy.predictor import Predictor
 POLICIES: dict[str, type[Policy]] = {
     cls.name: cls for cls in (UpstreamOffload, DecodeInline, Reactive, Predictive, StageAlways, Oracle)
 }
-STAGING_POLICIES = frozenset({Predictive.name, StageAlways.name, Oracle.name})
+STAGING_POLICIES = frozenset(name for name, cls in POLICIES.items() if issubclass(cls, StagingPolicy))
 COST_POLICIES = STAGING_POLICIES | {Reactive.name}
 
 
@@ -33,20 +33,17 @@ def make_policy(name: str, cost: CostModel | None = None, predictor: Predictor |
     Raises:
         ValueError: If the policy is unknown or required inputs are absent.
     """
-    if name not in POLICIES:
+    cls = POLICIES.get(name)
+    if cls is None:
         raise ValueError(f"unknown policy: {name}")
-    if name == UpstreamOffload.name:
-        return UpstreamOffload()
-    if name == DecodeInline.name:
-        return DecodeInline()
+    if name not in COST_POLICIES:
+        return cls()
     if cost is None:
         raise ValueError(f"{name} requires a cost model")
-    if name == Predictive.name:
+    if cls is Predictive:
         if predictor is None:
             raise ValueError("predictive requires a predictor")
-        return Predictive(cost, predictor)
-    if name == Reactive.name:
-        return Reactive(cost)
-    if name == StageAlways.name:
-        return StageAlways(cost)
-    return Oracle(cost)
+        return cls(cost, predictor)
+    if cls is Reactive or issubclass(cls, StagingPolicy):
+        return cls(cost)
+    raise ValueError(f"{name} has no configured policy constructor")

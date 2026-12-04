@@ -82,7 +82,7 @@ staging:
   mode: pull                            # pull | recompute
   p_inflight_cap: 1
   response_wait_s: 1.0
-  reuse_align_tokens: 64
+  reuse_align_tokens: 16                 # match vllm.serve_args.block-size
 
 replay:
   sessions_file: null                   # converted session JSONL (traces/schema.py)

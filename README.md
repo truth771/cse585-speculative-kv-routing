@@ -79,11 +79,12 @@ uv run --group serve python -m deploy.run --deployment single --target vllm --se
 
 # Several runs on servers that stay up (prefix caches are reset between runs)
 deploy/launch_pd.sh --set profile=prod            # shell 1
-uv run python -m deploy.run --reuse-servers --policy upstream_offload --sessions FILE \
-  --set replay.mode=closed --set replay.latency_scale=0.5
+uv run python -m deploy.run --reuse-servers --deployment pd --policy upstream_offload --sessions FILE \
+  --set profile=prod --set replay.mode=closed --set replay.latency_scale=0.5
 
-# Check truncation and latency coverage without any server
-python -m replayer.replay --sessions FILE --plan-only
+# Check truncation and latency coverage on the fixtures without any server
+uv run python -m replayer.replay --sessions traces/fixtures/sample_sessions.jsonl --plan-only \
+  --set replay.num_sessions=3 --set replay.latency_model=traces/fixtures/latency_smoke.yaml
 
 # Compare runs; the last row is the coefficient of variation (Step 2 exit: < 5%)
 python -m analysis.metrics RUN1 RUN2 RUN3 --compare
@@ -95,9 +96,11 @@ Sweeps use `--set`: `replay.rate`, `replay.latency_scale`, `replay.seed`, `repla
 ## What the replayer sends
 
 - **Requests:** `POST /v1/completions` with a token-ID `prompt`, `max_tokens` = recorded assistant length, `ignore_eos`, `temperature: 0`, `stream`, `stream_options.include_usage`, `return_token_ids`. The generated token IDs are appended as returned, so every prompt is an exact prefix of the next one.
-- **Metadata:** a top-level `agentic` field (`session_id`, `turn_idx`, `request_kind`, `new_tokens`, `prompt_len`, `observations`, `tool_output_len`). The proxy removes it; when the replayer targets vLLM directly it isn't sent.
-- **Events:** `POST /agentic/tool_call` at the end of each assistant turn. It carries the tool names and arguments and the replayed wait and append length. The proxy logs the ground truth for evaluation; only `oracle` uses it for decisions. `POST /agentic/session_end` follows the last request.
+- **Metadata:** a top-level `agentic` object identifies the session and turn and describes the append and its observations. The proxy validates it against the prompt and session state and strips it before forwarding. Direct replay to vLLM omits it.
+- **Events:** `POST /agentic/tool_call` after a completion describes the upcoming observations and can include the replayed wait and append length as ground truth. The proxy logs that ground truth for evaluation; only `oracle` can use it for decisions. `POST /agentic/session_end` closes the session.
 - **`new_tokens`** on a resume is the appended segment: the end-of-turn token, the tool-result wrapper and the next assistant header, plus the output. For Qwen the wrapper adds about 11 tokens per tool result, which is why the replayed and trace CDFs separate slightly at small lengths.
+
+[`proxy/server.py`](proxy/server.py) defines the validated metadata and event contracts.
 
 ## Proxy policies
 
@@ -109,22 +112,25 @@ The `pd` deployment supports six [routing policies](plan/03_policies.md#per-poli
 uv run python -m proxy.server --config deploy/config.yaml --policy upstream_offload --log proxy.jsonl --run-id local
 ```
 
-The four threshold-based policies need `cost.thresholds_file` from the [cost model](plan/01_math_model.md). `predictive` learns online and can preload the training split with `predictor.history_file`. The staging policies use `staging.mode` (`pull` or `recompute`) and `staging.p_inflight_cap`; set `staging.reuse_align_tokens` to the workers' block size.
+The four threshold-based policies need `cost.thresholds_file` from the [cost model](plan/01_math_model.md). `predictive` learns online and can preload the training split with `predictor.history_file`. See the [staging configuration contract](plan/03_policies.md#configuration) before changing the workers' block size.
 
-See the [policy design](plan/03_policies.md) for policy interfaces, route labels, and the decision log schema.
+See the [policy design](plan/03_policies.md) for policy interfaces and route labels, and [`proxy/records.py`](proxy/records.py) for the decision log schema.
 
 ### Offline predictor evaluation
 
-Use the converted traces for both workloads and the published cost thresholds. Run from the repository root:
+Use the converted traces for both workloads and the same thresholds and planner settings as the live run. This example uses the shipped 32,768-token context. Run from the repository root:
 
 ```bash
-uv run python -m analysis.predictor_split SWE.jsonl --benchmark swebench-verified
-uv run python -m analysis.predictor_split BROWSE.jsonl --benchmark browsecomp-plus
+uv run python -m analysis.predictor_split SWE.jsonl --benchmark swebench-verified --max-model-len 32768
+uv run python -m analysis.predictor_split BROWSE.jsonl --benchmark browsecomp-plus --max-model-len 32768
 uv run python -m analysis.predictor_eval --name NAME \
-  --swebench-traces SWE.jsonl --browsecomp-traces BROWSE.jsonl
+  --swebench-traces SWE.jsonl --browsecomp-traces BROWSE.jsonl \
+  --thresholds analysis/model/thresholds.yaml --max-model-len 32768
 ```
 
-The split commands write `split.json` and `history.jsonl` under `analysis/predictor/<benchmark>/`. The evaluator writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. Pass `--help` to either command for replay settings, and use the same settings for the splits and the evaluation.
+Set `--max-model-len` to the live model profile's `max_model_len`. Match `--margin-tokens`, `--latency-model`, `--seed`, `--filler-corpus` and `--filler-seed` to the corresponding `replay.*` settings in both split commands and the evaluator. Use the live `cost.thresholds_file` for `--thresholds` and the live `replay.latency_scale` for the evaluator's `--latency-scale`.
+
+The split commands write `split.json` and `history.jsonl` under `analysis/predictor/<benchmark>/`. The evaluator checks that those artifacts match the trace and planner inputs, then writes `report.json` and `per_category.csv` under `runs/predictor_eval/NAME/`. For live replay, add `--eval-jsonl EVAL.jsonl` to a split command, then pass `--sessions EVAL.jsonl --set replay.num_sessions=null` to replay the full held-out file.
 
 ## Decisions (agreed 2026-11-30)
 
@@ -134,7 +140,6 @@ The split commands write `split.json` and `history.jsonl` under `analysis/predic
 - 32k context; sessions are truncated at the last turn that fits.
 - Serving settings are identical on every server: `max_num_batched_tokens=2048`, block size 16, `--generation-config vllm`.
 - Roles are `kv_producer` and `kv_consumer` (`kv_both` is deprecated), with `bidirectional_kv_xfer` on both.
-- The proxy strips replay metadata before forwarding requests to workers.
 - Schema: a list of observations per turn, and nullable text with filler tokens.
 - Latency comes from recorded traces, else from per-tool placeholders (which can be fitted from recorded traces).
 - Greedy decoding.

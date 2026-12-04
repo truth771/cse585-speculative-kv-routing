@@ -27,8 +27,25 @@ def anyio_backend():
     return "asyncio"
 
 
+@pytest.mark.parametrize(
+    ("policy", "key", "value", "error"),
+    [
+        ("upstream_offload", "d_handle_ttl_s", 480, "shorter than"),
+        ("oracle", "reuse_align_tokens", 64, "match the worker block-size"),
+    ],
+)
+async def test_proxy_rejects_incompatible_worker_settings(cfg_factory, policy, key, value, error):
+    cfg = cfg_factory("pd", {}, policy=policy)
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["proxy" if key == "d_handle_ttl_s" else "staging"][key] = value
+    with pytest.raises(ValueError, match=error):
+        create_app(cfg)
+
+
 @asynccontextmanager
-async def _pair(cfg_factory, tmp_path, policy="oracle", mode="pull", ttl=450, direct_handle=False, **settings):
+async def _pair(
+    cfg_factory, tmp_path, policy="oracle", mode="pull", ttl=450, direct_handle=False, observe_terminal=None, **settings
+):
     p_port, d_port = 8100, 8200
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy=policy)
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
@@ -46,9 +63,18 @@ async def _pair(cfg_factory, tmp_path, policy="oracle", mode="pull", ttl=450, di
 
     path = tmp_path / "proxy.jsonl"
     app = create_app(cfg, path, transport=httpx.MockTransport(workers))
+
+    async def observe(scope, receive, send):
+        async def send_and_observe(message):
+            if observe_terminal is not None and message.get("body") == b"data: [DONE]\n":
+                observe_terminal(path)
+            await send(message)
+
+        await app(scope, receive, send_and_observe)
+
     async with (
         app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=observe)) as client,
     ):
         yield client, fabric, p, d, path
 
@@ -185,6 +211,45 @@ async def test_wrong_event_prefix_does_not_train_predictor(cfg_factory, tmp_path
         assert await _resume(client, prefix, 1) == "D"
         assert _records(path, "tool_call")[-1]["reason"] == "prefix_mismatch"
         assert not _records(path, "predictor_update")
+
+
+async def test_corrected_tool_event_can_stage_after_wrong_prefix(cfg_factory, tmp_path):
+    async with _pair(cfg_factory, tmp_path) as (client, _, p, _, path):
+        prefix = await _initial(client)
+        await _event(client, prefix, prefix_delta=1)
+        await _event(client, prefix)
+        assert [row["reason"] for row in _records(path, "tool_call")] == ["prefix_mismatch", "staged"]
+        assert len(p.requests) == 2
+
+
+async def test_old_warmup_cannot_restore_invalidated_cache_coverage():
+    turn = Turn(0)
+    session = SessionState("s", "qwen", "before", turn, prefix=list(range(128)))
+    old_epoch = session.cache_epoch
+    session.invalidate_cache()
+    session.cache_salt = "after"
+    session.record_warmed_prefix(session.prefix.copy(), old_epoch)
+    assert session.p_len == 0
+
+
+async def test_turn_is_committed_before_sending_done(cfg_factory, tmp_path):
+    observed_turns = []
+
+    def observe(path):
+        request = _records(path, "request")[-1]
+        assert request["error"] is None
+        observed_turns.append(request["turn_idx"])
+
+    async with _pair(cfg_factory, tmp_path, policy="upstream_offload", observe_terminal=observe) as (
+        client,
+        _,
+        _,
+        _,
+        _,
+    ):
+        prefix = await _initial(client)
+        assert await _resume(client, prefix, 1) == "D>P>D"
+    assert observed_turns == [0, 1]
 
 
 @pytest.mark.parametrize(

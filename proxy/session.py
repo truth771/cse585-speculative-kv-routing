@@ -70,6 +70,7 @@ class SessionState:
         source: Benchmark used to categorize observations.
         prefix: Most recent committed prompt plus generated tokens.
         p_len: Prefix length most recently materialized on P.
+        cache_epoch: Generation of the current prefix and cache namespace.
         d_handle: Latest unconsumed D handle, possibly expired.
         resuming_warmup: Previous turn's warm-up that a resume is waiting for.
         ended: Whether the session was removed.
@@ -82,6 +83,7 @@ class SessionState:
     source: str = ""
     prefix: list[int] = field(default_factory=list)
     p_len: int = 0
+    cache_epoch: int = 0
     d_handle: DHandle | None = None
     resuming_warmup: Warmup | None = None
     ended: bool = False
@@ -99,6 +101,17 @@ class SessionState:
         handle = self.d_handle if self.handle_state(now_s, ttl_s) == HandleState.VALID else None
         self.d_handle = None
         return handle
+
+    def invalidate_cache(self) -> None:
+        """Drop prefix coverage and prevent older warm-ups from restoring it."""
+        self.d_handle = None
+        self.p_len = 0
+        self.cache_epoch += 1
+
+    def record_warmed_prefix(self, prefix: list[int], cache_epoch: int) -> None:
+        """Apply coverage only while the materialized prefix is still current."""
+        if not self.ended and cache_epoch == self.cache_epoch and self.prefix[: len(prefix)] == prefix:
+            self.p_len = max(self.p_len, len(prefix))
 
     def missing(self, now_s: float, ttl_s: float) -> tuple[int, int]:
         """Return missing prefix tokens split into handle and recompute shares."""

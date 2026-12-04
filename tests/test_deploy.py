@@ -113,6 +113,16 @@ def test_policy_deployment_mismatch_is_rejected():
         check_policy_deployment(load_config(overrides=["deployment=pd", "proxy.policy=invalid"]))
 
 
+def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from deploy.run import main
+
+    missing = tmp_path / "missing.yaml"
+    with pytest.raises(SystemExit) as exc:
+        main(["--dry-run", "--policy", "reactive", "--set", f"cost.thresholds_file={missing}"])
+    assert exc.value.code == 2
+    assert "reactive requires a thresholds file" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "policy", ["upstream_offload", "decode_inline", "reactive", "predictive", "stage_always", "oracle"]
 )

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from common.util import now
@@ -92,7 +93,7 @@ class StagingManager:
         return "recompute"
 
     def admission_reason(self, m_h: int, m_r: int) -> Reason | None:
-        """Check P capacity and whether the warm-up has useful work."""
+        """Check for useful work and a P slot; ordinary prefills are not capped."""
         if self.executor.p_inflight + self._reserved >= self.config.p_inflight_cap:
             return Reason.P_INFLIGHT_CAP
         if m_h + m_r == 0:
@@ -106,12 +107,15 @@ class StagingManager:
         self.close(warmup, StageState.SKIPPED)
 
     def start(self, session: SessionState, turn: Turn, mode: str) -> Warmup:
-        """Reserve a P slot synchronously and schedule the worker request."""
+        """Reserve a P slot and schedule a warm-up after admission passes."""
         warmup = self._record(session, turn, mode, StageState.INFLIGHT)
         prefix = session.prefix.copy()
         warmup.prefix_len = len(prefix)
+        payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
+        if session.cache_salt is not None:
+            payload["cache_salt"] = session.cache_salt
         self._reserved += 1
-        task = asyncio.create_task(self._run(session, warmup, prefix))
+        task = asyncio.create_task(self._run(session, warmup, payload, session.cache_epoch))
         warmup.task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -123,7 +127,7 @@ class StagingManager:
         turn.staging = warmup
         return warmup
 
-    async def _run(self, session: SessionState, warmup: Warmup, prefix: list[int]) -> None:
+    async def _run(self, session: SessionState, warmup: Warmup, payload: dict[str, Any], cache_epoch: int) -> None:
         self._reserved -= 1
         fields = warmup.fields
         if fields.final_state is not None:
@@ -137,9 +141,6 @@ class StagingManager:
             warmup.dispatched.set()
             return
 
-        payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
-        if session.cache_salt is not None:
-            payload["cache_salt"] = session.cache_salt
         params = None
         if fields.mode == "pull":
             handle = session.take_handle(monotonic(), self.ttl_s)
@@ -167,9 +168,8 @@ class StagingManager:
             fields.status = "ready"
             if fields.final_state is None:
                 warmup.state = StageState.READY
-            if not session.ended and fields.final_state != StageState.ABANDONED:
-                if session.prefix[: len(prefix)] == prefix:
-                    session.p_len = max(session.p_len, len(prefix))
+            if fields.final_state != StageState.ABANDONED:
+                session.record_warmed_prefix(payload["prompt"], cache_epoch)
         finally:
             fields.t_done = now()
             self._write_closed(warmup)
@@ -183,7 +183,7 @@ class StagingManager:
         return monotonic() - start
 
     def close(self, warmup: Warmup, state: StageState) -> None:
-        """Set a terminal disposition and log once the outcome is known."""
+        """Close a warm-up without cancelling sent worker I/O."""
         if warmup.fields.final_state is not None:
             return
         warmup.state = warmup.fields.final_state = state

@@ -28,10 +28,17 @@ D_URL = f"http://{D_HOST}:8200"
 
 
 class _WorkerTransport(httpx.AsyncBaseTransport):
-    def __init__(self, fabric: MockFabric, identity: str) -> None:
+    def __init__(self, fabric: MockFabric, identity: str, report_decode_coverage: bool = True) -> None:
         self.transports = {}
         for i, (host, name, role) in enumerate(((P_HOST, "P", "producer"), (D_HOST, "D", "consumer"))):
-            state = MockState(name, role, fabric=fabric, engine_id=f"{identity}-{name}", side_port=5600 + i)
+            state = MockState(
+                name,
+                role,
+                fabric=fabric,
+                engine_id=f"{identity}-{name}",
+                side_port=5600 + i,
+                report_decode_coverage=report_decode_coverage,
+            )
             self.transports[host] = httpx.ASGITransport(app=mock_worker(state))
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -49,9 +56,11 @@ def _reference(monkeypatch: pytest.MonkeyPatch, p_client: httpx.AsyncClient, d_c
     return upstream.app
 
 
-async def _reference_case(monkeypatch: pytest.MonkeyPatch) -> tuple[MockFabric, list[str | dict[str, Any]]]:
+async def _reference_case(
+    monkeypatch: pytest.MonkeyPatch, report_decode_coverage: bool = True
+) -> tuple[MockFabric, list[str | dict[str, Any]]]:
     fabric = MockFabric(clock=lambda: 0.0)
-    transport = _WorkerTransport(fabric, "reference")
+    transport = _WorkerTransport(fabric, "reference", report_decode_coverage)
     # The reference's internal endpoints are "/completions" and its client base URL ends in "/v1".
     async with (
         httpx.AsyncClient(base_url=f"{P_URL}/v1", transport=transport) as p_client,
@@ -154,11 +163,12 @@ def test_reference_pulls_decode_handle_on_resume(monkeypatch: pytest.MonkeyPatch
         assert prefill["pulled_tokens"] >= 64
 
 
-def test_upstream_offload_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("report_decode_coverage", [True, False])
+def test_upstream_offload_parity(monkeypatch: pytest.MonkeyPatch, report_decode_coverage: bool) -> None:
     from proxy.server import create_app
 
     async def run() -> None:
-        reference_fabric, reference_responses = await _reference_case(monkeypatch)
+        reference_fabric, reference_responses = await _reference_case(monkeypatch, report_decode_coverage)
         cfg = load_config(
             overrides=[
                 "deployment=pd",
@@ -168,7 +178,7 @@ def test_upstream_offload_parity(monkeypatch: pytest.MonkeyPatch) -> None:
             ]
         )
         proxy_fabric = MockFabric(clock=lambda: 0.0)
-        proxy = create_app(cfg, transport=_WorkerTransport(proxy_fabric, "extended"))
+        proxy = create_app(cfg, transport=_WorkerTransport(proxy_fabric, "extended", report_decode_coverage))
         async with proxy.router.lifespan_context(proxy):
             proxy_responses = await _drive(proxy, reference=False)
         assert _normalize(proxy_fabric, proxy_responses) == _normalize(reference_fabric, reference_responses)

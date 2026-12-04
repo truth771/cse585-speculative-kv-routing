@@ -43,7 +43,7 @@ from proxy.executor import (
     pull_from_d_params,
 )
 from proxy.policies import COST_POLICIES, POLICIES, STAGING_POLICIES, make_policy
-from proxy.policies.base import OracleTruth, RoutePlan, ToolEvent, ValidatedRequest
+from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, ValidatedRequest
 from proxy.predictor import Predictor
 from proxy.records import (
     DecisionLog,
@@ -167,9 +167,12 @@ class _Service:
         settings = cfg.get("proxy", {})
         policy_name = settings.get("policy", "upstream_offload")
         kv = cfg.get("vllm", {}).get("kv_transfer", {}).get("kv_connector_extra_config", {})
-        proxy_settings = _ProxySettings.model_validate(
-            {"d_handle_ttl_s": kv.get("decoder_kv_blocks_ttl", 480) - 30, **settings}
-        )
+        worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
+        if type(worker_ttl_s) not in (int, float) or not 0 < worker_ttl_s < float("inf"):
+            raise ValueError("decoder_kv_blocks_ttl must be finite and positive")
+        proxy_settings = _ProxySettings.model_validate({"d_handle_ttl_s": max(0, worker_ttl_s - 30), **settings})
+        if proxy_settings.d_handle_ttl_s >= worker_ttl_s:
+            raise ValueError("proxy.d_handle_ttl_s must be shorter than decoder_kv_blocks_ttl")
         self.ttl_s = proxy_settings.d_handle_ttl_s
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
@@ -183,17 +186,24 @@ class _Service:
         self.stage_config = None
         if policy_name in STAGING_POLICIES:
             validated = _StagingSettings.model_validate(cfg.get("staging", {}))
+            block_size = cfg.get("vllm", {}).get("serve_args", {}).get("block-size")
+            if block_size is not None and validated.reuse_align_tokens != block_size:
+                raise ValueError("staging.reuse_align_tokens must match the worker block-size")
             self.stage_config = StagingConfig(**validated.model_dump())
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.stage_config is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
             raise ValueError("kv_recompute_threshold must be a nonnegative integer")
+        if self.cost is not None and self.cost.theta_r_tokens != self.threshold_tokens:
+            raise ValueError("the cost table's theta_r_tokens must match kv_recompute_threshold")
 
-        options = cfg.get("predictor", {})
-        self.predictor = Predictor(options.get("min_history", 20), options.get("default_p_long", 0.0))
+        self.predictor = None
         self.preload = None
-        if policy_name == "predictive" and (path := resolve_path(options.get("history_file"))):
-            scale = cfg.get("replay", {}).get("latency_scale", 1.0)
-            self.preload = PredictorPreload(**self.predictor.preload(path, scale))
+        if policy_name == "predictive":
+            options = cfg.get("predictor", {})
+            self.predictor = Predictor(options.get("min_history", 20), options.get("default_p_long", 0.0))
+            if path := resolve_path(options.get("history_file")):
+                scale = cfg.get("replay", {}).get("latency_scale", 1.0)
+                self.preload = PredictorPreload(**self.predictor.preload(path, scale))
         self.policy = make_policy(policy_name, self.cost, self.predictor)
         self.sessions: dict[str, SessionState] = {}
         self.log_path = log_path
@@ -266,30 +276,32 @@ class _Service:
         elif turn.idx != event.turn_idx or turn.event_at is not None:
             log.reason = Reason.STALE_EVENT
         else:
-            turn.event_at = event_at
-            turn.event_prefix_len = event.prefix_len
-            turn.categories = categories
-            turn.observations = [(call.kind, call.name) for call in event.tool_calls]
-            await self._stage_tool(session, turn, event, log)
+            await self._stage_tool(session, turn, event, event_at, log)
         self.log.write(log, event.session_id)
         return JSONResponse({"ok": True})
 
-    async def _stage_tool(self, session: SessionState, turn: Turn, event: _ToolCall, log: ToolCallRecord) -> None:
+    async def _stage_tool(
+        self, session: SessionState, turn: Turn, event: _ToolCall, event_at: float, log: ToolCallRecord
+    ) -> None:
         stage = self.staging
         if stage is None:
-            return
-        if not any(log.categories):
-            log.reason = Reason.NON_TOOL
-            stage.skip(session, turn)
             return
         failed = await stage.ready(session, turn)
         if failed is not None:
             log.reason = failed
-            if failed != Reason.STALE_EVENT:
-                stage.skip(session, turn)
+            return
+        if turn.event_at is not None:
+            log.reason = Reason.STALE_EVENT
             return
         if len(session.prefix) != event.prefix_len:
             log.reason = Reason.PREFIX_MISMATCH
+            return
+        turn.event_at = event_at
+        turn.event_prefix_len = event.prefix_len
+        turn.categories = log.categories
+        turn.observations = [(call.kind, call.name) for call in event.tool_calls]
+        if not any(log.categories):
+            log.reason = Reason.NON_TOOL
             stage.skip(session, turn)
             return
 
@@ -385,8 +397,7 @@ class _Service:
             if [(obs.kind, obs.name) for obs in meta.observations] != previous.observations:
                 return _bad_request(ValueError("observations must match the previous tool_call by position"))
         if mismatch and current is not None:
-            current.d_handle = None
-            current.p_len = 0
+            current.invalidate_cache()
 
         entry = RequestRecord(
             request_id=str(uuid4()),
@@ -505,7 +516,7 @@ class _Service:
         assert previous.categories is not None and previous.event_at is not None
         wait_s = max(0.0, recv_mono - previous.event_at)
         lengths = [observation.output_len_tokens for observation in meta.observations]
-        if self.policy.name == "predictive":
+        if self.predictor is not None:
             self.predictor.update(previous.categories, lengths, wait_s)
             self.log.write(PredictorUpdate(previous.idx, previous.categories, lengths, wait_s), meta.session_id)
 
@@ -523,7 +534,7 @@ class _Service:
         turn: Turn | None,
     ) -> Response:
         wants_stream = body.get("stream", False)
-        if plan.label == "D":
+        if Phase.PREFILL not in plan.phases:
             body.pop("kv_transfer_params", None)
         else:
             params = fresh_remote_decode_params()
@@ -536,7 +547,9 @@ class _Service:
                     entry.handle_state = HandleState.EXPIRED
                     entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
             try:
-                response, prefill = await self.executor.prefill(body, params, entry.request_id, endpoint)
+                response, prefill = await self.executor.prefill(
+                    body, params, entry.request_id, endpoint, require_export=self.policy.name != "upstream_offload"
+                )
             except (WorkerError, asyncio.CancelledError):
                 if plan.label == "Pstaged>D" and session is not None:
                     session.p_len = 0
@@ -561,28 +574,16 @@ class _Service:
             try:
                 async with aclosing(self.executor.relay(upstream, phase, capture)) as lines:
                     async for chunk in lines:
+                        if chunk == b"data: [DONE]\n":
+                            self._commit_decode(body, capture, phase, entry, session, turn)
                         yield chunk
             except BaseException as exc:
-                entry.error = str(exc) or type(exc).__name__
+                if entry.t_done is None:
+                    entry.error = str(exc) or type(exc).__name__
                 raise
             finally:
-                if not capture.success:
+                if entry.t_done is None:
                     entry.error = entry.error or phase.error or "decode stream did not complete successfully"
-                elif session is not None and capture.missing_token_ids:
-                    entry.error = "decode response omitted token IDs for generated text"
-                elif session is not None and turn is not None and not session.ended:
-                    session.prefix = body["prompt"] + capture.token_ids
-                    turn.succeeded = True
-                    if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
-                        covered = capture.params.get("remote_num_tokens")
-                        if covered is not None:
-                            session.d_handle = DHandle(
-                                capture.params,
-                                covered,
-                                capture.t_issued,
-                                turn.idx,
-                            )
-                if wants_stream:
                     self._finish(entry, session, turn)
 
         if wants_stream:
@@ -603,6 +604,31 @@ class _Service:
             raise ValueError(entry.error)
         self._finish(entry, session, turn)
         return JSONResponse(nonstream_body(body, entry.request_id, capture), headers=self._headers(entry))
+
+    def _commit_decode(
+        self,
+        body: dict[str, Any],
+        capture: DecodeCapture,
+        phase: WorkerPhase,
+        entry: RequestRecord,
+        session: SessionState | None,
+        turn: Turn | None,
+    ) -> None:
+        """Publish the finalized session before the client receives the terminal event."""
+        if not capture.success:
+            entry.error = phase.error or "decode stream did not complete successfully"
+        elif session is not None and capture.missing_token_ids:
+            entry.error = "decode response omitted token IDs for generated text"
+        elif session is not None and turn is not None and not session.ended:
+            session.prefix = body["prompt"] + capture.token_ids
+            turn.succeeded = True
+            if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
+                # The upstream lease can still be forwarded without a coverage
+                # count; it contributes no estimated tokens to the cost model.
+                session.d_handle = DHandle(
+                    capture.params, capture.params.get("remote_num_tokens") or 0, capture.t_issued, turn.idx
+                )
+        self._finish(entry, session, turn)
 
     def _finish(self, entry: RequestRecord, session: SessionState | None, turn: Turn | None) -> None:
         if entry.t_done is not None:
@@ -637,7 +663,7 @@ def create_app(
     instances = deployment_instances(cfg)
     producer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_producer"]
     consumer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
-    if len(producer) != 1 or len(consumer) != 1:
+    if len(instances) != 2 or len(producer) != 1 or len(consumer) != 1:
         raise ValueError("proxy requires exactly one kv_producer and one kv_consumer")
     (p_name, p), (d_name, d) = producer[0], consumer[0]
 

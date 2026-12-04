@@ -2,43 +2,14 @@
 
 from __future__ import annotations
 
-from statistics import median
-
-from proxy.cost import CostModel, StageInputs
-from proxy.policies.base import StageDecision, ToolEvent
-from proxy.policies.stage_always import StageAlways
+from proxy.cost import CostModel
+from proxy.policies.base import StageDecision, StagingPolicy, ToolEvent, estimated_decision
 from proxy.predictor import Predictor
 from proxy.records import Reason
 from proxy.session import SessionState
 
 
-def estimated_decision(
-    cost: CostModel,
-    event: ToolEvent,
-    p_long: float,
-    waits_s: tuple[float, ...],
-    source: str,
-    history_n: int,
-) -> StageDecision:
-    """Apply the shared model and attach the estimates used for staging."""
-    if not waits_s:
-        return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long)
-    inputs = StageInputs(
-        b=event.b,
-        m_h=event.m_h,
-        m_r=event.m_r,
-        p_long=p_long,
-        waits_s=waits_s,
-        mode=event.mode,
-        t_pred_s=event.t_pred_s,
-    )
-    stage, reason = cost.should_stage(inputs)
-    stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
-    cover = sum(wait_s >= event.t_pred_s + stage_s for wait_s in waits_s) / len(waits_s)
-    return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover)
-
-
-class Predictive(StageAlways):
+class Predictive(StagingPolicy):
     """Stage only when the empirical length and wait estimates justify it."""
 
     name = "predictive"

@@ -6,6 +6,9 @@ The wait-cover rate uses the empirical median; the report also gives the mean
 empirical probability of covering the warm-up. No wait estimate counts as
 uncovered. Undefined ratios and infinite append thresholds are JSON null.
 
+Pass the original, unfiltered traces and use the same planner settings and
+resource contents used to create the training histories.
+
 ``uv run python -m analysis.predictor_eval --name NAME --swebench-traces SWE.jsonl
 --browsecomp-traces BROWSE.jsonl``
 """
@@ -27,14 +30,21 @@ from analysis._predictor_traces import (
     ReplaySettings,
     ReplayTurn,
     add_replay_options,
+    planner_provenance,
     replay_settings,
     replay_turns,
 )
 from analysis.predictor_split import DEFAULT_SPLIT_ROOT, partition_sessions
+from common.config import load_config, resolve_path
 from common.util import read_jsonl, sha256_file
 from proxy.category import BENCHMARKS
 from proxy.cost import CostModel
 from proxy.predictor import Predictor
+
+_CONFIG = load_config()
+_DEFAULT_MIN_HISTORY = _CONFIG["predictor"]["min_history"]
+_DEFAULT_P_LONG = _CONFIG["predictor"]["default_p_long"]
+_DEFAULT_LATENCY_SCALE = _CONFIG["replay"]["latency_scale"]
 
 
 @dataclass(frozen=True)
@@ -173,7 +183,7 @@ def _score_turns(
 def _inputs(
     traces: dict[str, Path], split_root: Path, settings: ReplaySettings
 ) -> tuple[dict[str, list[ReplayTurn]], dict[str, Path], dict[str, Any]]:
-    turns = {}
+    eval_sessions = {}
     histories = {}
     inputs = {}
     for benchmark in BENCHMARKS:
@@ -185,6 +195,15 @@ def _inputs(
         persisted = json.loads(split_file.read_text(encoding="utf-8"))
         if not isinstance(persisted, dict) or any(persisted.get(key) != value for key, value in split.items()):
             raise ValueError(f"{split_file}: split does not match the trace and hash rule")
+        planner = planner_provenance(sessions, settings)
+        if persisted.get("planner") != planner:
+            raise ValueError(
+                f"{split_file}: planner provenance does not match the evaluation inputs; "
+                "use the split's replay settings and resources or regenerate the split"
+            )
+        history_sha256 = sha256_file(history_file)
+        if persisted.get("history_sha256") != history_sha256:
+            raise ValueError(f"{history_file}: history digest does not match {split_file}; regenerate the split")
         rows = read_jsonl(history_file)
         try:
             header = next(rows, None)
@@ -198,15 +217,20 @@ def _inputs(
         ):
             raise ValueError(f"{history_file}: history header does not match the training split")
         eval_ids = set(split["eval"])
-        turns[benchmark] = list(replay_turns(benchmark, [s for s in sessions if s.session_id in eval_ids], settings))
+        eval_sessions[benchmark] = [s for s in sessions if s.session_id in eval_ids]
         histories[benchmark] = history_file
         inputs[benchmark] = {
             "traces_file": str(trace),
             "source_sha256": split["source_sha256"],
             "split_file": str(split_file),
             "history_file": str(history_file),
+            "history_sha256": history_sha256,
+            "planner": planner,
             "n_eval_sessions": len(eval_ids),
         }
+    turns = {
+        benchmark: list(replay_turns(benchmark, sessions, settings)) for benchmark, sessions in eval_sessions.items()
+    }
     return turns, histories, inputs
 
 
@@ -218,15 +242,16 @@ def evaluate(
     *,
     settings: ReplaySettings = DEFAULT_REPLAY_SETTINGS,
     scenarios: tuple[Scenario, ...] = DEFAULT_SCENARIOS,
-    min_history: int = 20,
-    default_p_long: float = 0.0,
-    latency_scale: float = 1.0,
+    min_history: int = _DEFAULT_MIN_HISTORY,
+    default_p_long: float = _DEFAULT_P_LONG,
+    latency_scale: float = _DEFAULT_LATENCY_SCALE,
     t_pred_s: float = 0.0,
 ) -> dict[str, Any]:
     """Run all three preload configurations and write JSON/CSV evaluation reports.
 
     Trace paths must identify both supported benchmarks. Their persisted
-    splits and history headers must match the trace hashes and training IDs.
+    splits and histories must match the trace, training IDs, planner inputs,
+    and recorded history digests.
     Each workload starts with an independent predictor, updated only after
     scoring each replayable eval turn.
 
@@ -352,31 +377,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", required=True)
     parser.add_argument("--swebench-traces", type=Path, required=True)
     parser.add_argument("--browsecomp-traces", type=Path, required=True)
-    parser.add_argument("--thresholds", type=Path, default=Path("analysis/model/thresholds.yaml"))
+    parser.add_argument("--thresholds", type=Path, default=resolve_path(_CONFIG["cost"]["thresholds_file"]))
     parser.add_argument("--split-root", type=Path, default=DEFAULT_SPLIT_ROOT)
     parser.add_argument("--runs-root", type=Path, default=Path("runs/predictor_eval"))
     parser.add_argument("--pull-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(8192, 0))
     parser.add_argument("--recompute-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(0, 8192))
-    parser.add_argument("--min-history", type=int, default=20)
-    parser.add_argument("--default-p-long", type=float, default=0.0)
-    parser.add_argument("--latency-scale", type=float, default=1.0)
+    parser.add_argument("--min-history", type=int, default=_DEFAULT_MIN_HISTORY)
+    parser.add_argument("--default-p-long", type=float, default=_DEFAULT_P_LONG)
+    parser.add_argument("--latency-scale", type=float, default=_DEFAULT_LATENCY_SCALE)
     parser.add_argument("--t-pred-s", type=float, default=0.0)
     add_replay_options(parser)
     args = parser.parse_args(argv)
     if Path(args.name).name != args.name or args.name == "..":
         parser.error("--name must be a single run directory name")
-    evaluate(
-        {"swebench-verified": args.swebench_traces, "browsecomp-plus": args.browsecomp_traces},
-        args.thresholds,
-        args.split_root,
-        args.runs_root / args.name,
-        settings=replay_settings(args),
-        scenarios=(Scenario("pull", *args.pull_missing), Scenario("recompute", *args.recompute_missing)),
-        min_history=args.min_history,
-        default_p_long=args.default_p_long,
-        latency_scale=args.latency_scale,
-        t_pred_s=args.t_pred_s,
-    )
+    try:
+        evaluate(
+            {"swebench-verified": args.swebench_traces, "browsecomp-plus": args.browsecomp_traces},
+            args.thresholds,
+            args.split_root,
+            args.runs_root / args.name,
+            settings=replay_settings(args),
+            scenarios=(Scenario("pull", *args.pull_missing), Scenario("recompute", *args.recompute_missing)),
+            min_history=args.min_history,
+            default_p_long=args.default_p_long,
+            latency_scale=args.latency_scale,
+            t_pred_s=args.t_pred_s,
+        )
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     return 0
 
 

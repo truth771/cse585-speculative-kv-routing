@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from proxy.policies.base import StageDecision, ToolEvent
-from proxy.policies.predictive import estimated_decision
-from proxy.policies.stage_always import StageAlways
+from proxy.policies.base import StageDecision, StagingPolicy, ToolEvent, estimated_decision
 from proxy.records import Reason
 from proxy.session import SessionState
 
 
-class Oracle(StageAlways):
+class Oracle(StagingPolicy):
     """Stage true long tool turns when the wait covers enough work."""
 
     name = "oracle"

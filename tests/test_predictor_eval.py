@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from analysis._predictor_traces import ReplaySettings
 from analysis.predictor_eval import Scenario, evaluate
 from analysis.predictor_split import write_split
+from common.util import sha256_file
 from tests.test_predictor_split import synthetic_session, synthetic_settings
 from traces.schema import Observation, Turn, write_sessions
 
@@ -21,6 +23,9 @@ BROWSE = "browsecomp-plus"
 @pytest.fixture
 def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[dict[str, Path], Path, Path, ReplaySettings]:
     settings = synthetic_settings(monkeypatch, tmp_path)
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("synthetic filler", encoding="utf-8")
+    settings = replace(settings, filler_corpus=corpus)
     split_root = tmp_path / "splits"
     traces = {}
     for benchmark, tool, train_lengths, eval_lengths in (
@@ -74,6 +79,12 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: tuple, 
         latency_scale=0.5,
     )
     assert json.loads((output / "report.json").read_text()) == report
+    for benchmark in (SWE, BROWSE):
+        manifest = json.loads((split_root / benchmark / "split.json").read_text())
+        provenance = report["inputs"][benchmark]
+        assert provenance["history_sha256"] == manifest["history_sha256"] == sha256_file(provenance["history_file"])
+        assert provenance["planner"] == manifest["planner"]
+        assert provenance["planner"]["filler_corpus_sha256"] == sha256_file(settings.filler_corpus)
     points = {(r["b"], r["mode"], r["configuration"]): r for r in report["results"]}
     assert len(points) == 3 * 2 * 3
     cross = points[4, "pull", "cross_workload"]
@@ -139,3 +150,54 @@ def test_rejects_split_with_wrong_source_hash(eval_inputs: tuple, tmp_path: Path
     with pytest.raises(ValueError, match="split does not match"):
         evaluate(traces, thresholds, split_root, output, settings=settings)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("setting", ["max_model_len", "margin_tokens", "seed", "filler_seed"])
+def test_rejects_mismatched_planner_setting(eval_inputs: tuple, tmp_path: Path, setting: str) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    output = tmp_path / "report"
+    with pytest.raises(ValueError, match="planner provenance does not match"):
+        evaluate(traces, thresholds, split_root, output, settings=replace(settings, **{setting: 17}))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("resource", ["latency_model", "filler_corpus"])
+def test_rejects_modified_planner_resource_at_same_path(eval_inputs: tuple, tmp_path: Path, resource: str) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    path = getattr(settings, resource)
+    with path.open("a", encoding="utf-8") as file:
+        file.write("\n# changed\n")
+    output = tmp_path / "report"
+    with pytest.raises(ValueError, match="planner provenance does not match"):
+        evaluate(traces, thresholds, split_root, output, settings=settings)
+    assert not output.exists()
+
+
+def test_accepts_identical_planner_resource_at_different_path(eval_inputs: tuple, tmp_path: Path) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    relocated = settings.latency_model.rename(tmp_path / "compatible.yaml")
+    report = evaluate(
+        traces, thresholds, split_root, tmp_path / "report", settings=replace(settings, latency_model=relocated)
+    )
+    assert report["replay"]["latency_model"] == str(relocated)
+
+
+def test_rejects_history_with_compatible_header_but_changed_rows(eval_inputs: tuple, tmp_path: Path) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    path = split_root / SWE / "history.jsonl"
+    header, row = path.read_text().splitlines()
+    path.write_text(header + "\n" + json.dumps({**json.loads(row), "wait_s": 1.0}) + "\n", encoding="utf-8")
+    output = tmp_path / "report"
+    with pytest.raises(ValueError, match="history digest does not match"):
+        evaluate(traces, thresholds, split_root, output, settings=settings)
+    assert not output.exists()
+
+
+def test_rejects_legacy_split_without_planner_provenance(eval_inputs: tuple, tmp_path: Path) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    path = split_root / SWE / "split.json"
+    split = json.loads(path.read_text())
+    del split["planner"]
+    path.write_text(json.dumps(split), encoding="utf-8")
+    with pytest.raises(ValueError, match="regenerate the split"):
+        evaluate(traces, thresholds, split_root, tmp_path / "report", settings=settings)

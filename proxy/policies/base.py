@@ -5,9 +5,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import StrEnum
+from statistics import median
 from typing import ClassVar
 
-from proxy.cost import CostModel
+from proxy.cost import CostModel, StageInputs
 from proxy.records import HandleState, Reason, StageState
 from proxy.session import SessionState
 
@@ -40,7 +41,7 @@ class RoutePlan:
 
     @property
     def phases(self) -> tuple[Phase, ...]:
-        """Return the ordered worker phases, excluding tool-time warm-up."""
+        """Return the ordered HTTP calls; the first D in ``D>P>D`` is a KV source."""
         return (Phase.DECODE,) if self.label == "D" else (Phase.PREFILL, Phase.DECODE)
 
 
@@ -151,6 +152,39 @@ class Policy(ABC):
     def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
         """Return the default no-staging decision."""
         return StageDecision.no()
+
+
+class StagingPolicy(Policy):
+    """Share actual-length resume routing across policies that can stage."""
+
+    def __init__(self, cost: CostModel) -> None:
+        """Bind the final-route thresholds."""
+        self.cost = cost
+
+    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+        """Return the route given the actual append and staging state."""
+        return final_route(self.cost, req)
+
+
+def estimated_decision(
+    cost: CostModel, event: ToolEvent, p_long: float, waits_s: tuple[float, ...], source: str, history_n: int
+) -> StageDecision:
+    """Score empirical or oracle estimates using the same staging cost model."""
+    if not waits_s:
+        return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long)
+    inputs = StageInputs(
+        b=event.b,
+        m_h=event.m_h,
+        m_r=event.m_r,
+        p_long=p_long,
+        waits_s=waits_s,
+        mode=event.mode,
+        t_pred_s=event.t_pred_s,
+    )
+    stage, reason = cost.should_stage(inputs)
+    stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
+    cover = sum(wait_s >= event.t_pred_s + stage_s for wait_s in waits_s) / len(waits_s)
+    return StageDecision(stage, reason, event.mode, source, history_n, p_long, median(waits_s), cover)
 
 
 def initial_route(req: ValidatedRequest) -> RoutePlan | None:

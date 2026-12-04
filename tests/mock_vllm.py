@@ -142,6 +142,7 @@ class MockState:
         prefix_hits: Number of cached input tokens reported.
         held: Connector request IDs mapped to the number of held blocks.
         fabric: Shared lease state, if testing both workers together.
+        report_decode_coverage: Include the optional token count in D's lease.
     """
 
     name: str
@@ -157,6 +158,7 @@ class MockState:
     prefix_hits: int = 0
     held: dict[str, int] = field(default_factory=dict)  # request id -> blocks held for a remote pull
     fabric: MockFabric | None = None
+    report_decode_coverage: bool = True
 
     @property
     def block_size(self) -> int:
@@ -298,7 +300,7 @@ def create_app(state: MockState) -> FastAPI:
             else:
                 expiry = time.monotonic() + 480
                 state.held[req_id] = n_blocks
-            return {
+            lease = {
                 "do_remote_prefill": False,
                 "do_remote_decode": True,
                 "remote_block_ids": [list(range(n_blocks))],
@@ -306,10 +308,12 @@ def create_app(state: MockState) -> FastAPI:
                 "remote_request_id": req_id,
                 "remote_host": "localhost",
                 "remote_port": state.side_port,
-                "remote_num_tokens": len(prompt) + len(out) - 1,
                 "remote_blocks_expiry_time": expiry,
                 "tp_size": 1,
             }
+            if state.report_decode_coverage:
+                lease["remote_num_tokens"] = len(prompt) + len(out) - 1
+            return lease
 
         usage = {
             "prompt_tokens": len(prompt),

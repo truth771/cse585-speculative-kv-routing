@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
+from common.config import load_config, resolve_path
+from common.util import sha256_file
 from proxy.category import category_key
 from replayer.latency import LatencyModel
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
 from traces.schema import Session
+
+_CONFIG = load_config()
+_REPLAY_CONFIG = _CONFIG["replay"]
 
 
 @dataclass(frozen=True)
@@ -28,15 +34,96 @@ class ReplaySettings:
         filler_seed: Seed for filler token IDs.
     """
 
-    max_model_len: int = 40960
-    margin_tokens: int = 512
-    latency_model: Path = Path("deploy/latency.yaml")
-    seed: int = 0
-    filler_corpus: Path | None = None
-    filler_seed: int = 0
+    max_model_len: int = _CONFIG["model"]["max_model_len"]
+    margin_tokens: int = _REPLAY_CONFIG["margin_tokens"]
+    latency_model: Path = resolve_path(_REPLAY_CONFIG["latency_model"])
+    seed: int = _REPLAY_CONFIG["seed"]
+    filler_corpus: Path | None = resolve_path(_REPLAY_CONFIG["filler_corpus"])
+    filler_seed: int = _REPLAY_CONFIG["filler_seed"]
 
 
 DEFAULT_REPLAY_SETTINGS = ReplaySettings()
+
+
+class TokenizerIdentity(TypedDict):
+    """Identify the tokenizer and template options declared by the traces."""
+
+    name: str
+    revision: str | None
+    chat_template_kwargs: dict[str, Any] | None
+
+
+class PlannerProvenance(TypedDict):
+    """Identify planning inputs, using content hashes for relocatable files."""
+
+    max_model_len: int
+    margin_tokens: int
+    seed: int
+    filler_seed: int
+    latency_model_sha256: str
+    filler_corpus_sha256: str | None
+    tokenizer: TokenizerIdentity | None
+
+
+def _tokenizer_identity(session: Session) -> TokenizerIdentity:
+    return {
+        "name": session.tokenizer,
+        "revision": session.meta.get("tokenizer_revision"),
+        "chat_template_kwargs": getattr(session, "chat_template_kwargs", None),
+    }
+
+
+def _trace_tokenizer(sessions: list[Session]) -> TokenizerIdentity | None:
+    if not sessions:
+        return None
+    identity = _tokenizer_identity(sessions[0])
+    if any(_tokenizer_identity(session) != identity for session in sessions):
+        raise ValueError("trace mixes tokenizers, tokenizer revisions or chat templates")
+    return identity
+
+
+def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
+    requested = {
+        "revision": identity["revision"],
+        "chat_template_kwargs": identity["chat_template_kwargs"],
+    }
+    options = {key: value for key, value in requested.items() if value is not None}
+    if options:
+        parameters = inspect.signature(ChatTokenizer).parameters
+        unsupported = [
+            key
+            for key in options
+            if key not in parameters
+            or parameters[key].kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ]
+        if unsupported:
+            raise ValueError(
+                f"trace requires ChatTokenizer option(s) {', '.join(unsupported)}; "
+                "this replayer is incompatible until WS02 tokenizer support is merged"
+            )
+    return options
+
+
+def _validate_settings(settings: ReplaySettings) -> None:
+    if not 0 <= settings.margin_tokens < settings.max_model_len:
+        raise ValueError("margin_tokens must be nonnegative and below max_model_len")
+
+
+def planner_provenance(sessions: list[Session], settings: ReplaySettings) -> PlannerProvenance:
+    """Validate shared planner inputs and fingerprint the trace's planning resources."""
+    _validate_settings(settings)
+    identity = _trace_tokenizer(sessions)
+    if identity is not None:
+        _tokenizer_options(identity)
+    return {
+        "max_model_len": settings.max_model_len,
+        "margin_tokens": settings.margin_tokens,
+        "seed": settings.seed,
+        "filler_seed": settings.filler_seed,
+        "latency_model_sha256": sha256_file(settings.latency_model),
+        "filler_corpus_sha256": sha256_file(settings.filler_corpus) if settings.filler_corpus is not None else None,
+        "tokenizer": identity,
+    }
 
 
 @dataclass(frozen=True)
@@ -62,25 +149,13 @@ class ReplayTurn:
 
 def replay_turns(benchmark: str, sessions: list[Session], settings: ReplaySettings) -> Iterator[ReplayTurn]:
     """Yield replayable turns in trace order, with the exact append and wait."""
-    if not sessions:
+    _validate_settings(settings)
+    identity = _trace_tokenizer(sessions)
+    if identity is None:
         return
-    if not 0 <= settings.margin_tokens < settings.max_model_len:
-        raise ValueError("margin_tokens must be nonnegative and below max_model_len")
-    first = sessions[0]
-    revision = first.meta.get("tokenizer_revision")
-    template = getattr(first, "chat_template_kwargs", None)
-    if any(
-        (session.tokenizer, session.meta.get("tokenizer_revision"), getattr(session, "chat_template_kwargs", None))
-        != (first.tokenizer, revision, template)
-        for session in sessions
-    ):
-        raise ValueError("trace mixes tokenizers, tokenizer revisions or chat templates")
-    kwargs: dict[str, Any] = {}
-    if revision is not None:
-        kwargs["revision"] = revision
-    if template is not None:
-        kwargs["chat_template_kwargs"] = template
-    tokenizer = ChatTokenizer(first.tokenizer, settings.filler_corpus, settings.filler_seed, **kwargs)
+    tokenizer = ChatTokenizer(
+        identity["name"], settings.filler_corpus, settings.filler_seed, **_tokenizer_options(identity)
+    )
     latency = LatencyModel.from_file(settings.latency_model, settings.seed)
     for session in sessions:
         try:
@@ -105,7 +180,7 @@ def add_replay_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--margin-tokens", type=int, default=defaults.margin_tokens)
     parser.add_argument("--latency-model", type=Path, default=defaults.latency_model)
     parser.add_argument("--seed", type=int, default=defaults.seed)
-    parser.add_argument("--filler-corpus", type=Path)
+    parser.add_argument("--filler-corpus", type=Path, default=defaults.filler_corpus)
     parser.add_argument("--filler-seed", type=int, default=defaults.filler_seed)
 
 

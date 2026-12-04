@@ -137,6 +137,20 @@ def _record_usage(phase: WorkerPhase, usage: Any) -> None:
     phase.cached_tokens = _count(details.get("cached_tokens"), "usage.prompt_tokens_details.cached_tokens")
 
 
+def _export(value: Any) -> dict[str, Any] | None:
+    params = _optional_object(value, "kv_transfer_params")
+    if not params:
+        return None
+    for key in ("remote_request_id", "remote_engine_id"):
+        if not _text(params.get(key), f"kv_transfer_params.{key}"):
+            raise ValueError(f"kv_transfer_params.{key} is required")
+    blocks = params.get("remote_block_ids")
+    if not isinstance(blocks, list):
+        raise ValueError("kv_transfer_params.remote_block_ids must be a list")
+    _count(params.get("remote_num_tokens"), "kv_transfer_params.remote_num_tokens")
+    return params
+
+
 def nonstream_body(body: dict[str, Any], request_id: str, capture: DecodeCapture) -> dict[str, Any]:
     """Build the upstream-style JSON response after draining the decode relay."""
     text = "".join(capture.text_parts)
@@ -186,6 +200,8 @@ class Executor:
         params: dict[str, Any] | None,
         request_id: str,
         endpoint: str = "/v1/completions",
+        *,
+        require_export: bool = False,
     ) -> tuple[dict[str, Any], WorkerPhase]:
         """Send a one-token prefill and validate the response fields the proxy uses.
 
@@ -194,6 +210,7 @@ class Executor:
             params: Transfer parameters, or none for a recompute warm-up.
             request_id: Request correlation ID.
             endpoint: Completion endpoint on the worker.
+            require_export: Require an export that D can import after this prefill.
 
         Returns:
             P's unmodified response object and its measured phase.
@@ -214,7 +231,10 @@ class Executor:
             phase.status = resp.status_code
             resp.raise_for_status()
             data = _object(resp.json(), "prefill response")
-            phase.kv_out = summarize_kv(_optional_object(data.get("kv_transfer_params"), "kv_transfer_params"))
+            export = _export(data.get("kv_transfer_params"))
+            if require_export and (export is None or export.get("do_remote_prefill") is not True):
+                raise ValueError("prefill did not export KV for decode")
+            phase.kv_out = summarize_kv(export)
             _record_usage(phase, data.get("usage"))
             return data, phase
         except asyncio.CancelledError:
@@ -230,7 +250,11 @@ class Executor:
     async def open_decode(
         self, body: dict[str, Any], request_id: str, phase: WorkerPhase, endpoint: str = "/v1/completions"
     ) -> httpx.Response:
-        """Open D's SSE response and pass ownership to the caller for relaying."""
+        """Open D's SSE response and record send time and status in ``phase``.
+
+        The caller must pass the response to ``relay`` or close it. HTTP errors
+        become ``WorkerError`` after the executor closes any opened response.
+        """
         payload = {**body, "stream": True}
         phase.kv_in = summarize_kv(payload.get("kv_transfer_params"))
         request = self._client.build_request("POST", self._d_url + endpoint, json=payload, headers=_headers(request_id))
@@ -251,23 +275,27 @@ class Executor:
             raise WorkerError(phase) from exc
 
     async def relay(self, response: httpx.Response, phase: WorkerPhase, capture: DecodeCapture) -> AsyncIterator[bytes]:
-        """Yield upstream SSE lines and close the worker response.
+        """Yield SSE lines and close the worker response at the terminal event.
 
-        A capture is successful only after a valid ``[DONE]`` marker with
-        no worker error or malformed data. Invalid lines still reach the client.
+        Update ``phase`` timings and ``capture`` as lines arrive. Mark a valid
+        capture successful before yielding ``[DONE]``. Malformed data still
+        reaches the client, but marks the capture unsuccessful.
         """
         active = False
-        done = False
         try:
             async for line in response.aiter_lines():
                 if line == "data: [DONE]":
-                    done = True
-                    # The request no longer occupies a decode slot once D signals completion.
                     phase.t_done = now()
                     if active:
                         self.b -= 1
                         active = False
-                elif not done and line.startswith("data: "):
+                    capture.success = phase.error is None
+                    yield b"data: [DONE]\n"
+                    # The SSE delimiter is part of the terminal event. Do not
+                    # wait for worker EOF after D has completed the request.
+                    yield b"\n"
+                    return
+                if line.startswith("data: "):
                     try:
                         has_token = self._capture_chunk(line[6:], phase, capture)
                     except ValueError as exc:
@@ -278,11 +306,10 @@ class Executor:
                         self.b += 1
                         active = True
                 yield (line + "\n").encode()
-            if not done:
-                phase.error = phase.error or "decode stream ended without [DONE]"
-            capture.success = done and phase.error is None
+            phase.error = phase.error or "decode stream ended without [DONE]"
         except (asyncio.CancelledError, GeneratorExit):
-            phase.error = "cancelled"
+            if phase.t_done is None:
+                phase.error = "cancelled"
             raise
         except httpx.HTTPError as exc:
             phase.error = str(exc)
@@ -323,8 +350,7 @@ class Executor:
             has_token |= bool(text or token_ids)
             if finish_reason := _text(choice.get("finish_reason"), "choice.finish_reason"):
                 capture.finish_reason = finish_reason
-        if params := _optional_object(chunk.get("kv_transfer_params"), "kv_transfer_params"):
-            _count(params.get("remote_num_tokens"), "kv_transfer_params.remote_num_tokens")
+        if params := _export(chunk.get("kv_transfer_params")):
             capture.params = {**params, "remote_host": self.d_host}
             capture.t_issued = monotonic()
             phase.kv_out = summarize_kv(capture.params)

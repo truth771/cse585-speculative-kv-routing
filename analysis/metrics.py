@@ -66,9 +66,12 @@ def run_config(run_dir: Path) -> dict[str, Any]:
 
 
 def run_policy(cfg: dict[str, Any]) -> str | None:
-    """Return the configured proxy policy or the direct replay label."""
-    if (cfg.get("replay") or {}).get("target") == "vllm":
+    """Return the policy label from a saved run config, including legacy router runs."""
+    target = (cfg.get("replay") or {}).get("target")
+    if target == "vllm":
         return "direct"
+    if target == "router":
+        return (cfg.get("router") or {}).get("policy")
     return (cfg.get("proxy") or {}).get("policy")
 
 
