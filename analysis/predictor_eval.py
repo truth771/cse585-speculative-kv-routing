@@ -62,6 +62,8 @@ DEFAULT_SCENARIOS = (Scenario("pull", 8192, 0), Scenario("recompute", 0, 8192))
 
 @dataclass(frozen=True)
 class _Point:
+    """Cost-model operating point, using the field names in the reports."""
+
     l_star_0_tokens: float
     t_stage_s: float
     c_waste_s: float
@@ -71,6 +73,8 @@ class _Point:
 
 @dataclass(frozen=True)
 class _Score:
+    """Prediction and outcome for one tool turn at a single operating point."""
+
     p_long: float
     is_long: bool
     covered: bool
@@ -145,36 +149,42 @@ def _score_turns(
     latency_scale: float,
     t_pred_s: float,
 ) -> tuple[list[_Score], dict[str, list[_Score]]]:
+    """Score each tool turn before recording its raw outputs and scaled wait."""
     scores = []
     by_category: dict[str, list[_Score]] = defaultdict(list)
     needed_wait_s = t_pred_s + point.t_stage_s
     for turn in turns:
-        categories = dict.fromkeys(category for category in turn.categories if category is not None)
-        if categories:
+        tool_categories = dict.fromkeys(key for key in turn.categories if key is not None)
+        if tool_categories:
             estimate = estimator.predict(turn.categories, point.l_star_0_tokens)
-            waits = estimate.waits_s
+            waits_s = estimate.waits_s
+            has_wait = bool(waits_s)
             score = _Score(
-                estimate.p_long,
-                turn.append_tokens >= point.l_star_0_tokens,
-                estimate.source != "default",
-                bool(waits),
-                bool(waits) and median(waits) >= needed_wait_s,
-                _ratio(sum(wait_s >= needed_wait_s for wait_s in waits), len(waits)) or 0.0,
+                p_long=estimate.p_long,
+                is_long=turn.append_tokens >= point.l_star_0_tokens,
+                covered=estimate.source != "default",
+                has_wait=has_wait,
+                wait_covers=has_wait and median(waits_s) >= needed_wait_s,
+                wait_cover_probability=sum(wait_s >= needed_wait_s for wait_s in waits_s) / len(waits_s)
+                if has_wait
+                else 0.0,
             )
             scores.append(score)
-            for key in categories:
+            for key in tool_categories:
                 by_category[key].append(score)
 
-        estimator.update(turn.categories, turn.lengths, turn.wait_s * latency_scale)
+        estimator.update(turn.categories, turn.output_lengths_tokens, turn.wait_s * latency_scale)
+
     return scores, by_category
 
 
-def _inputs(
+def _load_eval_turns(
     traces: dict[str, Path],
     manifests: dict[str, Path],
     histories: dict[str, Path],
     settings: _predictor_traces.ReplaySettings,
 ) -> tuple[dict[str, list[_predictor_traces.ReplayTurn]], dict[str, Any]]:
+    """Verify both splits and histories before planning their held-out turns."""
     eval_sessions = {}
     inputs = {}
     for benchmark in category.BENCHMARKS:
@@ -259,7 +269,7 @@ def evaluate(
         min_history: Nonnegative cold-start cutoff.
         default_p_long: Cold-start probability in [0, 1].
         latency_scale: Finite, nonnegative multiplier for recorded waits.
-        t_pred_s: Finite, nonnegative delay before a warm-up can start.
+        t_pred_s: Finite, nonnegative delay in seconds before a warm-up can start.
 
     Returns:
         The report written to ``report.json``.
@@ -284,7 +294,7 @@ def evaluate(
     )
 
     model = cost.CostModel.load(thresholds_file)
-    turns, inputs = _inputs(traces, manifests, histories, settings)
+    turns, inputs = _load_eval_turns(traces, manifests, histories, settings)
 
     results = []
     for b in model.batch_sizes:

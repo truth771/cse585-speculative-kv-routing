@@ -194,13 +194,13 @@ def planner_provenance(sessions: list[schema.Session], settings: ReplaySettings)
 
 @dataclass(frozen=True)
 class ReplayTurn:
-    """Carry one planned turn's event features and resume outcome.
+    """Carry one planned turn's predictor inputs and resume outcome.
 
     Attributes:
         session_id: Trace session ID.
         turn_idx: Zero-based index in the trace session.
-        categories: Categories aligned with observations, including non-tools.
-        lengths: Individual raw output lengths, in tokens.
+        categories: One entry per observation, with ``None`` for non-tools.
+        output_lengths_tokens: Raw output lengths aligned with ``categories``.
         append_tokens: Full appended segment length, including template tokens.
         wait_s: Unscaled replay wait, in seconds.
     """
@@ -208,7 +208,7 @@ class ReplayTurn:
     session_id: str
     turn_idx: int
     categories: list[str | None]
-    lengths: list[int]
+    output_lengths_tokens: list[int]
     append_tokens: int
     wait_s: float
 
@@ -247,13 +247,14 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
                 raise ValueError(
                     f"session {trace_session.session_id!r}, turn {turn.turn_idx}: wait_s must be finite and nonnegative"
                 )
+
             yield ReplayTurn(
-                trace_session.session_id,
-                turn.turn_idx,
-                [category.category_key(trace_session.source, call) for call in turn.tool_calls],
-                [observation["output_len_tokens"] for observation in turn.observations],
-                len(turn.segment_ids),
-                turn.wait_s,
+                session_id=trace_session.session_id,
+                turn_idx=turn.turn_idx,
+                categories=[category.category_key(trace_session.source, call) for call in turn.tool_calls],
+                output_lengths_tokens=[observation["output_len_tokens"] for observation in turn.observations],
+                append_tokens=len(turn.segment_ids),
+                wait_s=turn.wait_s,
             )
 
 
@@ -271,5 +272,10 @@ def add_replay_options(parser: argparse.ArgumentParser) -> None:
 def replay_settings(args: argparse.Namespace) -> ReplaySettings:
     """Extract planner settings from either command's parsed arguments."""
     return ReplaySettings(
-        args.max_model_len, args.margin_tokens, args.latency_model, args.seed, args.filler_corpus, args.filler_seed
+        max_model_len=args.max_model_len,
+        margin_tokens=args.margin_tokens,
+        latency_model=args.latency_model,
+        seed=args.seed,
+        filler_corpus=args.filler_corpus,
+        filler_seed=args.filler_seed,
     )

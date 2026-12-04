@@ -53,7 +53,7 @@ class Estimate:
     """Represent the prediction for a turn before observing its outcome.
 
     Attributes:
-        p_long: Empirical fraction of tool outputs at or above the threshold.
+        p_long: Fraction of tool outputs at or above the threshold, or the cold-start default.
         waits_s: Samples from the selected wait distribution, in seconds.
         source: History selected by the cold-start rule.
         history_n: Number of output lengths in the selected or cold history.
@@ -67,12 +67,16 @@ class Estimate:
 
 @dataclass
 class _History:
-    lengths: list[int] = field(default_factory=list)
+    """Keep per-tool output lengths and the eligible per-turn waits."""
+
+    output_lengths_tokens: list[int] = field(default_factory=list)
     waits_s: list[float] = field(default_factory=list)
 
 
 @dataclass
 class _TrainingTurn:
+    """Group rows for a turn before adding them to the histories."""
+
     wait_s: float
     observation_count: int | None
     tools: list[tuple[str, int]] = field(default_factory=list)
@@ -114,7 +118,7 @@ class Predictor:
         Returns:
             The winning estimate and the empirical wait samples from its history.
         """
-        n_global = len(self._global.lengths)
+        n_global = len(self._global.output_lengths_tokens)
         if n_global <= self._min_history or not any(c is not None for c in categories):
             return Estimate(self._default_p_long, (), "default", n_global)
 
@@ -126,14 +130,15 @@ class Predictor:
                 continue
             history = self._categories.get(category)
             source: Source = "category"
-            if history is None or len(history.lengths) <= self._min_history:
+            if history is None or len(history.output_lengths_tokens) <= self._min_history:
                 history, source = self._global, "global"
 
-            p_long = sum(length >= threshold_tokens for length in history.lengths) / len(history.lengths)
+            lengths_tokens = history.output_lengths_tokens
+            p_long = sum(length_tokens >= threshold_tokens for length_tokens in lengths_tokens) / len(lengths_tokens)
             if p_long > best_p:
                 best_p, best_history, best_source = p_long, history, source
 
-        return Estimate(best_p, tuple(best_history.waits_s), best_source, len(best_history.lengths))
+        return Estimate(best_p, tuple(best_history.waits_s), best_source, len(best_history.output_lengths_tokens))
 
     def update(self, categories: Sequence[str | None], lengths: Sequence[int], wait_s: float) -> None:
         """Record one resumed turn after its decision.
@@ -159,17 +164,19 @@ class Predictor:
             raise ValueError("lengths must be nonnegative integers")
 
         tools = [
-            (category, length) for category, length in zip(categories, lengths, strict=True) if category is not None
+            (category, length_tokens)
+            for category, length_tokens in zip(categories, lengths, strict=True)
+            if category is not None
         ]
-        self._record(tools, wait_s, single=len(categories) == 1)
+        self._record(tools, wait_s, single_observation=len(categories) == 1)
 
-    def _record(self, tools: list[tuple[str, int]], wait_s: float, *, single: bool) -> None:
+    def _record(self, tools: list[tuple[str, int]], wait_s: float, *, single_observation: bool) -> None:
         self._global.waits_s.append(wait_s)
-        for category, length in tools:
-            self._global.lengths.append(length)
+        for category, length_tokens in tools:
+            self._global.output_lengths_tokens.append(length_tokens)
             history = self._categories[category]
-            history.lengths.append(length)
-            if single:
+            history.output_lengths_tokens.append(length_tokens)
+            if single_observation:
                 history.waits_s.append(wait_s)
 
     def preload(self, path: str | Path, latency_scale: float = 1.0) -> dict[str, Any]:
@@ -221,11 +228,11 @@ class Predictor:
         n_observations = 0
         for row in rows:
             key = turn_key(row)
-            category, length, wait_s = (row.get(k) for k in ("category", "output_len_tokens", "wait_s"))
+            category, length_tokens, wait_s = (row.get(k) for k in ("category", "output_len_tokens", "wait_s"))
             observation_count = row.get("observation_count")
 
             _validate_wait(wait_s)
-            if not isinstance(category, str) or not category or not _is_count(length):
+            if not isinstance(category, str) or not category or not _is_count(length_tokens):
                 raise ValueError(f"{path}: invalid category or length for training turn {key}")
             if observation_count is not None and (not _is_count(observation_count) or observation_count == 0):
                 raise ValueError(f"{path}: invalid observation_count for training turn {key}")
@@ -233,7 +240,7 @@ class Predictor:
             turn = turns.setdefault(key, _TrainingTurn(wait_s, observation_count))
             if turn.wait_s != wait_s or turn.observation_count != observation_count:
                 raise ValueError(f"{path}: inconsistent wait or observation_count for training turn {key}")
-            turn.tools.append((category, length))
+            turn.tools.append((category, length_tokens))
             n_observations += 1
 
         non_tool_rows = header.get("non_tool_turn_waits", [])
@@ -253,8 +260,8 @@ class Predictor:
             _validate_wait(turn.wait_s * latency_scale)
 
         for turn in turns.values():
-            count = turn.observation_count if turn.observation_count is not None else len(turn.tools)
-            self._record(turn.tools, turn.wait_s * latency_scale, single=count == 1)
+            observation_count = turn.observation_count if turn.observation_count is not None else len(turn.tools)
+            self._record(turn.tools, turn.wait_s * latency_scale, single_observation=observation_count == 1)
 
         return {
             "history_file": str(path),

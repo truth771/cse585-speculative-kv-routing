@@ -90,9 +90,16 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_tools(
         "filler_corpus_sha256": None,
         "tokenizer": {"name": "synthetic", "revision": None, "chat_template_kwargs": None},
     }
-    assert [(row["session_id"], row["turn_idx"], row["category"], row["wait_s"]) for row in rows] == [
-        (train.session_id, 0, "cat", 4),
-        (train.session_id, 2, "cat", 5),
+    assert rows == [
+        {
+            "session_id": train.session_id,
+            "turn_idx": turn_idx,
+            "wait_s": wait_s,
+            "category": "cat",
+            "output_len_tokens": 6,
+            "observation_count": observation_count,
+        }
+        for turn_idx, wait_s, observation_count in [(0, 4, 2), (2, 5, 1)]
     ]
     assert header["non_tool_turn_waits"] == [{"session_id": train.session_id, "turn_idx": 1, "wait_s": 3.0}]
     estimator = predictor.Predictor(min_history=0)

@@ -45,7 +45,7 @@ class Warmup:
         state: Current lifecycle state.
         task: Worker task, if scheduled.
         dispatched: Signals when a task has started or skipped worker I/O.
-        prefix_len: Number of prefix tokens sent to P.
+        prefix_len_tokens: Number of prefix tokens in the dispatch snapshot.
         logged: Whether the terminal event has been written.
     """
 
@@ -54,7 +54,7 @@ class Warmup:
     state: StageState
     task: asyncio.Task[None] | None = None
     dispatched: asyncio.Event = field(default_factory=asyncio.Event)
-    prefix_len: int = 0
+    prefix_len_tokens: int = 0
     logged: bool = False
 
 
@@ -74,7 +74,12 @@ class StagingManager:
         self._reserved = 0
 
     async def ready(self, session: SessionState, turn: Turn) -> Reason | None:
-        """Wait for a usable committed prefix and recheck turn identity."""
+        """Wait for the requested turn to commit a usable prefix.
+
+        Return no rejection only if the turn finalized successfully and still
+        owns the session after the wait. The caller checks that the event's
+        prefix length matches the committed prefix.
+        """
         if not turn.finalized.is_set():
             try:
                 await asyncio.wait_for(turn.finalized.wait(), self.config.response_wait_s)
@@ -88,13 +93,17 @@ class StagingManager:
         return None
 
     def mode(self, m_h: int) -> str:
-        """Select recomputation if there are too few handle-covered tokens."""
+        """Select pull only when enabled and enough missing tokens are covered."""
         if self.config.mode == "pull" and m_h >= self.recompute_threshold_tokens and m_h > 0:
             return "pull"
         return "recompute"
 
     def admission_reason(self, m_h: int, m_r: int) -> Reason | None:
-        """Check for useful work and a P slot; ordinary prefills are not capped."""
+        """Return a rejection if there is no work or no available warm-up slot.
+
+        In-flight P requests and pending reservations both count against the
+        cap. A normal prefill can still start, so dispatch checks capacity again.
+        """
         if self.executor.p_inflight + self._reserved >= self.config.p_inflight_cap:
             return Reason.P_INFLIGHT_CAP
         if m_h + m_r == 0:
@@ -108,10 +117,15 @@ class StagingManager:
         self.close(warmup, StageState.SKIPPED)
 
     def start(self, session: SessionState, turn: Turn, mode: str) -> Warmup:
-        """Reserve a P slot and schedule a warm-up after admission passes."""
+        """Snapshot the admitted prefix and reserve capacity until dispatch.
+
+        The caller must pass the current turn immediately after admission,
+        without yielding to another request between the check and reservation.
+        The task takes any D handle only when it is ready to send.
+        """
         warmup = self._record(session, turn, mode, StageState.INFLIGHT)
         prefix = session.prefix.copy()
-        warmup.prefix_len = len(prefix)
+        warmup.prefix_len_tokens = len(prefix)
 
         payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
         if session.cache_salt is not None:
@@ -203,7 +217,7 @@ class StagingManager:
             return
 
         if fields.status == "ready" and fields.final_state in (StageState.UNUSED, StageState.ABANDONED):
-            fields.wasted_tokens = max(0, warmup.prefix_len - (fields.cached_tokens or 0))
+            fields.wasted_tokens = max(0, warmup.prefix_len_tokens - (fields.cached_tokens or 0))
 
         warmup.logged = True
         self.log.write(fields, warmup.session_id)

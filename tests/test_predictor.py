@@ -51,13 +51,13 @@ def test_preload_scales_waits_preserving_online_sample_counts(tmp_path: Path) ->
         "non_tool_turn_waits": [{"session_id": "one", "turn_idx": 3, "wait_s": 9}],
     }
 
-    def row(turn: int, category: str, tokens: int, wait: float, **extra: int) -> dict:
+    def row(turn_idx: int, category: str, length_tokens: int, wait_s: float, **extra: int) -> dict:
         return {
             "session_id": "one",
-            "turn_idx": turn,
+            "turn_idx": turn_idx,
             "category": category,
-            "output_len_tokens": tokens,
-            "wait_s": wait,
+            "output_len_tokens": length_tokens,
+            "wait_s": wait_s,
             **extra,
         }
 

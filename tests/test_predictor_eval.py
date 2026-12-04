@@ -131,6 +131,14 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
         rows = list(csv.DictReader(file))
     assert len(rows) == 2 * len(points)
     assert {(row["benchmark"], row["category"]) for row in rows} == {(SWE, "grep"), (BROWSE, "search")}
+    swe_cross_row = next(
+        row
+        for row in rows
+        if (row["b"], row["mode"], row["configuration"], row["benchmark"]) == ("4", "pull", "cross_workload", SWE)
+    )
+    assert float(swe_cross_row["l_star_0_tokens"]) == cross["l_star_0_tokens"]
+    assert float(swe_cross_row["t_stage_s"]) == cross["t_stage_s"]
+    assert float(swe_cross_row["wait_cover_rate_true_long"]) == swe_cross["wait_cover_rate_true_long"]
 
 
 def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: EvalInputs, tmp_path: Path) -> None:

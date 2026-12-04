@@ -98,7 +98,11 @@ class SessionState:
         return HandleState.VALID
 
     def take_handle(self, now_s: float, ttl_s: float) -> DHandle | None:
-        """Clear and return a valid handle, or clear an expired one."""
+        """Transfer ownership of a valid handle to the caller.
+
+        The session retains no handle after this call, even if the caller's
+        worker request later fails. An expired or absent handle returns none.
+        """
         handle = self.d_handle if self.handle_state(now_s, ttl_s) == HandleState.VALID else None
         self.d_handle = None
         return handle
@@ -110,7 +114,12 @@ class SessionState:
         self.cache_epoch += 1
 
     def record_warmed_prefix(self, prefix: list[int], cache_epoch: int) -> None:
-        """Apply coverage only while the materialized prefix is still current."""
+        """Update estimated P coverage if the warm-up still applies.
+
+        The snapshot must share the session's current cache generation and
+        match the start of its committed prefix. A later turn may have extended
+        that prefix without invalidating the warmed blocks.
+        """
         if not self.ended and cache_epoch == self.cache_epoch and self.prefix[: len(prefix)] == prefix:
             self.p_len = max(self.p_len, len(prefix))
 

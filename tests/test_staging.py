@@ -294,16 +294,6 @@ async def test_corrected_tool_event_can_stage_after_wrong_prefix(cfg_factory: Co
         assert len(p.requests) == 2
 
 
-async def test_old_warmup_cannot_restore_invalidated_cache_coverage() -> None:
-    turn = Turn(0)
-    session = SessionState("s", "qwen", "before", turn, prefix=list(range(128)))
-    old_epoch = session.cache_epoch
-    session.invalidate_cache()
-    session.cache_salt = "after"
-    session.record_warmed_prefix(session.prefix.copy(), old_epoch)
-    assert session.p_len == 0
-
-
 async def test_turn_is_committed_before_sending_done(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
     observed_turns: list[int] = []
 
