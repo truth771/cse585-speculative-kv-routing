@@ -1,4 +1,4 @@
-"""Verify token comparison and compatibility with legacy replay logs."""
+"""Verify token comparison for replay logs."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def test_logged_failure_prevents_equivalence_even_with_matching_successes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], failed_in: str
 ) -> None:
     success = _request(turn_idx=1)
-    failed = {"trace_session_id": "trace", "turn_idx": 1, "output_token_ids": [1], "error": "length_mismatch"}
+    failed = _request(turn_idx=1, error="length_mismatch")
     ref = _run(tmp_path / "ref", [_request(), failed if failed_in in ("reference", "both") else success])
     other = _run(tmp_path / "other", [_request(), failed if failed_in in ("other", "both") else success])
 
@@ -107,10 +107,10 @@ def test_successful_request_requires_token_ids_even_if_missing_in_both_runs(tmp_
     ("row", "message"),
     [
         ([], "expected a request object"),
-        ({}, "trace_session_id must be a nonempty string"),
+        ({}, "session_id must be a nonempty string"),
         (_request() | {"session_id": "", "trace_session_id": "valid"}, "session_id must be a nonempty string"),
         (_request() | {"session_id": ["trace"]}, "session_id must be a nonempty string"),
-        (_request() | {"session_id": None, "trace_session_id": 1}, "trace_session_id must be a nonempty string"),
+        (_request() | {"session_id": None, "trace_session_id": 1}, "session_id must be a nonempty string"),
         ({"session_id": "trace"}, "turn_idx must be a nonnegative integer"),
         (_request() | {"turn_idx": "0"}, "turn_idx must be a nonnegative integer"),
         (_request() | {"turn_idx": 0.5}, "turn_idx must be a nonnegative integer"),
@@ -149,7 +149,7 @@ def test_labelled_first_divergence_and_cli_status(tmp_path: Path, token: int, ve
     ref = _run(
         tmp_path / "ref",
         [_request(output_token_ids=prefix + [1]), _request(turn_idx=1)],
-        {"replay": {"target": "router"}, "router": {"policy": "baseline_disagg"}},
+        {"replay": {"target": "proxy"}, "proxy": {"policy": "upstream_offload"}},
     )
     other = _run(
         tmp_path / "other",
@@ -160,7 +160,7 @@ def test_labelled_first_divergence_and_cli_status(tmp_path: Path, token: int, ve
     report = equivalence.compare(ref, other)
 
     assert report["verdict"] == verdict
-    assert (report["reference_policy"], report["other_policy"]) == ("baseline_disagg", "decode_inline")
+    assert (report["reference_policy"], report["other_policy"]) == ("upstream_offload", "decode_inline")
     assert report["per_session"]["trace"] == {
         "first_divergence": {"turn_idx": 0, "token": token, "early": bool(status)},
         "turns_compared": 1,
@@ -168,10 +168,8 @@ def test_labelled_first_divergence_and_cli_status(tmp_path: Path, token: int, ve
     assert equivalence.main([str(ref), str(other)]) == status
 
 
-@pytest.mark.parametrize("legacy_override", [{}, {"session_id": None}])
-def test_trace_id_fallback_and_empty_token_lists(tmp_path: Path, legacy_override: dict[str, None]) -> None:
-    legacy_row = {"trace_session_id": "trace", "turn_idx": 0, "output_token_ids": [], **legacy_override}
-    ref = _run(tmp_path / "ref", [legacy_row])
+def test_empty_token_lists_are_valid(tmp_path: Path) -> None:
+    ref = _run(tmp_path / "ref", [_request(output_token_ids=[])])
     other = _run(tmp_path / "other", [_request(output_token_ids=[])])
 
     assert equivalence.compare(ref, other)["verdict"] == "ok"
@@ -180,16 +178,15 @@ def test_trace_id_fallback_and_empty_token_lists(tmp_path: Path, legacy_override
 def test_saved_policy_labels_are_read_only(tmp_path: Path) -> None:
     config = {
         "replay": {"target": "vllm"},
-        "proxy": {"policy": "decode_inline"},
-        "router": {"policy": "baseline_disagg"},
+        "proxy": {"policy": "upstream_offload"},
     }
     assert metrics.run_policy(config) == "direct"
     assert metrics.run_policy({}) is None
 
-    config["replay"]["target"] = "router"
-    run_dir = _run(tmp_path / "legacy", [], config)
+    config["replay"]["target"] = "proxy"
+    run_dir = _run(tmp_path / "saved", [], config)
     path = run_dir / "config.yaml"
     original = path.read_bytes()
 
-    assert metrics.summarize_run(run_dir)["policy"] == "baseline_disagg"
+    assert metrics.summarize_run(run_dir)["policy"] == "upstream_offload"
     assert path.read_bytes() == original

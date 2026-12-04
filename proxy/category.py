@@ -28,9 +28,7 @@ def _initial_word(command: str) -> str:
 
 
 def source_benchmark(source: str) -> str:
-    """Return the benchmark prefix, recognizing the legacy ``swe-bench/swe-agent`` source."""
-    if source == "swe-bench/swe-agent":
-        return "swebench-verified"
+    """Return the benchmark prefix of a trace source."""
     return source.partition("/")[0]
 
 

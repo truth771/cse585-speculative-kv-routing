@@ -13,7 +13,7 @@ from replayer.session import SessionPlan, TurnPlan
 def test_short_output_fails_only_fixed_length_replay(cfg_factory, tmp_path, ignore_eos):
     cfg = cfg_factory("pd", {}, ignore_eos=ignore_eos)
     opts = ReplayOptions.from_config(cfg, "test")
-    turn = TurnPlan(0, 2, [3], [], [], 0.0, "recorded", None)
+    turn = TurnPlan(0, 2, [3], [], [], 0.0)
     plan = SessionPlan("s", "s", "fixture", [1], [turn], 1, 1, False, 5)
     prompts = []
     events = {}

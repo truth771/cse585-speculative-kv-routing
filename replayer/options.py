@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from common.config import deployment_instances, instance_url, resolve_path, proxy_url
+from common.config import deployment_instances, instance_url, proxy_url, resolve_path
 
 
 @dataclass
@@ -39,7 +39,6 @@ class ReplayOptions:
         ignore_eos: Whether generation ignores the end-of-sequence token.
         log_token_ids: Whether to include token IDs in request logs.
         request_timeout_s: HTTP request timeout in seconds.
-        latency_model: Path to the tool latency configuration.
         policy_label: Routing policy label recorded with the replay.
         run_id: Identifier for the replay run.
         metrics_servers: Server base URLs keyed by deployment instance.
@@ -66,7 +65,6 @@ class ReplayOptions:
     ignore_eos: bool
     log_token_ids: bool
     request_timeout_s: float
-    latency_model: Path
     policy_label: str
     run_id: str
     metrics_servers: dict[str, str] = field(default_factory=dict)
@@ -103,7 +101,6 @@ class ReplayOptions:
             ignore_eos=bool(r.get("ignore_eos", True)),
             log_token_ids=bool(r.get("log_token_ids", False)),
             request_timeout_s=float(r.get("request_timeout_s", 900)),
-            latency_model=resolve_path(r.get("latency_model", "deploy/latency.yaml")),  # type: ignore[arg-type]
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),

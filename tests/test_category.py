@@ -46,7 +46,6 @@ def test_browsecomp_uses_tool_name(name: str) -> None:
     ("source", "expected"),
     [
         ("swebench-verified/mini-swe-agent/host", "cat"),
-        ("swe-bench/swe-agent", "cat"),
         ("swe-bench/another-agent", "shell"),
         ("other", "shell"),
     ],

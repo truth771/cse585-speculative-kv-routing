@@ -2,7 +2,7 @@
 sessions for tests and smoke runs (not real traces).
 
     fixture:swe-like      text, one tool call per turn, recorded latencies
-    fixture:parallel      parallel tool calls, a user turn, no latencies (modeled)
+    fixture:parallel      parallel tool calls and a user turn, both with explicit waits
     fixture:textless      no text (like sanitized TraceLab), lengths only
 
 Lengths are computed with the serving tokenizer, as a real converter would.
@@ -111,10 +111,12 @@ def build(tok: ChatTokenizer) -> list[Session]:
                                 output_len_tokens=tok.count_text_tokens("On branch main\nnothing to commit, working tree clean")),
                 ],
                 parallel=True,
+                wait_s=0.01,
             ),
             Turn(
                 turn_idx=1,
                 assistant_len_tokens=tok.count_assistant_tokens("Should the flag also apply to subcommands?"),
+                wait_s=0.02,
                 observations=[Observation(kind="user", output_text="Yes, all subcommands.",
                                           output_len_tokens=tok.count_text_tokens("Yes, all subcommands."))],
             ),

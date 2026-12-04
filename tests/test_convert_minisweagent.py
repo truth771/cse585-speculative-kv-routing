@@ -10,8 +10,7 @@ from pathlib import Path
 import pytest
 
 from common.util import write_jsonl
-from traces.convert_base import SkipSession
-from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
+from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt, SkipSession
 from traces.schema import Observation, Session
 
 
@@ -29,10 +28,10 @@ class SyntheticTokenizer:
 
     def observation_segment_ids(
         self, observations: Sequence[Observation], _key: Sequence[object]
-    ) -> tuple[list[int], list[int]]:
+    ) -> list[int]:
         [observation] = observations
         length = observation.output_len_tokens
-        return [1] * (length + 5), [length]
+        return [1] * (length + 5)
 
 
 @pytest.fixture
@@ -170,22 +169,22 @@ def test_conversion_reports_malformed_attempt_and_keeps_good_one(
         return attempt if path == good else read_attempt(path)
 
     monkeypatch.setattr(RawAttempt, "read", read_test_attempt)
-    monkeypatch.setattr(converter, "iter_raw", lambda _: iter([bad, good]))
+    monkeypatch.setattr(converter, "_closed_attempt_paths", lambda: iter([bad, good]))
 
     output = tmp_path / "converted.jsonl"
-    report = converter.run([], output)
+    report = converter.run(output)
     assert report.n_written == 1
     assert set(report.invalid) == {str(bad)}
     original = output.read_bytes()
-    converter.run([], output)
+    converter.run(output)
     assert output.read_bytes() == original
 
 
 def test_conversion_preserves_previous_files_if_input_scan_aborts(
-    converter: MiniSweAgentConverter, attempt: RawAttempt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    converter: MiniSweAgentConverter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken_input(_inputs: list[Path]) -> Iterator[RawAttempt]:
-        yield attempt
+    def broken_input() -> Iterator[Path]:
+        yield tmp_path / "scanned-attempt"
         raise ValueError("unreadable ledger")
 
     output = tmp_path / "converted.jsonl"
@@ -193,9 +192,9 @@ def test_conversion_preserves_previous_files_if_input_scan_aborts(
     report_path = output.with_suffix(".report.json")
     report_path.write_text('{"n_written":3}\n')
 
-    monkeypatch.setattr(converter, "iter_raw", broken_input)
+    monkeypatch.setattr(converter, "_closed_attempt_paths", broken_input)
     with pytest.raises(ValueError, match="unreadable ledger"):
-        converter.run([], output)
+        converter.run(output)
 
     assert output.read_text() == "previous\n"
     assert report_path.read_text() == '{"n_written":3}\n'

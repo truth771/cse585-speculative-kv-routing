@@ -14,14 +14,47 @@ import argparse
 import hashlib
 import json
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from common.util import read_jsonl
-from traces.convert_base import Converter, InvalidSession, SkipSession
-from traces.schema import Observation, ObservationKind, Session, Turn
+from replayer.tokens import ChatTokenizer
+from traces.schema import Observation, ObservationKind, Session, Turn, write_sessions
+
+
+@dataclass
+class ConversionReport:
+    """Count conversion outcomes and keep diagnostics for malformed inputs.
+
+    Attributes:
+        source: Source label written into the sessions.
+        tokenizer: Tokenizer name used for conversion.
+        n_raw: Raw records scanned.
+        n_written: Sessions written.
+        n_skipped: Records intentionally excluded.
+        skip_reasons: Counts by exclusion reason.
+        invalid: Malformed-record diagnostics keyed by raw input identity.
+    """
+
+    source: str
+    tokenizer: str
+    n_raw: int = 0
+    n_written: int = 0
+    n_skipped: int = 0
+    skip_reasons: dict[str, int] = field(default_factory=dict)
+    invalid: dict[str, str] = field(default_factory=dict)
+
+    def skip(self, reason: str) -> None:
+        """Count an excluded attempt by reason."""
+        self.n_skipped += 1
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+
+
+class SkipSession(Exception):
+    """Identify a closed attempt with no replayable outcome."""
 
 
 @dataclass(frozen=True)
@@ -109,19 +142,21 @@ class RawAttempt:
         return attempt
 
 
-class MiniSweAgentConverter(Converter):
+class MiniSweAgentConverter:
     """Convert attempts with the tokenizer and sampling configuration of their run."""
 
     def __init__(self, run_dir: Path, benchmark: str) -> None:
         """Load a run's manifest and initialize its pinned tokenizer."""
+        self.run_dir = run_dir
         self.manifest = json.loads((run_dir / "manifest.json").read_text())
         self.benchmark = benchmark
         self.source = f"{benchmark}/mini-swe-agent/{self.manifest['host_label']}"
         pin = self.manifest["pins"]["model"]
         self.revision = pin["revision"]
-        super().__init__(
-            pin["repo"],
-            self.revision,
+        self.tokenizer_name = pin["repo"]
+        self.tok = ChatTokenizer(
+            self.tokenizer_name,
+            revision=self.revision,
             chat_template_kwargs=self.manifest["chat_template_kwargs"],
         )
         self.eot_ids = {self.tok.hf.eos_token_id, *self.tok.encode("<|im_end|>")}
@@ -130,19 +165,50 @@ class MiniSweAgentConverter(Converter):
             "<|im_start|>assistant\n<think>\n\n</think>\n\n<|im_end|>\n",
         )
 
-    def iter_raw(self, inputs: list[Path]) -> Iterator[Path]:
-        """Yield closed attempt directories in stable task and attempt order."""
-        for run_dir in inputs:
-            rows = sorted(
-                (
-                    row
-                    for row in read_jsonl(run_dir / "ledger.jsonl")
-                    if row["event"] == "end" and row["benchmark"] == self.benchmark
-                ),
-                key=lambda row: (row["task_id"], int(row["attempt_id"][1:])),
-            )
-            for row in rows:
-                yield run_dir / "attempts" / self.benchmark / row["task_id"] / row["attempt_id"]
+    def run(self, out_path: Path) -> ConversionReport:
+        """Stage a complete session JSONL and its adjacent ``.report.json``.
+
+        Excluded and malformed records are reported separately and do not stop
+        conversion. If scanning or staging fails, both published files are left
+        untouched. Once staging succeeds, each file is replaced separately.
+        """
+        report = ConversionReport(source=self.source, tokenizer=self.tokenizer_name)
+
+        def sessions() -> Iterator[Session]:
+            for path in self._closed_attempt_paths():
+                report.n_raw += 1
+                try:
+                    yield self.convert_one(RawAttempt.read(path))
+                except SkipSession as e:
+                    report.skip(str(e) or "unspecified")
+                except (ValueError, OSError, KeyError, TypeError, IndexError) as e:
+                    report.invalid[str(path)] = f"{type(e).__name__}: {e}"
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path = out_path.with_suffix(".report.json")
+
+        with TemporaryDirectory(dir=out_path.parent, suffix=".tmp") as directory:
+            candidate = Path(directory) / out_path.name
+            diagnostic = Path(directory) / report_path.name
+            report.n_written = write_sessions(candidate, sessions())
+            diagnostic.write_text(json.dumps(asdict(report), indent=2) + "\n")
+
+            candidate.replace(out_path)
+            diagnostic.replace(report_path)
+
+        return report
+
+    def _closed_attempt_paths(self) -> Iterator[Path]:
+        rows = sorted(
+            (
+                row
+                for row in read_jsonl(self.run_dir / "ledger.jsonl")
+                if row["event"] == "end" and row["benchmark"] == self.benchmark
+            ),
+            key=lambda row: (row["task_id"], int(row["attempt_id"][1:])),
+        )
+        for row in rows:
+            yield self.run_dir / "attempts" / self.benchmark / row["task_id"] / row["attempt_id"]
 
     def assistant_tokens(self, call: dict[str, Any]) -> tuple[int, bool]:
         """Return assistant length excluding the end marker and whether it was clamped."""
@@ -193,7 +259,7 @@ class MiniSweAgentConverter(Converter):
         think_blocks = format_errors = 0
         drift = [{"total": replay_tokens - calls[0]["usage"]["prompt_tokens"], "think_blocks": 0, "format_errors": 0}]
         for turn, next_call in zip(session.turns, calls[1:], strict=True):
-            segment, _ = self.tok.observation_segment_ids(turn.observations, (session.session_id, turn.turn_idx))
+            segment = self.tok.observation_segment_ids(turn.observations, (session.session_id, turn.turn_idx))
             replay_tokens += turn.assistant_len_tokens + len(segment)
             if turn.observations[0].kind == "scaffold":
                 format_errors += turn.assistant_len_tokens + self.malformed_wrapper_tokens
@@ -207,23 +273,6 @@ class MiniSweAgentConverter(Converter):
                 }
             )
         return drift
-
-    def convert_one(self, raw: Path | RawAttempt) -> Session:
-        """Convert a closed attempt to one candidate replay session.
-
-        Args:
-            raw: Attempt directory, or an already loaded attempt.
-
-        Raises:
-            SkipSession: If loading an attempt with a non-replayable outcome.
-            InvalidSession: If a directory's artifacts cannot produce a session.
-        """
-        if isinstance(raw, RawAttempt):
-            return self._convert_attempt(raw)
-        try:
-            return self._convert_attempt(RawAttempt.read(raw))
-        except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
-            raise InvalidSession(f"{type(error).__name__}: {error}") from error
 
     def _capture_metadata(self, attempt: RawAttempt, calls: list[dict[str, Any]], n_clamped: int) -> dict[str, Any]:
         start = attempt.start
@@ -270,7 +319,8 @@ class MiniSweAgentConverter(Converter):
             "latency_s": (tool["t_end"] - tool["t_start"]) / 1e9,
         }
 
-    def _convert_attempt(self, attempt: RawAttempt) -> Session:
+    def convert_one(self, attempt: RawAttempt) -> Session:
+        """Convert an already loaded closed attempt into a candidate session."""
         calls = attempt.calls
         turns = []
         n_clamped = 0
@@ -318,7 +368,7 @@ def main() -> None:
     parser.add_argument("-o", type=Path, required=True)
     args = parser.parse_args()
     converter = MiniSweAgentConverter(args.run_dir, args.benchmark)
-    print(json.dumps(asdict(converter.run([args.run_dir], args.o)), indent=2))
+    print(json.dumps(asdict(converter.run(args.o)), indent=2))
 
 
 if __name__ == "__main__":

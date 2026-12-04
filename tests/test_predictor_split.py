@@ -42,19 +42,25 @@ def test_split_rejects_a_mislabeled_workload(tmp_path: Path) -> None:
         predictor_split.partition_sessions(traces, "swebench-verified")
 
 
+@pytest.mark.parametrize(("parallel", "first_wait_s"), [(False, 4), (True, 2)])
 def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, parallel: bool, first_wait_s: float
 ) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path, max_model_len=64)
+    settings = helpers.synthetic_settings(monkeypatch, max_model_len=64)
 
-    tool = schema.Observation(name="shell", args={"command": "cd /work && /bin/cat a"}, output_len_tokens=6)
-    non_tool = schema.Observation(kind="scaffold", name="format_error", output_len_tokens=8)
+    tool = schema.Observation(
+        name="shell", args={"command": "cd /work && /bin/cat a"}, output_len_tokens=6,
+        latency_s=2, latency_source="recorded",
+    )
+    non_tool = schema.Observation(
+        kind="scaffold", name="format_error", output_len_tokens=8, latency_s=2, latency_source="recorded",
+    )
     train = helpers.synthetic_session(
         benchmark,
         True,
         [
-            schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool, non_tool]),
+            schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool, non_tool], parallel=parallel),
             schema.Turn(turn_idx=1, assistant_len_tokens=1, observations=[non_tool], wait_s=3),
             schema.Turn(turn_idx=2, assistant_len_tokens=1, observations=[tool], wait_s=5),
             schema.Turn(turn_idx=3, assistant_len_tokens=1, observations=[tool], wait_s=99),
@@ -90,9 +96,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
         "category_source": "session.source",
         "max_model_len": 64,
         "margin_tokens": 0,
-        "seed": 0,
         "filler_seed": 0,
-        "latency_model_sha256": util.sha256_file(settings.latency_model),
         "filler_corpus_sha256": None,
         "tokenizer": {"name": "synthetic", "revision": None, "chat_template_kwargs": None},
     }
@@ -107,7 +111,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
             "categories": categories,
         }
         for turn_idx, wait_s, append_tokens, categories in [
-            (0, 4, 6 + 8 + 5, ["cat", None]),
+            (0, first_wait_s, 6 + 8 + 5, ["cat", None]),
             (1, 3, 8 + 5, [None]),
             (2, 5, 6 + 5, ["cat"]),
         ]
@@ -116,7 +120,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
     estimator = predictor.Predictor(min_history=0)
     estimator.preload(output / "history.jsonl")
     assert estimator.predict(["cat"], 11) == predictor.Estimate(1, (5,), "category", 1)
-    assert estimator.predict(["unknown"], 12) == predictor.Estimate(1 / 2, (4, 3, 5), "global", 2)
+    assert estimator.predict(["unknown"], 12) == predictor.Estimate(1 / 2, (first_wait_s, 3, 5), "global", 2)
 
 
 def test_replay_defaults_match_shipped_config() -> None:
@@ -126,8 +130,6 @@ def test_replay_defaults_match_shipped_config() -> None:
     assert _predictor_traces.ReplaySettings() == _predictor_traces.ReplaySettings(
         max_model_len=settings["model"]["max_model_len"],
         margin_tokens=replay["margin_tokens"],
-        latency_model=config.require_path(replay["latency_model"], key="replay.latency_model"),
-        seed=replay["seed"],
         filler_seed=replay["filler_seed"],
         filler_corpus=config.resolve_path(replay["filler_corpus"]),
     )
@@ -135,7 +137,7 @@ def test_replay_defaults_match_shipped_config() -> None:
 
 def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     benchmark = "browsecomp-plus"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    helpers.synthetic_settings(monkeypatch)
     train = helpers.synthetic_session(benchmark, True, [])
     held_out_ids = [sid for i in reversed(range(10)) if not predictor_split.is_training_session(sid := f"held-out:{i}")]
     first, second = [
@@ -153,8 +155,6 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
         str(traces),
         "--benchmark",
         benchmark,
-        "--latency-model",
-        str(settings.latency_model),
         "--output-dir",
         str(output),
         "--eval-jsonl",
@@ -171,46 +171,21 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
     assert schema.load_sessions(traces) == [first, train, second]
 
 
-def test_cli_reports_unsupported_tokenizer_revision(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    class LegacyTokenizer:
-        def __init__(self, _name: str, _filler_corpus: Path | None, _filler_seed: int) -> None:
-            pytest.fail("unsupported tokenizer options must be rejected before construction")
-
-    monkeypatch.setattr(tokens, "ChatTokenizer", LegacyTokenizer)
-    benchmark = "swebench-verified"
-    session = helpers.synthetic_session(benchmark, True, [])
-    session.meta["tokenizer_revision"] = "pinned"
-    traces = tmp_path / "traces.jsonl"
-    schema.write_sessions(traces, [session])
-
-    with pytest.raises(SystemExit) as exc:
-        predictor_split.main([str(traces), "--benchmark", benchmark, "--output-dir", str(tmp_path / "split")])
-    assert exc.value.code == 2
-    message = capsys.readouterr().err
-    assert "revision" in message and "does not support these options" in message
-    assert not (tmp_path / "split").exists()
-
-
-def test_replay_forwards_tokenizer_options_when_supported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    class FutureSession(schema.Session):
-        chat_template_kwargs: dict[str, bool]
-
-    class FutureTokenizer(helpers.SyntheticTokenizer):
+def test_replay_forwards_trace_tokenizer_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    class RecordingTokenizer(helpers.SyntheticTokenizer):
         def __init__(self, _name: str, *_args: object, revision: str, chat_template_kwargs: dict[str, bool]) -> None:
             received.append((revision, chat_template_kwargs))
 
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings = helpers.synthetic_settings(monkeypatch)
     received = []
-    monkeypatch.setattr(tokens, "ChatTokenizer", FutureTokenizer)
+    monkeypatch.setattr(tokens, "ChatTokenizer", RecordingTokenizer)
     session = helpers.synthetic_session(benchmark, True, [])
     session.meta["tokenizer_revision"] = "pinned"
-    future = FutureSession.model_validate({**session.model_dump(), "chat_template_kwargs": {"enable_thinking": False}})
+    session.chat_template_kwargs = {"enable_thinking": False}
 
-    provenance = _predictor_traces.planner_provenance([future], settings)
-    list(_predictor_traces.replay_turns([future], settings))
+    provenance = _predictor_traces.planner_provenance([session], settings)
+    list(_predictor_traces.replay_turns([session], settings))
     assert provenance["tokenizer"] == {
         "name": "synthetic",
         "revision": "pinned",
@@ -219,12 +194,14 @@ def test_replay_forwards_tokenizer_options_when_supported(monkeypatch: pytest.Mo
     assert received == [("pinned", {"enable_thinking": False})]
 
 
-@pytest.mark.parametrize(("source", "expected"), [("swe-bench/swe-agent", "cat"), ("custom/swe-agent", "shell")])
+@pytest.mark.parametrize(
+    ("source", "expected"), [("swebench-verified/mini-swe-agent/linux-4090", "cat"), ("custom/swe-agent", "shell")]
+)
 def test_training_categories_follow_trace_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, expected: str
 ) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings = helpers.synthetic_settings(monkeypatch)
     tool = schema.Observation(name="shell", args={"command": "/bin/cat a"}, output_len_tokens=6)
     train = helpers.synthetic_session(
         benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=1)]
@@ -238,21 +215,20 @@ def test_training_categories_follow_trace_source(
     assert row["categories"] == [expected]
 
 
-@pytest.mark.parametrize("value", ["-1", ".inf", ".nan"])
-def test_invalid_modeled_wait_prevents_split_artifacts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+@pytest.mark.parametrize("wait_s", [None, float("inf")])
+def test_invalid_recorded_wait_prevents_split_artifacts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wait_s: float | None
 ) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
-    settings.latency_model.write_text(f"default: {{dist: constant, value_s: {value}}}\n", encoding="utf-8")
+    settings = helpers.synthetic_settings(monkeypatch)
     tool = schema.Observation(name="shell", output_len_tokens=4)
     train = helpers.synthetic_session(
-        benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool])]
+        benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=wait_s)]
     )
     traces, output, evaluation = (tmp_path / name for name in ("source.jsonl", "split", "eval.jsonl"))
     schema.write_sessions(traces, [train])
 
-    with pytest.raises(ValueError, match=r"turn 0: wait_s must be finite and nonnegative"):
+    with pytest.raises(ValueError, match=r"turn 0: (missing recorded wait|wait_s must be finite and nonnegative)"):
         predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=evaluation)
 
     assert not output.exists()
@@ -260,18 +236,18 @@ def test_invalid_modeled_wait_prevents_split_artifacts(
 
 
 @pytest.mark.parametrize("filename", ["history.jsonl", "split.json", "eval.jsonl"])
-@pytest.mark.parametrize("target_name", ["source", "latency", "corpus"])
+@pytest.mark.parametrize("target_name", ["source", "corpus"])
 @pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
 def test_rejects_output_aliases_of_inputs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str, target_name: str, link_method: str
 ) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings = helpers.synthetic_settings(monkeypatch)
     traces, corpus, output = tmp_path / "source.jsonl", tmp_path / "corpus.txt", tmp_path / "split"
     schema.write_sessions(traces, [helpers.synthetic_session(benchmark, True, [])])
     corpus.write_text("filler", encoding="utf-8")
     settings = replace(settings, filler_corpus=corpus)
-    protected = {"source": traces, "latency": settings.latency_model, "corpus": corpus}
+    protected = {"source": traces, "corpus": corpus}
     original = {path: path.read_bytes() for path in protected.values()}
     output.mkdir()
 
@@ -313,7 +289,7 @@ def test_rejects_export_conflicts_with_missing_artifacts(tmp_path: Path, export:
 
 def test_does_not_overwrite_export_with_case_aliased_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings = helpers.synthetic_settings(monkeypatch)
     held_out = helpers.synthetic_session(benchmark, False, [])
     traces, output = tmp_path / "source.jsonl", tmp_path / "split"
     schema.write_sessions(traces, [held_out])
@@ -330,7 +306,7 @@ def test_does_not_overwrite_export_with_case_aliased_history(monkeypatch: pytest
 
 def test_export_failure_does_not_publish_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
+    settings = helpers.synthetic_settings(monkeypatch)
     traces, output = tmp_path / "source.jsonl", tmp_path / "split"
     schema.write_sessions(traces, [helpers.synthetic_session(benchmark, False, [])])
 

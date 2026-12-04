@@ -2,7 +2,7 @@
 # Override run settings on the command line: --set replay.latency_scale=0.5
 # Every run writes the resolved copy to runs/<run_id>/config.yaml.
 
-deployment: pd          # pd | colocated | single
+deployment: pd          # pd | single
 
 model:
   # Repository and revision come from versions.lock.
@@ -46,11 +46,7 @@ deployments:
     instances:
       P: {gpu: 0, port: 8100, kv_role: kv_producer, side_channel_port: 5600}
       D: {gpu: 1, port: 8200, kv_role: kv_consumer, side_channel_port: 5601}
-  colocated:
-    instances:
-      S0: {gpu: 0, port: 8100}
-      S1: {gpu: 1, port: 8200}
-  single:                               # Step 1: replay directly against one plain server
+  single:                               # replay directly against one plain server
     instances:
       S0: {gpu: 0, port: 8100}
 
@@ -84,8 +80,7 @@ replay:
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop
-  latency_scale: 1.0                    # Step 7 sweeps 0.25, 0.5, 1, 2, 4
-  latency_model: deploy/latency.yaml
+  latency_scale: 1.0                    # keep recorded waits at scale 1 for workload experiments
   seed: 0
   filler_seed: 0
   filler_corpus: null                   # text file for text-less outputs; null = random non-special token IDs

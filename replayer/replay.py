@@ -205,8 +205,7 @@ class Replayer:
                 "request_kind": kind,
                 "prompt_len": len(tokens),
                 "new_tokens": new_tokens,
-                "observations": [{"kind": o["kind"], "name": o["name"], "output_len_tokens": o["output_len_tokens"]} for o in obs],
-                "tool_output_len": prev.trace_output_len if prev else None,
+                "observations": obs,
             }
             seed = stable_hash(opts.seed, plan.replay_id, turn_idx) % (2**31)
             row = self._row(
@@ -220,7 +219,6 @@ class Replayer:
                 tool_name=",".join(str(o["name"]) for o in obs) if obs else None,
                 n_observations=len(obs),
                 tool_latency_s=scaled_wait,
-                wait_source=prev.wait_source if prev else None,
                 t_tool_call=t_tool_call,
                 t_tool_return=t_tool_return,
             )
@@ -270,16 +268,11 @@ class Replayer:
                     {
                         "session_id": plan.replay_id,
                         "turn_idx": turn_idx,
-                        "t_tool_call": t_tool_call,
                         "tool_calls": turn.tool_calls,
-                        "predicted_latency_s": (turn.predicted_wait_s * opts.latency_scale
-                                                if turn.predicted_wait_s is not None else None),
                         "prefix_len": len(tokens),
-                        # Ground truth for the oracle policy only (Step 5).
                         "oracle": {
                             "wait_s": scaled_wait,
                             "new_tokens": len(turn.segment_ids),
-                            "output_len_tokens": turn.trace_output_len,
                         },
                     },
                 )

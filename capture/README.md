@@ -80,4 +80,4 @@ uv run --frozen python -m replayer.replay --sessions "$RUN_DIR/accepted/$BENCHMA
     --set replay.margin_tokens=0 --set replay.num_sessions=null
 ```
 
-Expect zero invalid rows, at least one planned session, `n_dropped == 0`, and only `recorded` in `wait_sources` if the plans have turns. The CLI reports aggregate truncation. See the design plan for the per-session truncation rule and the separate raw-attempt and coverage checks. [Acceptance checks](../plan/02_agent_traces.md#acceptance-checks)
+Expect zero invalid rows, at least one planned session and `n_dropped == 0`. The planner requires a valid recorded wait for every kept turn. The CLI reports aggregate truncation. See the design plan for the per-session truncation rule and the separate raw-attempt and coverage checks. [Acceptance checks](../plan/02_agent_traces.md#acceptance-checks)

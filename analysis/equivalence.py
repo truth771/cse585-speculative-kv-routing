@@ -24,8 +24,7 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
     """Load successful outputs keyed by replay session ID and turn index.
 
     Args:
-        run_dir: Directory containing ``requests.jsonl``. Legacy rows may
-            supply ``trace_session_id`` in place of ``session_id``.
+        run_dir: Directory containing ``requests.jsonl``.
 
     Returns:
         One list of nonnegative integer token IDs per successful request.
@@ -41,10 +40,9 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
         if not isinstance(row, dict):
             raise ValueError(f"{location}: expected a request object")
 
-        id_field = "trace_session_id" if row.get("session_id") is None else "session_id"
-        session_id = row.get(id_field)
+        session_id = row.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
-            raise ValueError(f"{location}: {id_field} must be a nonempty string")
+            raise ValueError(f"{location}: session_id must be a nonempty string")
 
         turn_idx = row.get("turn_idx")
         if type(turn_idx) is not int or turn_idx < 0:

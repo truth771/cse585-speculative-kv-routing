@@ -40,7 +40,7 @@ from capture.instrumented import (
     InstrumentedDockerEnvironment,
     InstrumentedTextModel,
 )
-from capture.job import STAGES, cli
+from capture.job import STAGES
 from capture.ledger import Ledger, write_json
 from capture.pins import input_root, verify
 from capture.process import OWNER_ENV, process_identity, reap_owned_processes
@@ -478,7 +478,7 @@ def _summarize(
     run_dir = ledger.root
     converter = MiniSweAgentConverter(run_dir, benchmark)
 
-    conversion = converter.run([run_dir], run_dir / "converted" / f"{benchmark}.jsonl")
+    conversion = converter.run(run_dir / "converted" / f"{benchmark}.jsonl")
     acceptance, plans = validate(run_dir, benchmark, ledger, profile, converter, conversion.invalid)
     coverage = coverage_report(run_dir, benchmark, plans)
 
@@ -842,7 +842,3 @@ def execute(
         else:
             progress("packing archive")
             finish(run_dir, profile["host_label"], outcome | {"status": "complete"})
-
-
-if __name__ == "__main__":
-    cli(execute)

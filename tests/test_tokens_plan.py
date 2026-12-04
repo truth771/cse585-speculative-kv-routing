@@ -9,11 +9,10 @@ import pytest
 
 from common.config import load_config
 from replayer import planning, replay
-from replayer.latency import LatencyModel
 from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
-from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER, TOKENIZER_REVISION
+from tests.conftest import FIXTURES, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import Observation, Session, load_sessions, write_sessions
 
 
@@ -47,7 +46,7 @@ def test_incremental_ids_preserve_generation_prompts(tok, sessions):
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
     for turn in s.turns:
         ids += tok.encode(turn.assistant_text)  # stands in for the generated tokens
-        seg, _ = tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
+        seg = tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
         ids += seg
         messages.append({"role": "assistant", "content": turn.assistant_text})
         messages += [{"role": "tool", "content": o.output_text} for o in turn.observations]
@@ -60,7 +59,7 @@ def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
     for turn in s.turns:
         ids += tok.encode("ok")
-        ids += tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))[0]
+        ids += tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
         messages.append({"role": "assistant", "content": "ok"})
         messages += [
             {"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations
@@ -73,8 +72,7 @@ def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessi
     initial = tok.initial_prompt_ids(s)
     assert len(initial) == s.initial_len_tokens
     specials = tok.special_ids()
-    seg, lens = tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1))
-    assert lens == [2000]
+    seg = tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1))
     pieces = tok.segment_pieces(s.turns[1].observations)
     wrapper = sum(len(tok.encode(p)) for p in pieces)
     assert len(seg) == 2000 + wrapper
@@ -84,7 +82,7 @@ def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessi
     n_special_in_wrapper = sum(1 for p in pieces for t in tok.encode(p) if t in specials)
     assert sum(1 for t in seg if t in specials) == n_special_in_wrapper
     # Deterministic per key.
-    assert tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1))[0] == seg
+    assert tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1)) == seg
 
 
 def test_count_assistant_tokens_excludes_end_of_turn(tok):
@@ -93,9 +91,8 @@ def test_count_assistant_tokens_excludes_end_of_turn(tok):
 
 
 def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
-    lm = LatencyModel(TEST_LATENCY)
     s = sessions["fixture:swe-like"]
-    full = plan_session(s, tok, lm, max_model_len=40960, margin=512)
+    full = plan_session(s, tok, max_model_len=40960, margin=512)
     assert not full.truncated and len(full.turns) == len(s.turns)
     assert (
         full.total_tokens
@@ -103,10 +100,10 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
     )
     # Budget that fits the first two turns only.
     two = len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns[:2]) + full.final_max_tokens
-    cut = plan_session(s, tok, lm, max_model_len=two + 100, margin=100)
+    cut = plan_session(s, tok, max_model_len=two + 100, margin=100)
     assert cut.truncated and len(cut.turns) == 2 and cut.total_tokens <= two
     with pytest.raises(DroppedSession):
-        plan_session(s, tok, lm, max_model_len=len(full.initial_ids), margin=0)
+        plan_session(s, tok, max_model_len=len(full.initial_ids), margin=0)
 
 
 @pytest.fixture
@@ -160,7 +157,7 @@ def test_qwen3_user_role_segment_matches_live_suffix(qwen3_tokenizer: ChatTokeni
     observation = Observation(role="user", name="ls", output_text=output, output_len_tokens=10)
     for _ in range(3):
         messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": output}]
-        segment, _ = tok.observation_segment_ids([observation], ("s",))
+        segment = tok.observation_segment_ids([observation], ("s",))
         assert _qwen3_render(tok, messages)[-len(segment) :] == segment
 
 
@@ -172,7 +169,7 @@ def test_qwen3_drift_is_think_blocks(qwen3_tokenizer: ChatTokenizer, qwen3_sessi
     observation = Observation(role="user", name="ls", output_text="file", output_len_tokens=1)
     for n in range(1, 4):
         messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "file"}]
-        segment, _ = tok.observation_segment_ids([observation], ("s",))
+        segment = tok.observation_segment_ids([observation], ("s",))
         incremental += tok.encode("ok") + segment
         assert len(incremental) - len(_qwen3_render(tok, messages)) == 4 * n
 
@@ -184,7 +181,7 @@ def test_qwen3_format_error_drift(qwen3_tokenizer: ChatTokenizer, qwen3_session:
     malformed = "No action."
     output = "Format error"
     observation = Observation(kind="scaffold", output_text=output, output_len_tokens=2)
-    segment, _ = tok.observation_segment_ids([observation], ("s",))
+    segment = tok.observation_segment_ids([observation], ("s",))
     replayed_ids = _qwen3_render(tok, messages) + tok.encode(malformed) + segment
     live = _qwen3_render(tok, [*messages, {"role": "user", "content": output}])
     wrapper = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n" + malformed + "<|im_end|>\n")

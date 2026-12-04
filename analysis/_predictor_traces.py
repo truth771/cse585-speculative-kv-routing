@@ -7,8 +7,6 @@ mapping, and fingerprints for the inputs that affect token counts and waits.
 from __future__ import annotations
 
 import argparse
-import inspect
-import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +14,7 @@ from typing import Any, Literal, TypedDict
 
 from common import config, util
 from proxy import category
-from replayer import latency, session, tokens
+from replayer import session, tokens
 from traces import schema
 
 _CONFIG = config.load_config()
@@ -30,24 +28,20 @@ class ReplaySettings:
     Attributes:
         max_model_len: Context limit in tokens, before reserving the margin.
         margin_tokens: Tokens reserved for generation or replay overhead.
-        latency_model: Path to the replayer's model for unrecorded waits.
-        seed: Seed for modeled waits.
         filler_corpus: Optional corpus for observations without text.
         filler_seed: Seed for filler token IDs.
     """
 
     max_model_len: int = _CONFIG["model"]["max_model_len"]
     margin_tokens: int = _REPLAY_CONFIG["margin_tokens"]
-    latency_model: Path = config.require_path(_REPLAY_CONFIG["latency_model"], key="replay.latency_model")
-    seed: int = _REPLAY_CONFIG["seed"]
     filler_corpus: Path | None = config.resolve_path(_REPLAY_CONFIG["filler_corpus"])
     filler_seed: int = _REPLAY_CONFIG["filler_seed"]
 
     def resource_paths(self) -> tuple[Path, ...]:
         """Return the input files used by the replay planner."""
         if self.filler_corpus is None:
-            return (self.latency_model,)
-        return self.latency_model, self.filler_corpus
+            return ()
+        return (self.filler_corpus,)
 
 
 DEFAULT_REPLAY_SETTINGS = ReplaySettings()
@@ -109,9 +103,7 @@ class PlannerProvenance(TypedDict):
     category_source: Literal["session.source"]
     max_model_len: int
     margin_tokens: int
-    seed: int
     filler_seed: int
-    latency_model_sha256: str
     filler_corpus_sha256: str | None
     tokenizer: TokenizerIdentity | None
 
@@ -120,7 +112,7 @@ def _tokenizer_identity(trace_session: schema.Session) -> TokenizerIdentity:
     return {
         "name": trace_session.tokenizer,
         "revision": trace_session.meta.get("tokenizer_revision"),
-        "chat_template_kwargs": getattr(trace_session, "chat_template_kwargs", None),
+        "chat_template_kwargs": trace_session.chat_template_kwargs,
     }
 
 
@@ -133,30 +125,6 @@ def _trace_tokenizer(sessions: list[schema.Session]) -> TokenizerIdentity | None
         raise ValueError("trace mixes tokenizers, tokenizer revisions or chat templates")
 
     return identity
-
-
-def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
-    requested = {
-        "revision": identity["revision"],
-        "chat_template_kwargs": identity["chat_template_kwargs"],
-    }
-    options = {key: value for key, value in requested.items() if value is not None}
-
-    if options:
-        parameters = inspect.signature(tokens.ChatTokenizer).parameters
-        unsupported = [
-            key
-            for key in options
-            if key not in parameters
-            or parameters[key].kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        ]
-        if unsupported:
-            raise ValueError(
-                f"trace requires ChatTokenizer option(s) {', '.join(unsupported)}; "
-                "the installed replayer does not support these options"
-            )
-
-    return options
 
 
 def _validate_settings(settings: ReplaySettings) -> None:
@@ -178,21 +146,15 @@ def planner_provenance(sessions: list[schema.Session], settings: ReplaySettings)
         ValueError: If the context settings or trace tokenizer are incompatible.
     """
     _validate_settings(settings)
-    identity = _trace_tokenizer(sessions)
-    if identity is not None:
-        _tokenizer_options(identity)
-
     return {
         "category_source": "session.source",
         "max_model_len": settings.max_model_len,
         "margin_tokens": settings.margin_tokens,
-        "seed": settings.seed,
         "filler_seed": settings.filler_seed,
-        "latency_model_sha256": util.sha256_file(settings.latency_model),
         "filler_corpus_sha256": util.sha256_file(settings.filler_corpus)
         if settings.filler_corpus is not None
         else None,
-        "tokenizer": identity,
+        "tokenizer": _trace_tokenizer(sessions),
     }
 
 
@@ -226,7 +188,7 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
         Turns that fit the replay context, with unscaled waits.
 
     Raises:
-        ValueError: If a planned wait is negative or not finite.
+        ValueError: If a kept turn lacks a valid recorded wait.
     """
     _validate_settings(settings)
     identity = _trace_tokenizer(sessions)
@@ -234,22 +196,20 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
         return
 
     tokenizer = tokens.ChatTokenizer(
-        identity["name"], settings.filler_corpus, settings.filler_seed, **_tokenizer_options(identity)
+        identity["name"],
+        settings.filler_corpus,
+        settings.filler_seed,
+        revision=identity["revision"],
+        chat_template_kwargs=identity["chat_template_kwargs"],
     )
-    model = latency.LatencyModel.from_file(settings.latency_model, settings.seed)
 
     for trace_session in sessions:
         try:
-            plan = session.plan_session(trace_session, tokenizer, model, settings.max_model_len, settings.margin_tokens)
+            plan = session.plan_session(trace_session, tokenizer, settings.max_model_len, settings.margin_tokens)
         except session.DroppedSession:
             continue
 
         for turn in plan.turns:
-            if not math.isfinite(turn.wait_s) or turn.wait_s < 0:
-                raise ValueError(
-                    f"session {trace_session.session_id!r}, turn {turn.turn_idx}: wait_s must be finite and nonnegative"
-                )
-
             yield ReplayTurn(
                 session_id=trace_session.session_id,
                 turn_idx=turn.turn_idx,
@@ -264,8 +224,6 @@ def add_replay_options(parser: argparse.ArgumentParser) -> None:
     defaults = DEFAULT_REPLAY_SETTINGS
     parser.add_argument("--max-model-len", type=int, default=defaults.max_model_len)
     parser.add_argument("--margin-tokens", type=int, default=defaults.margin_tokens)
-    parser.add_argument("--latency-model", type=Path, default=defaults.latency_model)
-    parser.add_argument("--seed", type=int, default=defaults.seed)
     parser.add_argument("--filler-corpus", type=Path, default=defaults.filler_corpus)
     parser.add_argument("--filler-seed", type=int, default=defaults.filler_seed)
 
@@ -275,8 +233,6 @@ def replay_settings(args: argparse.Namespace) -> ReplaySettings:
     return ReplaySettings(
         max_model_len=args.max_model_len,
         margin_tokens=args.margin_tokens,
-        latency_model=args.latency_model,
-        seed=args.seed,
         filler_corpus=args.filler_corpus,
         filler_seed=args.filler_seed,
     )

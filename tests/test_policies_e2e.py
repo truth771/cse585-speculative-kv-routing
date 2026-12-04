@@ -32,9 +32,9 @@ class FixtureTokenizer:
 
     def observation_segment_ids(
         self, observations: list[Observation], seed: tuple[str, int]
-    ) -> tuple[list[int], list[int]]:
+    ) -> list[int]:
         lengths = [observation.output_len_tokens for observation in observations]
-        return [6000 + seed[1]] * sum(lengths), lengths
+        return [6000 + seed[1]] * sum(lengths)
 
 
 def _preload(path: Path) -> None:

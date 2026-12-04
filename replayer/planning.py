@@ -8,13 +8,11 @@ Capture validation and live replay use the same plans and report format.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
 
 from common.util import sha256_file, stable_hash
-from replayer.latency import LatencyModel
 from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, SessionPlan, plan_session
 from replayer.tokens import ChatTokenizer
@@ -41,11 +39,12 @@ def build_plans(
         session_ids: IDs that passed capture validation, or None to plan the full file.
 
     Returns:
-        The retained plans and a report that counts drops, truncation and wait sources.
+        The retained plans and a report that counts drops and truncation.
 
     Raises:
         ValueError: If the trace is invalid, no sessions are eligible, tokenizer settings
-            conflict, or the requested session count exceeds the eligible count without reuse.
+            conflict, a kept turn lacks a valid recorded wait, or the requested session
+            count exceeds the eligible count without reuse.
     """
     sessions = load_sessions(opts.sessions_file)
     n_in_file = len(sessions)
@@ -75,7 +74,6 @@ def build_plans(
         revision=next(iter(revisions), None),
         chat_template_kwargs=template_kwargs,
     )
-    latency = LatencyModel.from_file(opts.latency_model, seed=opts.seed)
     mismatched = sorted({s.tokenizer for s in sessions if s.tokenizer != opts.tokenizer})
     if mismatched:
         log.warning(
@@ -112,7 +110,7 @@ def build_plans(
         # Salt repeated prompts so different copies cannot share cached KV.
         salt = None if copy_idx == 0 else f"copy{copy_idx}-{stable_hash(replay_id)}"
         try:
-            plans.append(plan_session(s, tok, latency, opts.max_model_len, opts.margin_tokens, replay_id, salt))
+            plans.append(plan_session(s, tok, opts.max_model_len, opts.margin_tokens, replay_id, salt))
         except DroppedSession as e:
             dropped[replay_id] = str(e)
 
@@ -133,14 +131,6 @@ def build_plans(
         "budget_tokens": opts.max_model_len - opts.margin_tokens,
         "total_tokens_p50": float(np.median([p.total_tokens for p in plans])) if plans else None,
         "total_tokens_max": max((p.total_tokens for p in plans), default=None),
-        "wait_sources": _count(t.wait_source for p in plans for t in p.turns),
     }
 
     return plans, report
-
-
-def _count(items: Iterable[str]) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for item in items:
-        out[item] = out.get(item, 0) + 1
-    return out

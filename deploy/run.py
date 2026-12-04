@@ -75,8 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     run_id = args.run_id or make_run_id(cfg)
     cfg["run_id"] = run_id
 
-    # Plan first: a bad trace or an unfilled latency placeholder fails here,
-    # before any GPU time is spent.
+    # Validate replay inputs before starting workers.
     opts = ReplayOptions.from_config(cfg, run_id)
     planned = build_plans(opts)
     print(

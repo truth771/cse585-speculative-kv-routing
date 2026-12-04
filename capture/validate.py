@@ -22,8 +22,7 @@ from common.util import sha256_file
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from replayer.session import SessionPlan
-from traces.convert_base import SkipSession
-from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
+from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt, SkipSession
 from traces.schema import Session, load_sessions, write_sessions
 
 _MAX_MODEL_LEN = 40960
@@ -254,7 +253,7 @@ def _continuity(attempt: RawAttempt, session: Session, converter: MiniSweAgentCo
     calls = attempt.calls
     _require(tok.initial_prompt_ids(session) == calls[0]["prompt_token_ids"], "initial prompt IDs differ")
     for idx, turn in enumerate(session.turns):
-        segment, _ = tok.observation_segment_ids(turn.observations, (session.session_id, idx))
+        segment = tok.observation_segment_ids(turn.observations, (session.session_id, idx))
         _require(
             calls[idx + 1]["prompt_token_ids"][-len(segment) :] == segment,
             f"call {idx + 1}: live prompt suffix differs from replay segment",
@@ -302,8 +301,6 @@ def _plan_candidates(
                     "planned_tokens": plan.total_tokens,
                 }
             )
-        elif any(turn.wait_source != "recorded" for turn in plan.turns):
-            errors.append({"session_id": plan.session_id, "error": "missing recorded wait"})
         else:
             accepted.append(plan)
 

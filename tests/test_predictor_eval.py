@@ -11,7 +11,6 @@ import pytest
 
 from analysis import _predictor_traces, predictor_eval, predictor_split
 from common import util
-from replayer import latency
 from tests import predictor_helpers as helpers
 from traces import schema
 
@@ -22,8 +21,7 @@ EvalInputs = tuple[dict[str, Path], Path, Path, _predictor_traces.ReplaySettings
 
 @pytest.fixture
 def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
-    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
-    settings.latency_model.write_text("default: {dist: constant, value_s: 1}\n", encoding="utf-8")
+    settings = helpers.synthetic_settings(monkeypatch)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("synthetic filler", encoding="utf-8")
     settings = replace(settings, filler_corpus=corpus)
@@ -44,14 +42,12 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
                     turn_idx=i,
                     assistant_len_tokens=1,
                     observations=[schema.Observation(name=tool, args=args, output_len_tokens=length)],
-                    wait_s=0.25 if is_train else None,
+                    wait_s=0.25 if is_train else 1.0,
                 )
                 for i, length in enumerate(lengths)
             ]
 
             session = helpers.synthetic_session(benchmark, is_train, turns)
-            if benchmark == SWE:
-                session = session.model_copy(update={"source": "swe-bench/swe-agent"})
             sessions.append(session)
 
         schema.write_sessions(path, sessions)
@@ -235,20 +231,7 @@ def test_rejects_split_with_wrong_source_hash(eval_inputs: EvalInputs, tmp_path:
     assert not output.exists()
 
 
-def test_invalid_modeled_wait_prevents_eval_artifacts(
-    eval_inputs: EvalInputs, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    traces, thresholds, split_root, settings = eval_inputs
-    monkeypatch.setattr(latency.Dist, "sample", lambda *_args: float("inf"))
-    output = tmp_path / "report"
-
-    with pytest.raises(ValueError, match=r"turn 0: wait_s must be finite and nonnegative"):
-        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
-
-    assert not output.exists()
-
-
-@pytest.mark.parametrize("setting", ["max_model_len", "margin_tokens", "seed", "filler_seed"])
+@pytest.mark.parametrize("setting", ["max_model_len", "margin_tokens", "filler_seed"])
 def test_rejects_mismatched_planner_setting(eval_inputs: EvalInputs, tmp_path: Path, setting: str) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     output = tmp_path / "report"
@@ -257,10 +240,10 @@ def test_rejects_mismatched_planner_setting(eval_inputs: EvalInputs, tmp_path: P
     assert not output.exists()
 
 
-@pytest.mark.parametrize("resource", ["latency_model", "filler_corpus"])
-def test_rejects_modified_planner_resource_at_same_path(eval_inputs: EvalInputs, tmp_path: Path, resource: str) -> None:
+def test_rejects_modified_planner_resource_at_same_path(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
-    path = getattr(settings, resource)
+    path = settings.filler_corpus
+    assert path is not None
     with path.open("a", encoding="utf-8") as file:
         file.write("\n# changed\n")
     output = tmp_path / "report"
@@ -271,11 +254,12 @@ def test_rejects_modified_planner_resource_at_same_path(eval_inputs: EvalInputs,
 
 def test_accepts_identical_planner_resource_at_different_path(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
-    relocated = settings.latency_model.rename(tmp_path / "compatible.yaml")
+    assert settings.filler_corpus is not None
+    relocated = settings.filler_corpus.rename(tmp_path / "compatible.txt")
     report = predictor_eval.evaluate(
-        traces, thresholds, split_root, tmp_path / "report", settings=replace(settings, latency_model=relocated)
+        traces, thresholds, split_root, tmp_path / "report", settings=replace(settings, filler_corpus=relocated)
     )
-    assert report["replay"]["latency_model"] == str(relocated)
+    assert report["replay"]["filler_corpus"] == str(relocated)
 
 
 def test_rejects_history_with_compatible_header_but_changed_rows(eval_inputs: EvalInputs, tmp_path: Path) -> None:
@@ -311,7 +295,7 @@ def test_rejects_history_without_source_based_category_provenance(eval_inputs: E
 
 
 @pytest.mark.parametrize("filename", ["report.json", "per_category.csv"])
-@pytest.mark.parametrize("target_name", ["trace", "thresholds", "latency", "corpus", "manifest", "history"])
+@pytest.mark.parametrize("target_name", ["trace", "thresholds", "corpus", "manifest", "history"])
 @pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
 def test_rejects_report_aliases_of_inputs(
     eval_inputs: EvalInputs, tmp_path: Path, filename: str, target_name: str, link_method: str
@@ -320,7 +304,6 @@ def test_rejects_report_aliases_of_inputs(
     target = {
         "trace": traces[SWE],
         "thresholds": thresholds,
-        "latency": settings.latency_model,
         "corpus": settings.filler_corpus,
         "manifest": split_root / BROWSE / "split.json",
         "history": split_root / BROWSE / "history.jsonl",

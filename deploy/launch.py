@@ -1,4 +1,4 @@
-"""Start and stop the vLLM instances of a deployment (pd | colocated | single).
+"""Start and stop the vLLM instances of a deployment (pd | single).
 
     python -m deploy.launch up --deployment pd --run-dir runs/debug [--foreground]
     python -m deploy.launch up --deployment pd --dry-run        # print commands only

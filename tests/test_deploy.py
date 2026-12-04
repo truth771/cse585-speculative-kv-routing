@@ -25,11 +25,11 @@ from deploy import launch, run
 from deploy.capture_env import capture, read_lock, read_model_pin
 from deploy.run import main
 from proxy.server import create_app
-from replayer.latency import PlaceholderError
 from replayer.replay import Replayer
 from tests.conftest import FIXTURES, ServerThread, free_port
 from tests.mock_vllm import MockFabric, MockState
 from tests.mock_vllm import create_app as mock_worker
+from traces.schema import load_sessions, write_sessions
 
 ConfigFactory = Callable[..., dict[str, Any]]
 
@@ -65,9 +65,9 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles():
     assert "--enable-prompt-tokens-details" in p_argv and "--enable-per-request-metrics" in d_argv
 
 
-def test_colocated_servers_have_no_connector():
-    cfg = load_config(overrides=["deployment=colocated"])
-    for name, inst in cfg["deployments"]["colocated"]["instances"].items():
+def test_single_server_has_no_connector():
+    cfg = load_config(overrides=["deployment=single"])
+    for name, inst in cfg["deployments"]["single"]["instances"].items():
         argv, env = launch.serve_command(cfg, name, inst, ["0", "1"])
         assert "--kv-transfer-config" not in argv
         assert "VLLM_NIXL_SIDE_CHANNEL_PORT" not in env
@@ -356,10 +356,13 @@ def test_capture_env_never_needs_a_gpu(tmp_path):
 
 @pytest.mark.tokenizer
 @pytest.mark.usefixtures("needs_tokenizer")
-def test_run_dry_run_fails_fast_on_latency_placeholders() -> None:
-    """The parallel fixture has no recorded latency; the shipped latency.yaml
-    is all placeholders, so planning must fail before anything launches."""
-    with pytest.raises(PlaceholderError):
+def test_run_dry_run_rejects_a_missing_recorded_wait(tmp_path: Path) -> None:
+    sessions = load_sessions(FIXTURES)
+    sessions[1].turns[0].wait_s = None
+    sessions_file = tmp_path / "missing-wait.jsonl"
+    write_sessions(sessions_file, sessions)
+
+    with pytest.raises(ValueError, match=r"fixture:parallel.*turn 0: missing recorded wait"):
         main(
             [
                 "--deployment",
@@ -367,7 +370,7 @@ def test_run_dry_run_fails_fast_on_latency_placeholders() -> None:
                 "--policy",
                 "upstream_offload",
                 "--sessions",
-                str(FIXTURES),
+                str(sessions_file),
                 "--set",
                 "replay.num_sessions=3",
                 "--dry-run",

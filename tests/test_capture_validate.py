@@ -39,6 +39,7 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
     tok = CaptureTokenizer()
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
     monkeypatch.setattr(converter, "tok", tok, raising=False)
+    converter.run_dir = tmp_path
     converter.benchmark = BENCHMARK
     converter.source = f"{BENCHMARK}/mini-swe-agent/{HOST}"
     converter.tokenizer_name = "synthetic"
@@ -188,7 +189,7 @@ def test_accepted_file_and_coverage_share_the_same_plans(
         _record_attempt(ledger, converter, "overflow", last_output_tokens=37842)
         _record_attempt(ledger, converter, "context", last_output_tokens=37842, termination="context_exhausted")
         _record_attempt(ledger, converter, "dropped", final_generation_tokens=40960)
-        conversion = converter.run([tmp_path], candidate)
+        conversion = converter.run(candidate)
         acceptance, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, conversion.invalid)
 
     ids = {task: f"{HOST}:{BENCHMARK}:{task}:a0" for task in ("accepted", "context", "dropped", "overflow")}
@@ -225,7 +226,7 @@ def test_trailing_tool_counts_only_in_descriptive_coverage(
 ) -> None:
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task", trailing_output_tokens=8192)
-        converter.run([tmp_path], _candidate_path(tmp_path))
+        converter.run(_candidate_path(tmp_path))
         _, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
 
     coverage = coverage_report(tmp_path, BENCHMARK, plans)
@@ -264,7 +265,7 @@ def test_invalid_snapshot_clears_previous_accepted_file(
     accepted = _accepted_path(tmp_path)
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task")
-        converter.run([tmp_path], candidate)
+        converter.run(candidate)
         validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
         assert accepted.stat().st_size
         if failure == "empty":
@@ -288,7 +289,7 @@ def test_failed_accepted_write_preserves_previous_snapshot(
     accepted = _accepted_path(tmp_path)
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task")
-        converter.run([tmp_path], candidate)
+        converter.run(candidate)
         validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
         original = accepted.read_bytes()
 
@@ -320,7 +321,7 @@ def test_candidate_must_match_raw_events(
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task")
         _record_attempt(ledger, converter, "good")
-        converter.run([tmp_path], candidate)
+        converter.run(candidate)
         good, session = load_sessions(candidate)
         if field == "wait_s":
             session.turns[0].wait_s = 1

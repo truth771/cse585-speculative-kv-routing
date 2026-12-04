@@ -1,7 +1,7 @@
 """Per-run and cross-run plots (PNG).
 
     new_tokens_vs_trace.png   CDF of replayed new_tokens on resume requests vs
-                              the trace's tool-output lengths (Step 1 exit check)
+                              the trace's tool-output lengths
     resume_ttft_cdf.png       CDF of resume TTFT
     tpot_cdf.png              CDF of per-request TPOT
 

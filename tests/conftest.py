@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import uvicorn
-import yaml
 
 from common.config import DEFAULT_CONFIG, REPO_ROOT, load_yaml, read_model_pin, resolve
 
@@ -19,14 +18,6 @@ if TYPE_CHECKING:
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
 TOKENIZER, TOKENIZER_REVISION = read_model_pin()
-
-# Test-only latency model: small constants so replays finish fast. Not data.
-TEST_LATENCY = {
-    "default": {"dist": "constant", "value_s": 0.01},
-    "tools": {},
-    "kinds": {"user": {"dist": "constant", "value_s": 0.02}, "scaffold": {"dist": "constant", "value_s": 0.0}},
-}
-
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -72,13 +63,6 @@ def needs_tokenizer(tokenizer_available: bool) -> None:
         pytest.skip(f"tokenizer {TOKENIZER} not available (needs a one-time download from Hugging Face)")
 
 
-@pytest.fixture
-def latency_file(tmp_path: Path) -> Path:
-    path = tmp_path / "latency.yaml"
-    path.write_text(yaml.safe_dump(TEST_LATENCY))
-    return path
-
-
 def make_cfg(
     tmp_path: Path,
     deployment: str,
@@ -86,7 +70,6 @@ def make_cfg(
     policy: str | None = None,
     target: str = "proxy",
     proxy_port: int | None = None,
-    latency_file: Path | None = None,
     **replay: Any,
 ) -> dict[str, Any]:
     """The real deploy/config.yaml, pointed at mock servers on free ports."""
@@ -99,7 +82,7 @@ def make_cfg(
         cfg["proxy"]["policy"] = policy
     settings = dict(
         sessions_file=str(FIXTURES), target=target, mode="closed", concurrency=3, num_sessions=None,
-        latency_model=str(latency_file) if latency_file else None, metrics_poll_s=0.2,
+        metrics_poll_s=0.2,
         latency_scale=0.05,  # fixtures have a recorded 2.4 s wait; keep tests fast
     )
     settings.update(replay)
@@ -110,9 +93,8 @@ def make_cfg(
 
 
 @pytest.fixture
-def cfg_factory(tmp_path: Path, latency_file: Path):
+def cfg_factory(tmp_path: Path):
     def factory(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        kwargs.setdefault("latency_file", latency_file)
         return make_cfg(tmp_path, *args, **kwargs)
 
     return factory

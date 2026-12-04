@@ -193,31 +193,24 @@ class ChatTokenizer:
         roles = tuple(o.role or ROLE_FOR_KIND[o.kind] for o in observations)
         return self._segment_pieces(roles)
 
-    def observation_segment_ids(self, observations: Sequence[Observation], key: Sequence[Any]) -> tuple[list[int], list[int]]:
-        """Token IDs appended after a turn's generated tokens.
-
-        Returns (segment_ids, content_lens) where content_lens[i] is the
-        number of tokens used for observation i's content.
-        """
+    def observation_segment_ids(self, observations: Sequence[Observation], key: Sequence[Any]) -> list[int]:
+        """Return the token IDs appended after a turn's generated tokens."""
         pieces = self.segment_pieces(observations)
         if all(o.output_text is not None for o in observations):
             # Encode as one string so boundaries match a full template render.
             text = pieces[0]
-            for obs, piece in zip(observations, pieces[1:]):
-                text += obs.output_text + piece  # type: ignore[operator]
-            ids = self.encode(text)
-            content_lens = [self.count_text_tokens(o.output_text) for o in observations]  # type: ignore[arg-type]
-            return ids, content_lens
+            for obs, piece in zip(observations, pieces[1:], strict=True):
+                text += (obs.output_text or "") + piece
+            return self.encode(text)
+
         ids = self.encode(pieces[0])
-        content_lens = []
-        for i, (obs, piece) in enumerate(zip(observations, pieces[1:])):
+        for i, (obs, piece) in enumerate(zip(observations, pieces[1:], strict=True)):
             if obs.output_text is not None:
                 content = self.encode(obs.output_text)
             else:
                 content = self.filler.ids(obs.output_len_tokens, (*key, i))
-            content_lens.append(len(content))
             ids += content + self.encode(piece)
-        return ids, content_lens
+        return ids
 
     # ---- helpers for converters ---------------------------------------------
 

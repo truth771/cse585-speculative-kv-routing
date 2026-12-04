@@ -43,7 +43,7 @@ class Observation(_Strict):
     # Tool name for kind="tool"; free-form label (or None) otherwise.
     name: str | None = None
     call_id: str | None = None
-    # Parsed arguments (the Step 6 predictor reads these) and the raw string.
+    # Parsed arguments used to categorize tool calls, plus the raw string.
     args: dict[str, Any] | None = None
     args_raw: str | None = None
     # Size of the call's input, for traces that strip arguments (TraceLab).
