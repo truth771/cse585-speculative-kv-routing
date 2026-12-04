@@ -1,3 +1,5 @@
+# Capture-specific pins. The model revision and vLLM version come from
+# deploy/versions.lock.
 chat_template_sha256: a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8
 harness: "2.4.6"
 harness_commit: a83fcae82d2a08f0ee0c688f9d137b3566c097f8
@@ -18,6 +20,8 @@ snippet_tokenizer:
 browsecomp_code:
   repo: https://github.com/texttron/BrowseComp-Plus.git
   revision: 046949032b0328319cc9a02663a759ec601d9402
+
+# Expected bytes for the generated query file and every mounted BM25 index file.
 input_sha256:
   queries: 0374946363a5c59f4d3707fa9c31b9e5152269c0f024668a71687dda4e48a85e
   index:

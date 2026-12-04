@@ -1,27 +1,30 @@
-"""Test capture finalization without launching host services."""
+"""Test capture orchestration without launching host services."""
 
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from capture import artifact
 from capture.ledger import Ledger, write_json
 from capture.tasks import BCP, SWE, Task
-from common.util import sha256_file
 
 
-def test_host_cleanup_when_capture_stages_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def run() -> ModuleType:
     pytest.importorskip("minisweagent")
-    from capture import run
+    from capture import run as runner
 
+    return runner
+
+
+def test_host_cleanup_when_capture_stages_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
     commands: list[tuple[str, ...]] = []
     owner_filter = ("ps", "-q", "--filter", f"label=cse585.capture=linux-4090-{tmp_path.name}")
 
@@ -46,50 +49,21 @@ def test_host_cleanup_when_capture_stages_fail(tmp_path: Path, monkeypatch: pyte
     with Ledger(tmp_path) as ledger, pytest.raises(RuntimeError, match="stage failed"):
         run._capture_on_host(
             ledger,
-            {"host_label": "linux-4090", "vllm_port": 8000},
-            {"paths": {"index": str(tmp_path)}},
-            {"retrieval": "retrieval-image", BCP: "browsecomp-image"},
-            {SWE: [Task("task", "smoke", "swe-image")]},
-            {},
-            {SWE: {}, BCP: {}},
-            "smoke",
+            profile={"host_label": "linux-4090", "vllm_port": 8000},
+            inputs={"paths": {"index": str(tmp_path)}},
+            images={"retrieval": "retrieval-image", BCP: "browsecomp-image"},
+            tasks={SWE: [Task("task", "smoke", "swe-image")]},
+            prompts={},
+            configs={SWE: {}, BCP: {}},
+            until="smoke",
         )
 
     assert commands[-4:] == [("image", "rm", "swe-image"), owner_filter, ("rm", "-f", "owned-container"), ("ps", "-q")]
 
 
-def test_archive_failure_is_distinct_from_capture_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_archive(_run_dir: Path, _host_label: str) -> Path:
-        raise OSError("zstd unavailable")
-
-    monkeypatch.setattr(artifact, "_archive", fail_archive)
-    with pytest.raises(OSError, match="zstd unavailable"):
-        artifact.finish(tmp_path, "linux-4090", {"status": "complete", "until": "pilot"})
-
-    assert json.loads((tmp_path / "status.json").read_text())["status"] == "complete"
-    assert json.loads((tmp_path / "archive_status.json").read_text())["status"] == "failed"
-
-
-@pytest.mark.skipif(shutil.which("zstd") is None, reason="archive creation needs zstd")
-def test_interrupted_run_can_publish_diagnostics(tmp_path: Path) -> None:
-    run_dir = tmp_path / "run"
-
-    artifact.finish(run_dir, "linux-4090", {"status": "interrupted", "until": "expansion"}, KeyboardInterrupt())
-
-    status_path = run_dir / "status.json"
-    published = json.loads((run_dir / "archive_status.json").read_text())
-    assert json.loads(status_path.read_text())["status"] == "interrupted"
-    assert published["status"] == "published"
-    archive = tmp_path / published["archive"]
-    assert subprocess.check_output(["tar", "-xOf", archive, "status.json"]) == status_path.read_bytes()
-    sums = subprocess.check_output(["tar", "-xOf", archive, "SHA256SUMS"], text=True)
-    assert sums == f"{sha256_file(status_path)}  status.json\n"
-
-
-def test_image_probe_can_consume_the_remaining_stage_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("minisweagent")
-    from capture import run
-
+def test_image_probe_can_consume_the_remaining_stage_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
     clock = SimpleNamespace(now=0.0)
 
     def inspect_image(_image: str) -> bool:
@@ -102,25 +76,24 @@ def test_image_probe_can_consume_the_remaining_stage_budget(tmp_path: Path, monk
     with Ledger(tmp_path) as ledger:
         complete = run._capture_block(
             ledger,
-            SWE,
-            [Task("task", "pilot", "image")],
-            {"task": "prompt"},
-            {},
-            {"concurrency": 1},
-            "api",
-            "owner",
-            1.0,
-            None,
-            lambda: None,
+            benchmark=SWE,
+            tasks=[Task("task", "pilot", "image")],
+            prompts={"task": "prompt"},
+            config={},
+            profile={"concurrency": 1},
+            api_base="api",
+            owner="owner",
+            deadline=1.0,
+            service=None,
+            stop_server=lambda: None,
         )
         assert not complete
         assert not ledger.path.exists()
 
 
-def test_shared_outage_preserves_unused_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("minisweagent")
-    from capture import run
-
+def test_shared_outage_preserves_unused_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
+) -> None:
     stop_server = Event()
     monkeypatch.setattr(run, "run_attempt", lambda *_, **_options: "infra_failed")
     monkeypatch.setattr(run, "_unavailable_service", lambda *_: "vLLM")
@@ -130,17 +103,18 @@ def test_shared_outage_preserves_unused_retries(tmp_path: Path, monkeypatch: pyt
         with pytest.raises(RuntimeError, match="vLLM is unavailable"):
             run._capture_block(
                 ledger,
-                BCP,
-                tasks,
-                {task.task_id: "prompt" for task in tasks},
-                {},
-                {"concurrency": 1, "host_label": "test"},
-                "api",
-                "owner",
-                float("inf"),
-                "retrieval",
-                stop_server.set,
+                benchmark=BCP,
+                tasks=tasks,
+                prompts={task.task_id: "prompt" for task in tasks},
+                config={},
+                profile={"concurrency": 1, "host_label": "test"},
+                api_base="api",
+                owner="owner",
+                deadline=float("inf"),
+                service="retrieval",
+                stop_server=stop_server.set,
             )
+
         assert stop_server.is_set()
         (history,) = ledger.histories(BCP)
         assert len(history) == 1
@@ -148,11 +122,8 @@ def test_shared_outage_preserves_unused_retries(tmp_path: Path, monkeypatch: pyt
 
 
 def test_interrupt_stops_server_before_waiting_for_blocked_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
 ) -> None:
-    pytest.importorskip("minisweagent")
-    from capture import run
-
     started = Event()
     stream_closed = Event()
 
@@ -173,26 +144,23 @@ def test_interrupt_stops_server_before_waiting_for_blocked_workers(
         with pytest.raises(KeyboardInterrupt):
             run._capture_block(
                 ledger,
-                BCP,
-                [Task("task", "pilot", "image")],
-                {"task": "prompt"},
-                {},
-                {"concurrency": 1, "host_label": "test"},
-                "api",
-                "owner",
-                float("inf"),
-                "retrieval",
-                stream_closed.set,
+                benchmark=BCP,
+                tasks=[Task("task", "pilot", "image")],
+                prompts={"task": "prompt"},
+                config={},
+                profile={"concurrency": 1, "host_label": "test"},
+                api_base="api",
+                owner="owner",
+                deadline=float("inf"),
+                service="retrieval",
+                stop_server=stream_closed.set,
             )
         assert ledger.histories(BCP)[0][0]["termination"] == "interrupted"
 
 
 def test_missing_handoff_is_rebuilt_without_rerunning_completed_stages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
 ) -> None:
-    pytest.importorskip("minisweagent")
-    from capture import run
-
     stages = [
         {"stage": stage, "benchmark": benchmark, "block": 0, "complete": True, "invalid": 0, "expand": True}
         for stage in ("smoke", "pilot")
@@ -220,16 +188,16 @@ def test_missing_handoff_is_rebuilt_without_rerunning_completed_stages(
     with Ledger(tmp_path) as ledger:
         run._stages(
             ledger,
-            {"stage_budget_s": {"smoke": 1, "pilot": 1}},
-            {"paths": {"code": str(tmp_path), "index": str(tmp_path)}},
-            {BCP: "sandbox-image", "retrieval": "retrieval-image"},
-            {SWE: [], BCP: []},
-            {SWE: {}, BCP: {}},
-            {SWE: {}, BCP: {}},
-            "api",
-            lambda: None,
-            "owner",
-            "pilot",
+            profile={"stage_budget_s": {"smoke": 1, "pilot": 1}},
+            inputs={"paths": {"code": str(tmp_path), "index": str(tmp_path)}},
+            images={BCP: "sandbox-image", "retrieval": "retrieval-image"},
+            tasks={SWE: [], BCP: []},
+            prompts={SWE: {}, BCP: {}},
+            configs={SWE: {}, BCP: {}},
+            api_base="api",
+            stop_server=lambda: None,
+            owner="owner",
+            until="pilot",
         )
 
     assert rebuilt == [(SWE, "pilot"), (BCP, "pilot")]

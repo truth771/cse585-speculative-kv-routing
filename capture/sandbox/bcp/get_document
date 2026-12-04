@@ -1,5 +1,11 @@
 #!/usr/local/bin/python
-"""Print the upstream MCP document result."""
+"""Expose MCP document retrieval inside the BrowseComp-Plus task sandbox.
+
+The retrieval service owns document lookup and formatting. Print its text
+without reformatting so the harness captures the same output as direct MCP.
+
+Run ``get_document DOCID``.
+"""
 
 from __future__ import annotations
 

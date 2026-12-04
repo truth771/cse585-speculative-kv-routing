@@ -1,4 +1,5 @@
-# BrowseComp-Plus dependency versions used by FastMCP 2.9.2.
+# Shared FastMCP 2.9.2 dependency constraints for the task client and retrieval
+# service. The Dockerfiles pin their direct dependencies.
 anyio==4.9.0
 authlib==1.6.0
 httpx==0.28.1

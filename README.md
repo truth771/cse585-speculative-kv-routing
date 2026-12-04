@@ -130,12 +130,14 @@ Subclass `router.policies.base.Policy` and register it in `router/policies/__ini
 
 ## Capture agent traces
 
-The [Workstream 02 plan](plan/02_agent_traces.md) defines the workload, trace
-contract, and acceptance checks. Prepare `agent-box` with Docker Engine, the
-GPU prerequisites in [tools and conventions](plan/05_tools_and_conventions.md),
-and `zstd` on `PATH` for archive creation.
+The [capture plan](plan/02_agent_traces.md) defines the workload and acceptance
+gates. Follow the [host prerequisites](plan/05_tools_and_conventions.md#host-profile-and-prerequisites)
+and [exclusive-use rules](plan/05_tools_and_conventions.md#exclusive-single-task-rule).
+Local archive packing needs `tar` with `--zstd` support and `zstd` on `PATH`.
 
-From the repository root on `agent-box`:
+From the repository root on `agent-box`, keep `HF_HOME` and `CAPTURE_ROOT`
+on the root filesystem. `CAPTURE_ROOT` must match the [capture
+profile](capture/profiles/linux-4090.yaml).
 
 ```bash
 export CAPTURE_ROOT=/root/cse585-traces/runs
@@ -148,21 +150,26 @@ flock -n /var/lock/agent-box.lock uv run --group serve --group capture --frozen 
 uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
 ```
 
-The runner acquires the host lock before checking Docker and GPU availability.
-For a planned review stop, launch with `--until smoke` or `--until pilot`.
-Use `--resume ID` to continue only with the same inputs, configuration, and
-code. After a crash, follow the
-[ledger and resume instructions](plan/02_agent_traces.md#ledger-and-resume)
-before using the host again.
+The sandbox build command takes the external host lock; the runner takes it
+itself. A new run uses a UTC timestamp ID unless given `--run-id ID`. The
+default goes through expansion if needed. Use `--until smoke` or `--until pilot`
+for a planned stop. Continue with `--resume ID` and the same inputs, profile
+and code. After an unclean stop, follow the
+[host recovery and resume instructions](plan/02_agent_traces.md#ledger-and-resume)
+before retrying.
 
-Each run writes conversion, validation, and coverage reports under
-`$CAPTURE_ROOT/linux-4090/ID/`. Use `accepted/<benchmark>.jsonl` for replay.
-The [acceptance command](plan/02_agent_traces.md#acceptance-checks) uses the
-full 40,960-token capture budget. Coverage counts only accepted replay plans;
-an accepted file can still fall short of the coverage targets.
+Run outputs are under `$CAPTURE_ROOT/linux-4090/ID/`. Use
+`accepted/<benchmark>.jsonl` as replay input and run the [independent
+accepted-file check](plan/02_agent_traces.md#independent-accepted-file-check).
+An accepted file can still fall short of the [coverage
+gate](plan/02_agent_traces.md#coverage-and-expansion).
 
-`status.json` records the capture outcome; `archive_status.json` separately
-records whether the archive was published. Keep the raw traces and archives private.
+Check `status.json` for the capture outcome and `archive_status.json` for local
+archive packing. A local archive is not a private upload or a verified registry
+entry. See [private handoff](plan/02_agent_traces.md#private-handoff).
+
+Run local capture tests with `uv run --locked --group capture pytest`.
+Keep raw traces and archives private.
 
 ## Converters still to write
 

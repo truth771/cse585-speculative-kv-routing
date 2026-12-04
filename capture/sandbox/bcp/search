@@ -1,5 +1,11 @@
 #!/usr/local/bin/python
-"""Print the upstream MCP search results."""
+"""Expose MCP search inside the BrowseComp-Plus task sandbox.
+
+The retrieval service owns the index and output format. Print each text
+result in server order so the harness captures the same output as direct MCP.
+
+Run ``search QUERY``.
+"""
 
 from __future__ import annotations
 

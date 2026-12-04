@@ -78,7 +78,12 @@ class FillerSource:
 
 
 class ChatTokenizer:
-    """Render prompts and incremental segments with one tokenizer and template configuration."""
+    """Render prompts and incremental segments with one tokenizer and template configuration.
+
+    All renders use the same template variables, including those used to
+    discover observation wrappers. Keep the options fixed after construction:
+    cached wrappers are keyed only by their rendered roles.
+    """
 
     def __init__(
         self,
@@ -89,7 +94,15 @@ class ChatTokenizer:
         revision: str | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
-        """Load the selected tokenizer revision and fix the template options for replay."""
+        """Load a tokenizer and set the variables used for every template render.
+
+        Args:
+            name_or_path: Model repository or local tokenizer directory.
+            filler_corpus: Corpus path for synthetic text, or None to sample tokenizer vocabulary IDs.
+            filler_seed: Seed for deterministic filler selection.
+            revision: Tokenizer repository revision, or None for the default revision.
+            chat_template_kwargs: Render variables from the trace, or None for template defaults.
+        """
         from transformers import AutoTokenizer
 
         self.name = name_or_path
@@ -169,6 +182,11 @@ class ChatTokenizer:
         return tuple(pieces)
 
     def segment_pieces(self, observations: Sequence[Observation]) -> tuple[str, ...]:
+        """Return wrappers for the roles seen by the model during capture.
+
+        For example, mini-SWE-agent delivers command results as user messages;
+        using the tool role would add tags the model did not see.
+        """
         roles = tuple(o.role or ROLE_FOR_KIND[o.kind] for o in observations)
         return self._segment_pieces(roles)
 

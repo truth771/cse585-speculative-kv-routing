@@ -131,6 +131,7 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[
     path = run_dir / "vllm"
     path.mkdir(exist_ok=True)
     api_base = f"http://127.0.0.1:{port}/v1"
+
     with (path / "server.log").open("ab") as out:
         process = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         stopped = False
@@ -161,6 +162,7 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[
                     "argv": argv,
                 },
             )
+
             deadline = time.monotonic() + 1200
             with httpx.Client(timeout=3, trust_env=False) as client:
                 while True:
@@ -173,8 +175,10 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[tuple[
                         break
                     except httpx.HTTPError:
                         time.sleep(2)
+
             if [model.get("max_model_len") for model in models["data"]] != [40960]:
                 raise ValueError(f"vLLM maximum context is not 40960: {models}")
+
             startup = [
                 line
                 for line in (path / "server.log").read_text(errors="replace").splitlines()
@@ -261,8 +265,10 @@ def _freeze_tasks(
         if resume:
             frozen[benchmark] = [Task(**row) for row in json.loads(path.read_text())]
             continue
+
         tasks = freeze(benchmark, prompts[benchmark], inputs["pins"]["salt"])
         selected = [task for task in tasks if task.stage]
+
         if benchmark == SWE:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 selected = [
@@ -275,6 +281,7 @@ def _freeze_tasks(
                 ]
         else:
             selected = [replace(task, image=images[BCP]) for task in selected]
+
         frozen[benchmark] = selected + tasks[len(selected) :]
         write_json(path, serialize(frozen[benchmark]))
     return frozen
@@ -439,13 +446,38 @@ def _summarize(
     conversion = converter.run([run_dir], run_dir / "converted" / f"{benchmark}.jsonl")
     acceptance, plans = validate(run_dir, benchmark, ledger, profile, converter, conversion.invalid)
     coverage = coverage_report(run_dir, benchmark, plans)
-    return (
-        identity
-        | {key: coverage[key] for key in ("replayable_sessions", "long_outputs", "expand")}
-        | {
-            "invalid": acceptance["n_invalid"],
-        }
-    )
+
+    return identity | {
+        "replayable_sessions": coverage["replayable_sessions"],
+        "long_outputs": coverage["long_outputs"],
+        "expand": coverage["expand"],
+        "invalid": acceptance["n_invalid"],
+    }
+
+
+def _refresh_missing_handoff(
+    ledger: Ledger, profile: dict[str, Any], decisions: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    run_dir = ledger.root
+    latest = {row["benchmark"]: row for row in decisions if row["complete"]}
+
+    for benchmark, decision in latest.items():
+        required = (
+            run_dir / "converted" / f"{benchmark}.jsonl",
+            run_dir / "accepted" / f"{benchmark}.jsonl",
+            run_dir / "validation" / f"{benchmark}.json",
+            run_dir / "coverage" / f"{benchmark}.json",
+            run_dir / "coverage" / benchmark / "tool_output_tokens.png",
+            run_dir / "coverage" / benchmark / "latencies_s.png",
+        )
+        if not all(path.is_file() for path in required):
+            decision.update(_summarize(ledger, benchmark, profile, decision))
+            write_json(run_dir / "stages.json", decisions)
+
+        if decision["stage"] == "smoke" and decision["invalid"]:
+            raise RuntimeError(f"smoke acceptance failed for {benchmark}; see {run_dir / 'validation'}")
+
+    return latest
 
 
 def _stages(
@@ -465,6 +497,7 @@ def _stages(
     path = run_dir / "stages.json"
     decisions = json.loads(path.read_text()) if path.exists() else []
     completed = {(row["stage"], row["benchmark"], row["block"]): row for row in decisions if row["complete"]}
+
     code = Path(inputs["paths"]["code"])
     query_template = run_path(str(code / "search_agent" / "prompts.py"))["QUERY_TEMPLATE"]
     prompts[BCP] = {key: query_template.format(Question=value) for key, value in prompts[BCP].items()}
@@ -473,17 +506,19 @@ def _stages(
         smoke_failures = []
         _probe_model(run_dir / "vllm" / f"warmup-{stage}.jsonl", api_base, configs[SWE], parity=False)
         deadline = time.monotonic() + profile["stage_budget_s"][stage]
+
         with _memory_probe(run_dir, owner, stage == "smoke"):
             for benchmark in BENCHMARKS:
+                previous = completed.get(("pilot", benchmark, 0))
+                if stage == "expansion" and previous and not previous["expand"]:
+                    continue
+
                 stage_tasks = [task for task in tasks[benchmark] if task.stage == stage]
                 blocks = (
                     [stage_tasks[i : i + 10] for i in range(0, len(stage_tasks), 10)]
                     if stage == "expansion"
                     else [stage_tasks]
                 )
-                previous = completed.get(("pilot", benchmark, 0))
-                if stage == "expansion" and previous and not previous["expand"]:
-                    continue
                 scope = (
                     retrieval(
                         profile,
@@ -494,9 +529,11 @@ def _stages(
                     if benchmark == BCP
                     else nullcontext()
                 )
+
                 with scope as service:
                     if service:
                         ensure_retrieval(service, images[BCP], list(WARMUPS), owner, profile)
+
                     for i, block in enumerate(blocks):
                         key = (stage, benchmark, i)
                         decision = completed.get(key)
@@ -527,6 +564,7 @@ def _stages(
                             )
                             decisions.append(decision)
                             write_json(path, decisions)
+
                         if not decision["complete"]:
                             raise RuntimeError(f"{stage} wall budget expired for {benchmark}; resume the run")
                         if stage == "smoke" and decision["invalid"]:
@@ -536,25 +574,11 @@ def _stages(
                     else:
                         if stage == "expansion" and decision and decision["expand"]:
                             print(f"{benchmark}: coverage targets unmet at the task cap", flush=True)
+
         if smoke_failures:
             raise RuntimeError(f"smoke acceptance failed for {', '.join(smoke_failures)}; see {run_dir / 'validation'}")
 
-    latest = {row["benchmark"]: row for row in decisions if row["complete"]}
-    for benchmark, decision in latest.items():
-        required = (
-            run_dir / "converted" / f"{benchmark}.jsonl",
-            run_dir / "accepted" / f"{benchmark}.jsonl",
-            run_dir / "validation" / f"{benchmark}.json",
-            run_dir / "coverage" / f"{benchmark}.json",
-            run_dir / "coverage" / benchmark / "tool_output_tokens.png",
-            run_dir / "coverage" / benchmark / "latencies_s.png",
-        )
-        if not all(path.is_file() for path in required):
-            decision.update(_summarize(ledger, benchmark, profile, decision))
-            write_json(path, decisions)
-        if decision["stage"] == "smoke" and decision["invalid"]:
-            raise RuntimeError(f"smoke acceptance failed for {benchmark}; see {run_dir / 'validation'}")
-
+    latest = _refresh_missing_handoff(ledger, profile, decisions)
     if until == "expansion":
         failed = [name for name in BENCHMARKS if latest[name]["expand"]]
         if failed:

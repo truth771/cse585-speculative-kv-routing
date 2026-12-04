@@ -27,6 +27,41 @@ SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "seed", "max_tokens
 TEMPLATE_KWARGS = {"enable_thinking": False}
 
 
+def _read_stream(response: httpx.Response, row: dict[str, Any], parts: list[str]) -> None:
+    """Keep partial evidence in the journal fields if the stream fails."""
+    ids: list[int] = []
+    for line in response.iter_lines():
+        if not line.startswith("data:"):
+            continue
+
+        data = line[5:].strip()
+        if data == "[DONE]":
+            if row["usage"] is not None and row["finish_reason"] is not None:
+                return
+            break
+
+        chunk = json.loads(data)
+        if error := chunk.get("error"):
+            raise RuntimeError(f"vLLM stream error: {error}")
+        if chunk.get("prompt_token_ids") is not None:
+            row["prompt_token_ids"] = chunk["prompt_token_ids"]
+        if chunk.get("usage") is not None:
+            row["usage"] = chunk["usage"]
+
+        for choice in chunk.get("choices", []):
+            if content := choice.get("delta", {}).get("content"):
+                if row["t_first_token"] is None:
+                    row["t_first_token"] = time.monotonic_ns()
+                parts.append(content)
+            if choice.get("token_ids") is not None:
+                ids.extend(choice["token_ids"])
+                row["token_ids"] = ids
+            if choice.get("finish_reason") is not None:
+                row["finish_reason"] = choice["finish_reason"]
+
+    raise RuntimeError("vLLM stream ended before its usage and finish records")
+
+
 def message_hash(messages: list[dict[str, Any]]) -> str:
     """Hash the ordered request messages using canonical JSON."""
     return hashlib.sha256(json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -112,6 +147,7 @@ class InstrumentedTextModel(LitellmTextbasedModel):
                 "return_token_ids": True,
             }
         )
+
         self.request_attempt += 1
         row: dict[str, Any] = {
             "call_index": self.events.call_index,
@@ -127,57 +163,15 @@ class InstrumentedTextModel(LitellmTextbasedModel):
             "sampling": {key: body[key] for key in SAMPLING_FIELDS if key in body},
             "chat_template_kwargs": body.get("chat_template_kwargs"),
         }
+
         parts: list[str] = []
-        ids: list[int] = []
-        done = False
         row["t_send"] = time.monotonic_ns()
         try:
             with self.client.stream("POST", f"{self.api_base}/chat/completions", json=body) as response:
                 row["http_status"] = response.status_code
-                if response.is_error:
-                    detail = response.read().decode(errors="replace")
-                    lowered = detail.lower()
-                    if response.status_code == 400 and any(
-                        term in lowered
-                        for term in (
-                            "maximum context length",
-                            "max_model_len",
-                            "maximum model length",
-                        )
-                    ):
-                        raise ContextWindowExceededError(
-                            message=detail,
-                            model=self.config.model_name,
-                            llm_provider="hosted_vllm",
-                        )
-                    raise RuntimeError(f"vLLM returned HTTP {response.status_code}: {detail}")
-                for line in response.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        done = True
-                        break
-                    chunk = json.loads(data)
-                    if error := chunk.get("error"):
-                        raise RuntimeError(f"vLLM stream error: {error}")
-                    if chunk.get("prompt_token_ids") is not None:
-                        row["prompt_token_ids"] = chunk["prompt_token_ids"]
-                    if chunk.get("usage") is not None:
-                        row["usage"] = chunk["usage"]
-                    for choice in chunk.get("choices", []):
-                        content = choice.get("delta", {}).get("content")
-                        if content:
-                            if row["t_first_token"] is None:
-                                row["t_first_token"] = time.monotonic_ns()
-                            parts.append(content)
-                        if choice.get("token_ids") is not None:
-                            ids.extend(choice["token_ids"])
-                            row["token_ids"] = ids
-                        if choice.get("finish_reason") is not None:
-                            row["finish_reason"] = choice["finish_reason"]
-            if not done or row["usage"] is None or row["finish_reason"] is None:
-                raise RuntimeError("vLLM stream ended before its usage and finish records")
+                self._check_response(response)
+                _read_stream(response, row, parts)
+
             return ModelResponse(
                 model=self.config.model_name,
                 usage=row["usage"],
@@ -197,6 +191,20 @@ class InstrumentedTextModel(LitellmTextbasedModel):
         finally:
             row["t_done"] = time.monotonic_ns()
             self.events.record("model_request", **row, content="".join(parts))
+
+    def _check_response(self, response: httpx.Response) -> None:
+        if not response.is_error:
+            return
+
+        detail = response.read().decode(errors="replace")
+        context_errors = ("maximum context length", "max_model_len", "maximum model length")
+        if response.status_code == 400 and any(term in detail.lower() for term in context_errors):
+            raise ContextWindowExceededError(
+                message=detail,
+                model=self.config.model_name,
+                llm_provider="hosted_vllm",
+            )
+        raise RuntimeError(f"vLLM returned HTTP {response.status_code}: {detail}")
 
 
 class InstrumentedDockerEnvironment(DockerEnvironment):
@@ -224,6 +232,7 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
                 )
                 or []
             )
+
             self.events.record(
                 "sandbox",
                 container_id=self.container_id,
@@ -244,6 +253,7 @@ class InstrumentedDockerEnvironment(DockerEnvironment):
         submitted = False
         error = None
         t_start = time.monotonic_ns()
+
         try:
             return super().execute(action, cwd, timeout=timeout)
         except Submitted:

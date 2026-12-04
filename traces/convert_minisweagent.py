@@ -3,6 +3,7 @@
 A successful request contributes a generation. Only observations followed by
 another successful request become replay turns. Final tool execution details
 stay in metadata, and failed infrastructure attempts stay in the ledger.
+Conversion writes candidates; capture validation decides which can be replayed.
 
 Run ``python -m traces.convert_minisweagent RUN_DIR --benchmark BENCHMARK -o FILE``.
 """
@@ -14,6 +15,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -91,18 +93,19 @@ class RawAttempt:
             return index
 
         attempt = cls(
-            path,
-            events[0],
-            [row for row in events if row["event"] == "model_request"],
-            indexed("tool_exec"),
-            indexed("observation"),
-            [row for row in events if row["event"] == "sandbox"],
-            json.loads((path / "traj.json").read_text())["messages"],
-            result,
+            path=path,
+            start=events[0],
+            requests=[row for row in events if row["event"] == "model_request"],
+            tools=indexed("tool_exec"),
+            observations=indexed("observation"),
+            sandbox=[row for row in events if row["event"] == "sandbox"],
+            messages=json.loads((path / "traj.json").read_text())["messages"],
+            result=result,
         )
-        if not attempt.calls:
+        calls = attempt.calls
+        if not calls:
             raise SkipSession("no_successful_model_call")
-        if [call["call_index"] for call in attempt.calls] != list(range(len(attempt.calls))):
+        if [call["call_index"] for call in calls] != list(range(len(calls))):
             raise ValueError(f"{path}: successful call indices are not consecutive")
         if len(attempt.messages) < 2 or [message["role"] for message in attempt.messages[:2]] != ["system", "user"]:
             raise ValueError(f"{path}: expected an initial system and user message")
@@ -178,7 +181,12 @@ class MiniSweAgentConverter(Converter):
         )
 
     def context_drift(self, session: Session, calls: list[dict[str, Any]]) -> list[dict[str, int]]:
-        """Return cumulative drift and its template and format-error terms by call."""
+        """Return the replay-minus-live prompt length and known drift terms for each call.
+
+        Replay keeps prior empty think blocks and malformed assistant messages
+        that the live template or agent omits. The total can also include
+        differences from re-encoding assistant text.
+        """
         replay_tokens = len(self.tok.initial_prompt_ids(session))
         think_blocks = format_errors = 0
         drift = [{"total": replay_tokens - calls[0]["usage"]["prompt_tokens"], "think_blocks": 0, "format_errors": 0}]
@@ -215,24 +223,72 @@ class MiniSweAgentConverter(Converter):
         except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
             raise InvalidSession(f"{type(error).__name__}: {error}") from error
 
-    def _convert_attempt(self, attempt: RawAttempt) -> Session:
-        calls = attempt.calls
+    def _capture_metadata(self, attempt: RawAttempt, calls: list[dict[str, Any]], n_clamped: int) -> dict[str, Any]:
         start = attempt.start
         pins = self.manifest["pins"]
-        lengths = [self.assistant_tokens(call) for call in calls]
-        turns = [
-            Turn(
-                turn_idx=i,
-                assistant_len_tokens=lengths[i][0],
-                assistant_text=call["content"],
-                observations=[self._observation(attempt, i)],
-                wait_s=(calls[i + 1]["t_send"] - call["t_done"]) / 1e9,
-            )
-            for i, call in enumerate(calls[:-1])
-        ]
         submission = attempt.result.get("submission", "")
+
+        return {
+            # Attempt identity and outcome.
+            **{key: start[key] for key in ("run_id", "benchmark", "task_id", "attempt_id", "stage")},
+            "host_profile": start["host_label"],
+            "termination": attempt.result["termination"],
+            "n_model_calls": len(calls),
+            "n_format_error_turns": sum(row["kind"] == "format_error" for row in attempt.observations.values()),
+            "n_length_finishes": sum(call["finish_reason"] == "length" for call in calls),
+            "n_clamped_empty_turns": n_clamped,
+            "submission_chars": len(submission),
+            "submission_sha256": hashlib.sha256(submission.encode()).hexdigest(),
+            # Capture settings and token-accounting provenance.
+            "tokenizer_revision": self.revision,
+            "chat_template_sha256": pins["chat_template_sha256"],
+            "vllm_version": pins["vllm_version"],
+            "harness": pins["harness"],
+            "seed": pins["seed"],
+            "sampling": self.manifest["sampling"],
+            "token_ids_verified": all(
+                call["token_ids"] is not None and call["prompt_token_ids"] is not None for call in calls
+            ),
+            "outputs_contain_reasoning": any(
+                "<think>" in call["content"] or "</think>" in call["content"] for call in calls
+            ),
+        }
+
+    def _trailing_observation(self, attempt: RawAttempt, call_index: int) -> dict[str, str | int | float] | None:
+        """Summarize a final tool execution that has no following successful call."""
+        tool = attempt.tools.get(call_index)
+        if not tool:
+            return None
+
+        delivered = attempt.observations.get(call_index)
+        content = delivered["content"] if delivered is not None else tool["raw_output"]
+        return {
+            "name": next(iter(tool["command"].split()), "(empty)"),
+            "output_len_tokens": self.tok.count_text_tokens(content),
+            "latency_s": (tool["t_end"] - tool["t_start"]) / 1e9,
+        }
+
+    def _convert_attempt(self, attempt: RawAttempt) -> Session:
+        calls = attempt.calls
+        turns = []
+        n_clamped = 0
+        for i, (call, next_call) in enumerate(pairwise(calls)):
+            length, clamped = self.assistant_tokens(call)
+            n_clamped += clamped
+            turns.append(
+                Turn(
+                    turn_idx=i,
+                    assistant_len_tokens=length,
+                    assistant_text=call["content"],
+                    observations=[self._observation(attempt, i)],
+                    wait_s=(next_call["t_send"] - call["t_done"]) / 1e9,
+                )
+            )
+
+        final_len, final_clamped = self.assistant_tokens(calls[-1])
+        session_id = ":".join(attempt.start[key] for key in ("host_label", "benchmark", "task_id", "attempt_id"))
         session = Session(
-            session_id=":".join(start[key] for key in ("host_label", "benchmark", "task_id", "attempt_id")),
+            session_id=session_id,
             source=self.source,
             tokenizer=self.tokenizer_name,
             chat_template_kwargs=self.tok.chat_template_kwargs,
@@ -240,44 +296,15 @@ class MiniSweAgentConverter(Converter):
             initial_user=attempt.messages[1]["content"],
             initial_len_tokens=calls[0]["usage"]["prompt_tokens"],
             turns=turns,
-            final_len_tokens=lengths[-1][0],
-            meta={
-                **{key: start[key] for key in ("run_id", "benchmark", "task_id", "attempt_id", "stage")},
-                "host_profile": start["host_label"],
-                "termination": attempt.result["termination"],
-                "n_model_calls": len(calls),
-                "n_format_error_turns": sum(row["kind"] == "format_error" for row in attempt.observations.values()),
-                "n_length_finishes": sum(call["finish_reason"] == "length" for call in calls),
-                "n_clamped_empty_turns": sum(clamped for _, clamped in lengths),
-                "submission_chars": len(submission),
-                "submission_sha256": hashlib.sha256(submission.encode()).hexdigest(),
-                "tokenizer_revision": self.revision,
-                "chat_template_sha256": pins["chat_template_sha256"],
-                "vllm_version": pins["vllm_version"],
-                "harness": pins["harness"],
-                "seed": pins["seed"],
-                "sampling": self.manifest["sampling"],
-                "token_ids_verified": all(
-                    call["token_ids"] is not None and call["prompt_token_ids"] is not None for call in calls
-                ),
-                "outputs_contain_reasoning": any(
-                    "<think>" in call["content"] or "</think>" in call["content"] for call in calls
-                ),
-            },
+            final_len_tokens=final_len,
+            meta=self._capture_metadata(attempt, calls, n_clamped + final_clamped),
         )
+
         drift = self.context_drift(session, calls)
         session.meta["context_drift"] = drift[-1]
         session.meta["context_drift_by_call"] = drift
-        if tool := attempt.tools.get(len(calls) - 1):
-            session.meta["trailing_observation"] = {
-                "name": next(iter(tool["command"].split()), "(empty)"),
-                "output_len_tokens": (
-                    self.tok.count_text_tokens(attempt.observations[len(calls) - 1]["content"])
-                    if len(calls) - 1 in attempt.observations
-                    else self.tok.count_text_tokens(tool["raw_output"])
-                ),
-                "latency_s": (tool["t_end"] - tool["t_start"]) / 1e9,
-            }
+        if trailing := self._trailing_observation(attempt, len(calls) - 1):
+            session.meta["trailing_observation"] = trailing
         return session
 
 

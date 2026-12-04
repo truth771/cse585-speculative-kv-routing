@@ -1,492 +1,193 @@
 # 02 Agent traces
 
-This plan builds and runs the trace capture pipeline. It runs `Qwen/Qwen3-1.7B` as a mini-SWE-agent agent on SWE-bench Verified and BrowseComp-Plus, records every model call and tool execution, and converts the sessions to the `traces/schema.py` format. Ownership boundaries and global decisions are in [00_master_plan.md](00_master_plan.md).
+The capture pipeline records model calls and tool executions from `Qwen/Qwen3-1.7B` running SWE-bench Verified and BrowseComp-Plus under mini-SWE-agent. It converts the recordings to [session JSONL](../traces/schema.py) for replay. See the [master plan](00_master_plan.md) for cross-workstream decisions and the [README](../README.md#capture-agent-traces) for host setup and commands.
 
-Capture runs no task evaluator or answer judge. A wrong answer or a bad patch is still a valid trace.
+Capture does not evaluate patches or judge answers. Acceptance measures the integrity and replayability of a trace, so a wrong answer or bad patch can yield a valid trace.
 
 ## Components and ownership
 
 ```mermaid
 flowchart TB
-    subgraph host["Capture host: linux-4090"]
-        RUN["capture.run (orchestrator)"] --> PINS["capture.pins"]
-        RUN --> TASKS["capture.tasks"]
-        RUN --> LED[("ledger.jsonl")]
-        RUN --> SBX["capture.sandbox"]
-        RUN --> VLLM["vLLM server on the RTX 4090, all defaults"]
-        RUN --> ATT["capture.attempt"]
-        ATT --> AG["mini-SWE-agent DefaultAgent (stock)"]
-        AG --> IM["InstrumentedTextModel"]
-        AG --> IE["InstrumentedDockerEnvironment"]
-        IM -->|"streamed chat completions"| VLLM
-        IE -->|"docker exec"| SB["Task sandbox: fresh container"]
-        SB -->|"search, get_document"| RET["BM25 retrieval service"]
-        IM --> EV[("events.jsonl")]
-        IE --> EV
-        AG --> TR[("traj.json")]
+    subgraph host["agent-box (linux-4090)"]
+        PINS["Verified pins and frozen tasks"] --> RUN["Orchestrator"]
+        RUN --> LED[("Attempt ledger")]
+        RUN --> AG["Stock DefaultAgent with recording adapters"]
+        AG -->|"streamed chat completions"| VLLM["Host-local vLLM"]
+        AG -->|"docker exec"| SB["Fresh task container"]
+        SB -->|"BrowseComp-Plus tools"| RET["BM25 retrieval on internal bridge"]
+        AG --> RAW[("Events, trajectory and result")]
+        LED --> CONV["Converter"]
+        RAW --> CONV
+        CONV --> J[("Candidate JSONL")]
+        RAW --> VAL["Validator using shared replay planner"]
+        J --> VAL
+        VAL --> A[("Accepted JSONL")]
+        VAL -->|"accepted plans"| COV["Coverage"]
+        J -->|"candidate diagnostics"| COV
+        COV -->|"expansion decision"| RUN
     end
-    EV --> CONV["traces.convert_minisweagent"]
-    TR --> CONV
-    CONV --> J[("Candidate JSONL")]
-    J --> VAL["capture.validate"]
-    EV --> VAL
-    TR --> VAL
-    VAL --> PO["replayer.replay --plan-only"]
-    VAL --> A[("Accepted JSONL")]
-    VAL -->|"accepted plans"| COV["capture.coverage"]
-    COV -->|"expansion decision"| RUN
+    A --> REPLAY["Independent replay"]
 ```
 
-| Component | Module | Owns |
-|---|---|---|
-| Orchestrator | `capture/run.py` | Host lock, preflight, vLLM lifecycle, stage order and expansion decisions |
-| Artifacts | `capture/artifact.py` | Run manifest, checksums and private archive publication |
-| Pins | `capture/pins.py`, `capture/pins.yaml` | Resolving, fetching and verifying capture-only pins |
-| Task freezer | `capture/tasks.py` | Hash ordering and stage assignment of tasks |
-| Sandbox manager | `capture/sandbox.py`, `capture/sandbox/` | Sandbox images, networks and the retrieval service |
-| Instrumentation | `capture/instrumented.py` | Records model requests and tool events without changing normal agent execution |
-| Attempt runner | `capture/attempt.py` | One attempt with the stock `DefaultAgent`, its termination and `result.json` |
-| Ledger | `capture/ledger.py` | Attempt ledger, run lock and resume |
-| Converter | `traces/convert_minisweagent.py` | Raw attempt to `Session` |
-| Validator | `capture/validate.py` | Raw and replay acceptance checks, accepted JSONL |
-| Coverage | `capture/coverage.py` | Coverage report and expansion-rule numbers |
-| Capture configs | `capture/configs/` | mini-SWE-agent overlays and the BrowseComp-Plus task template |
-
-mini-SWE-agent owns the agent loop, prompts, action parsing and observation formatting. The BrowseComp-Plus searcher owns retrieval and its result format.
+| Owner | Responsibility |
+|---|---|
+| [Orchestrator](../capture/run.py) and [ledger](../capture/ledger.py) | The runner owns the host lock, preflight, vLLM and stage progression. The ledger owns the run lock, attempt IDs, retry accounting and journal recovery. |
+| [Pins](../capture/pins.py) and [task selection](../capture/tasks.py) | Pins fetch and verify inputs. Task selection freezes the order and stage assignments using IDs only; the runner adds immutable image references before smoke. |
+| [Sandboxes](../capture/sandbox.py) | Resolve SWE-bench image digests, build BrowseComp-Plus images, enforce task isolation and manage the retrieval service. The upstream searcher defines the retrieval result format. |
+| [Attempt runner](../capture/attempt.py) and [recording adapters](../capture/instrumented.py) | Configure one attempt, record requests and tool execution, and persist the outcome. The stock harness still owns the agent loop, action parsing and message formatting. |
+| [Converter](../traces/convert_minisweagent.py), [validator](../capture/validate.py) and [coverage](../capture/coverage.py) | Convert closed attempts to candidates, publish only sessions that pass raw and replay checks, and report distributions and coverage for stage decisions. |
+| [Artifacts](../capture/artifact.py) | Fingerprint the run, record its outcome, and pack the local archive and checksums. Private upload and the archive registry are separate team deliverables. |
 
 ## Capture settings
 
-### Harness
+Both benchmarks use mini-SWE-agent 2.4.6's stock `DefaultAgent` with the `swebench_backticks.yaml` base. The stock text parser requires exactly one `mswea_bash_command` fenced block. Observations are `user` messages. When parsing fails, the agent adds a format-error `user` message but does not add the malformed assistant message to the live context.
 
-Both benchmarks use mini-SWE-agent 2.4.6 with the stock `DefaultAgent` and text actions.
-
-- **Action format.** `LitellmTextbasedModel` parses one `mswea_bash_command` fenced block with the stock regex. The base config is `swebench_backticks.yaml`. vLLM needs no tool-call parser.
-- **Observations.** Each observation is sent as a plain `user` message.
-- **Format errors.** A response without exactly one action raises `FormatError` inside `model.query`. Only the format-error `user` message enters the message list, not the malformed response.
-- **Templates.** SWE-bench uses the stock system and instance templates. BrowseComp-Plus (`capture/configs/browsecomp_plus.yaml`) keeps the stock system template. Its instance template has three parts:
-  - upstream `QUERY_TEMPLATE` with the question;
-  - the usage of `search "<query>"` and `get_document <docid>`, with upstream's tool descriptions;
-  - the submission rule: write the answer to `answer.txt`, then run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat answer.txt` as its own command.
-
-The table lists every key the capture overlay sets. Everything else stays stock. The merged config is saved with each run.
-
-| Key (mini-SWE-agent 2.4.6) | Stock | Capture | Note |
-|---|---|---|---|
-| `model.observation_template` | Over 10,000 characters: warning, first 5,000 and last 5,000 characters | The stock short-output branch for every length: optional `<exception>`, `<returncode>`, full `<output>` | No truncation |
-| `agent.cost_limit` | `3.0` | `0` (disabled) | |
-| `model.cost_tracking` | `default` | `ignore_errors` | The stock cost lookup raises for a local model |
-| `model.model_class` | not set | `capture.instrumented.InstrumentedTextModel` | |
-| `model.model_name` | Claude Sonnet | `hosted_vllm/Qwen/Qwen3-1.7B` | |
-| `model.model_kwargs` | empty | `temperature`, `top_p` and `seed` at top level. `top_k`, `min_p` and `chat_template_kwargs` under `extra_body`. | Values in [Sampling and thinking](#sampling-and-thinking) |
-| `environment.environment_class` | `docker` | `capture.instrumented.InstrumentedDockerEnvironment` | |
-| `environment.image` | from the runner | The frozen image digest for the task | |
-| `environment.run_args` | `["--rm"]` | `--rm`, network, CPU and memory limits, `--security-opt no-new-privileges` | |
-| `environment.container_timeout` | `2h` | `24h` | The stock value acts as a hidden wall-time limit |
-
-Stock values kept: `agent.step_limit: 250`, `agent.max_consecutive_format_errors: 3`, `agent.wall_time_limit_seconds: 0` (no limit), and `environment.timeout: 60`. A timed-out command returns its partial output with return code -1. That is tool behavior, not a token cap.
-
-### Sampling and thinking
-
-Every request carries the model card's non-thinking settings. Explicit request values override the thinking-mode defaults vLLM loads from `generation_config.json`. All other parameters stay at vLLM defaults.
-
-| Parameter | Value |
-|---|---|
-| `temperature` | 0.7 |
-| `top_p` | 0.8 |
-| `top_k` | 20 |
-| `min_p` | 0 |
-| `presence_penalty` | Not sent (vLLM default 0) |
-| `seed` | 17 |
-| `chat_template_kwargs` | `{"enable_thinking": false}` |
-
-- The Qwen3 template defaults to thinking mode, so `enable_thinking: false` is required. The generation prompt then ends with `<|im_start|>assistant\n<think>\n\n</think>\n\n`.
-- vLLM runs without a reasoning parser. `<think>` and `</think>` are not special tokens, so any emitted reasoning stays in `content` and in the token counts.
-- The run records the SHA-256 of the loaded chat template and `outputs_contain_reasoning`, which is true if any response contains `<think>` or `</think>`.
-
-### No caps and no summarization
-
-- **Observations** reach the model in full.
-- **Context** is never compacted or summarized.
-- **Responses** carry no `max_tokens`. vLLM's default, the rest of the context window, applies.
-- **Model requests** have no client timeout.
-- **Context exhaustion** ends the attempt. vLLM rejects the request as too long, `InstrumentedTextModel` raises litellm's `ContextWindowExceededError` (not retried), and the attempt ends as `context_exhausted`. The session is kept.
-- **BrowseComp-Plus search** uses upstream defaults: `search` returns k=5 hits with snippets cut to 512 tokens of the retriever's Qwen3-0.6B tokenizer, and `get_document` returns the full document.
-
-### Capture engine
-
-One vLLM instance runs on the RTX 4090 at the version in `deploy/versions.lock`, with every default. The only arguments are the model, `--revision`, `--tokenizer-revision`, `--host 127.0.0.1` and `--port`. Binding to localhost keeps the server unreachable from sandboxes. The max model length is the default 40,960 with no rope scaling.
-
-`vllm/effective.json` records the `vllm serve` argv and version, the `/v1/models` response, the startup engine configuration and the effective sampling.
+- **Harness and prompts.** The [common overlay](../capture/configs/common.yaml) disables the cost limit, ignores cost-tracking lookup errors for the local model, and renders the full tool output with return code and optional exception. The agent keeps its 250-step limit, three consecutive format-error limit, and disabled agent wall-time limit. Commands have the stock 60-second timeout and return partial output with code `-1` on timeout; the container lifetime is 24 hours. [SWE-bench](../capture/configs/swebench_verified.yaml) retains both stock prompts. [BrowseComp-Plus](../capture/configs/browsecomp_plus.yaml) retains the system prompt and uses the upstream question template, the two retrieval commands, and an `answer.txt` submission rule.
+- **Requests.** [The attempt runner](../capture/attempt.py) sets sampling to `temperature=0.7`, `top_p=0.8`, `top_k=20`, `min_p=0`, with the seed from [capture pins](../capture/pins.yaml) (17). These values override the model's generation defaults for those fields; capture does not send `presence_penalty` or `max_tokens`. [The model adapter](../capture/instrumented.py) sets `enable_thinking: false`, which yields an assistant header followed by an empty think block. There is no client request timeout, observation elision, context compaction, or summarization. A context-length HTTP 400 ends the attempt without a transport retry; earlier successful calls can still be converted and validated.
+- **Serving.** [The runner](../capture/run.py) launches one vLLM instance at the version in the [serving lock](../deploy/versions.lock), with the model and tokenizer pinned to the same revision. It passes only the model, revisions, loopback bind and profile port, and checks for the default 40,960-token context without setting rope scaling. Sandboxes cannot reach the host loopback endpoint. No tool-call or reasoning parser is configured. Any emitted think tags remain in the recorded response; `outputs_contain_reasoning` is a per-session tag-presence flag, not a reasoning classifier.
 
 ## Pins
 
-`capture/pins.yaml` records every capture-only pin. `python -m capture.pins resolve` fills it, and `python -m capture.pins verify` checks the installed state at the start of every run. A pin or config change after smoke starts a new run ID, and runs are never mixed.
+The [serving lock](../deploy/versions.lock) owns the model/tokenizer revision and recorded vLLM version. The [capture dependency group](../pyproject.toml) and [Python lock](../uv.lock) define installed packages. [Capture pins](../capture/pins.yaml) declare dataset revisions, the upstream BrowseComp-Plus code commit, the snippet-tokenizer revision, digests for decrypted queries and BM25 index files, the model's chat-template hash, and the task-selection salt and run seed.
 
-| Pin | Value or source | How it is resolved |
-|---|---|---|
-| Model and tokenizer | `Qwen/Qwen3-1.7B` at `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` | Copied from `deploy/versions.lock` |
-| Chat template | SHA-256 `a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8` | Hash of `tokenizer.chat_template` as loaded |
-| vLLM | `deploy/versions.lock` | Recorded, not pinned here |
-| mini-SWE-agent | `2.4.6` (commit `a83fcae82d2a08f0ee0c688f9d137b3566c097f8`) | `capture` dependency group, `uv.lock` |
-| `datasets`, `litellm`, `huggingface_hub` | `uv.lock` | `uv lock` |
-| SWE-bench Verified | `princeton-nlp/SWE-bench_Verified`, test split | Dataset commit SHA |
-| SWE-bench task images | `docker.io/swebench/sweb.eval.x86_64.<id>:latest` per selected task | Digest from `docker buildx imagetools inspect`, resolved before smoke |
-| BrowseComp-Plus code | `texttron/BrowseComp-Plus` commit `046949032b0328319cc9a02663a759ec601d9402` | Git commit |
-| BrowseComp-Plus queries | `Tevatron/browsecomp-plus`, test split, decrypted with upstream `decrypt_dataset.py` | Dataset commit SHA plus SHA-256 of the decrypted JSONL |
-| BM25 index | `Tevatron/browsecomp-plus-indexes`, `bm25/*` | Dataset commit SHA plus SHA-256 of every index file |
-| Snippet tokenizer | `Qwen/Qwen3-0.6B` | Resolved revision, baked into the retrieval image with `HF_HUB_OFFLINE=1` |
-| Retrieval image | `capture/sandbox/retrieval/Dockerfile`: pinned Java 21 base, BrowseComp-Plus at the pinned commit | Built on the host. Image ID recorded. |
-| BrowseComp-Plus sandbox image | `capture/sandbox/bcp/Dockerfile`: pinned Python base, `fastmcp==2.9.2`, the two commands | Built on the host. Image ID recorded. |
-| Selection salt and run seed | `cse585-v1` and `17` | Constants in `pins.yaml` |
-
-The run also records Docker Engine, NVIDIA driver, GPU, kernel and CPU architecture through `deploy.capture_env.capture()`.
-
-## Capture host
-
-Capture runs on the `linux-4090` profile on `agent-box` ([05_tools_and_conventions.md](05_tools_and_conventions.md)). RunPod pods cannot run Docker.
-
-`capture/profiles/linux-4090.yaml` holds the host label, the vLLM launch command, Docker run arguments per benchmark, the resource limits below, `concurrency: 2`, the capture root and the wall budget for each stage.
-
-| Consumer | CPUs | Memory |
-|---|---|---|
-| Task sandbox (per attempt, up to 2 concurrent) | 2 | 8 GB |
-| Retrieval service (BrowseComp-Plus only) | 2 | 8 GB |
-| Reserve for vLLM and the orchestrator | 4 | 16 GB |
-
-Smoke records peak sandbox and retrieval memory from `docker stats`.
-
-Host preflight:
-
-1. `uname -m` reports `x86_64`, because the SWE-bench images are x86_64 only.
-2. `docker info` succeeds for the runner's user.
-3. `nvidia-smi` reports exactly one RTX 4090 with no other compute process.
-4. The host has at least `concurrency * sandbox + retrieval + reserve`: 10 CPUs and 40 GB.
+[`capture.pins fetch`](../capture/pins.py) fetches the pinned inputs, checks dataset and index files against the Hub's metadata, decrypts BrowseComp-Plus queries with the pinned upstream code, and writes a private local inventory. Run preflight verifies local bytes against that inventory, compares the query and index digests to the capture pins, checks the upstream checkout and installed harness/vLLM versions, and hashes the locally loaded chat template. `resolve` is for pin updates: it refreshes the dataset, index and snippet-tokenizer revisions and the query/index digests. Normal setup uses `fetch`, not `resolve`.
 
 ## Sandboxes
 
-Each attempt starts a fresh container from a pinned image and removes it at the end. Sandboxes get no host mounts, no Docker socket, no credentials or forwarded environment variables, no GPU, and the profile's CPU and memory limits. `InstrumentedDockerEnvironment` records the `docker inspect` result at container start.
+Each attempt starts a fresh Docker container and removes it on exit. Task containers have no host mounts, Docker socket, GPU access, or capture-supplied credentials.
 
-| Benchmark | Image | Network | Working directory |
+The [config merge](../capture/attempt.py) deliberately removes the stock `environment.env` and `environment.forward_env` before merging overlays. The sandbox rejects nonempty overrides for either key, so `docker exec` neither injects nor forwards environment variables. Inspection checks the container environment against the pinned image.
+
+| Benchmark | Image identity | Network | Working directory |
 |---|---|---|---|
-| SWE-bench Verified | Official task image by digest | Default bridge, as in stock mini-SWE-agent. vLLM is unreachable on localhost. | `/testbed` |
-| BrowseComp-Plus | `cse585-bcp-sandbox` | `cse585-bcp`, a Docker `--internal` network whose only other member is the retrieval service | `/workspace` |
+| SWE-bench Verified | Docker Hub manifest digest for the official x86_64 task image. The resolver lowercases the ID and replaces `__` with `_1776_` in the repository name before looking up `latest`. | Docker's default `bridge`; no internet-egress restriction is claimed. | `/testbed` |
+| BrowseComp-Plus | Immutable local ID of the [task image](../capture/sandbox/bcp/Dockerfile); its build label must match the verified build inputs. | Dedicated internal bridge `cse585-bcp`, shared with retrieval and concurrent BrowseComp-Plus sandboxes. | `/workspace` |
 
-BrowseComp-Plus retrieval:
+The [retrieval image](../capture/sandbox/retrieval/Dockerfile) runs the pinned upstream BM25 MCP server with dense backends disabled and the pinned Qwen3-0.6B tokenizer available offline. Only the service mounts the index, read-only.
 
-- **Service.** A container running upstream `searcher/mcp_server.py --searcher-type bm25 --index-path /index/bm25 --k 5 --snippet-max-tokens 512 --get-document --transport streamable-http --port 8080`. The index is mounted read-only into this container only. It joins `cse585-bcp` as `retrieval`.
-- **Commands.** `search` and `get_document` are Python scripts in the sandbox image. Each calls the matching MCP tool through `fastmcp.Client("http://retrieval:8080/mcp")` and prints the result text unchanged.
-- **Warm-up.** The orchestrator starts the service before the first BrowseComp-Plus attempt and runs 20 fixed warm-up queries, excluded from all data. The service stays up for the whole stage.
+The task commands `search` and `get_document` call `http://retrieval:8080/mcp` and print the tool's text. Search returns up to five hits with snippets capped at 512 snippet-tokenizer tokens. Document lookup returns the full document.
+
+Preflight compares both commands with direct MCP calls and checks that one outbound TCP probe fails from the task network. Each BrowseComp-Plus stage starts its own shared service and runs 20 fixed warm-up searches before its blocks. Preflight and warm-up calls are excluded from the dataset.
 
 ## Protocol
 
+### Host and preflight
+
+The [linux-4090 profile](../capture/profiles/linux-4090.yaml) sets the capture root, port, networks, resource limits, concurrency and stage budgets on `agent-box`. At concurrency two, preflight requires at least 10 CPUs and 40 GiB: two task sandboxes at 2 CPUs and 8 GiB each, retrieval at 2 CPUs and 8 GiB, and a 4-CPU, 16-GiB reserve. Smoke samples peak sandbox and retrieval memory with Docker stats.
+
+The runner takes the [exclusive host lock](05_tools_and_conventions.md#exclusive-single-task-rule) before touching Docker or the GPU and holds it through capture, acceptance, cleanup and local archive packing. Host preflight requires responsive Docker, an idle host (no running containers or GPU compute processes), and one RTX 4090 on x86_64. Service preflight checks the context size, streamed token IDs and usage, the non-thinking prompt suffix, and same-seed response content against the stock model path. It inspects throwaway containers for both benchmarks and runs the retrieval checks described above.
+
 ### Task selection
 
-`capture/tasks.py` orders every task ID by SHA-256 of `cse585-v1:<benchmark>:<task_id>`, with ties broken by task ID. Selection never uses answers, gold patches, output lengths or success labels. The ordered list is frozen to `tasks/<benchmark>.json` before smoke.
+The [task freezer](../capture/tasks.py) orders each benchmark's test-split IDs by SHA-256 of `cse585-v1:<benchmark>:<task_id>`, breaking ties by task ID. Selection never uses answers, gold patches, output lengths or success labels. `tasks/<benchmark>.json` freezes the complete order, stage assignments and selected image references before smoke.
 
 | Stage | SWE-bench Verified | BrowseComp-Plus | Purpose |
 |---|---|---|---|
-| Smoke | First 2 tasks | First 2 questions | End-to-end check. All acceptance checks must pass before the pilot. |
-| Pilot | Next 10 | Next 20 | Main capture |
-| Expansion | Blocks of 10, up to 100 tasks after smoke | Blocks of 10, up to 100 questions after smoke | Only while coverage targets are unmet |
+| Smoke | First 2 tasks | First 2 questions | End-to-end acceptance must pass before the pilot. |
+| Pilot | Next 10 | Next 20 | Initial coverage sample. |
+| Expansion | Blocks of 10 | Blocks of 10 | Only while coverage is insufficient, up to 100 post-smoke tasks per benchmark including the pilot. |
 
-Smoke sessions stay in the dataset with `meta.stage = "smoke"`.
-
-### Expansion rule
-
-After the pilot and after each expansion block, `capture/coverage.py` computes for each benchmark:
-
-- `replayable_sessions`: sessions that plan-only replay keeps with at least 3 turns inside the 40,960-token budget;
-- `long_outputs`: tool observations with `output_len_tokens >= 2048` in turns that plan-only replay keeps, at most 5 per session. An output that overflows the context never reaches a resume and does not count.
-
-The next block runs while `replayable_sessions < 40` or `long_outputs < 30`, up to the cap. Reaching the cap with a target unmet fails the "enough long tool outputs" gate in [00_master_plan.md](00_master_plan.md). The orchestrator writes the decision and numbers to `stages.json`. An accepted file can exist before coverage passes. No session is dropped to improve coverage.
+Accepted smoke sessions remain in the dataset with `meta.stage = "smoke"`.
 
 ### Execution
 
-- **Order and concurrency.** Within each stage, SWE-bench runs before BrowseComp-Plus. Up to 2 attempts run concurrently in one `capture.run` process against the shared vLLM instance and retrieval service. Ledger writes and image pruning are serialized.
-- **Warm-up.** One warm-up request before each stage, excluded from all data.
-- **Timings.** The prefix cache is not reset between attempts, so capture-side model timings are reference data only.
-- **Transport retries.** Stock mini-SWE-agent retries. Each request attempt gets its own `request_attempt` number.
-- **Images.** SWE-bench images are pulled per block and pruned after their tasks finish.
-- **Infrastructure failures.** An image pull or start failure, vLLM crash or lost retrieval service marks the attempt `infra_failed`. The task is retried from a fresh sandbox at most twice. Agent outcomes are never retried.
-- **Shared-service failure.** After a confirmed vLLM or retrieval outage, the runner stops attempt admission and retries. Resume after restoring the host rather than spending task retries against a stopped service.
-- **Stage wall budget.** When it runs out, no new attempt starts. Running attempts finish.
-
-### Termination reasons
-
-| Reason | Source |
-|---|---|
-| `submitted` | mini-SWE-agent `Submitted`. Says nothing about correctness. |
-| `step_limit` | `LimitsExceeded` at 250 steps |
-| `format_errors` | `RepeatedFormatError` |
-| `context_exhausted` | vLLM rejects the prompt as too long |
-| `infra_failed` | Docker, vLLM or retrieval failure |
-| `interrupted` | The runner stopped during the attempt |
+- **Order and concurrency.** SWE-bench runs before BrowseComp-Plus in each stage. The runner admits up to two concurrent attempts against one vLLM instance. It pulls missing SWE-bench images on demand and prunes them after use, preserving images already present. Stage wall budgets stop admission of new attempts; in-flight attempts may finish.
+- **Timing controls.** One model warm-up request before each stage is excluded from traces. The prefix cache is not reset between attempts, so capture model timings are reference data only. Transport retries follow the stock harness policy; each request in such a retry sequence has its own `request_attempt` number.
+- **Outcomes and retries.** `submitted`, `step_limit`, `format_errors` and `context_exhausted` are terminal agent outcomes and are not retried. `submitted` means the harness saw its submission marker, irrespective of correctness. A task may get up to two fresh attempts after an `infra_failed` outcome. On a confirmed shared vLLM or retrieval outage, the runner stops admitting attempts and retrying until the run is resumed after host recovery. `interrupted` attempts do not consume the infrastructure retry budget.
 
 ### Ledger and resume
 
-- `capture/ledger.py` holds an exclusive `fcntl` lock on `run.lock`, so one runner owns a run.
-- Attempt IDs (`a0`, `a1`, ...) are numbered per task and never reused.
-- Each attempt appends a `start` row before any work and an `end` row after `result.json`. Rows are single `O_APPEND` writes, fsynced.
-- On `--resume`, a torn last line is skipped, an open attempt gets an `interrupted` end row and restarts with a new ID (not counted as an infrastructure retry), and closed attempts are never rerun.
-- After an unclean stop, check host idleness under the exclusive host lock before resuming. A runner killed before cleanup may leave behind its vLLM process group and labeled containers. Identify containers by the exact `cse585.capture` run label. For vLLM, match the boot ID, PID, kernel start ticks, process group, and launch command in `vllm/process.json` against the live process. Remove only positively identified resources from that run, verify the host is idle, then release the lock before starting `--resume`. If ownership cannot be established, leave the resources alone.
+The separate per-run `run.lock` protects the ledger. The ledger appends and fsyncs a `start` row before attempt work and an `end` row after the result is written. Attempt IDs (`a0`, `a1`, ...) are per task and never reused.
 
-## Run command
+`--resume` checks the manifest under the run lock before ledger recovery. Changed pins, inputs, profile, source, lockfile, task list or images require a new run ID. Recovery truncates a torn final ledger line and closes open attempts as `interrupted`. An eligible task continues with a new attempt ID; a closed attempt is never rerun under its old ID.
 
-One command runs preflight, smoke, pilot, expansion, conversion, validation and coverage:
+After an unclean stop, take the **host** lock before checking Docker or GPU resources. The runner does not adopt orphaned services on resume.
 
-```bash
-uv run --group serve --group capture --frozen python -m capture.run --profile capture/profiles/linux-4090.yaml
-```
+Match containers by the exact `cse585.capture=<host_label>-<run_id>` label. Match vLLM by the boot ID, PID, kernel start ticks, process group and launch command in `vllm/process.json`. Remove only resources confirmed to belong to the stopped run. If ownership cannot be established or another task holds the lock, stop without removing resources.
 
-Options: `--run-id ID` (default: UTC timestamp), `--resume ID`, and `--until {smoke,pilot,expansion}` (default `expansion`).
-
-The orchestrator exits non-zero with a report if preflight or the smoke checks fail.
-
-Preflight:
-
-1. The host checks pass.
-2. `capture.pins verify` passes, including the model snapshot and chat-template hash.
-3. vLLM starts, and `/v1/models` reports `max_model_len` 40,960.
-4. One streamed request through `InstrumentedTextModel._query` returns usage, `prompt_token_ids` and `token_ids`, and its `prompt_token_ids` end with the thinking-off generation prompt.
-5. The same prompt through stock `LitellmTextbasedModel` and through `InstrumentedTextModel` gives identical content at the same seed.
-6. Throwaway sandboxes for both benchmarks pass the isolation inspection. Sandbox `search` and `get_document` output equals direct upstream calls.
-
-## Host setup
-
-On `agent-box`, under the single-task lock in [05_tools_and_conventions.md](05_tools_and_conventions.md):
-
-```bash
-uv sync --group serve --group capture --frozen
-uv run python -m capture.pins fetch      # every pinned model, dataset, index and tokenizer, hash-checked
-uv run python -m capture.sandbox build   # cse585-bcp network, retrieval and sandbox images
-```
-
-`HF_HOME` and `CAPTURE_ROOT` live on the root filesystem, and the profile's `capture_root` matches `CAPTURE_ROOT`.
+Verify no containers or GPU compute processes remain. Release the manual lock and start `--resume`; the runner reacquires the lock and rechecks idleness.
 
 ## Artifacts
 
-Each run writes to `<capture_root>/<host_label>/<run_id>/`:
+Each run writes available outputs under `<capture_root>/<host_label>/<run_id>/`. A failed or interrupted run may have only a subset.
 
-| Path | Content |
+| Output | Meaning |
 |---|---|
-| `manifest.json`, `env.json` | Resolved pins, profile hash, git commit, effective vLLM and sampling settings, host record, task-list hashes |
-| `configs/<benchmark>.yaml` | Merged mini-SWE-agent config |
-| `vllm/` | Effective configuration, process identity for crash recovery, server log |
-| `tasks/<benchmark>.json` | Frozen ordered task IDs with stages |
-| `ledger.jsonl`, `stages.json` | Attempt ledger; stage decisions and their numbers |
-| `attempts/<benchmark>/<task_id>/<attempt_id>/` | `traj.json`, `events.jsonl`, `result.json` |
-| `converted/<benchmark>.jsonl` | Candidate sessions for audit, including any subsequently rejected sessions |
-| `accepted/<benchmark>.jsonl` | Benchmark input containing only sessions that passed acceptance |
-| `validation/<benchmark>.json` | Acceptance errors and candidate and accepted file digests |
-| `coverage/<benchmark>.json`, `coverage/<benchmark>/*.png` | Coverage report and plots |
-| `SHA256SUMS` | Hashes of every file above |
+| Run provenance | `manifest.json` fingerprints pins, inputs, images, profile, source, lockfile and task lists and records request settings. `env.json` records the host environment. `configs/<benchmark>.yaml` contains the run-wide merged harness config before per-attempt overrides. `vllm/effective.json` records launch arguments, the version, `/v1/models`, selected startup config lines and sampling. `vllm/` also holds the server log and process identity. |
+| Progress and raw data | `tasks/` holds the frozen lists, `ledger.jsonl` the attempt journal, and `stages.json` the block decisions and counts. `attempts/<benchmark>/<task_id>/<attempt_id>/` holds the event log, stock trajectory and result when available. `preflight/`, warm-up journals, and `smoke_memory.json` contain diagnostics, not sessions. |
+| Replay and audit | `converted/<benchmark>.jsonl` contains candidates, including sessions later rejected. Its adjacent `.report.json` records conversion counts and errors. `accepted/<benchmark>.jsonl` is the input for independent replay. `validation/<benchmark>.json` records errors, selected IDs, candidate and accepted digests and internal planner results. `coverage/<benchmark>.json` and the plots under `coverage/<benchmark>/` report workload distributions and gate counts. |
+| Capture vs. archive status | `status.json` records the capture outcome. `complete` means the requested `--until` stage completed, so a smoke or pilot stop is not proof of coverage. Separately, `archive_status.json` tracks local packing; `published` means a local archive was written, not uploaded. An archive can contain diagnostics from a failed or interrupted capture, and packing can fail after a successful capture. |
 
-Raw data stays outside git. The orchestrator packs each run into `cse585-traces-<host_label>-<run_id>.tar.zst`, which the team uploads to private storage. `capture/artifacts.yaml` lists each archive's run ID, location, retrieval command, size and SHA-256, and the SHA-256 of each converted JSONL. Consumers verify downloads against it.
+At normal finalization the runner writes `SHA256SUMS` for the packaged files and atomically replaces the sibling `cse585-traces-<host_label>-<run_id>.tar.zst` only after packing succeeds. The checksum file is included; run locks, temporary files and `archive_status.json` are excluded. Early preflight failure or a hard stop can leave no finalized archive or archive status.
 
-`traces/fixtures/minisweagent/` holds, per benchmark, the smallest complete attempt with at least two tool turns, raw and converted. BrowseComp-Plus asks that its data not be published, so the repository and the archives stay private.
+### Private handoff
+
+Verify a fresh download against the archive digest and its internal `SHA256SUMS`. Record the run ID, private location, retrieval command, size, archive SHA-256, and each converted and accepted JSONL digest in the [archive registry](../capture/artifacts.yaml). Report the coverage verdict separately from archive verification.
+
+For each benchmark, retain the smallest complete accepted attempt with at least two tool turns as a private raw/converted fixture pair. Include the tokenizer manifest fields needed to reproduce conversion. Keep the full archive outside git; BrowseComp-Plus data is not for public release.
 
 ## Capture contract
 
-`events.jsonl` is an append-only JSONL file per attempt (`event_version: 1`), flushed after each event. Times use `time.monotonic_ns()`. The first event records a wall-clock anchor.
+The [recording adapters](../capture/instrumented.py) append version-1 events to `events.jsonl` per attempt. The attempt start anchors wall time; latency uses `time.monotonic_ns()`. Events share a `call_index`, with `request_attempt` distinguishing transport retries. The journal captures sandbox inspection and image environment, request message digests, usage and token IDs, executed commands and results (including submission), delivered observations, and termination.
 
-| Event | Written by | Fields |
-|---|---|---|
-| `attempt_start` | Attempt runner | Run, benchmark, task, attempt, stage, host label, wall-clock anchor, image digest |
-| `sandbox` | Environment | Container ID, `docker inspect` record |
-| `model_request` | Model | `call_index`, `request_attempt`, `t_send`, `t_first_token`, `t_done`, HTTP status, error, `finish_reason`, `usage`, `prompt_token_ids`, `token_ids`, sampling fields and `chat_template_kwargs`, SHA-256 of the messages sent, assembled content |
-| `tool_exec` | Environment | `call_index`, full command, `t_start`, `t_end`, return code, `exception_info`, timed-out flag, raw output, `submitted` flag |
-| `observation` | Model | `call_index`, kind (`tool` or `format_error`), delivered content, `t_ready` |
-| `attempt_end` | Attempt runner | Termination reason, exit status, final submission |
+The model adapter streams directly from `/v1/chat/completions` to preserve prompt and completion token IDs, then returns an assembled response to the stock parser. Raw tool output is combined stdout and stderr. It is recorded separately from the rendered `user` observation so acceptance can compare the delivered `<output>` body against the source.
 
-Instrumentation:
-
-- **`InstrumentedTextModel._query`** posts the same messages and `model_kwargs` directly to vLLM's `/v1/chat/completions` over SSE, because `litellm.completion(stream=True)` strips `prompt_token_ids` and `token_ids`.
-  - The body merges `extra_body` into the top level and adds `stream: true`, `stream_options.include_usage` and `return_token_ids: true`.
-  - `prompt_token_ids` arrive in chunk 0, `choices[0]["token_ids"]` in each delta (including the trailing `<|im_end|>`), and `usage` in the final `choices=[]` chunk.
-  - It returns an assembled `litellm.ModelResponse`.
-  - Its config adds `api_base` and the events path, both set by the attempt runner.
-- **`format_observation_messages`** calls the parent and records each delivered observation.
-- **`query`** catches `FormatError` only to record a `format_error` observation, then re-raises it.
-- **`InstrumentedDockerEnvironment.execute`** records `tool_exec` in a `finally` block, so the submit command, which raises `Submitted`, is recorded too.
-- **`_start_container`** calls the parent, then records the `sandbox` event.
-
-Timing:
-
-| Quantity | Definition |
+| Timing | Definition |
 |---|---|
-| Model call | `t_send` when sent, `t_first_token` at the first content chunk, `t_done` at the final chunk |
-| Tool latency | `t_end - t_start` of `tool_exec`, including `docker exec` overhead |
-| Between-turn gap | `t_send` of call k+1 minus `t_done` of call k |
+| Model call | `t_send` before sending, `t_first_token` at the first nonempty content chunk (null if none), and `t_done` when stream handling ends. |
+| Tool latency | `t_end - t_start`, including `docker exec` overhead. |
+| Replay wait | Next successful call's `t_send` minus the previous successful call's `t_done`. This includes tool execution and any intervening harness work or transport retries. |
 
-Latencies are recorded as measured and never padded.
-
-The raw output is the command's combined stdout and stderr. The delivered observation is the rendered `observation_template` exactly as sent, which the Qwen3 template renders verbatim. Both are kept.
+Latencies are not padded. A format-error observation records zero tool latency and still uses the measured between-call wait.
 
 ## Conversion contract
 
-`traces/convert_minisweagent.py` defines `MiniSweAgentConverter(Converter)`. It writes one `Session` per closed attempt.
+The [converter](../traces/convert_minisweagent.py) uses the manifest's tokenizer revision and template parameters. It produces at most one candidate per closed attempt, skipping infrastructure failures, interrupted attempts, and attempts without a successful model call. Session IDs identify attempts within a run; they are not unique across runs.
 
-```bash
-uv run python -m traces.convert_minisweagent RUN_DIR --benchmark swebench-verified \
-    -o RUN_DIR/converted/swebench-verified.jsonl
-```
+A successful call followed by another successful call becomes a turn with one observation. The last successful call supplies the final generation length. A tool call after it has no successful resume, so only its name, output length and latency enter `meta.trailing_observation`.
 
-The tokenizer name and revision come from the run manifest. `convert_one` raises `SkipSession` for attempts that ended `infra_failed` or `interrupted`, or made no successful model call. Conversion is deterministic.
-
-Model call k becomes turn k. The last successful call becomes the final generation. A trailing tool execution never reaches the model, so it goes to `meta.trailing_observation` (name, output length, latency).
-
-| Schema field | Value |
-|---|---|
-| `Session.session_id` | `<host_label>:<benchmark>:<task_id>:<attempt_id>`. Never changes once written. |
-| `Session.source` | `<benchmark>/mini-swe-agent/<host_label>` |
-| `Session.tokenizer` | `Qwen/Qwen3-1.7B`. The revision goes in `meta.tokenizer_revision`. |
-| `Session.chat_template_kwargs` | `{"enable_thinking": false}` |
-| `system_prompt`, `initial_user` | The system and instance messages as sent |
-| `tools` | `null` |
-| `initial_len_tokens` | `usage.prompt_tokens` of call 0 |
-| `Turn.assistant_len_tokens` | `len(token_ids)`, minus one if the last ID is an end-of-turn token, minimum 1. Clamped turns are counted in `meta.n_clamped_empty_turns`. Without token IDs, `usage.completion_tokens` under the same rule, and `meta.token_ids_verified = false`. |
-| `Turn.assistant_text` | Assembled response content |
-| `Turn.observations` | One tool observation, or one `scaffold` observation for a format error |
-| `Turn.parallel` | `false` |
-| `Turn.wait_s` | Between-turn gap from call k to call k+1 |
-| `Observation.kind`, `role` | `tool` with `role: "user"` for a command. `scaffold` with `name: "format_error"` for a format error. |
-| `Observation.name` | First whitespace-separated word of the command, or `(empty)` |
-| `Observation.args`, `args_raw` | `{"command": <full command>}` and the full command string |
-| `Observation.output_text`, `output_chars` | Delivered observation text and its length |
-| `Observation.output_len_tokens` | `ChatTokenizer.count_text_tokens(output_text)` with the pinned tokenizer |
-| `Observation.latency_s`, `latency_source` | Tool latency, `recorded`. Format errors: `0.0`, `recorded`. |
-| `Observation.is_error` | Non-zero return code or exception. `null` for format errors. |
-| `final_len_tokens` | The last call's generated tokens, by the `assistant_len_tokens` rule |
-
-`Session.meta` holds:
-
-- identity: `run_id`, `benchmark`, `task_id`, `attempt_id`, `stage`, `host_profile`;
-- outcome: `termination`, `n_model_calls`, `n_format_error_turns`, `n_length_finishes`, the final submission's length and SHA-256;
-- pins: `chat_template_sha256`, `outputs_contain_reasoning`, `vllm_version`, `harness`, `seed`, the effective sampling;
-- token accounting: `token_ids_verified`, `context_drift`.
-
-Format-error turns keep the malformed response as the turn's assistant tokens, although live mini-SWE-agent never puts it in later context. The resulting drift is reported.
-
-### Schema changes
-
-`traces/schema.py` gains two optional fields. Existing files stay valid, and `SCHEMA_VERSION` stays 1.
-
-- **`Observation.role: Literal["tool", "user"] | None = None`.** The chat role used to render the observation. `null` keeps the `ROLE_FOR_KIND` mapping. `ChatTokenizer.segment_pieces` uses `o.role or ROLE_FOR_KIND[o.kind]`. mini-SWE-agent observations use `user`, because the Qwen3 template wraps a `tool` message in `<tool_response>` tags that the live model never saw.
-- **`Session.chat_template_kwargs: dict[str, Any] | None = None`.** The template arguments the capture used, so replayed prompts include the empty think block. The replayer builds its `ChatTokenizer` with the sessions' value and rejects a file whose sessions disagree.
-
-Also:
-
-- The `final_len_tokens` docstring states that it excludes the end-of-turn token.
-- `ChatTokenizer` gains optional `revision` and `chat_template_kwargs` arguments, passed to `AutoTokenizer.from_pretrained` and every `apply_chat_template` call.
-- `Converter` gains an optional `revision` argument.
+The [session schema](../traces/schema.py) stays at version 1. The converter records tool and format-error observations with `role: "user"` to match live prompts; a format error becomes a `scaffold` observation. Other workloads can omit `Observation.role` and use the schema's default role mapping. Observation lengths are counts of the delivered text, including its rendering. Assistant and final lengths exclude the trailing end-of-turn token and clamp to at least one. The converter has a usage-based fallback if completion IDs are missing, but acceptance requires streamed prompt and completion IDs. Replay loads the revision from session metadata and the optional `Session.chat_template_kwargs` from the trace, and rejects incompatible pins or mixed template settings.
 
 ### Token continuity
 
-Replay is append-only: each prompt is the previous prompt plus the turn's generated IDs plus the observation segment. The segment runs from the end-of-turn token through the observation to the next assistant header and empty think block.
+Replay appends its generated IDs and an observation segment to the previous prompt. The segment extends from the end-of-turn marker through the observation to the next assistant header and empty think block. The live server instead re-renders the conversation on each call.
 
-The live server re-renders the whole conversation on each request, so its context drifts from the replay context. For the last successful call, `meta.context_drift` reports:
-
-- `total`: the replay prompt length minus the live `prompt_tokens`;
-- `think_blocks`: 4 tokens per earlier assistant turn, because the template drops the empty `<think>\n\n</think>\n\n` block from every assistant message except the last;
-- `format_errors`: the tokens of malformed responses and their wrappers, which the live context omits.
-
-The rest of `total` is re-tokenization of assistant text.
-
-The validator asserts:
-
-1. `ChatTokenizer.initial_prompt_ids` equals the live `prompt_token_ids` of call 0.
-2. For each call k >= 1, the live `prompt_token_ids` end with the replay segment of turn k-1.
-3. Each turn's assistant length equals the recorded generated IDs under the end-of-turn rule.
-4. For each call, `think_blocks` and `format_errors` equal their expected values.
-
-### Qwen3 continuity tests
-
-New tests in `tests/test_tokens_plan.py`, marked `tokenizer`, use `Qwen/Qwen3-1.7B` at the pinned revision. The Qwen2.5 tests stay.
-
-| Test | Property |
-|---|---|
-| `test_qwen3_template_hash_pinned` | The template hash equals the pin in `capture/pins.yaml`. |
-| `test_qwen3_initial_prompt_nonthinking` | With `{"enable_thinking": false}`, `initial_prompt_ids` equals the template render and ends with the empty think block. |
-| `test_qwen3_user_role_segment_matches_live_suffix` | With `role: user` observations, the render of the first k turns plus a generation prompt ends with the replay segment of turn k-1. |
-| `test_qwen3_drift_is_think_blocks` | The full render is shorter than the incremental IDs by exactly 4 tokens per earlier assistant turn. |
-| `test_qwen3_format_error_drift` | A live message list without the malformed response and a replay with the `scaffold` observation differ by exactly the `format_errors` term. |
-| `test_qwen3_count_assistant_tokens_excludes_end_of_turn` | `count_assistant_tokens` excludes `<|im_end|>`. |
+The converter records the replay-minus-live prompt length as `context_drift.total` for the final successful call and records the same breakdown per call in `context_drift_by_call`. The `think_blocks` term counts the empty blocks that replay retains from earlier normal assistant turns and the live template omits (four tokens per such turn with the pinned Qwen3 template). The `format_errors` term counts malformed assistant generations and their wrappers, absent from the live history. The residual can reflect re-tokenization of assistant text. Smoke provides live measurements of the drift; replay need not match every live prompt end to end.
 
 ## Acceptance checks
 
-`capture/validate.py` runs these after conversion and writes `validation/<benchmark>.json`. Smoke must pass all of them. On later attempts, a failure marks that attempt incomplete in the report and keeps its raw data.
+The validator checks closed attempts against the candidates, then calls the [offline replay planner](../replayer/planning.py) on only the IDs that passed the raw checks. The replay CLI uses the same planner.
 
-Per attempt:
+1. Ledger, result, event journal and trajectory must agree on attempt identity and outcome. Executed actions, tool and observation events, successful responses and format errors must join to the trajectory. The request message digests must match.
+2. Requests must match the pinned sampling and thinking settings, including the seed and absence of `max_tokens`. Successful requests must have finish reasons and usage consistent with streamed IDs. Retry, tool and observation timestamps must be ordered; context exhaustion requires a terminal HTTP 400 rejection.
+3. Sandbox inspection must match the image environment, profile limits and network and show no host mounts, devices, published ports or privileged mode. Tool observations must preserve the full output body without elision.
+4. The loaded template must match its pinned hash. The validator reconverts the raw attempt and compares the candidate, including token lengths and drift metadata. The replay's initial prompt must equal the first live prompt IDs, and each later live prompt must end in the corresponding replay observation segment.
+5. To be accepted, a session must yield a plan at 40,960 tokens with zero margin and all kept waits from the recording. Only `context_exhausted` sessions may be truncated.
 
-1. Each successful `model_request` maps to exactly one assistant or format-error message in `traj.json`, with matching content hashes.
-2. Each executed action has a complete `tool_exec` event. Each delivered observation has a matching `observation` event.
-3. Successful responses have a finish reason, and prompt and completion token counts match the streamed token IDs.
-4. Every request carried the four card sampling values and `enable_thinking: false`, and no `max_tokens`.
-5. Request attempts, tool executions and observations have ordered timestamps. `t_first_token` is null when no content arrived.
-6. No delivered observation contains `<elided_chars>`, and every `<output>` body equals the raw output exactly.
-7. The `docker inspect` record shows no mounts, no Docker socket, only the configured environment variables and network.
-8. The ledger has one `end` per `start`, and each completed task has exactly one final attempt. The result matches the trajectory exit, and context exhaustion has a terminal HTTP 400 context rejection.
+`accepted/<benchmark>.jsonl` contains the original sessions that passed, not serialized or truncated plans. The internal report can contain drops or errors among candidates even when the accepted file can be replayed without drops. Smoke requires zero validation errors before proceeding. Later validation errors are reported and exclude failing sessions without discarding raw data.
 
-Per accepted file:
+### Independent accepted-file check
 
-1. `python -m traces.schema check accepted/<benchmark>.jsonl` reports 0 invalid.
-2. Plan-only replay succeeds with `n_dropped == 0`, truncation only for `context_exhausted` sessions, and all waits `recorded`:
+Run the schema checker and replay CLI on the **accepted** file, without a model server. Set `RUN_DIR` to the capture run directory and `BENCHMARK` to `swebench-verified` or `browsecomp-plus`:
 
-   ```bash
-   uv run --frozen python -m replayer.replay --sessions RUN_DIR/accepted/<benchmark>.jsonl --plan-only \
-       --set model.tokenizer=Qwen/Qwen3-1.7B --set model.max_model_len=40960 \
-       --set replay.margin_tokens=0 --set replay.num_sessions=null
-   ```
+```bash
+RUN_DIR=/path/to/run
+BENCHMARK=swebench-verified
+uv run --frozen python -m traces.schema check "$RUN_DIR/accepted/$BENCHMARK.jsonl"
+uv run --frozen python -m replayer.replay --sessions "$RUN_DIR/accepted/$BENCHMARK.jsonl" --plan-only \
+    --set model.tokenizer=Qwen/Qwen3-1.7B --set model.max_model_len=40960 \
+    --set replay.margin_tokens=0 --set replay.num_sessions=null
+```
 
-3. The token continuity assertions pass for every session.
-4. Every `output_len_tokens` equals a recount of `output_text`.
-5. `chat_template_sha256` matches the pin.
+Expect zero invalid rows, at least one planned session, `n_dropped == 0`, and only `recorded` in `wait_sources` if the plans have turns. The CLI reports aggregate truncation; the validator enforces the per-session truncation rule above. This check does not revalidate the raw attempts or the coverage gate.
 
-## Coverage report
+## Coverage and expansion
 
-`capture/coverage.py` extends `traces.stats.stats()` with, per benchmark:
+The coverage gate uses accepted plans at the capture budget. After the pilot and each expansion block, each benchmark needs both:
 
-- output-length CDFs per command first word (top 15 plus "other"), and counts at 512, 2,048 and 8,192 tokens with the number of contributing sessions;
-- tool latency and turn wait CDFs;
-- turns and final context length per session;
-- termination reasons, format-error turns, `finish_reason: length` turns and `context_drift.total`;
-- the expansion-rule numbers and decision, plus long outputs in dropped turns.
+- `replayable_sessions >= 40`: accepted plans with at least three kept turns.
+- `long_outputs >= 30`: tool observations of at least 2,048 delivered-text tokens in kept turns, counting at most five per session. A trailing tool call with no successful resume does not count.
 
-## Implementation steps
+The runner records the numbers and expansion decision in `stages.json`. If a benchmark is below either target, it takes another block up to the task cap. Reaching the cap below a target fails the [long-output gate](00_master_plan.md#gates). Acceptance is independent of coverage; sessions are not rejected to improve these counts.
 
-| Step | Work | Exit check |
-|---|---|---|
-| 1 | `capture/pins.py`, `capture/pins.yaml`, the `capture` dependency group, `capture/profiles/linux-4090.yaml` | `capture.pins fetch` and `verify` pass on the host. Template hash matches. Host preflight passes. |
-| 2 | `Observation.role`, `Session.chat_template_kwargs`, `ChatTokenizer` arguments, Qwen3 continuity tests | `uv run pytest` passes, including the `tokenizer` tests. |
-| 3 | `capture/instrumented.py`, `capture/attempt.py`, `capture/configs/` | Same-seed parity passes. One manual SWE-bench attempt has fully joined events with the capture sampling. |
-| 4 | `capture/sandbox.py`, retrieval and sandbox images, `cse585-bcp` network | Isolation inspection passes. Sandbox tool output equals direct upstream calls. `curl` to the internet fails in the BrowseComp-Plus sandbox. |
-| 5 | `capture/tasks.py`, `capture/ledger.py`, `capture/run.py` | `kill -9` during an attempt, then `--resume`: the ledger shows `interrupted` and a new attempt, with no duplicate closed attempts. |
-| 6 | `traces/convert_minisweagent.py`, `capture/validate.py`, `capture/coverage.py`, converter unit tests | All acceptance checks pass on the step 3 attempt. |
-| 7 | Smoke run | All smoke checks pass for both benchmarks. |
-| 8 | Pilot and expansion | Pilot sessions validated. `stages.json` records the expansion decision. |
-| 9 | Fixtures, archive upload, `capture/artifacts.yaml`, README update | Fixture conversion test passes. A fresh download verifies against the recorded hashes. |
-
-## Files to create or modify
-
-Create:
-
-- `capture/__init__.py`, `capture/run.py`, `capture/artifact.py`, `capture/pins.py`, `capture/tasks.py`, `capture/sandbox.py`, `capture/instrumented.py`, `capture/attempt.py`, `capture/ledger.py`, `capture/validate.py`, `capture/coverage.py`
-- `capture/pins.yaml`, `capture/artifacts.yaml`, `capture/profiles/linux-4090.yaml`
-- `capture/configs/common.yaml`, `capture/configs/swebench_verified.yaml`, `capture/configs/browsecomp_plus.yaml`
-- `capture/sandbox/retrieval/Dockerfile`, `capture/sandbox/bcp/Dockerfile`, `capture/sandbox/bcp/search`, `capture/sandbox/bcp/get_document`
-- `traces/convert_minisweagent.py`, `traces/fixtures/minisweagent/`
-- `tests/test_convert_minisweagent.py` and `tests/test_capture_*.py`
-
-Modify:
-
-- `traces/schema.py`: `Observation.role`, `Session.chat_template_kwargs`, `final_len_tokens` docstring
-- `replayer/tokens.py`: role override, `revision` and `chat_template_kwargs` arguments
-- `replayer/replay.py`: build `ChatTokenizer` with the sessions' `chat_template_kwargs`, reject mixed values
-- `traces/convert_base.py`: `revision` argument
-- `tests/test_tokens_plan.py`, `tests/conftest.py`: Qwen3 tokenizer fixture and tests
-- `pyproject.toml`, `uv.lock`: `capture` group with `mini-swe-agent==2.4.6` and `datasets`
-- `README.md`: point to this pipeline and add the capture setup commands
-
-## Open questions
-
-1. **Re-tokenization drift.** How often vLLM's generated IDs differ from the re-tokenized assistant text is unknown. Smoke measures it. [04_benchmarking.md](04_benchmarking.md) decides whether replay accounts for it.
+The report uses two populations. All converted candidates contribute the descriptive statistics, command output-length CDFs (15 most frequent commands by first word, plus `other`), threshold counts and contributing sessions at 512, 2,048 and 8,192 tokens, latency and wait distributions, and outcome counts. Accepted plans supply kept turns, final planned context length and the reported session drift. `dropped_long_outputs` counts long observations in omitted turns of accepted plans, not observations in wholly rejected candidates.

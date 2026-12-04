@@ -1,7 +1,8 @@
-"""Report representative tool outputs and decide when to expand capture.
+"""Measure benchmark coverage and decide when the runner should expand capture.
 
-Only kept turns in accepted plans count toward the long-output gate.
-The report also retains distributions over all converted candidates.
+The runner supplies the accepted plans for the converted candidates. The
+expansion gate counts only outputs in kept turns, while the diagnostic
+distributions include all converted candidates, including rejected sessions.
 """
 
 from __future__ import annotations
@@ -28,9 +29,11 @@ TARGET_OUTPUTS = 30
 def _cdf(path: Path, distributions: dict[str, list[float]], xlabel: str) -> None:
     figure = Figure(figsize=(8, 5), layout="constrained")
     axes = figure.subplots()
+
     for name, values in distributions.items():
         if values:
             axes.step(sorted(values), np.arange(1, len(values) + 1) / len(values), where="post", label=name)
+
     axes.set(xlabel=xlabel, ylabel="Cumulative fraction", ylim=(0, 1.02))
     handles, labels = axes.get_legend_handles_labels()
     if handles:
@@ -38,8 +41,28 @@ def _cdf(path: Path, distributions: dict[str, list[float]], xlabel: str) -> None
     figure.savefig(path)
 
 
+def _write_plots(
+    target: Path,
+    output_tokens_by_command: dict[str, list[float]],
+    tool_latencies_s: list[float],
+    waits_s: list[float],
+) -> None:
+    top = sorted(output_tokens_by_command, key=lambda name: (-len(output_tokens_by_command[name]), name))[:15]
+    other = [tokens for name, values in output_tokens_by_command.items() if name not in top for tokens in values]
+
+    _cdf(
+        target / "tool_output_tokens.png",
+        {name: output_tokens_by_command[name] for name in top} | {"other": other},
+        "Output tokens",
+    )
+    _cdf(target / "latencies_s.png", {"Tool latency": tool_latencies_s, "Between-turn wait": waits_s}, "Seconds")
+
+
 def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str, Any]:
-    """Write benchmark coverage using the kept turn prefix of each session.
+    """Write coverage JSON and plots for a benchmark.
+
+    Use the kept turn prefix of each accepted plan for the expansion gate.
+    Count long outputs in the discarded suffix separately from gate totals.
 
     Args:
         run_dir: Run directory containing the converted benchmark file.
@@ -61,7 +84,9 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
     long_outputs = dropped_long_outputs = 0
 
     for session in sessions:
+        kept_prefix = kept_turns.get(session.session_id)
         kept_long = 0
+
         for turn in session.turns:
             if turn.wait_s is not None:
                 waits_s.append(turn.wait_s)
@@ -76,11 +101,13 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
                     if output_tokens >= threshold:
                         reached[threshold] += 1
                         contributing[threshold].add(session.session_id)
-                if output_tokens >= LONG_OUTPUT_TOKENS and session.session_id in kept_turns:
-                    if turn.turn_idx < kept_turns[session.session_id]:
+
+                if output_tokens >= LONG_OUTPUT_TOKENS and kept_prefix is not None:
+                    if turn.turn_idx < kept_prefix:
                         kept_long += 1
                     else:
                         dropped_long_outputs += 1
+
         long_outputs += min(MAX_LONG_OUTPUTS_PER_SESSION, kept_long)
 
     replayable_sessions = sum(len(plan.turns) >= MIN_SESSION_TURNS for plan in plans)
@@ -109,14 +136,6 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
 
     target = run_dir / "coverage" / benchmark
     target.mkdir(parents=True, exist_ok=True)
-    top = sorted(output_tokens_by_command, key=lambda name: (-len(output_tokens_by_command[name]), name))[:15]
-    other = [tokens for name, values in output_tokens_by_command.items() if name not in top for tokens in values]
-
-    _cdf(
-        target / "tool_output_tokens.png",
-        {name: output_tokens_by_command[name] for name in top} | {"other": other},
-        "Output tokens",
-    )
-    _cdf(target / "latencies_s.png", {"Tool latency": tool_latencies_s, "Between-turn wait": waits_s}, "Seconds")
+    _write_plots(target, output_tokens_by_command, tool_latencies_s, waits_s)
     write_json(target.with_suffix(".json"), result)
     return result

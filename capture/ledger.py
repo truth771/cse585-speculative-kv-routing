@@ -1,8 +1,9 @@
 """Persist attempt state and serialize ownership of each capture run.
 
-An attempt ID is allocated before any attempt work starts. Only a complete,
-fsynced end record closes it. On resume, a torn final write is removed before
-open attempts are closed as interrupted.
+The runner opens the ledger to acquire exclusive ownership of the run
+directory. An attempt starts with a durable allocation and closes with an
+end row after its result is written. On resume, the ledger replays complete
+rows, discards a torn final write, and closes open attempts as interrupted.
 """
 
 from __future__ import annotations
@@ -19,7 +20,12 @@ from typing import Any
 
 
 def write_json(path: Path, value: Any) -> None:
-    """Atomically replace a JSON artifact with a flushed complete value."""
+    """Atomically replace a JSON artifact with a flushed complete value.
+
+    Args:
+        path: Destination owned by the caller, which must serialize writers.
+        value: JSON-serializable artifact contents.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as out:
@@ -60,9 +66,19 @@ class Ledger:
         self._append_failed = False
 
     def __enter__(self) -> Ledger:
-        """Lock the run directory and recover open attempts on resume."""
+        """Lock the run directory and recover open attempts on resume.
+
+        Returns:
+            The ledger with the run lock held.
+
+        Raises:
+            BlockingIOError: If another runner holds the lock.
+            ValueError: If a journal already exists without resume enabled,
+                or resume validation rejects it.
+        """
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = (self.root / "run.lock").open("a")
+
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if self.resume:
@@ -74,6 +90,7 @@ class Ledger:
         except BaseException:
             self._lock.close()
             raise
+
         return self
 
     def __exit__(
@@ -100,6 +117,7 @@ class Ledger:
             os.fsync(fd)
         finally:
             os.close(fd)
+
         self._apply(row)
         self._append_failed = False
 
@@ -109,6 +127,8 @@ class Ledger:
             if row["attempt_id"] != f"a{len(history)}" or (history and "termination" not in history[-1]):
                 raise ValueError("invalid attempt start order")
         elif row["event"] == "end":
+            if "termination" not in row:
+                raise ValueError("attempt end missing termination")
             if not history or history[-1]["attempt_id"] != row["attempt_id"] or "termination" in history[-1]:
                 raise ValueError("attempt end without a unique open start")
         else:
@@ -132,8 +152,10 @@ class Ledger:
                     row = json.loads(line)
                     self._validate_transition(row)
                     self._apply(row)
+
                 # Complete rows can survive an append whose original sync failed.
                 os.fsync(stream.fileno())
+
         self._append_failed = False
 
         for history in self._attempts.values():
@@ -143,7 +165,14 @@ class Ledger:
                 self.end(attempt, "interrupted")
 
     def attempt_path(self, attempt: dict[str, Any]) -> Path:
-        """Return the artifact directory for a numbered attempt."""
+        """Return the artifact directory for a numbered attempt.
+
+        Args:
+            attempt: Record allocated by this ledger.
+
+        Returns:
+            Path to the attempt's artifacts, whether or not they exist yet.
+        """
         return self.root / "attempts" / attempt["benchmark"] / attempt["task_id"] / attempt["attempt_id"]
 
     def start(self, benchmark: str, task_id: str, stage: str) -> dict[str, Any] | None:
@@ -152,6 +181,14 @@ class Ledger:
         An open attempt, a terminal agent outcome, or three infrastructure
         failures prevent another start. Interrupted attempts do not consume
         the retry budget.
+
+        Args:
+            benchmark: Benchmark owning the frozen task.
+            task_id: Validated identifier from the frozen task list.
+            stage: Capture stage that is starting this attempt.
+
+        Returns:
+            A copy of the durable start record, or None if no attempt may start.
         """
         with self._guard:
             history = self._attempts.get((benchmark, task_id), [])
@@ -173,12 +210,27 @@ class Ledger:
             return row.copy()
 
     def end(self, attempt: dict[str, Any], termination: str) -> None:
-        """Close an attempt after its result file has been written."""
+        """Close an attempt after its result file has been written.
+
+        Args:
+            attempt: Record for the currently open attempt.
+            termination: Outcome already recorded in the attempt's result.
+
+        Raises:
+            ValueError: If the record does not identify a unique open attempt.
+        """
         with self._guard:
             self._append(attempt | {"event": "end", "termination": termination})
 
     def histories(self, benchmark: str) -> list[list[dict[str, Any]]]:
-        """Return a snapshot of each task's attempt records for a benchmark."""
+        """Return a snapshot of each task's attempt records for a benchmark.
+
+        Args:
+            benchmark: Benchmark whose task histories to include.
+
+        Returns:
+            A copy of each task history, in attempt order within each task.
+        """
         with self._guard:
             return [
                 [attempt.copy() for attempt in history]

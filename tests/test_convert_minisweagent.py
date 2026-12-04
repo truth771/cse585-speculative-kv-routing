@@ -16,24 +16,29 @@ from traces.schema import Observation, Session
 
 
 class SyntheticTokenizer:
+    """Provide deterministic counts for synthetic capture and conversion tests."""
+
     chat_template_kwargs = {"enable_thinking": False}
 
     def count_text_tokens(self, text: str) -> int:
         return len(text.split())
 
     def initial_prompt_ids(self, session: Session) -> list[int]:
+        assert session.initial_len_tokens is not None
         return [1] * session.initial_len_tokens
 
     def observation_segment_ids(
         self, observations: Sequence[Observation], _key: Sequence[object]
     ) -> tuple[list[int], list[int]]:
-        return [1] * (observations[0].output_len_tokens + 5), [observations[0].output_len_tokens]
+        [observation] = observations
+        length = observation.output_len_tokens
+        return [1] * (length + 5), [length]
 
 
 @pytest.fixture
-def converter() -> MiniSweAgentConverter:
+def converter(monkeypatch: pytest.MonkeyPatch) -> MiniSweAgentConverter:
     converter = MiniSweAgentConverter.__new__(MiniSweAgentConverter)
-    converter.tok = SyntheticTokenizer()
+    monkeypatch.setattr(converter, "tok", SyntheticTokenizer(), raising=False)
     converter.source = "swebench-verified/mini-swe-agent/linux-4090"
     converter.tokenizer_name = "Qwen/Qwen3-1.7B"
     converter.revision = "revision"
@@ -100,17 +105,26 @@ def attempt(tmp_path: Path) -> RawAttempt:
     )
 
 
+@pytest.mark.parametrize(("trailing_output", "trailing_tokens"), [(None, 1), ("full trailing output", 3)])
 def test_uses_delivered_output_and_records_trailing_execution(
-    converter: MiniSweAgentConverter, attempt: RawAttempt
+    converter: MiniSweAgentConverter, attempt: RawAttempt, trailing_output: str | None, trailing_tokens: int
 ) -> None:
+    if trailing_output is not None:
+        trailing = {"kind": "tool", "content": trailing_output}
+        attempt = replace(attempt, observations=attempt.observations | {1: trailing})
+
     session = converter.convert_one(attempt)
-    turn = session.turns[0]
-    observation = turn.observations[0]
+    [turn] = session.turns
+    [observation] = turn.observations
 
     assert (observation.role, observation.name, observation.output_len_tokens) == ("user", "ls", 3)
     assert observation.latency_s == 1.0
     assert turn.wait_s == 3.0
-    assert session.meta["trailing_observation"] == {"name": "echo", "output_len_tokens": 1, "latency_s": 1.0}
+    assert session.meta["trailing_observation"] == {
+        "name": "echo",
+        "output_len_tokens": trailing_tokens,
+        "latency_s": 1.0,
+    }
     assert session.final_len_tokens == session.meta["n_clamped_empty_turns"] == 1
 
 
@@ -152,7 +166,11 @@ def test_conversion_reports_malformed_attempt_and_keeps_good_one(
     (bad / "result.json").write_text("{")
     good = tmp_path / "good"
     read_attempt = RawAttempt.read
-    monkeypatch.setattr(RawAttempt, "read", lambda path: attempt if path == good else read_attempt(path))
+
+    def read_test_attempt(path: Path) -> RawAttempt:
+        return attempt if path == good else read_attempt(path)
+
+    monkeypatch.setattr(RawAttempt, "read", read_test_attempt)
     monkeypatch.setattr(converter, "iter_raw", lambda _: iter([bad, good]))
 
     output = tmp_path / "converted.jsonl"
@@ -164,7 +182,7 @@ def test_conversion_reports_malformed_attempt_and_keeps_good_one(
     assert output.read_bytes() == original
 
 
-def test_conversion_preserves_previous_file_if_input_scan_aborts(
+def test_conversion_preserves_previous_files_if_input_scan_aborts(
     converter: MiniSweAgentConverter, attempt: RawAttempt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def broken_input(_inputs: list[Path]) -> Iterator[RawAttempt]:
@@ -173,7 +191,12 @@ def test_conversion_preserves_previous_file_if_input_scan_aborts(
 
     output = tmp_path / "converted.jsonl"
     output.write_text("previous\n")
+    report_path = output.with_suffix(".report.json")
+    report_path.write_text('{"n_written":3}\n')
+
     monkeypatch.setattr(converter, "iter_raw", broken_input)
     with pytest.raises(ValueError, match="unreadable ledger"):
         converter.run([], output)
+
     assert output.read_text() == "previous\n"
+    assert report_path.read_text() == '{"n_written":3}\n'

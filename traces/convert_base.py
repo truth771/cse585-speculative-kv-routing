@@ -23,6 +23,18 @@ from traces.schema import Session, write_sessions
 
 @dataclass
 class ConversionReport:
+    """Count conversion outcomes and keep diagnostics for malformed inputs.
+
+    Attributes:
+        source: Source label written into the sessions.
+        tokenizer: Tokenizer name used for conversion.
+        n_raw: Raw records scanned.
+        n_written: Sessions written.
+        n_skipped: Records intentionally excluded.
+        skip_reasons: Counts by exclusion reason.
+        invalid: Malformed-record diagnostics keyed by raw input identity.
+    """
+
     source: str
     tokenizer: str
     n_raw: int = 0
@@ -55,6 +67,7 @@ class Converter(ABC):
         *,
         chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        """Use the selected tokenizer revision and template options for conversion counts."""
         # Imported lazily so schema-only tools don't pay for transformers.
         from replayer.tokens import ChatTokenizer
 
@@ -67,10 +80,20 @@ class Converter(ABC):
 
     @abstractmethod
     def convert_one(self, raw: Any) -> Session:
-        """Convert one raw record. Raise SkipSession(reason) to drop it."""
+        """Convert one raw record.
+
+        Raises:
+            SkipSession: If the record is intentionally excluded.
+            InvalidSession: If the record is malformed.
+        """
 
     def run(self, inputs: list[Path], out_path: Path) -> ConversionReport:
-        """Publish a complete JSONL and report skipped and malformed records."""
+        """Stage a complete session JSONL and its adjacent ``.report.json``.
+
+        Excluded and malformed records are reported separately and do not stop
+        conversion. If scanning or staging fails, both published files are left
+        untouched. Once staging succeeds, each file is replaced separately.
+        """
         report = ConversionReport(source=self.source, tokenizer=self.tokenizer_name)
 
         def sessions() -> Iterator[Session]:

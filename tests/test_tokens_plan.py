@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from common.config import load_config
-from replayer import replay
+from replayer import planning, replay
 from replayer.latency import LatencyModel
+from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
 from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER
-from traces.schema import Session, load_sessions, write_sessions
+from traces.schema import Observation, Session, load_sessions, write_sessions
 
 
 @pytest.fixture(scope="module")
@@ -102,21 +104,23 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
 
 
 @pytest.fixture
-def qwen3_session(sessions):
+def qwen3_session(sessions: dict[str, Session]) -> Session:
     return sessions["fixture:swe-like"].model_copy(
         deep=True,
-        update={"chat_template_kwargs": {"enable_thinking": False}},
+        update={"chat_template_kwargs": {"enable_thinking": False}, "tools": None},
     )
 
 
-def _qwen3_messages(session):
+def _qwen3_messages(session: Session) -> list[dict[str, str]]:
+    assert session.system_prompt is not None
+    assert session.initial_user is not None
     return [
         {"role": "system", "content": session.system_prompt},
         {"role": "user", "content": session.initial_user},
     ]
 
 
-def _qwen3_render(tok, messages):
+def _qwen3_render(tok: ChatTokenizer, messages: list[dict[str, str]]) -> list[int]:
     return tok.encode(
         tok.hf.apply_chat_template(
             messages,
@@ -128,18 +132,15 @@ def _qwen3_render(tok, messages):
 
 
 @pytest.mark.tokenizer
-def test_qwen3_template_hash_pinned(qwen3_tokenizer):
-    from hashlib import sha256
-
+def test_qwen3_template_hash_pinned(qwen3_tokenizer: ChatTokenizer) -> None:
     from capture.pins import load_pins
 
     assert sha256(qwen3_tokenizer.hf.chat_template.encode()).hexdigest() == load_pins()["chat_template_sha256"]
 
 
 @pytest.mark.tokenizer
-def test_qwen3_initial_prompt_nonthinking(qwen3_tokenizer, qwen3_session):
+def test_qwen3_initial_prompt_nonthinking(qwen3_tokenizer: ChatTokenizer, qwen3_session: Session) -> None:
     tok = qwen3_tokenizer
-    qwen3_session.tools = None
     ids = tok.initial_prompt_ids(qwen3_session)
     assert ids == _qwen3_render(tok, _qwen3_messages(qwen3_session))
     tail = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n")
@@ -147,22 +148,19 @@ def test_qwen3_initial_prompt_nonthinking(qwen3_tokenizer, qwen3_session):
 
 
 @pytest.mark.tokenizer
-def test_qwen3_user_role_segment_matches_live_suffix(qwen3_tokenizer, qwen3_session):
-    from traces.schema import Observation
-
+def test_qwen3_user_role_segment_matches_live_suffix(qwen3_tokenizer: ChatTokenizer, qwen3_session: Session) -> None:
     tok = qwen3_tokenizer
     messages = _qwen3_messages(qwen3_session)
-    observation = Observation(role="user", name="ls", output_text="<output>\nfile\n</output>", output_len_tokens=10)
+    output = "<output>\nfile\n</output>"
+    observation = Observation(role="user", name="ls", output_text=output, output_len_tokens=10)
     for _ in range(3):
-        messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": observation.output_text}]
+        messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": output}]
         segment, _ = tok.observation_segment_ids([observation], ("s",))
         assert _qwen3_render(tok, messages)[-len(segment) :] == segment
 
 
 @pytest.mark.tokenizer
-def test_qwen3_drift_is_think_blocks(qwen3_tokenizer, qwen3_session):
-    from traces.schema import Observation
-
+def test_qwen3_drift_is_think_blocks(qwen3_tokenizer: ChatTokenizer, qwen3_session: Session) -> None:
     tok = qwen3_tokenizer
     messages = _qwen3_messages(qwen3_session)
     incremental = _qwen3_render(tok, messages)
@@ -175,23 +173,22 @@ def test_qwen3_drift_is_think_blocks(qwen3_tokenizer, qwen3_session):
 
 
 @pytest.mark.tokenizer
-def test_qwen3_format_error_drift(qwen3_tokenizer, qwen3_session):
-    from traces.schema import Observation
-
+def test_qwen3_format_error_drift(qwen3_tokenizer: ChatTokenizer, qwen3_session: Session) -> None:
     tok = qwen3_tokenizer
     messages = _qwen3_messages(qwen3_session)
     malformed = "No action."
-    observation = Observation(kind="scaffold", output_text="Format error", output_len_tokens=2)
+    output = "Format error"
+    observation = Observation(kind="scaffold", output_text=output, output_len_tokens=2)
     segment, _ = tok.observation_segment_ids([observation], ("s",))
-    replay = _qwen3_render(tok, messages) + tok.encode(malformed) + segment
-    live = _qwen3_render(tok, [*messages, {"role": "user", "content": observation.output_text}])
+    replayed_ids = _qwen3_render(tok, messages) + tok.encode(malformed) + segment
+    live = _qwen3_render(tok, [*messages, {"role": "user", "content": output}])
     wrapper = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n" + malformed + "<|im_end|>\n")
-    assert len(replay) - len(live) == len(wrapper)
+    assert len(replayed_ids) - len(live) == len(wrapper)
     assert live[-len(segment) :] == segment
 
 
 @pytest.mark.tokenizer
-def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer):
+def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer: ChatTokenizer) -> None:
     tok = qwen3_tokenizer
     assert tok.count_assistant_tokens("Hello there.") == len(tok.encode("Hello there."))
 
@@ -204,7 +201,9 @@ def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer):
         ({"meta": {"tokenizer_revision": ["invalid"]}}, "tokenizer_revision must be a nonempty string"),
     ],
 )
-def test_schema_rejects_unusable_replay_metadata(sessions, update, message):
+def test_schema_rejects_unusable_replay_metadata(
+    sessions: dict[str, Session], update: dict[str, object], message: str
+) -> None:
     session = sessions["fixture:swe-like"]
     with pytest.raises(ValueError, match=message):
         Session.model_validate(session.model_dump() | update)
@@ -221,7 +220,7 @@ def test_tokenizer_mismatch_only_fails_for_pinned_traces(
         def initial_prompt_ids(self, _session: Session) -> list[int]:
             return [1]
 
-    monkeypatch.setattr(replay, "ChatTokenizer", SyntheticTokenizer)
+    monkeypatch.setattr(planning, "ChatTokenizer", SyntheticTokenizer)
     path = tmp_path / "input.jsonl"
     session = Session(
         session_id="test",
@@ -236,12 +235,71 @@ def test_tokenizer_mismatch_only_fails_for_pinned_traces(
     cfg = load_config(
         None, [f"replay.sessions_file={path}", "model.tokenizer=replay/model", "replay.num_sessions=null"]
     )
-    opts = replay.ReplayOptions.from_config(cfg, "test")
+    opts = ReplayOptions.from_config(cfg, "test")
 
     if pinned:
         with pytest.raises(ValueError, match="pinned trace tokenizer.*does not match replay tokenizer"):
-            replay.build_plans(opts)
+            planning.build_plans(opts)
     else:
-        [plan], _ = replay.build_plans(opts)
+        [plan], _ = planning.build_plans(opts)
         assert plan.session_id == session.session_id
         assert "lengths are used as given" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("excluded_update", "message"),
+    [
+        ({"chat_template_kwargs": {"enable_thinking": True}}, "mixes chat_template_kwargs"),
+        ({"meta": {}}, "mixes revisions"),
+    ],
+)
+def test_build_plans_checks_tokenizer_agreement_only_for_eligible_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded_update: dict[str, object], message: str
+) -> None:
+    class PinnedTokenizer:
+        def __init__(
+            self,
+            name: str,
+            _corpus: Path | None,
+            _seed: int,
+            *,
+            revision: str | None,
+            chat_template_kwargs: dict[str, object],
+        ) -> None:
+            assert name == "capture/model"
+            assert revision == "capture-revision"
+            assert chat_template_kwargs == {"enable_thinking": False}
+
+        def initial_prompt_ids(self, _session: Session) -> list[int]:
+            return [1]
+
+    monkeypatch.setattr(planning, "ChatTokenizer", PinnedTokenizer)
+    eligible = Session(
+        session_id="eligible",
+        source="capture",
+        tokenizer="capture/model",
+        initial_len_tokens=1,
+        final_len_tokens=1,
+        turns=[],
+        chat_template_kwargs={"enable_thinking": False},
+        meta={"tokenizer_revision": "capture-revision"},
+    )
+    excluded = eligible.model_copy(update={"session_id": "excluded", **excluded_update})
+    path = tmp_path / "input.jsonl"
+    write_sessions(path, [excluded, eligible])
+    cfg = load_config(
+        None, [f"replay.sessions_file={path}", "model.tokenizer=capture/model", "replay.num_sessions=null"]
+    )
+    opts = ReplayOptions.from_config(cfg, "test")
+
+    with pytest.raises(ValueError, match=message):
+        planning.build_plans(opts)
+
+    [plan], report = planning.build_plans(opts, session_ids={eligible.session_id})
+    assert plan.session_id == eligible.session_id
+    assert (report["n_in_file"], report["n_eligible"], report["n_planned"]) == (2, 1, 1)
+
+
+def test_replay_preserves_deployment_planning_imports() -> None:
+    assert replay.ReplayOptions is ReplayOptions
+    assert replay.build_plans is planning.build_plans

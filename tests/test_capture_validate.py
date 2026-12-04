@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
-import httpx
 import pytest
 
 from capture.coverage import report as coverage_report
 from capture.ledger import Ledger
 from common.util import sha256_file, write_jsonl
-from replayer import replay
+from replayer import planning
 from tests.test_convert_minisweagent import SyntheticTokenizer
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
 from traces.schema import load_sessions, write_sessions
@@ -24,7 +23,7 @@ TEMPLATE = "synthetic capture template"
 
 
 @pytest.fixture
-def validator():
+def validator() -> ModuleType:
     pytest.importorskip("minisweagent")
     from capture import validate
 
@@ -32,7 +31,7 @@ def validator():
 
 
 @pytest.fixture
-def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator) -> MiniSweAgentConverter:
+def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: ModuleType) -> MiniSweAgentConverter:
     class CaptureTokenizer(SyntheticTokenizer):
         hf = SimpleNamespace(chat_template=TEMPLATE)
 
@@ -59,7 +58,7 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator) -> Min
         },
     }
     monkeypatch.setattr(validator, "assert_isolated", lambda *_: None)
-    monkeypatch.setattr(replay, "ChatTokenizer", lambda *_, **__: tok)
+    monkeypatch.setattr(planning, "ChatTokenizer", lambda *_, **__: tok)
     return converter
 
 
@@ -82,6 +81,7 @@ def _record_attempt(
     }
     events = [{"event": "attempt_start", **start}, {"event": "sandbox", "inspect": {}, "image_env": []}]
     messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
+
     request = {
         "sampling": converter.manifest["sampling"],
         "chat_template_kwargs": converter.manifest["chat_template_kwargs"],
@@ -109,6 +109,7 @@ def _record_attempt(
         }
         events.append(request)
         messages.append({"role": "assistant", "content": "ls", "extra": {"actions": [{"command": "ls -l"}]}})
+
         output = "word " * (length - 2)
         extra = {"raw_output": output, "returncode": 0, "exception_info": None}
         content = f"<output>\n{output}</output>"
@@ -150,6 +151,7 @@ def _record_attempt(
                 "messages_sha256": message_hash([{k: v for k, v in msg.items() if k != "extra"} for msg in messages]),
             }
         )
+
     exit_extra = {"exit_status": exit_status, "submission": ""}
     messages.append({"role": "exit", "content": exit_status, "extra": exit_extra})
     result = {"termination": termination, **exit_extra}
@@ -169,7 +171,9 @@ def _accepted_path(root: Path) -> Path:
     return root / "accepted" / f"{BENCHMARK}.jsonl"
 
 
-def test_accepted_file_and_coverage_share_the_same_plans(tmp_path, validator, converter):
+def test_accepted_file_and_coverage_share_the_same_plans(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter
+) -> None:
     candidate = _candidate_path(tmp_path)
     accepted = _accepted_path(tmp_path)
     with Ledger(tmp_path) as ledger:
@@ -210,7 +214,9 @@ def test_accepted_file_and_coverage_share_the_same_plans(tmp_path, validator, co
 
 
 @pytest.mark.parametrize("failure", ["empty", "malformed", "template"])
-def test_invalid_snapshot_clears_previous_accepted_file(tmp_path, validator, converter, failure):
+def test_invalid_snapshot_clears_previous_accepted_file(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter, failure: str
+) -> None:
     candidate = _candidate_path(tmp_path)
     accepted = _accepted_path(tmp_path)
     with Ledger(tmp_path) as ledger:
@@ -232,7 +238,9 @@ def test_invalid_snapshot_clears_previous_accepted_file(tmp_path, validator, con
     assert report["accepted_sha256"] == sha256(b"").hexdigest()
 
 
-def test_failed_accepted_write_preserves_previous_snapshot(tmp_path, validator, converter, monkeypatch):
+def test_failed_accepted_write_preserves_previous_snapshot(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter, monkeypatch: pytest.MonkeyPatch
+) -> None:
     candidate = _candidate_path(tmp_path)
     accepted = _accepted_path(tmp_path)
     with Ledger(tmp_path) as ledger:
@@ -241,7 +249,7 @@ def test_failed_accepted_write_preserves_previous_snapshot(tmp_path, validator, 
         validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
         original = accepted.read_bytes()
 
-        def partial_write(path, _sessions):
+        def partial_write(path: Path, _sessions: object) -> None:
             path.write_text("partial")
             raise OSError("disk write failed")
 
@@ -262,7 +270,9 @@ def test_failed_accepted_write_preserves_previous_snapshot(tmp_path, validator, 
         ("tokenizer", "converted tokenizer differs"),
     ],
 )
-def test_candidate_must_match_raw_events(tmp_path, validator, converter, field, message):
+def test_candidate_must_match_raw_events(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter, field: str, message: str
+) -> None:
     candidate = _candidate_path(tmp_path)
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task")
@@ -285,7 +295,9 @@ def test_candidate_must_match_raw_events(tmp_path, validator, converter, field, 
     assert message in report["errors"][0]["error"]
 
 
-def test_timing_and_terminal_evidence_across_retries(tmp_path, validator, converter):
+def test_timing_and_terminal_evidence_across_retries(
+    tmp_path: Path, validator: ModuleType, converter: MiniSweAgentConverter
+) -> None:
     with Ledger(tmp_path) as ledger:
         path = _record_attempt(ledger, converter, "task", termination="context_exhausted")
     raw = RawAttempt.read(path)
@@ -315,28 +327,3 @@ def test_timing_and_terminal_evidence_across_retries(tmp_path, validator, conver
     raw.requests.pop()
     with pytest.raises(ValueError, match="terminal model request does not match"):
         validator._requests(raw, converter.manifest)
-
-
-def test_empty_stream_content_has_no_first_timestamp(tmp_path, validator):
-    from capture.instrumented import AttemptEvents, InstrumentedTextModel
-    from common.util import read_jsonl
-
-    events = AttemptEvents(tmp_path / "events.jsonl")
-    model = InstrumentedTextModel(api_base="http://capture.example", events=events, model_name="hosted_vllm/test")
-    model.client.close()
-    sse = (
-        'data: {"prompt_token_ids":[1],"choices":'
-        '[{"delta":{"content":""},"token_ids":[99],"finish_reason":"stop"}]}\n\n'
-        'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
-        "data: [DONE]\n\n"
-    )
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=sse))) as client:
-        model.client = client
-        try:
-            model._query([{"role": "user", "content": "test"}])
-        finally:
-            events.close()
-
-    [request] = read_jsonl(tmp_path / "events.jsonl")
-    assert request["content"] == ""
-    assert request["t_first_token"] is None

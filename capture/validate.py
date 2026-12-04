@@ -16,7 +16,8 @@ from capture.ledger import Ledger, write_json
 from capture.sandbox import assert_isolated
 from common.config import load_config
 from common.util import sha256_file
-from replayer.replay import ReplayOptions, build_plans
+from replayer.options import ReplayOptions
+from replayer.planning import build_plans
 from replayer.session import SessionPlan
 from traces.convert_base import SkipSession
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
@@ -37,11 +38,51 @@ def _require(predicate: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _tool_observation(idx: int, message: dict[str, Any], observation: dict[str, Any], tool: dict[str, Any]) -> None:
+    content = observation["content"]
+    extra = message["extra"]
+    _require(
+        message["role"] == "user"
+        and message["content"] == content
+        and extra["raw_output"] == tool["raw_output"]
+        and extra["returncode"] == tool["returncode"]
+        and (extra["exception_info"] or None) == tool["exception_info"]
+        and tool["timed_out"] is (extra.get("exception_type") == "TimeoutExpired"),
+        f"call {idx}: tool observation does not match trajectory",
+    )
+
+    _require("<elided_chars>" not in content, f"call {idx}: observation elided output")
+    expected_body = f"<output>\n{tool['raw_output']}</output>"
+    _require(content.endswith(expected_body), f"call {idx}: delivered tool output differs from raw output")
+
+
+def _trajectory_exit(attempt: RawAttempt, message: dict[str, Any], last_idx: int) -> None:
+    termination = attempt.result["termination"]
+    exit_status = _EXIT_STATUS.get(termination)
+    extra = message["extra"]
+    _require(
+        exit_status is not None
+        and attempt.result["exit_status"] == extra["exit_status"] == exit_status
+        and attempt.result["submission"] == extra["submission"]
+        and (termination == "submitted" or extra["submission"] == ""),
+        "trajectory exit differs from the terminal result",
+    )
+
+    if termination == "submitted":
+        _require(attempt.tools.get(last_idx, {}).get("submitted") is True, "submission is missing its terminal tool")
+    if termination == "format_errors":
+        _require(
+            attempt.observations.get(last_idx, {}).get("kind") == "format_error",
+            "format-error termination is missing its terminal observation",
+        )
+
+
 def _trajectory(attempt: RawAttempt) -> None:
     messages = attempt.messages
     calls = attempt.calls
     cursor = 2
     hashes = {}
+
     for call in calls:
         idx = call["call_index"]
         hashes[idx] = message_hash(
@@ -52,6 +93,7 @@ def _trajectory(attempt: RawAttempt) -> None:
         extra = message.get("extra", {})
         observation = attempt.observations.get(idx)
         tool = attempt.tools.get(idx)
+
         if observation and observation["kind"] == "format_error":
             _require(
                 message["role"] == "user"
@@ -62,6 +104,7 @@ def _trajectory(attempt: RawAttempt) -> None:
                 f"call {idx}: format error does not match trajectory",
             )
             continue
+
         _require(
             message["role"] == "assistant" and message["content"] == call["content"],
             f"call {idx}: response does not match trajectory",
@@ -76,6 +119,7 @@ def _trajectory(attempt: RawAttempt) -> None:
             and isinstance(tool["submitted"], bool),
             f"call {idx}: tool event does not match the action",
         )
+
         if tool["submitted"]:
             lines = tool["raw_output"].lstrip().splitlines(keepends=True)
             _require(
@@ -89,45 +133,15 @@ def _trajectory(attempt: RawAttempt) -> None:
                 f"call {idx}: submitted command does not match the terminal outcome",
             )
             continue
+
         _require(observation is not None and observation["kind"] == "tool", f"call {idx}: missing observation")
-        message = messages[cursor]
+        _tool_observation(idx, messages[cursor], observation, tool)
         cursor += 1
-        content = observation["content"]
-        extra = message["extra"]
-        _require(
-            message["role"] == "user"
-            and message["content"] == content
-            and extra["raw_output"] == tool["raw_output"]
-            and extra["returncode"] == tool["returncode"]
-            and (extra["exception_info"] or None) == tool["exception_info"]
-            and tool["timed_out"] is (extra.get("exception_type") == "TimeoutExpired"),
-            f"call {idx}: tool observation does not match trajectory",
-        )
-        _require("<elided_chars>" not in content, f"call {idx}: observation elided output")
-        expected_body = f"<output>\n{tool['raw_output']}</output>"
-        _require(content.endswith(expected_body), f"call {idx}: delivered tool output differs from raw output")
 
     _require(
         cursor + 1 == len(messages) and messages[cursor]["role"] == "exit", "expected one terminal trajectory exit"
     )
-    termination = attempt.result["termination"]
-    exit_status = _EXIT_STATUS.get(termination)
-    exit_message = messages[cursor]["extra"]
-    _require(
-        exit_status is not None
-        and attempt.result["exit_status"] == exit_message["exit_status"] == exit_status
-        and attempt.result["submission"] == exit_message["submission"]
-        and (termination == "submitted" or exit_message["submission"] == ""),
-        "trajectory exit differs from the terminal result",
-    )
-    last_idx = len(calls) - 1
-    if termination == "submitted":
-        _require(attempt.tools.get(last_idx, {}).get("submitted") is True, "submission is missing its terminal tool")
-    if termination == "format_errors":
-        _require(
-            attempt.observations.get(last_idx, {}).get("kind") == "format_error",
-            "format-error termination is missing its terminal observation",
-        )
+    _trajectory_exit(attempt, messages[cursor], len(calls) - 1)
 
     if attempt.requests[-1]["call_index"] == len(calls):
         hashes[len(calls)] = message_hash(
@@ -145,6 +159,7 @@ def _requests(attempt: RawAttempt, manifest: dict[str, Any]) -> None:
     retry = 1
     previous_done = 0
     context_rejected = False
+
     for request in attempt.requests:
         _require(
             (request["call_index"], request["request_attempt"]) == (idx, retry),
@@ -155,6 +170,7 @@ def _requests(attempt: RawAttempt, manifest: dict[str, Any]) -> None:
             and request["chat_template_kwargs"] == manifest["chat_template_kwargs"],
             f"call {idx}: request did not use capture sampling",
         )
+
         sent, first, done = (request[key] for key in ("t_send", "t_first_token", "t_done"))
         content = request["content"]
         _require(
@@ -187,12 +203,14 @@ def _requests(attempt: RawAttempt, manifest: dict[str, Any]) -> None:
             and usage["prompt_tokens"] == len(request["prompt_token_ids"]),
             f"call {idx}: missing or inconsistent streamed usage and token IDs",
         )
+
         if tool := attempt.tools.get(idx):
             _require(previous_done <= tool["t_start"] <= tool["t_end"], f"call {idx}: tool times reversed")
             previous_done = tool["t_end"]
         if observation := attempt.observations.get(idx):
             _require(previous_done <= observation["t_ready"], f"call {idx}: observation time precedes its producer")
             previous_done = observation["t_ready"]
+
         idx += 1
         retry = 1
 
@@ -233,6 +251,54 @@ def _continuity(attempt: RawAttempt, session: Session, converter: MiniSweAgentCo
     return calls[-1]["usage"]["prompt_tokens"] + session.meta["context_drift"]["total"] + session.final_len_tokens
 
 
+def _plan_candidates(
+    candidate_path: Path,
+    tokenizer: str,
+    run_id: str,
+    full_lengths: dict[str, int],
+    errors: list[dict[str, Any]],
+) -> tuple[list[SessionPlan], dict[str, Any]]:
+    if not full_lengths:
+        return [], {}
+
+    try:
+        cfg = load_config(
+            None,
+            [
+                f"model.tokenizer={tokenizer}",
+                f"model.max_model_len={_MAX_MODEL_LEN}",
+                f"replay.margin_tokens={_MARGIN_TOKENS}",
+                f"replay.sessions_file={candidate_path}",
+                "replay.num_sessions=null",
+            ],
+        )
+        plans, replay = build_plans(ReplayOptions.from_config(cfg, run_id), session_ids=set(full_lengths))
+    except (ValueError, OSError) as error:
+        errors.append({"error": str(error)})
+        return [], {}
+
+    for session_id, error in replay.get("dropped", {}).items():
+        errors.append({"session_id": session_id, "error": error, "required_tokens": full_lengths[session_id]})
+
+    accepted = []
+    for plan in plans:
+        if plan.truncated and plan.meta["termination"] != "context_exhausted":
+            errors.append(
+                {
+                    "session_id": plan.session_id,
+                    "error": "unexpected replay truncation",
+                    "required_tokens": full_lengths[plan.session_id],
+                    "planned_tokens": plan.total_tokens,
+                }
+            )
+        elif any(turn.wait_source != "recorded" for turn in plan.turns):
+            errors.append({"session_id": plan.session_id, "error": "missing recorded wait"})
+        else:
+            accepted.append(plan)
+
+    return accepted, replay
+
+
 def validate(
     run_dir: Path,
     benchmark: str,
@@ -242,6 +308,9 @@ def validate(
     conversion_errors: dict[str, str],
 ) -> tuple[dict[str, Any], list[SessionPlan]]:
     """Validate the candidate snapshot and atomically replace its accepted JSONL.
+
+    The accepted file is replaced before the report is written. The report
+    records both file digests so consumers can verify the handoff.
 
     Args:
         run_dir: Directory containing the converted candidates and raw attempts.
@@ -319,43 +388,11 @@ def validate(
             except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError) as error:
                 errors.append({"attempt": label, "error": str(error)})
 
-    eligible_ids = full_lengths.keys() - duplicate_ids
-    accepted_plans: list[SessionPlan] = []
-    replay: dict[str, Any] = {}
-    if eligible_ids:
-        plans: list[SessionPlan] = []
-        try:
-            cfg = load_config(
-                None,
-                [
-                    f"model.tokenizer={converter.tokenizer_name}",
-                    f"model.max_model_len={_MAX_MODEL_LEN}",
-                    f"replay.margin_tokens={_MARGIN_TOKENS}",
-                    f"replay.sessions_file={candidate_path}",
-                    "replay.num_sessions=null",
-                ],
-            )
-            plans, replay = build_plans(ReplayOptions.from_config(cfg, run_dir.name), session_ids=eligible_ids)
-        except (ValueError, OSError) as error:
-            errors.append({"error": str(error)})
+    eligible_lengths = {key: length for key, length in full_lengths.items() if key not in duplicate_ids}
+    accepted_plans, replay = _plan_candidates(
+        candidate_path, converter.tokenizer_name, run_dir.name, eligible_lengths, errors
+    )
 
-        for session_id, error in replay.get("dropped", {}).items():
-            errors.append({"session_id": session_id, "error": error, "required_tokens": full_lengths[session_id]})
-
-        for plan in plans:
-            if plan.truncated and plan.meta["termination"] != "context_exhausted":
-                errors.append(
-                    {
-                        "session_id": plan.session_id,
-                        "error": "unexpected replay truncation",
-                        "required_tokens": full_lengths[plan.session_id],
-                        "planned_tokens": plan.total_tokens,
-                    }
-                )
-            elif any(turn.wait_source != "recorded" for turn in plan.turns):
-                errors.append({"session_id": plan.session_id, "error": "missing recorded wait"})
-            else:
-                accepted_plans.append(plan)
     if candidate_valid and not sessions:
         errors.append({"error": "converted file contains no sessions"})
 

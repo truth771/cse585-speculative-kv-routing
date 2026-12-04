@@ -1,7 +1,9 @@
-"""Freeze benchmark order using only each task's public identifier.
+"""Validate benchmark prompts and freeze task order from public identifiers.
 
-Task files record stage assignment for all IDs and image pins for the selected
-SWE-bench tasks. Task text is loaded separately and stays outside the manifest.
+Prompt loading checks the two test splits and returns text keyed by benchmark
+and task ID. Selection uses only those IDs and the capture salt. The runner
+adds image pins for selected tasks and persists the ordered list without
+prompt text.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ class Task:
     Attributes:
         task_id: Benchmark identifier, safe to use as a directory name.
         stage: First stage in which the task can start, or None beyond the cap.
-        image: Immutable image reference for a selected task.
+        image: Immutable image reference, if assigned by the runner.
     """
 
     task_id: str
@@ -69,10 +71,20 @@ def freeze(benchmark: str, task_ids: Iterable[str], salt: str) -> list[Task]:
     ids.sort(key=lambda task_id: (hashlib.sha256(f"{salt}:{benchmark}:{task_id}".encode()).digest(), task_id))
 
     pilot_end = 12 if benchmark == SWE else 22
-    return [
-        Task(task_id, "smoke" if i < 2 else "pilot" if i < pilot_end else "expansion" if i < _TASK_CAP else None)
-        for i, task_id in enumerate(ids)
-    ]
+    tasks: list[Task] = []
+    for i, task_id in enumerate(ids):
+        stage: Stage | None
+        if i < 2:
+            stage = "smoke"
+        elif i < pilot_end:
+            stage = "pilot"
+        elif i < _TASK_CAP:
+            stage = "expansion"
+        else:
+            stage = None
+        tasks.append(Task(task_id, stage))
+
+    return tasks
 
 
 def _prompt_rows(
@@ -83,7 +95,9 @@ def _prompt_rows(
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError(f"{benchmark} task rows must be objects")
+
         value = row.get(id_field)
+        # Integer BrowseComp-Plus IDs share a namespace with string IDs.
         if benchmark == BCP and type(value) is int:
             value = str(value)
         task_id = _validate_id(value, seen)
@@ -98,7 +112,19 @@ def _prompt_rows(
 
 
 def load_prompts(paths: dict[str, str]) -> dict[str, dict[str, str]]:
-    """Return prompts keyed by unique task IDs from splits large enough for the capture cap."""
+    """Load task text without ordering or selecting tasks.
+
+    Args:
+        paths: Verified input paths, including the SWE-bench snapshot and the
+            decrypted BrowseComp-Plus query file.
+
+    Returns:
+        Prompt text keyed by benchmark and normalized task ID. Each split has
+        at least 102 tasks with unique, path-safe IDs and string prompts.
+
+    Raises:
+        ValueError: If a split has a malformed row, duplicate ID, or too few tasks.
+    """
     from datasets import load_dataset
 
     shards = sorted(str(path) for path in Path(paths["swebench"]).glob("data/test-*.parquet"))
@@ -109,5 +135,12 @@ def load_prompts(paths: dict[str, str]) -> dict[str, dict[str, str]]:
 
 
 def serialize(tasks: list[Task]) -> list[dict[str, Any]]:
-    """Return the JSON rows of a frozen task list."""
+    """Return the frozen task list as JSON-ready rows without prompt text.
+
+    Args:
+        tasks: Tasks in selection order, with any image pins supplied by the runner.
+
+    Returns:
+        One row per task, including tasks outside the capture cap.
+    """
     return [asdict(task) for task in tasks]

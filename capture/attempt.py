@@ -26,7 +26,7 @@ from capture.instrumented import (
     InstrumentedTextModel,
 )
 from capture.ledger import write_json
-from capture.sandbox import assert_isolated, docker, run_args
+from capture.sandbox import assert_isolated, docker, run_args, swe_image_is_local
 from capture.tasks import BCP
 
 CONFIGS = Path(__file__).with_name("configs")
@@ -43,8 +43,15 @@ def request_sampling(pins: dict[str, Any]) -> dict[str, float | int]:
 
 
 def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
-    """Return the effective mini-SWE-agent config before per-attempt fields."""
+    """Return the capture harness config before per-attempt fields.
+
+    The sandbox inherits its pinned image environment. The capture overlay
+    does not use the stock harness's per-command pager and progress settings.
+    """
     stock = yaml.safe_load((builtin_config_dir / "benchmarks/swebench_backticks.yaml").read_text())
+    stock["environment"].pop("env", None)
+    stock["environment"].pop("forward_env", None)
+
     common = yaml.safe_load((CONFIGS / "common.yaml").read_text())
     overlay = yaml.safe_load((CONFIGS / f"{benchmark.replace('-', '_')}.yaml").read_text())
     config = recursive_merge(stock, common, overlay)
@@ -68,7 +75,11 @@ def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
 def sandbox_config(
     config: dict[str, Any], profile: dict[str, Any], benchmark: str, image: str, owner: str
 ) -> dict[str, Any]:
-    """Apply task-local Docker settings and reject environment injection."""
+    """Build the sandbox options shared by preflight and task attempts.
+
+    Raises:
+        ValueError: If the overlay injects or forwards command environment variables.
+    """
     options = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
     options.pop("environment_class")
     if options.get("env") or options.get("forward_env"):
@@ -120,7 +131,7 @@ def run_attempt(
     try:
         if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
             raise RuntimeError("BrowseComp-Plus retrieval service is missing")
-        if benchmark != BCP and not docker("image", "inspect", "--format", "{{.Id}}", image, check=False):
+        if benchmark != BCP and not swe_image_is_local(image):
             docker("pull", image)
 
         phase = "sandbox_start"
@@ -141,6 +152,7 @@ def run_attempt(
             raise RuntimeError("BrowseComp-Plus retrieval service stopped during the attempt")
         if not docker("ps", "-q", "--filter", f"id={env.container_id}").strip():
             raise RuntimeError("task sandbox stopped during the attempt")
+
     except ContextWindowExceededError as error:
         termination = "context_exhausted"
         result = {"exit_status": type(error).__name__, "submission": ""}
@@ -162,6 +174,7 @@ def run_attempt(
                 result["docker_stderr"] = (
                     stderr[-4096:].decode(errors="replace") if isinstance(stderr, bytes) else stderr[-4096:]
                 )
+
     finally:
         if env is not None:
             env.cleanup()

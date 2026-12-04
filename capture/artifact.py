@@ -1,7 +1,10 @@
-"""Own capture manifests, terminal reports, and private archive publication.
+"""Record run identity and package terminal capture artifacts.
 
-The runner calls these operations under the host and run locks. Archive
-publication replaces the previous archive only after packing succeeds.
+The runner supplies verified inputs and frozen task lists under the host
+lock. It compares the full manifest under the run lock before ledger
+recovery and holds that lock while writing metadata and packing. Packing
+replaces the local archive only after tar succeeds; upload and verification
+in private storage are separate from capture.
 """
 
 from __future__ import annotations
@@ -30,7 +33,20 @@ def build_manifest(
     sampling: dict[str, float | int],
     template_kwargs: dict[str, Any],
 ) -> dict[str, Any]:
-    """Fingerprint capture inputs and the implementation that consumes them."""
+    """Fingerprint capture inputs and the implementation that consumes them.
+
+    Args:
+        run_dir: Run directory containing both frozen benchmark task lists.
+        profile_path: Capture profile used to configure the run.
+        inputs: Verified input pins and file digests.
+        images: Resolved sandbox image IDs.
+        sampling: Effective generation settings.
+        template_kwargs: Effective chat template options.
+
+    Returns:
+        The manifest to persist and compare on resume.
+    """
+    # Fixtures and the post-capture archive registry do not control capture.
     paths = sorted(
         path
         for directory in ("capture", "traces", "replayer", "common", "deploy")
@@ -62,13 +78,28 @@ def build_manifest(
 
 
 def verify_resume(run_dir: Path, manifest: dict[str, Any]) -> None:
-    """Reject an incompatible resume before the ledger or artifacts change."""
+    """Reject an incompatible resume before the ledger or artifacts change.
+
+    Args:
+        run_dir: Existing run directory containing ``manifest.json``.
+        manifest: Manifest computed from the current inputs.
+
+    Raises:
+        ValueError: If the existing manifest does not match.
+    """
     if json.loads((run_dir / "manifest.json").read_text()) != manifest:
         raise ValueError("run pins, profile, source or images changed since capture started")
 
 
 def write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[str, Any], host: dict[str, Any]) -> None:
-    """Record the verified identity, host environment, and run-wide configs."""
+    """Record the verified identity, host environment, and run-wide configs.
+
+    Args:
+        run_dir: Directory owned by the runner.
+        manifest: Manifest for the new or verified resumed run.
+        configs: Effective agent config keyed by benchmark.
+        host: Host preflight metadata merged into the environment record.
+    """
     write_json(run_dir / "manifest.json", manifest)
     write_json(run_dir / "env.json", capture_environment() | host | {"git_commit": manifest["git_commit"]})
 
@@ -90,6 +121,7 @@ def _archive(run_dir: Path, host_label: str) -> Path:
     )
     sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
 
+    # Pack beside the destination so replacement happens on the same filesystem.
     archive = run_dir.parent / f"cse585-traces-{host_label}-{run_dir.name}.tar.zst"
     tmp = archive.with_suffix(".tmp")
     try:
@@ -107,7 +139,19 @@ def _archive(run_dir: Path, host_label: str) -> Path:
 
 
 def finish(run_dir: Path, host_label: str, outcome: dict[str, Any], capture_error: BaseException | None = None) -> None:
-    """Persist the capture outcome and separately record archive publication."""
+    """Persist the capture outcome and separately record archive publication.
+
+    Args:
+        run_dir: Run directory to package.
+        host_label: Host identifier used in the archive name.
+        outcome: Terminal capture status, independent of packing success.
+        capture_error: Original capture error, if any; packing failure is
+            attached to it so the caller can still propagate that error.
+
+    Raises:
+        OSError: If packing fails with an I/O error and there is no capture error.
+        subprocess.SubprocessError: If tar fails and there is no capture error.
+    """
     write_json(run_dir / "status.json", outcome)
     path = run_dir / "archive_status.json"
     write_json(path, {"status": "packing"})

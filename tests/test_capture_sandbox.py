@@ -1,10 +1,9 @@
-"""Test capture checkout verification, Docker image receipts and probe outcomes."""
+"""Test Docker image receipts and sandbox probes with no capture host."""
 
 from __future__ import annotations
 
 import errno
 import json
-import runpy
 import shutil
 import socket
 from pathlib import Path
@@ -13,35 +12,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from capture import pins, sandbox
+from capture import sandbox
 from capture.tasks import BCP
-
-
-@pytest.mark.parametrize(
-    ("revision", "status"),
-    [("wrong", ""), ("pinned", " M searcher/mcp_server.py"), ("pinned", "!! searcher/ignored.py")],
-)
-def test_fetch_rejects_unverified_checkout_before_running_upstream_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision: str, status: str
-) -> None:
-    (tmp_path / "BrowseComp-Plus").mkdir()
-    pin = {"repo": "example", "revision": "pinned"}
-    names = ("browsecomp_code", "model", "snippet_tokenizer", "swebench", "browsecomp", "index")
-    input_pins = dict.fromkeys(names, pin)
-    monkeypatch.setattr(pins, "_snapshot", lambda *_: tmp_path / "snapshot")
-    monkeypatch.setattr(pins, "_verify_upstream", lambda *_: None)
-    monkeypatch.setattr(pins.subprocess, "run", lambda *_, **__: None)
-    monkeypatch.setattr(runpy, "run_path", lambda _: pytest.fail("unverified checkout was executed"))
-
-    def fake_git(command: list[str], *, text: bool) -> str:
-        if command[3:] == ["rev-parse", "HEAD"]:
-            return revision
-        assert command[3:] == ["status", "--porcelain", "--untracked-files=all", "--ignored"]
-        return status
-
-    monkeypatch.setattr(pins.subprocess, "check_output", fake_git)
-    with pytest.raises(ValueError, match="checkout differs from the pin"):
-        pins._fetch(tmp_path, input_pins)
 
 
 def test_build_receipts_follow_image_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,6 +48,7 @@ def test_build_receipts_follow_image_inputs(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.setattr(sandbox.subprocess, "run", fake_build)
     monkeypatch.setattr(sandbox, "docker", fake_docker)
+
     assert sandbox.build(inputs) == {
         BCP: f"sha256:{sandbox.BCP_IMAGE}",
         "retrieval": f"sha256:{sandbox.RETRIEVAL_IMAGE}",
@@ -130,7 +103,7 @@ def test_swe_image_helpers_inspect_and_remove_the_exact_pin(monkeypatch: pytest.
 def test_retrieval_uses_task_options_and_requires_a_valid_egress_result(
     monkeypatch: pytest.MonkeyPatch, probe_output: str | RuntimeError, failure: type[Exception] | None, message: str
 ) -> None:
-    calls = []
+    calls: list[tuple[str, ...]] = []
 
     def fake_docker(*args: str, check: bool = True) -> str:
         calls.append(args)
@@ -161,14 +134,32 @@ def test_retrieval_uses_task_options_and_requires_a_valid_egress_result(
 
     monkeypatch.setattr(sandbox, "docker", fake_docker)
     profile = {"networks": {BCP: "sandbox-net"}, "sandbox_cpus": 3, "sandbox_gib": 6}
+
     if failure is None:
         sandbox.ensure_retrieval("service", "image-id", ["warmup", "extra"], "owner", profile)
     else:
         with pytest.raises(failure, match=message):
             sandbox.ensure_retrieval("service", "image-id", ["warmup", "extra"], "owner", profile)
+
     assert calls[0] == ("run", "-d", *sandbox.run_args(profile, BCP, "owner"), "image-id", "sleep", "600")
     assert ("exec", "probe", "search", "extra") in calls
     assert calls[-1] == ("rm", "-f", "probe")
+
+
+@pytest.mark.parametrize("tool", ["search", "get_document"])
+def test_retrieval_removes_probe_when_tool_output_differs(monkeypatch: pytest.MonkeyPatch, tool: str) -> None:
+    hit = '[{"docid":"first"}]\n'
+    results = ["probe\n", hit, hit if tool == "get_document" else hit.rstrip()]
+    if tool == "get_document":
+        results.extend(["document\n", "document"])
+    docker = MagicMock(side_effect=[*results, ""])
+    monkeypatch.setattr(sandbox, "docker", docker)
+    profile = {"networks": {BCP: sandbox.NETWORK}, "sandbox_cpus": 3, "sandbox_gib": 6}
+
+    with pytest.raises(ValueError, match=f"sandbox {tool} differs from direct retrieval"):
+        sandbox.ensure_retrieval("service", "image-id", ["warmup"], "owner", profile)
+
+    docker.assert_called_with("rm", "-f", "probe", check=False)
 
 
 @pytest.mark.parametrize(

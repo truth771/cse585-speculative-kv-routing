@@ -1,2 +1,4 @@
-# Archive records are added after capture and a fresh checksum verification.
+# Registry of verified archives in private storage, not a capture input.
+# Add records only after downloading and verifying the upload. See the artifact
+# contract in plan/02_agent_traces.md for the metadata consumers need.
 archives: []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -58,6 +59,22 @@ def test_invalid_end_does_not_change_journal(tmp_path: Path) -> None:
     with Ledger(tmp_path, resume=True) as ledger:
         assert ledger.start("swebench-verified", "task", "smoke") is None
         assert [row.get("termination") for row in read_jsonl(ledger.path)] == [None, "submitted"]
+
+
+def test_resume_rejects_complete_end_without_termination(tmp_path: Path) -> None:
+    with Ledger(tmp_path) as ledger:
+        attempt = ledger.start("swebench-verified", "task", "smoke")
+        assert attempt is not None
+        result = ledger.attempt_path(attempt) / "result.json"
+        with ledger.path.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(attempt | {"event": "end"}) + "\n")
+        original = ledger.path.read_bytes()
+
+    with pytest.raises(ValueError, match="attempt end missing termination"), Ledger(tmp_path, resume=True):
+        pytest.fail("accepted malformed end row")
+
+    assert ledger.path.read_bytes() == original
+    assert not result.exists()
 
 
 @pytest.mark.parametrize(

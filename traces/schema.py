@@ -33,10 +33,13 @@ class _Strict(BaseModel):
 
 
 class Observation(_Strict):
-    """One item appended after an assistant turn, with an optional chat role override."""
+    """One item appended after an assistant turn."""
 
     kind: ObservationKind = "tool"
-    role: Literal["tool", "user"] | None = None
+    role: Literal["tool", "user"] | None = Field(
+        default=None,
+        description="Role used by the chat template, independent of kind. Null uses the role inferred from kind.",
+    )
     # Tool name for kind="tool"; free-form label (or None) otherwise.
     name: str | None = None
     call_id: str | None = None
@@ -86,7 +89,10 @@ class Session(_Strict):
     session_id: str
     source: str
     tokenizer: str
-    chat_template_kwargs: dict[str, Any] | None = None
+    chat_template_kwargs: dict[str, Any] | None = Field(
+        default=None,
+        description="Capture-time template variables, such as enable_thinking. Null uses template defaults.",
+    )
     system_prompt: str | None = None
     initial_user: str | None = None
     # Tool schemas in OpenAI function format, rendered into the system prompt.
@@ -127,6 +133,7 @@ class Session(_Strict):
             ):
                 raise ValueError("chat_template_kwargs.enable_thinking must be a boolean")
 
+        # Older traces have no revision pin; a pin identifies the revision of self.tokenizer.
         revision = self.meta.get("tokenizer_revision")
         if revision is not None and (not isinstance(revision, str) or not revision.strip()):
             raise ValueError("meta.tokenizer_revision must be a nonempty string")
