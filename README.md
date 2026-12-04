@@ -2,7 +2,7 @@
 
 CSE 585 (Fall 2026). This repo holds the trace replayer (Step 1) and the disaggregated baselines on vLLM (Step 2): `colocated`, `baseline_disagg` and `always_offload`, behind a router whose policy hooks Steps 4–5 plug into.
 
-**Status (2026-11-30):** built and tested on a laptop against a mock vLLM server (36 tests). Nothing has run on a GPU yet. The agent trace pipeline captures SWE-bench Verified and BrowseComp-Plus sessions for replay.
+The replayer can run against mock vLLM servers for local tests. The agent trace pipeline captures SWE-bench Verified and BrowseComp-Plus sessions on the GPU host for replay.
 
 ## Layout
 
@@ -147,10 +147,12 @@ uv run --group serve --group capture --frozen python -m capture.run --profile ca
 ```
 
 The runner acquires the host lock before checking Docker and GPU availability.
-Use `--until smoke` or `--until pilot` to set the final stage and `--resume ID`
-to continue a run with the same inputs, config, and code. Each run writes
-conversion, validation, and coverage reports under
-`$CAPTURE_ROOT/linux-4090/ID/`. Keep the raw traces and archives private.
+For a planned review stop, launch with `--until smoke` or `--until pilot`.
+Use `--resume ID` to continue only with the same inputs, configuration, and
+code. Each run writes conversion, validation, and coverage reports under
+`$CAPTURE_ROOT/linux-4090/ID/`. Coverage counts only accepted replay plans.
+`status.json` records the capture outcome; `archive_status.json` separately
+records whether the archive was published. Keep the raw traces and archives private.
 
 ## Converters still to write
 

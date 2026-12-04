@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from types import TracebackType
@@ -36,11 +37,12 @@ class Ledger:
     attempt numbering and the retry budget for infrastructure failures.
     """
 
-    def __init__(self, root: Path, *, resume: bool = False) -> None:
-        """Prepare a new ledger or request recovery of an existing run."""
+    def __init__(self, root: Path, *, resume: bool = False, verify_resume: Callable[[], None] | None = None) -> None:
+        """Prepare a ledger, optionally verifying resume under lock before recovery."""
         self.root = root
         self.path = root / "ledger.jsonl"
         self.resume = resume
+        self._verify_resume = verify_resume
         self._guard = Lock()
         self._attempts: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
 
@@ -51,6 +53,8 @@ class Ledger:
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if self.resume:
+                if self._verify_resume is not None:
+                    self._verify_resume()
                 self._recover()
             elif self.path.exists():
                 raise ValueError(f"{self.path} already exists; use --resume")

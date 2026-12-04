@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from common.util import read_jsonl
-from traces.convert_base import Converter, SkipSession
+from traces.convert_base import Converter, InvalidSession, SkipSession
 from traces.schema import Observation, Session, Turn
 
 
@@ -184,7 +184,14 @@ class MiniSweAgentConverter(Converter):
 
     def convert_one(self, raw: Path | RawAttempt) -> Session:
         """Convert one closed attempt and skip non-replayable outcomes."""
-        attempt = raw if isinstance(raw, RawAttempt) else RawAttempt.read(raw)
+        if isinstance(raw, RawAttempt):
+            return self._convert_attempt(raw)
+        try:
+            return self._convert_attempt(RawAttempt.read(raw))
+        except (ValueError, OSError, KeyError, TypeError, IndexError) as error:
+            raise InvalidSession(f"{type(error).__name__}: {error}") from error
+
+    def _convert_attempt(self, attempt: RawAttempt) -> Session:
         calls = attempt.calls
         start = attempt.start
         pins = self.manifest["pins"]

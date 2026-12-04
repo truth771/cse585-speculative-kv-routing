@@ -42,7 +42,7 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
     Args:
         run_dir: Run directory containing the converted benchmark file.
         benchmark: Benchmark label used in the output paths.
-        plans: Plan-only replay results for this exact converted file.
+        plans: Accepted replay plans for this exact converted file.
 
     Returns:
         All report fields, including the numbers used to decide expansion.
@@ -71,8 +71,8 @@ def report(run_dir: Path, benchmark: str, plans: list[SessionPlan]) -> dict[str,
                     if length >= threshold:
                         reached[threshold] += 1
                         contributing[threshold].add(session.session_id)
-                if length >= LONG_OUTPUT_TOKENS:
-                    if turn.turn_idx < kept_turns.get(session.session_id, 0):
+                if length >= LONG_OUTPUT_TOKENS and session.session_id in kept_turns:
+                    if turn.turn_idx < kept_turns[session.session_id]:
                         kept_long += 1
                     else:
                         dropped_long_outputs += 1

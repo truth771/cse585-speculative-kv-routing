@@ -22,7 +22,7 @@ from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 from capture.sandbox import docker
 from common.util import JsonlWriter
 
-SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "seed": 17}
+SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "min_p", "seed", "max_tokens")
 TEMPLATE_KWARGS = {"enable_thinking": False}
 
 
@@ -113,7 +113,7 @@ class InstrumentedTextModel(LitellmTextbasedModel):
             "token_ids": None,
             "t_first_token": None,
             "messages_sha256": message_hash(messages),
-            "sampling": {key: body[key] for key in (*SAMPLING, "max_tokens") if key in body},
+            "sampling": {key: body[key] for key in SAMPLING_FIELDS if key in body},
             "chat_template_kwargs": body.get("chat_template_kwargs"),
         }
         parts: list[str] = []

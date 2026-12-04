@@ -6,6 +6,7 @@ termination reasons. The caller owns ledger allocation and retries.
 
 from __future__ import annotations
 
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,6 @@ from minisweagent.config import builtin_config_dir
 from minisweagent.utils.serialize import recursive_merge
 
 from capture.instrumented import (
-    SAMPLING,
     TEMPLATE_KWARGS,
     AttemptEvents,
     InstrumentedDockerEnvironment,
@@ -31,17 +31,24 @@ CONFIGS = Path(__file__).with_name("configs")
 _OUTCOMES = {"Submitted": "submitted", "LimitsExceeded": "step_limit", "RepeatedFormatError": "format_errors"}
 
 
-def merged_config(benchmark: str) -> dict[str, Any]:
+def request_sampling(pins: dict[str, Any]) -> dict[str, float | int]:
+    """Return the model card's non-thinking sampling with the pinned run seed."""
+    return {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "seed": pins["seed"]}
+
+
+def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
     """Return the effective mini-SWE-agent config before per-attempt fields."""
     stock = yaml.safe_load((builtin_config_dir / "benchmarks/swebench_backticks.yaml").read_text())
     common = yaml.safe_load((CONFIGS / "common.yaml").read_text())
     overlay = yaml.safe_load((CONFIGS / f"{benchmark.replace('-', '_')}.yaml").read_text())
     config = recursive_merge(stock, common, overlay)
+    sampling = request_sampling(pins)
+    config["model"]["model_name"] = f"hosted_vllm/{pins['model']['repo']}"
     config["model"]["model_kwargs"] = {
-        "temperature": SAMPLING["temperature"],
-        "top_p": SAMPLING["top_p"],
-        "seed": SAMPLING["seed"],
-        "extra_body": {"top_k": SAMPLING["top_k"], "min_p": SAMPLING["min_p"], "chat_template_kwargs": TEMPLATE_KWARGS},
+        "temperature": sampling["temperature"],
+        "top_p": sampling["top_p"],
+        "seed": sampling["seed"],
+        "extra_body": {"top_k": sampling["top_k"], "min_p": sampling["min_p"], "chat_template_kwargs": TEMPLATE_KWARGS},
     }
     return config
 
@@ -65,16 +72,19 @@ def run_attempt(
     model = None
     termination = "infra_failed"
     result: dict[str, Any] = {}
+    phase = "retrieval_check" if benchmark == BCP else "image_pull"
     try:
         if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
             raise RuntimeError("BrowseComp-Plus retrieval service is missing")
         if benchmark != BCP and not docker("image", "inspect", "--format", "{{.Id}}", image, check=False):
             docker("pull", image)
 
+        phase = "sandbox_start"
         env_config = config["environment"] | {"image": image, "run_args": run_args(profile, benchmark, owner)}
         env_config.pop("environment_class")
         env = InstrumentedDockerEnvironment(events=events, **env_config)
         assert_isolated(env.inspect, benchmark, profile, env.image_env)
+        phase = "agent"
         model_config = config["model"].copy()
         model_config.pop("model_class")
         model = InstrumentedTextModel(api_base=api_base, events=events, **model_config)
@@ -91,7 +101,13 @@ def run_attempt(
         result = {"exit_status": type(error).__name__, "submission": ""}
     except Exception as error:
         termination = "infra_failed"
-        result = {"exit_status": type(error).__name__, "error": str(error), "submission": ""}
+        result = {"exit_status": type(error).__name__, "error": str(error), "failure_phase": phase, "submission": ""}
+        if phase == "sandbox_start" and isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired):
+            stderr = error.stderr
+            if stderr:
+                result["docker_stderr"] = (
+                    stderr[-4096:].decode(errors="replace") if isinstance(stderr, bytes) else stderr[-4096:]
+                )
     finally:
         if env is not None:
             env.cleanup()

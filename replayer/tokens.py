@@ -89,6 +89,7 @@ class ChatTokenizer:
         revision: str | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        """Load the selected tokenizer revision and fix the template options for replay."""
         from transformers import AutoTokenizer
 
         self.name = name_or_path
@@ -112,9 +113,14 @@ class ChatTokenizer:
         out |= set(getattr(self.hf, "added_tokens_decoder", {}).keys())
         return out
 
-    def _render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool) -> str:
+    def _render(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
+    ) -> str:
         return self.hf.apply_chat_template(
-            messages, tools=tools, tokenize=False, add_generation_prompt=add_generation_prompt,
+            messages,
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
             **self.chat_template_kwargs,
         )
 

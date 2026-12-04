@@ -43,6 +43,22 @@ def test_second_runner_cannot_acquire_run_lock(tmp_path):
             pytest.fail("acquired the run lock twice")
 
 
+def test_rejected_resume_does_not_recover_open_attempt(tmp_path):
+    with Ledger(tmp_path) as ledger:
+        attempt = ledger.start("swebench-verified", "task", "pilot")
+        result = ledger.attempt_path(attempt) / "result.json"
+        original = ledger.path.read_bytes()
+
+    def reject() -> None:
+        raise ValueError("manifest mismatch")
+
+    with pytest.raises(ValueError, match="manifest mismatch"), Ledger(tmp_path, resume=True, verify_resume=reject):
+        pytest.fail("accepted incompatible resume")
+
+    assert ledger.path.read_bytes() == original
+    assert not result.exists()
+
+
 def test_resume_after_runner_is_killed(tmp_path):
     import signal
     import subprocess

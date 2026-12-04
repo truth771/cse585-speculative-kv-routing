@@ -6,11 +6,11 @@ Coverage consumes the actual plan-only replay results for the converted file.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from capture.instrumented import SAMPLING, TEMPLATE_KWARGS, message_hash
+from capture.instrumented import message_hash
 from capture.ledger import Ledger, write_json
 from capture.sandbox import assert_isolated
 from common.config import load_config
@@ -93,7 +93,7 @@ def _trajectory(attempt: RawAttempt) -> None:
         )
 
 
-def _requests(attempt: RawAttempt) -> None:
+def _requests(attempt: RawAttempt, manifest: dict[str, Any]) -> None:
     retries: dict[int, int] = defaultdict(int)
     previous_done = 0
     calls = attempt.calls
@@ -102,7 +102,8 @@ def _requests(attempt: RawAttempt) -> None:
         retries[idx] += 1
         _require(retries[idx] == request["request_attempt"], f"call {idx}: transport retries are out of order")
         _require(
-            request["sampling"] == SAMPLING and request["chat_template_kwargs"] == TEMPLATE_KWARGS,
+            request["sampling"] == manifest["sampling"]
+            and request["chat_template_kwargs"] == manifest["chat_template_kwargs"],
             f"call {idx}: request did not use capture sampling",
         )
         _require(previous_done <= request["t_send"] <= request["t_done"], f"call {idx}: request times reversed")
@@ -174,21 +175,29 @@ def validate(
     ledger: Ledger,
     profile: dict[str, Any],
     converter: MiniSweAgentConverter,
+    conversion_errors: dict[str, str],
 ) -> tuple[dict[str, Any], list[SessionPlan]]:
     """Check closed attempts and plan the converted file with replay's normal entry point.
 
     Returns:
-        The written validation report and the replay planner's kept sessions.
+        The written validation report and the plans eligible for coverage.
     """
     path = run_dir / "converted" / f"{benchmark}.jsonl"
     errors: list[dict[str, str]] = []
     plans: list[SessionPlan] = []
-    sessions = {session.session_id: session for session in load_sessions(path)}
+    candidates = load_sessions(path)
+    sessions = {session.session_id: session for session in candidates}
+    duplicate_ids = {key for key, count in Counter(s.session_id for s in candidates).items() if count > 1}
+    if duplicate_ids:
+        errors.append({"error": "converted file contains duplicate session IDs"})
     attempted_ids = set()
+    accepted_ids = set()
     for history in ledger.histories(benchmark):
         for record in history:
             attempt_path = ledger.attempt_path(record)
             try:
+                if error := conversion_errors.get(str(attempt_path)):
+                    raise ValueError(error)
                 _require("termination" in record, "ledger start has no end")
                 raw = RawAttempt.read(attempt_path)
                 _require(raw.result["termination"] == record["termination"], "ledger and result termination differ")
@@ -199,8 +208,9 @@ def validate(
                 _require(len(raw.sandbox) == 1, "expected one sandbox inspection")
                 assert_isolated(raw.sandbox[0]["inspect"], benchmark, profile, raw.sandbox[0]["image_env"])
                 _trajectory(raw)
-                _requests(raw)
+                _requests(raw, converter.manifest)
                 _continuity(raw, sessions[session_id], converter)
+                accepted_ids.add(session_id)
             except SkipSession as skip:
                 if record is history[-1] and record["termination"] != "interrupted":
                     errors.append({"attempt": str(attempt_path.relative_to(run_dir)), "error": str(skip)})
@@ -219,16 +229,27 @@ def validate(
         )
         plans, replay = build_plans(ReplayOptions.from_config(cfg, run_dir.name))
         for session_id, error in replay["dropped"].items():
+            accepted_ids.discard(session_id)
             errors.append({"session_id": session_id, "error": error})
         for plan in plans:
             if plan.truncated and plan.meta["termination"] != "context_exhausted":
+                accepted_ids.discard(plan.session_id)
                 errors.append({"session_id": plan.session_id, "error": "unexpected replay truncation"})
             if any(turn.wait_source != "recorded" for turn in plan.turns):
+                accepted_ids.discard(plan.session_id)
                 errors.append({"session_id": plan.session_id, "error": "missing recorded wait"})
     else:
         errors.append({"error": "converted file contains no sessions"})
     if sessions.keys() != attempted_ids:
         errors.append({"error": "converted sessions differ from replayable closed attempts"})
-    report = {"n_sessions": len(sessions), "n_invalid": len(errors), "errors": errors, "replay": replay}
+    accepted_ids.difference_update(duplicate_ids)
+    accepted_plans = [plan for plan in plans if plan.session_id in accepted_ids]
+    report = {
+        "n_sessions": len(sessions),
+        "n_invalid": len(errors),
+        "accepted_session_ids": sorted({plan.session_id for plan in accepted_plans}),
+        "errors": errors,
+        "replay": replay,
+    }
     write_json(run_dir / "validation" / f"{benchmark}.json", report)
-    return report, plans
+    return report, accepted_plans

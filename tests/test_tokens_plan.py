@@ -8,7 +8,7 @@ from replayer.latency import LatencyModel
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
 from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER
-from traces.schema import load_sessions
+from traces.schema import Session, load_sessions
 
 pytestmark = pytest.mark.usefixtures("needs_tokenizer")
 
@@ -49,7 +49,9 @@ def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
         ids += tok.encode("ok")
         ids += tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))[0]
         messages.append({"role": "assistant", "content": "ok"})
-        messages += [{"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations]
+        messages += [
+            {"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations
+        ]
     full = tok.encode(tok.hf.apply_chat_template(messages, tools=s.tools, tokenize=False, add_generation_prompt=True))
     assert ids == full
 
@@ -83,7 +85,10 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
     s = sessions["fixture:swe-like"]
     full = plan_session(s, tok, lm, max_model_len=32768, margin=512)
     assert not full.truncated and len(full.turns) == len(s.turns)
-    assert full.total_tokens == len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns) + full.final_max_tokens
+    assert (
+        full.total_tokens
+        == len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns) + full.final_max_tokens
+    )
     # Budget that fits the first two turns only.
     two = len(full.initial_ids) + sum(t.max_tokens + len(t.segment_ids) for t in full.turns[:2]) + full.final_max_tokens
     cut = plan_session(s, tok, lm, max_model_len=two + 100, margin=100)
@@ -95,7 +100,8 @@ def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
 @pytest.fixture
 def qwen3_session(sessions):
     return sessions["fixture:swe-like"].model_copy(
-        deep=True, update={"chat_template_kwargs": {"enable_thinking": False}},
+        deep=True,
+        update={"chat_template_kwargs": {"enable_thinking": False}},
     )
 
 
@@ -107,9 +113,14 @@ def _qwen3_messages(session):
 
 
 def _qwen3_render(tok, messages):
-    return tok.encode(tok.hf.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False,
-    ))
+    return tok.encode(
+        tok.hf.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    )
 
 
 @pytest.mark.tokenizer
@@ -128,7 +139,7 @@ def test_qwen3_initial_prompt_nonthinking(qwen3_tokenizer, qwen3_session):
     ids = tok.initial_prompt_ids(qwen3_session)
     assert ids == _qwen3_render(tok, _qwen3_messages(qwen3_session))
     tail = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    assert ids[-len(tail):] == tail
+    assert ids[-len(tail) :] == tail
 
 
 @pytest.mark.tokenizer
@@ -141,7 +152,7 @@ def test_qwen3_user_role_segment_matches_live_suffix(qwen3_tokenizer, qwen3_sess
     for _ in range(3):
         messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": observation.output_text}]
         segment, _ = tok.observation_segment_ids([observation], ("s",))
-        assert _qwen3_render(tok, messages)[-len(segment):] == segment
+        assert _qwen3_render(tok, messages)[-len(segment) :] == segment
 
 
 @pytest.mark.tokenizer
@@ -172,10 +183,24 @@ def test_qwen3_format_error_drift(qwen3_tokenizer, qwen3_session):
     live = _qwen3_render(tok, [*messages, {"role": "user", "content": observation.output_text}])
     wrapper = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n" + malformed + "<|im_end|>\n")
     assert len(replay) - len(live) == len(wrapper)
-    assert live[-len(segment):] == segment
+    assert live[-len(segment) :] == segment
 
 
 @pytest.mark.tokenizer
 def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer):
     tok = qwen3_tokenizer
     assert tok.count_assistant_tokens("Hello there.") == len(tok.encode("Hello there."))
+
+
+@pytest.mark.parametrize(
+    ("update", "message"),
+    [
+        ({"chat_template_kwargs": {"tokenize": True}}, "cannot override replay options"),
+        ({"chat_template_kwargs": {"enable_thinking": "false"}}, "enable_thinking must be a boolean"),
+        ({"meta": {"tokenizer_revision": ["invalid"]}}, "tokenizer_revision must be a nonempty string"),
+    ],
+)
+def test_schema_rejects_unusable_replay_metadata(sessions, update, message):
+    session = sessions["fixture:swe-like"]
+    with pytest.raises(ValueError, match=message):
+        Session.model_validate(session.model_dump() | update)

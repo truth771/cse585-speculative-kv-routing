@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from traces.convert_base import SkipSession
 from traces.convert_minisweagent import MiniSweAgentConverter, RawAttempt
+from traces.schema import Session
 
 
 class SyntheticTokenizer:
     chat_template_kwargs = {"enable_thinking": False}
 
-    def count_text_tokens(self, text):
+    def count_text_tokens(self, text: str) -> int:
         return len(text.split())
 
-    def initial_prompt_ids(self, session):
+    def initial_prompt_ids(self, session: Session) -> list[int]:
         return [1] * session.initial_len_tokens
 
     def observation_segment_ids(self, observations, _key):
@@ -116,3 +118,38 @@ def test_skips_interrupted_attempt_without_trajectory(tmp_path):
     (tmp_path / "result.json").write_text('{"termination":"interrupted"}')
     with pytest.raises(SkipSession, match="interrupted"):
         RawAttempt.read(tmp_path)
+
+
+def test_conversion_reports_malformed_attempt_and_keeps_good_one(
+    converter: MiniSweAgentConverter, attempt: RawAttempt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "result.json").write_text("{")
+    good = tmp_path / "good"
+    read_attempt = RawAttempt.read
+    monkeypatch.setattr(RawAttempt, "read", lambda path: attempt if path == good else read_attempt(path))
+    monkeypatch.setattr(converter, "iter_raw", lambda _: iter([bad, good]))
+
+    output = tmp_path / "converted.jsonl"
+    report = converter.run([], output)
+    assert report.n_written == 1
+    assert set(report.invalid) == {str(bad)}
+    original = output.read_bytes()
+    converter.run([], output)
+    assert output.read_bytes() == original
+
+
+def test_conversion_preserves_previous_file_if_input_scan_aborts(
+    converter: MiniSweAgentConverter, attempt: RawAttempt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_input(_):
+        yield attempt
+        raise ValueError("unreadable ledger")
+
+    output = tmp_path / "converted.jsonl"
+    output.write_text("previous\n")
+    monkeypatch.setattr(converter, "iter_raw", broken_input)
+    with pytest.raises(ValueError, match="unreadable ledger"):
+        converter.run([], output)
+    assert output.read_text() == "previous\n"

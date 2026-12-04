@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from tempfile import TemporaryDirectory
+from typing import Any
 
 from traces.schema import Session, write_sessions
 
@@ -27,6 +29,7 @@ class ConversionReport:
     n_written: int = 0
     n_skipped: int = 0
     skip_reasons: dict[str, int] = field(default_factory=dict)
+    invalid: dict[str, str] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.n_skipped += 1
@@ -35,6 +38,10 @@ class ConversionReport:
 
 class SkipSession(Exception):
     """Raise from ``convert_one`` to skip a raw record with a reason."""
+
+
+class InvalidSession(ValueError):
+    """Identify a malformed raw record without aborting the conversion."""
 
 
 class Converter(ABC):
@@ -63,6 +70,7 @@ class Converter(ABC):
         """Convert one raw record. Raise SkipSession(reason) to drop it."""
 
     def run(self, inputs: list[Path], out_path: Path) -> ConversionReport:
+        """Publish a complete JSONL and report skipped and malformed records."""
         report = ConversionReport(source=self.source, tokenizer=self.tokenizer_name)
 
         def sessions() -> Iterator[Session]:
@@ -72,8 +80,16 @@ class Converter(ABC):
                     yield self.convert_one(raw)
                 except SkipSession as e:
                     report.skip(str(e) or "unspecified")
+                except InvalidSession as e:
+                    report.invalid[str(raw)] = str(e)
 
-        report.n_written = write_sessions(out_path, sessions())
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         report_path = out_path.with_suffix(".report.json")
-        report_path.write_text(json.dumps(asdict(report), indent=2) + "\n")
+        with TemporaryDirectory(dir=out_path.parent) as directory:
+            candidate = Path(directory) / out_path.name
+            diagnostic = Path(directory) / report_path.name
+            report.n_written = write_sessions(candidate, sessions())
+            diagnostic.write_text(json.dumps(asdict(report), indent=2) + "\n")
+            candidate.replace(out_path)
+            diagnostic.replace(report_path)
         return report

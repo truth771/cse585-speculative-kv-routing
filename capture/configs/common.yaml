@@ -2,7 +2,6 @@ agent:
   cost_limit: 0
 model:
   model_class: capture.instrumented.InstrumentedTextModel
-  model_name: hosted_vllm/Qwen/Qwen3-1.7B
   cost_tracking: ignore_errors
   observation_template: |
     {% if output.exception_info -%}

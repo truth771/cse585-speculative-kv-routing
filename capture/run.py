@@ -34,10 +34,9 @@ import httpx
 import yaml
 from minisweagent.models.litellm_textbased_model import LitellmTextbasedModel
 
-from capture.attempt import merged_config, run_attempt
+from capture.attempt import merged_config, request_sampling, run_attempt
 from capture.coverage import report as coverage_report
 from capture.instrumented import (
-    SAMPLING,
     TEMPLATE_KWARGS,
     AttemptEvents,
     InstrumentedDockerEnvironment,
@@ -45,7 +44,16 @@ from capture.instrumented import (
 )
 from capture.ledger import Ledger, write_json
 from capture.pins import input_root, verify
-from capture.sandbox import assert_isolated, docker, ensure_retrieval, image_ids, retrieval, run_args, swe_image
+from capture.sandbox import (
+    NETWORK,
+    assert_isolated,
+    docker,
+    ensure_retrieval,
+    image_ids,
+    retrieval,
+    run_args,
+    swe_image,
+)
 from capture.tasks import BCP, BENCHMARKS, SWE, Task, freeze, load_prompts, serialize
 from capture.validate import validate
 from common.config import REPO_ROOT
@@ -154,7 +162,7 @@ def _server(run_dir: Path, inputs: dict[str, Any], port: int) -> Iterator[str]:
                     "version": inputs["pins"]["vllm_version"],
                     "models": models,
                     "startup_engine_config": startup,
-                    "sampling": SAMPLING,
+                    "sampling": request_sampling(inputs["pins"]),
                 },
             )
             yield api_base
@@ -233,7 +241,7 @@ def _freeze_tasks(
     frozen = {}
     for benchmark in BENCHMARKS:
         path = run_dir / "tasks" / f"{benchmark}.json"
-        if resume and path.exists():
+        if resume:
             frozen[benchmark] = [Task(**row) for row in json.loads(path.read_text())]
             continue
         tasks = freeze(benchmark, prompts[benchmark], inputs["pins"]["salt"])
@@ -375,8 +383,8 @@ def _summarize(
 ) -> dict[str, Any]:
     run_dir = ledger.root
     converter = MiniSweAgentConverter(run_dir, benchmark)
-    converter.run([run_dir], run_dir / "converted" / f"{benchmark}.jsonl")
-    acceptance, plans = validate(run_dir, benchmark, ledger, profile, converter)
+    conversion = converter.run([run_dir], run_dir / "converted" / f"{benchmark}.jsonl")
+    acceptance, plans = validate(run_dir, benchmark, ledger, profile, converter, conversion.invalid)
     coverage = coverage_report(run_dir, benchmark, plans)
     return (
         identity
@@ -483,18 +491,15 @@ def _stages(
 
 
 def _manifest(
-    ledger: Ledger,
+    run_dir: Path,
     profile: dict[str, Any],
     profile_path: Path,
     inputs: dict[str, Any],
     images: dict[str, str],
-    configs: dict[str, Any],
-    host: dict[str, Any],
-) -> None:
-    run_dir = ledger.root
+) -> dict[str, Any]:
     paths = sorted(
         path
-        for directory in ("capture", "traces", "replayer")
+        for directory in ("capture", "traces", "replayer", "common", "deploy")
         for path in (REPO_ROOT / directory).rglob("*")
         if path.is_file()
         and "__pycache__" not in path.parts
@@ -505,7 +510,7 @@ def _manifest(
     code_hash = hashlib.sha256()
     for path in paths:
         code_hash.update(f"{path.relative_to(REPO_ROOT)} {sha256_file(path)}\n".encode())
-    manifest = {
+    return {
         "run_id": run_dir.name,
         "host_label": profile["host_label"],
         "profile_sha256": sha256_file(profile_path),
@@ -515,14 +520,19 @@ def _manifest(
         "input_sha256": inputs["sha256"],
         "images": images,
         "task_list_sha256": {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in BENCHMARKS},
-        "sampling": SAMPLING,
+        "sampling": request_sampling(inputs["pins"]),
         "chat_template_kwargs": TEMPLATE_KWARGS,
         "uv_lock_sha256": sha256_file(REPO_ROOT / "uv.lock"),
     }
-    path = run_dir / "manifest.json"
-    if path.exists() and json.loads(path.read_text()) != manifest:
+
+
+def _verify_resume(run_dir: Path, manifest: dict[str, Any]) -> None:
+    if json.loads((run_dir / "manifest.json").read_text()) != manifest:
         raise ValueError("run pins, profile, source or images changed since capture started")
-    write_json(path, manifest)
+
+
+def _write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[str, Any], host: dict[str, Any]) -> None:
+    write_json(run_dir / "manifest.json", manifest)
     write_json(run_dir / "env.json", capture_environment() | host | {"git_commit": manifest["git_commit"]})
     for benchmark, config in configs.items():
         target = run_dir / "configs" / f"{benchmark}.yaml"
@@ -535,19 +545,81 @@ def _archive(run_dir: Path, host_label: str) -> Path:
     files = sorted(
         path
         for path in run_dir.rglob("*")
-        if path.is_file() and path != sums and path.name != "run.lock" and not path.name.endswith(".tmp")
+        if path.is_file()
+        and path != sums
+        and path.name not in {"run.lock", "archive_status.json"}
+        and not path.name.endswith(".tmp")
     )
     sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
     archive = run_dir.parent / f"cse585-traces-{host_label}-{run_dir.name}.tar.zst"
     tmp = archive.with_suffix(".tmp")
-    subprocess.run(
-        ["tar", "--zstd", "-cf", str(tmp), "-C", str(run_dir), "-T", "-"],
-        input="".join(f"{path.relative_to(run_dir)}\n" for path in [*files, sums]),
-        text=True,
-        check=True,
-    )
-    tmp.replace(archive)
+    try:
+        subprocess.run(
+            ["tar", "--zstd", "-cf", str(tmp), "-C", str(run_dir), "-T", "-"],
+            input="".join(f"{path.relative_to(run_dir)}\n" for path in [*files, sums]),
+            text=True,
+            check=True,
+        )
+        tmp.replace(archive)
+    finally:
+        tmp.unlink(missing_ok=True)
     return archive
+
+
+def _finish(
+    run_dir: Path, host_label: str, outcome: dict[str, Any], capture_error: BaseException | None = None
+) -> None:
+    write_json(run_dir / "status.json", outcome)
+    path = run_dir / "archive_status.json"
+    write_json(path, {"status": "packing"})
+    try:
+        archive = _archive(run_dir, host_label)
+    except (OSError, subprocess.SubprocessError) as error:
+        write_json(path, {"status": "failed", "error": str(error)})
+        if capture_error is None:
+            raise
+        capture_error.add_note(f"Archive publication failed: {error}")
+    else:
+        write_json(path, {"status": "published", "archive": archive.name})
+        print(archive, flush=True)
+
+
+def _load_profile(path: Path) -> dict[str, Any]:
+    profile = yaml.safe_load(path.read_text())
+    if not isinstance(profile, dict):
+        raise ValueError("capture profile must be a mapping")
+    positive = (
+        "vllm_port",
+        "concurrency",
+        "sandbox_cpus",
+        "sandbox_gib",
+        "retrieval_cpus",
+        "retrieval_gib",
+    )
+    for key in positive:
+        value = profile.get(key)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    for key in ("reserve_cpus", "reserve_gib"):
+        value = profile.get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{key} must be a nonnegative integer")
+    if profile["vllm_port"] > 65535:
+        raise ValueError("vllm_port must be at most 65535")
+    host = profile.get("host_label")
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        raise ValueError("host_label must be a safe path component")
+    root = profile.get("capture_root")
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise ValueError("capture_root must be an absolute path")
+    budgets = profile.get("stage_budget_s")
+    if not isinstance(budgets, dict) or any(
+        type(budgets.get(stage)) is not int or budgets[stage] < 1 for stage in STAGES
+    ):
+        raise ValueError("stage_budget_s must give each stage a positive integer budget")
+    if profile.get("networks") != {SWE: "bridge", BCP: NETWORK}:
+        raise ValueError("networks must use bridge for SWE-bench and the internal network for BrowseComp-Plus")
+    return profile
 
 
 def main() -> None:
@@ -561,7 +633,10 @@ def main() -> None:
     ids.add_argument("--resume")
     parser.add_argument("--until", choices=STAGES, default="expansion")
     args = parser.parse_args()
-    profile = yaml.safe_load(args.profile.read_text())
+    try:
+        profile = _load_profile(args.profile)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(str(error))
     run_id = args.resume or args.run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id):
         parser.error("run ID must be a safe path component")
@@ -572,24 +647,34 @@ def main() -> None:
     run_dir = root / profile["host_label"] / run_id
     if args.resume and not run_dir.is_dir():
         parser.error(f"run directory does not exist: {run_dir}")
-    if not args.resume and run_dir.exists():
-        parser.error(f"run directory already exists: {run_dir}; use --resume")
     owner = f"{profile['host_label']}-{run_id}"
     with HOST_LOCK.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("agent-box lock is held by another task") from None
-        with Ledger(run_dir, resume=bool(args.resume)) as ledger:
-            try:
-                host = _host_preflight(profile)
-                inputs = verify(input_root(root))
-                images = image_ids()
-                prompts = load_prompts(inputs["paths"])
-                tasks = _freeze_tasks(run_dir, prompts, inputs, images, bool(args.resume))
-                configs = {name: merged_config(name) for name in BENCHMARKS}
-                _manifest(ledger, profile, args.profile, inputs, images, configs, host)
+        if not args.resume and run_dir.exists():
+            parser.error(f"run directory already exists: {run_dir}; use --resume")
+        try:
+            host = _host_preflight(profile)
+            inputs = verify(input_root(root))
+            images = image_ids()
+            prompts = load_prompts(inputs["paths"])
+            tasks = _freeze_tasks(run_dir, prompts, inputs, images, bool(args.resume))
+            configs = {name: merged_config(name, inputs["pins"]) for name in BENCHMARKS}
+            manifest = _manifest(run_dir, profile, args.profile, inputs, images)
+        except Exception as error:
+            if not args.resume:
+                write_json(run_dir / "status.json", {"status": "failed", "error": str(error)})
+            raise
 
+        with Ledger(
+            run_dir, resume=bool(args.resume), verify_resume=lambda: _verify_resume(run_dir, manifest)
+        ) as ledger:
+            write_json(run_dir / "status.json", {"status": "running", "until": args.until})
+            write_json(run_dir / "archive_status.json", {"status": "pending"})
+            try:
+                _write_run_metadata(run_dir, manifest, configs, host)
                 try:
                     with _server(run_dir, inputs, profile["vllm_port"]) as api_base:
                         _probe_model(run_dir / "preflight" / "model.jsonl", api_base, configs[SWE], parity=True)
@@ -622,14 +707,14 @@ def main() -> None:
                         time.sleep(1)
                     if _compute_processes() or docker("ps", "-q").strip():
                         raise RuntimeError("capture cleanup did not leave agent-box idle")
+            except KeyboardInterrupt as error:
+                _finish(run_dir, profile["host_label"], {"status": "interrupted", "until": args.until}, error)
+                raise
             except Exception as error:
-                write_json(run_dir / "status.json", {"status": "failed", "error": str(error)})
-                if (run_dir / "manifest.json").exists():
-                    _archive(run_dir, profile["host_label"])
+                _finish(run_dir, profile["host_label"], {"status": "failed", "error": str(error)}, error)
                 raise
             else:
-                write_json(run_dir / "status.json", {"status": "complete", "until": args.until})
-                print(_archive(run_dir, profile["host_label"]), flush=True)
+                _finish(run_dir, profile["host_label"], {"status": "complete", "until": args.until})
 
 
 if __name__ == "__main__":
