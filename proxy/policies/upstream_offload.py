@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from proxy.policies.base import Policy, RoutePlan, ValidatedRequest, initial_route, offload
-from proxy.session import SessionState
 
 
 class UpstreamOffload(Policy):
@@ -11,6 +10,6 @@ class UpstreamOffload(Policy):
 
     name = "upstream_offload"
 
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+    def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the upstream route without consuming a handle."""
         return initial_route(req) or offload(req)

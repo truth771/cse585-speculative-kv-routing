@@ -112,6 +112,8 @@ If P omits `kv_transfer_params`, upstream forwards the original P-bound transfer
 
 [`proxy/server.py`](../proxy/server.py) owns validation for the `agentic` object and tool and session-end events. Stateful requests use token-ID prompts with one choice, no prompt echo, and returned token IDs. The server checks turn ordering and token counts and strips metadata before forwarding. Requests without `agentic`, including chat, are stateless. The extended proxy uses one P/D pair and adds `x-agentic-route` and `x-agentic-request-id` response headers.
 
+If a decode stream is malformed or incomplete after HTTP 200, the proxy sends an SSE event with an `error` field instead of `[DONE]`. The replayer treats the request as failed, and the proxy does not commit its prefix.
+
 ### Parity definition
 
 Parity covers normalized traffic for valid `/v1/completions` requests, not every upstream endpoint or error path. [`tests/test_parity.py`](../tests/test_parity.py) drives both proxies with the same scripted multi-turn sequence, streaming and non-streaming. It sends `conversation_id` to the reference and `agentic` to the extended proxy, then compares what each mock worker and client receive.
@@ -184,14 +186,14 @@ class Policy(ABC):
     name: ClassVar[str]
 
     @abstractmethod
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
-        """Return the route for one completion request. Must not mutate session."""
+    def route(self, req: ValidatedRequest) -> RoutePlan:
+        """Return the route for one completion request."""
 
-    def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
+    def decide_staging(self, event: ToolEvent) -> StageDecision:
         """Return whether to stage this turn. Default: StageDecision.no("policy")."""
 ```
 
-`ValidatedRequest` carries `n`, `m_h`, `m_r`, `b`, the request kind, the handle state and the staging record state. `ToolEvent` carries the validated event; its `oracle` field is `None` for every policy except `oracle`. `StageDecision` carries the decision, a reason code, the warm-up mode and the predictor outputs used.
+`ValidatedRequest` and `ToolEvent` are immutable snapshots. Policies cannot access the live session. `ValidatedRequest` carries `n`, `m_h`, `m_r`, `b`, the request kind, the handle state and the staging record state. `ToolEvent` carries the validated event; its `oracle` field is `None` for every policy except `oracle`. `StageDecision` carries the decision, a reason code, the warm-up mode and the predictor outputs used.
 
 ## Predictor
 
@@ -210,7 +212,7 @@ The predictor applies Continuum's (arXiv 2511.02230) per-tool online history, ca
 - **BrowseComp-Plus.** Use the tool name: `search` or `get_document`.
 - **Non-tool observations.** `scaffold` and `user` observations get no key.
 
-Every rule has a unit test with a real command from captured traces.
+Unit tests cover each category rule with synthetic observations.
 
 ### History and estimate
 
@@ -278,7 +280,7 @@ Warm-up request body:
 - `model`, and `cache_salt` if the session's requests carry one;
 - `prompt`: the stored prefix, which is the last prompt plus the generated token IDs captured from D's stream;
 - `max_tokens: 1`, `stream: false`, `temperature: 0`;
-- `X-Request-Id: stage-<session>-<turn>-<uuid>`;
+- `X-Request-Id: stage-<uuid>`; use the structured staging record to look up the session and turn.
 - `kv_transfer_params` by `staging.mode`:
   - `pull`: D's handle with `do_remote_decode=True` and `do_remote_prefill=False`. P pulls `m_h` from D and recomputes `m_r`.
   - `recompute`: none. P recomputes the whole missing prefix. Results are labeled `recompute`.

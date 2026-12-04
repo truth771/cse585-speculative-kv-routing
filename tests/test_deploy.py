@@ -1,3 +1,5 @@
+"""Verify deployment configuration, launch commands, and dry-run validation."""
+
 from __future__ import annotations
 
 import json
@@ -9,10 +11,11 @@ from typing import Any
 import pytest
 import yaml
 
-from common.config import apply_overrides, load_config
+from common.config import REPO_ROOT, apply_overrides, load_config
 from deploy import launch
 from deploy.capture_env import capture, read_lock, read_model_pin
-from deploy.run import check_policy_deployment, main
+from deploy.run import main
+from proxy.server import create_app
 from replayer.latency import PlaceholderError
 from tests.conftest import FIXTURES
 
@@ -39,8 +42,13 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles():
         assert kv["kv_load_failure_policy"] == "fail"
         assert kv["kv_connector_extra_config"]["bidirectional_kv_xfer"] is True
     # Identical serving knobs on both instances.
-    for flag in ("--max-num-batched-tokens", "--block-size", "--gpu-memory-utilization", "--generation-config",
-                 "--max-model-len"):
+    for flag in (
+        "--max-num-batched-tokens",
+        "--block-size",
+        "--gpu-memory-utilization",
+        "--generation-config",
+        "--max-model-len",
+    ):
         assert _args_after(p_argv, flag) == _args_after(d_argv, flag)
     assert "--enable-prompt-tokens-details" in p_argv and "--enable-per-request-metrics" in d_argv
 
@@ -59,13 +67,17 @@ def test_gpu_index_beyond_allocation_is_an_error():
         launch.serve_command(cfg, "D", cfg["deployments"]["pd"]["instances"]["D"], ["0"])
 
 
-def test_overrides_parse_yaml_scalars():
-    cfg = apply_overrides({"replay": {"rate": None}}, ["replay.rate=0.25", "replay.mode=closed", "proxy.load_log_s=2"])
+def test_overrides_parse_yaml_scalars() -> None:
+    cfg = apply_overrides(
+        {"replay": {"rate": None}},
+        ["replay.rate=0.25", "replay.mode=closed", "replay.ignore_eos=true", "proxy.load_log_s=2"],
+    )
     assert cfg["replay"]["rate"] == 0.25 and cfg["replay"]["mode"] == "closed"
+    assert cfg["replay"]["ignore_eos"] is True
     assert cfg["proxy"]["load_log_s"] == 2
 
 
-def test_start_proxy_uses_run_config_and_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_start_proxy_uses_run_config_and_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(load_config(overrides=["proxy.port=8123", "proxy.policy=decode_inline"])))
 
@@ -83,6 +95,40 @@ def test_start_proxy_uses_run_config_and_decision_log(tmp_path: Path, monkeypatc
     assert json.loads((tmp_path / "pids.json").read_text()) == {"proxy": 1234}
 
 
+def test_proxy_is_stopped_if_pid_registration_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(load_config()))
+    registry = tmp_path / "pids.json"
+    registry.write_text('{"P": 100}')
+    proc = SimpleNamespace(pid=1234)
+    stopped: list[launch.Launched] = []
+
+    def fail_registration(source: Path, destination: Path) -> None:
+        assert json.loads(source.read_text()) == {"P": 100, "proxy": 1234}
+        assert destination == registry
+        raise OSError("pid registry unavailable")
+
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(Path, "replace", fail_registration)
+    monkeypatch.setattr(launch, "stop", stopped.extend)
+
+    with pytest.raises(OSError, match="pid registry unavailable"):
+        launch.start_proxy(config_path, tmp_path, "test")
+
+    assert [proxy.proc for proxy in stopped] == [proc]
+    assert json.loads(registry.read_text()) == {"P": 100}
+
+
+def test_invalid_pid_registry_prevents_proxy_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(load_config()))
+    (tmp_path / "pids.json").write_text("[]")
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("proxy must not start"))
+
+    with pytest.raises(ValueError, match="mapping of instance names to positive process IDs"):
+        launch.start_proxy(config_path, tmp_path, "test")
+
+
 def test_profiles_select_the_model():
     assert load_config(overrides=["profile=dev"])["model"]["name"] == "Qwen/Qwen2.5-0.5B-Instruct"
     assert load_config(overrides=["profile=prod"])["model"]["name"] == "Qwen/Qwen2.5-7B-Instruct"
@@ -94,20 +140,41 @@ def test_capture_env_never_needs_a_gpu(tmp_path):
     assert set(info["packages"]) == set(read_lock())
 
 
+@pytest.mark.tokenizer
 @pytest.mark.usefixtures("needs_tokenizer")
-def test_run_dry_run_fails_fast_on_latency_placeholders(capsys):
+def test_run_dry_run_fails_fast_on_latency_placeholders() -> None:
     """The parallel fixture has no recorded latency; the shipped latency.yaml
     is all placeholders, so planning must fail before anything launches."""
     with pytest.raises(PlaceholderError):
-        main(["--deployment", "pd", "--policy", "upstream_offload", "--sessions", str(FIXTURES),
-              "--set", "replay.num_sessions=3", "--dry-run"])
+        main(
+            [
+                "--deployment",
+                "pd",
+                "--policy",
+                "upstream_offload",
+                "--sessions",
+                str(FIXTURES),
+                "--set",
+                "replay.num_sessions=3",
+                "--dry-run",
+            ]
+        )
 
 
-def test_policy_deployment_mismatch_is_rejected():
-    with pytest.raises(SystemExit, match="needs the pd deployment"):
-        check_policy_deployment(load_config(overrides=["deployment=single", "proxy.policy=upstream_offload"]))
-    with pytest.raises(SystemExit, match="unknown policy"):
-        check_policy_deployment(load_config(overrides=["deployment=pd", "proxy.policy=invalid"]))
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--deployment", "single"], "requires exactly one kv_producer and one kv_consumer"),
+        (["--policy", "invalid"], "unknown policy"),
+        (["--set", "proxy.policy=[]"], "Input should be a valid string"),
+    ],
+)
+def test_dry_run_reports_proxy_config_errors(args: list[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--dry-run", *args])
+
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
 
 
 def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -122,10 +189,13 @@ def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys:
     "policy", ["upstream_offload", "decode_inline", "reactive", "predictive", "stage_always", "oracle"]
 )
 def test_proxy_policies_use_pd(policy: str) -> None:
-    check_policy_deployment(load_config(overrides=["deployment=pd", f"proxy.policy={policy}"]))
+    thresholds = REPO_ROOT / "tests" / "fixtures" / "staging_thresholds.yaml"
+    cfg = load_config(overrides=["deployment=pd", f"proxy.policy={policy}", f"cost.thresholds_file={thresholds}"])
+
+    create_app(cfg)
 
 
-def test_model_overrides_win_over_profile(tmp_path):
+def test_model_overrides_win_over_profile(tmp_path: Path) -> None:
     cfg = load_config(overrides=["profile=prod", "model.max_model_len=4096"])
     assert cfg["model"]["max_model_len"] == 4096 and cfg["model"]["name"] == "Qwen/Qwen2.5-7B-Instruct"
     # A run's saved config keeps the override when reloaded by the proxy.

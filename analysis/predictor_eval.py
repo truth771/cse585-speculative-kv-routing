@@ -25,23 +25,11 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Literal
 
-from analysis._predictor_traces import (
-    DEFAULT_REPLAY_SETTINGS,
-    ReplaySettings,
-    ReplayTurn,
-    add_replay_options,
-    planner_provenance,
-    replay_settings,
-    replay_turns,
-)
-from analysis.predictor_split import DEFAULT_SPLIT_ROOT, partition_sessions
-from common.config import load_config, resolve_path
-from common.util import read_jsonl, sha256_file
-from proxy.category import BENCHMARKS
-from proxy.cost import CostModel
-from proxy.predictor import Predictor
+from analysis import _predictor_traces, predictor_split
+from common import config, util
+from proxy import category, cost, predictor
 
-_CONFIG = load_config()
+_CONFIG = config.load_config()
 _DEFAULT_MIN_HISTORY = _CONFIG["predictor"]["min_history"]
 _DEFAULT_P_LONG = _CONFIG["predictor"]["default_p_long"]
 _DEFAULT_LATENCY_SCALE = _CONFIG["replay"]["latency_scale"]
@@ -91,11 +79,11 @@ class _Score:
     wait_cover_probability: float
 
 
-def _point(cost: CostModel, b: int, scenario: Scenario) -> _Point:
+def _point(model: cost.CostModel, b: int, scenario: Scenario) -> _Point:
     m_h, m_r = scenario.m_h, scenario.m_r
-    l_star_0_tokens, _ = cost.final_thresholds(b, m_h, m_r)
-    t_stage_s, c_waste_s = cost.staging_cost(b, m_h, m_r, mode=scenario.mode)
-    t_miss_s, _ = cost.staging_cost(b, m_h, m_r, mode="pull")
+    l_star_0_tokens, _ = model.final_thresholds(b, m_h, m_r)
+    t_stage_s, c_waste_s = model.staging_cost(b, m_h, m_r, mode=scenario.mode)
+    t_miss_s, _ = model.staging_cost(b, m_h, m_r, mode="pull")
     if t_miss_s <= 0 or t_stage_s <= 0:
         raise ValueError(f"{scenario}: the published costs give no positive missing-prefix time")
     # A full wait hides the unstaged missing-prefix time, which can differ
@@ -113,7 +101,9 @@ def _curve(scores: list[_Score], n_long: int, operating_point: float) -> list[di
     for score in scores:
         bins[score.p_long][0] += 1
         bins[score.p_long][1] += score.is_long
-    n_positive = n_true_positive = 0
+
+    n_positive = 0
+    n_true_positive = 0
     points = []
     for threshold in sorted(bins.keys() | {0.0, 1.0, operating_point}, reverse=True):
         n_at_threshold, n_long_at_threshold = bins[threshold]
@@ -151,8 +141,8 @@ def _metrics(scores: list[_Score], operating_point: float) -> dict[str, Any]:
 
 
 def _score_turns(
-    turns: list[ReplayTurn],
-    predictor: Predictor,
+    turns: list[_predictor_traces.ReplayTurn],
+    estimator: predictor.Predictor,
     point: _Point,
     latency_scale: float,
     t_pred_s: float,
@@ -163,7 +153,7 @@ def _score_turns(
     for turn in turns:
         categories = dict.fromkeys(category for category in turn.categories if category is not None)
         if categories:
-            estimate = predictor.predict(turn.categories, point.l_star_0_tokens)
+            estimate = estimator.predict(turn.categories, point.l_star_0_tokens)
             waits = estimate.waits_s
             score = _Score(
                 estimate.p_long,
@@ -174,37 +164,41 @@ def _score_turns(
                 _ratio(sum(wait_s >= needed_wait_s for wait_s in waits), len(waits)) or 0.0,
             )
             scores.append(score)
-            for category in categories:
-                by_category[category].append(score)
-        predictor.update(turn.categories, turn.lengths, turn.wait_s * latency_scale)
+            for key in categories:
+                by_category[key].append(score)
+
+        estimator.update(turn.categories, turn.lengths, turn.wait_s * latency_scale)
     return scores, by_category
 
 
 def _inputs(
-    traces: dict[str, Path], split_root: Path, settings: ReplaySettings
-) -> tuple[dict[str, list[ReplayTurn]], dict[str, Path], dict[str, Any]]:
+    traces: dict[str, Path],
+    manifests: dict[str, Path],
+    histories: dict[str, Path],
+    settings: _predictor_traces.ReplaySettings,
+) -> tuple[dict[str, list[_predictor_traces.ReplayTurn]], dict[str, Any]]:
     eval_sessions = {}
-    histories = {}
     inputs = {}
-    for benchmark in BENCHMARKS:
+    for benchmark in category.BENCHMARKS:
         trace = traces[benchmark]
-        folder = split_root / benchmark
-        history_file = folder / "history.jsonl"
-        split_file = folder / "split.json"
-        split, sessions = partition_sessions(trace, benchmark)
+        history_file = histories[benchmark]
+        split_file = manifests[benchmark]
+        split, sessions = predictor_split.partition_sessions(trace, benchmark)
         persisted = json.loads(split_file.read_text(encoding="utf-8"))
         if not isinstance(persisted, dict) or any(persisted.get(key) != value for key, value in split.items()):
             raise ValueError(f"{split_file}: split does not match the trace and hash rule")
-        planner = planner_provenance(sessions, settings)
+
+        planner = _predictor_traces.planner_provenance(sessions, settings)
         if persisted.get("planner") != planner:
             raise ValueError(
                 f"{split_file}: planner provenance does not match the evaluation inputs; "
                 "use the split's replay settings and resources or regenerate the split"
             )
-        history_sha256 = sha256_file(history_file)
+
+        history_sha256 = util.sha256_file(history_file)
         if persisted.get("history_sha256") != history_sha256:
             raise ValueError(f"{history_file}: history digest does not match {split_file}; regenerate the split")
-        rows = read_jsonl(history_file)
+        rows = util.read_jsonl(history_file)
         try:
             header = next(rows, None)
         finally:
@@ -216,9 +210,9 @@ def _inputs(
             or header.get("train_session_ids") != split["train"]
         ):
             raise ValueError(f"{history_file}: history header does not match the training split")
+
         eval_ids = set(split["eval"])
         eval_sessions[benchmark] = [s for s in sessions if s.session_id in eval_ids]
-        histories[benchmark] = history_file
         inputs[benchmark] = {
             "traces_file": str(trace),
             "source_sha256": split["source_sha256"],
@@ -228,10 +222,12 @@ def _inputs(
             "planner": planner,
             "n_eval_sessions": len(eval_ids),
         }
+
     turns = {
-        benchmark: list(replay_turns(benchmark, sessions, settings)) for benchmark, sessions in eval_sessions.items()
+        benchmark: list(_predictor_traces.replay_turns(sessions, settings))
+        for benchmark, sessions in eval_sessions.items()
     }
-    return turns, histories, inputs
+    return turns, inputs
 
 
 def evaluate(
@@ -240,7 +236,7 @@ def evaluate(
     split_root: Path,
     output_dir: Path,
     *,
-    settings: ReplaySettings = DEFAULT_REPLAY_SETTINGS,
+    settings: _predictor_traces.ReplaySettings = _predictor_traces.DEFAULT_REPLAY_SETTINGS,
     scenarios: tuple[Scenario, ...] = DEFAULT_SCENARIOS,
     min_history: int = _DEFAULT_MIN_HISTORY,
     default_p_long: float = _DEFAULT_P_LONG,
@@ -271,44 +267,52 @@ def evaluate(
         The report written to ``report.json``.
 
     Raises:
-        ValueError: If a split, history, threshold table, or evaluation setting is invalid.
+        ValueError: If inputs are invalid or an output path conflicts.
     """
-    if set(traces) != set(BENCHMARKS):
+    if set(traces) != set(category.BENCHMARKS):
         raise ValueError("evaluation needs traces for both benchmarks")
     if any(not math.isfinite(n) or n < 0 for n in (latency_scale, t_pred_s)):
         raise ValueError("latency_scale and t_pred_s must be finite and nonnegative")
     if not scenarios or len({scenario.mode for scenario in scenarios}) != len(scenarios):
         raise ValueError("provide at least one staging scenario, with each mode at most once")
 
-    cost = CostModel.load(thresholds_file)
-    turns, histories, inputs = _inputs(traces, split_root, settings)
+    manifests = {benchmark: split_root / benchmark / "split.json" for benchmark in category.BENCHMARKS}
+    histories = {benchmark: split_root / benchmark / "history.jsonl" for benchmark in category.BENCHMARKS}
+    report_file = output_dir / "report.json"
+    category_file = output_dir / "per_category.csv"
+    _predictor_traces.validate_output_paths(
+        [report_file, category_file],
+        [*traces.values(), thresholds_file, *manifests.values(), *histories.values(), *settings.resource_paths()],
+    )
+
+    model = cost.CostModel.load(thresholds_file)
+    turns, inputs = _inputs(traces, manifests, histories, settings)
 
     results = []
-    for b in cost.batch_sizes:
+    for b in model.batch_sizes:
         for scenario in scenarios:
-            point = _point(cost, b, scenario)
+            point = _point(model, b, scenario)
             for configuration in ("in_domain", "cross_workload", "cold_start"):
                 pooled = []
                 by_benchmark = {}
-                for benchmark in BENCHMARKS:
+                for benchmark in category.BENCHMARKS:
                     preload = None
                     if configuration == "in_domain":
                         preload = benchmark
                     elif configuration == "cross_workload":
-                        preload = next(other for other in BENCHMARKS if other != benchmark)
+                        preload = next(other for other in category.BENCHMARKS if other != benchmark)
 
-                    predictor = Predictor(min_history, default_p_long)
+                    estimator = predictor.Predictor(min_history, default_p_long)
                     if preload is not None:
-                        predictor.preload(histories[preload], latency_scale)
+                        estimator.preload(histories[preload], latency_scale)
 
-                    scores, by_category = _score_turns(turns[benchmark], predictor, point, latency_scale, t_pred_s)
+                    scores, by_category = _score_turns(turns[benchmark], estimator, point, latency_scale, t_pred_s)
                     pooled.extend(scores)
                     by_benchmark[benchmark] = {
                         "preload_benchmark": preload,
                         "overall": _metrics(scores, point.p_threshold),
                         "per_category": {
-                            category: _metrics(group, point.p_threshold)
-                            for category, group in sorted(by_category.items())
+                            key: _metrics(group, point.p_threshold) for key, group in sorted(by_category.items())
                         },
                     }
 
@@ -328,7 +332,7 @@ def evaluate(
 
     report = {
         "thresholds_file": str(thresholds_file),
-        "thresholds_sha256": sha256_file(thresholds_file),
+        "thresholds_sha256": util.sha256_file(thresholds_file),
         "inputs": inputs,
         "replay": {key: str(value) if isinstance(value, Path) else value for key, value in asdict(settings).items()},
         "latency_scale": latency_scale,
@@ -337,15 +341,15 @@ def evaluate(
         "default_p_long": default_p_long,
         "results": results,
     }
-    _write_report(output_dir, report)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_category_report(category_file, results)
+    _predictor_traces.validate_output_paths([report_file], [category_file])
+    report_file.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return report
 
 
-def _write_report(output_dir: Path, report: dict[str, Any]) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-    with (output_dir / "per_category.csv").open("w", encoding="utf-8", newline="") as stream:
+def _write_category_report(category_file: Path, results: list[dict[str, Any]]) -> None:
+    with category_file.open("w", encoding="utf-8", newline="") as stream:
         fields = (
             "b",
             "mode",
@@ -363,7 +367,7 @@ def _write_report(output_dir: Path, report: dict[str, Any]) -> None:
         writer = csv.DictWriter(stream, fieldnames=[*fields, *category_fields, *metric_fields])
         writer.writeheader()
 
-        for result in report["results"]:
+        for result in results:
             keys = {key: result[key] for key in fields}
             for benchmark, groups in result["by_benchmark"].items():
                 for category, metrics in groups["per_category"].items():
@@ -384,8 +388,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", required=True)
     parser.add_argument("--swebench-traces", type=Path, required=True)
     parser.add_argument("--browsecomp-traces", type=Path, required=True)
-    parser.add_argument("--thresholds", type=Path, default=resolve_path(_CONFIG["cost"]["thresholds_file"]))
-    parser.add_argument("--split-root", type=Path, default=DEFAULT_SPLIT_ROOT)
+    parser.add_argument("--thresholds", type=Path, default=config.resolve_path(_CONFIG["cost"]["thresholds_file"]))
+    parser.add_argument("--split-root", type=Path, default=predictor_split.DEFAULT_SPLIT_ROOT)
     parser.add_argument("--runs-root", type=Path, default=Path("runs/predictor_eval"))
     parser.add_argument("--pull-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(8192, 0))
     parser.add_argument("--recompute-missing", nargs=2, type=int, metavar=("M_H", "M_R"), default=(0, 8192))
@@ -393,9 +397,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--default-p-long", type=float, default=_DEFAULT_P_LONG)
     parser.add_argument("--latency-scale", type=float, default=_DEFAULT_LATENCY_SCALE)
     parser.add_argument("--t-pred-s", type=float, default=0.0)
-    add_replay_options(parser)
+    _predictor_traces.add_replay_options(parser)
     args = parser.parse_args(argv)
-    if Path(args.name).name != args.name or args.name == "..":
+
+    if not args.name or Path(args.name).name != args.name or args.name == "..":
         parser.error("--name must be a single run directory name")
     try:
         evaluate(
@@ -403,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
             args.thresholds,
             args.split_root,
             args.runs_root / args.name,
-            settings=replay_settings(args),
+            settings=_predictor_traces.replay_settings(args),
             scenarios=(Scenario("pull", *args.pull_missing), Scenario("recompute", *args.recompute_missing)),
             min_history=args.min_history,
             default_p_long=args.default_p_long,

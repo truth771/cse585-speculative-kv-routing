@@ -125,7 +125,7 @@ class StagingManager:
         return warmup
 
     def _record(self, session: SessionState, turn: Turn, mode: str, state: StageState) -> Warmup:
-        request_id = f"stage-{session.session_id}-{turn.idx}-{uuid4().hex}"
+        request_id = f"stage-{uuid4().hex}"
         warmup = Warmup(session.session_id, StagingLog(request_id, turn.idx, mode, now()), state)
         turn.staging = warmup
         return warmup
@@ -211,4 +211,7 @@ class StagingManager:
     async def aclose(self) -> None:
         """Drain all warm-ups before the worker clients close."""
         if self._tasks:
-            await asyncio.gather(*self._tasks)
+            results = await asyncio.gather(*self._tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result

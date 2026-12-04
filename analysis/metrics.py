@@ -51,10 +51,23 @@ def load_sessions(run_dir: Path) -> pd.DataFrame:
 
 
 def load_proxy_events(run_dir: Path) -> Iterator[dict[str, Any]]:
-    """Yield decisions from the proxy log, if the run has one."""
+    """Yield proxy log entries with a nonempty event label.
+
+    Args:
+        run_dir: Directory containing the optional ``proxy.jsonl`` log.
+
+    Yields:
+        An event object with a string ``event`` key. A missing log yields nothing.
+
+    Raises:
+        ValueError: If a log entry is not an object with an event label.
+    """
     path = Path(run_dir) / "proxy.jsonl"
     if path.exists():
-        yield from read_jsonl(path)
+        for i, row in enumerate(read_jsonl(path), 1):
+            if not isinstance(row, dict) or not isinstance(row.get("event"), str) or not row["event"]:
+                raise ValueError(f"{path}: record {i} must have a nonempty event label")
+            yield row
 
 
 def run_config(run_dir: Path) -> dict[str, Any]:

@@ -13,7 +13,7 @@ from proxy.predictor import Estimate, Predictor
 def test_cutoffs_and_fractional_threshold() -> None:
     predictor = Predictor(min_history=2, default_p_long=0.1)
     assert predictor.predict(["cat"], 10) == Estimate(0.1, (), "default", 0)
-    predictor.update(["cat"], [9], 1)
+    predictor.update(categories=["cat"], lengths=[9], wait_s=1)
     predictor.update(["cat"], [10], 2)
     assert predictor.predict(["cat"], 10) == Estimate(0.1, (), "default", 2)
 

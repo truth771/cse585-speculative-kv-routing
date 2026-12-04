@@ -8,6 +8,7 @@ that analysis runs on the resulting logs.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,8 @@ from tests.conftest import ServerThread, free_port
 from tests.mock_vllm import MockFabric, MockState, gen_tokens
 from tests.mock_vllm import create_app as create_mock
 
-pytestmark = pytest.mark.usefixtures("needs_tokenizer")
+pytestmark = [pytest.mark.tokenizer, pytest.mark.usefixtures("needs_tokenizer")]
+ConfigFactory = Callable[..., dict[str, Any]]
 
 N_SESSIONS = 3
 # Fixture sessions have 4, 2 and 3 turns -> requests = turns + 1 (final).
@@ -45,7 +47,7 @@ def _by_session(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
 
 
 def run_with_proxy(
-    cfg_factory,
+    cfg_factory: ConfigFactory,
     run_dir: Path,
     policy: str,
     *,
@@ -71,10 +73,7 @@ def run_with_proxy(
     return summary, states
 
 
-# ---- direct replay (Step 1) ---------------------------------------------------------
-
-
-def test_direct_replay_builds_exact_prefixes(cfg_factory, run_dir):
+def test_direct_replay_builds_exact_prefixes(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     state = MockState("S0", "plain")
     port = free_port()
     cfg = cfg_factory("single", {"S0": port}, target="vllm", latency_scale=0.5)
@@ -88,7 +87,7 @@ def test_direct_replay_builds_exact_prefixes(cfg_factory, run_dir):
     # are extended, and exactly one request per session extends nothing.
     recs = state.requests
 
-    def extends(b: dict, a: dict) -> bool:
+    def extends(b: dict[str, Any], a: dict[str, Any]) -> bool:
         ext = a["prompt"] + gen_tokens(a["prompt"], a["max_tokens"])
         return len(b["prompt"]) > len(ext) and b["prompt"][: len(ext)] == ext
 
@@ -111,51 +110,68 @@ def test_direct_replay_builds_exact_prefixes(cfg_factory, run_dir):
     assert (run_dir / "metrics" / "S0_before.prom").exists() and (run_dir / "metrics" / "S0_after.prom").exists()
 
 
-# ---- proxy policies --------------------------------------------------------------------
-
-
-def test_decode_inline_flow(cfg_factory, run_dir):
+def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, st = run_with_proxy(cfg_factory, run_dir, "decode_inline")
     assert summary["n_failed"] == 0  # The mock rejects requests with unstripped agentic metadata.
-    P, D = st["P"], st["D"]
+    p, d = st["P"], st["D"]
     reqs = _by_session(_events(run_dir, "request"))
     assert len(reqs) == N_SESSIONS
     for rows in reqs.values():
         assert rows[0]["route"] == "P>D"
         assert all(r["route"] == "D" for r in rows[1:])
     # P computed only the initial prompts, with no blocks to pull.
-    assert len(P.requests) == N_SESSIONS
-    assert all(r["kv_in"]["do_remote_decode"] and r["kv_in"]["remote_block_ids"] is None for r in P.requests)
+    assert len(p.requests) == N_SESSIONS
+    assert all(r["kv_in"]["do_remote_decode"] and r["kv_in"]["remote_block_ids"] is None for r in p.requests)
+
     # D pulled from P on the initial request only; resumes are plain requests.
-    initial_d = [r for r in D.requests if r["kv_in"]]
+    initial_d = [r for r in d.requests if r["kv_in"]]
     assert len(initial_d) == N_SESSIONS
-    assert all(r["kv_in"]["remote_engine_id"] == P.engine_id and r["pulled_from"] == P.engine_id for r in initial_d)
-    assert len([r for r in D.requests if not r["kv_in"]]) == N_REQUESTS - N_SESSIONS
+    prefill_by_id = {r["request_id"]: r for r in p.requests}
+    for rec in initial_d:
+        prefill = prefill_by_id.pop(rec["request_id"])
+        assert rec["prompt"] == prefill["prompt"]
+        assert rec["kv_in"] == {**prefill["kv_out"], "remote_host": "127.0.0.1"}
+        assert rec["pulled_from"] == p.engine_id
+    assert not prefill_by_id
+    assert len([r for r in d.requests if not r["kv_in"]]) == N_REQUESTS - N_SESSIONS
+
     df = load_requests(run_dir)
     assert (df[df["request_kind"] != "initial"]["prefix_hit_ratio"] > 0.9).all()
     assert set(df["routed_to"]) == {"P>D", "D"}
 
 
-def test_upstream_offload_flow(cfg_factory, run_dir):
+def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, st = run_with_proxy(cfg_factory, run_dir, "upstream_offload")
     assert summary["n_failed"] == 0
-    P, D = st["P"], st["D"]
+    p, d = st["P"], st["D"]
     reqs = _by_session(_events(run_dir, "request"))
+    prefill_by_id = {r["request_id"]: r for r in p.requests}
+    decode_by_id = {r["request_id"]: r for r in d.requests}
     for rows in reqs.values():
         assert rows[0]["route"] == "P>D"
         assert all(r["route"] == "D>P>D" for r in rows[1:])
-    assert len(P.requests) == N_REQUESTS
-    with_d = [r for r in P.requests if r["kv_in"].get("remote_block_ids")]
+        for previous, current in zip(rows[:-1], rows[1:], strict=True):
+            previous_id = previous["request_id"]
+            prefill = prefill_by_id[current["request_id"]]
+            assert prefill["kv_in"] == {**decode_by_id[previous_id]["kv_out"], "remote_host": "127.0.0.1"}
+            assert previous_id not in d.held
+    assert len(p.requests) == N_REQUESTS
+    with_d = [r for r in p.requests if r["kv_in"].get("remote_block_ids")]
     assert len(with_d) == N_REQUESTS - N_SESSIONS  # every resume/final carries D's blocks
-    assert all(r["kv_in"]["remote_engine_id"] == D.engine_id for r in with_d)
+
     # P's own prefix cache still holds the previous prompt, so it lacks only the
     # tokens D generated since; below kv_recompute_threshold it skips the pull.
-    assert all((r["pulled_from"] == D.engine_id) != r["pull_skipped"] for r in with_d)
+    assert all((r["pulled_from"] == d.engine_id) != r["pull_skipped"] for r in with_d)
     assert all(r["pulled_tokens"] < 64 + 16 for r in with_d)
-    assert all(r["kv_in"] and r["kv_in"]["do_remote_prefill"] and r["pulled_from"] == P.engine_id for r in D.requests)
+    for rec in d.requests:
+        prefill = prefill_by_id.pop(rec["request_id"])
+        assert rec["prompt"] == prefill["prompt"]
+        assert rec["kv_in"] == {**prefill["kv_out"], "remote_host": "127.0.0.1"}
+        assert rec["pulled_from"] == p.engine_id
+    assert not prefill_by_id
 
 
-def test_upstream_offload_pulls_whole_prefix_when_p_cache_is_cold(cfg_factory, run_dir):
+def test_upstream_offload_pulls_whole_prefix_when_p_cache_is_cold(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     """With nothing cached on P, every resume pulls the session's context from D."""
     summary, states = run_with_proxy(cfg_factory, run_dir, "upstream_offload", p_cache_enabled=False)
     assert summary["n_failed"] == 0
@@ -165,7 +181,7 @@ def test_upstream_offload_pulls_whole_prefix_when_p_cache_is_cold(cfg_factory, r
     assert all(r["pulled_tokens"] == r["kv_in"]["remote_num_tokens"] for r in pulls)
 
 
-def test_tool_call_events_reach_the_proxy(cfg_factory, run_dir):
+def test_tool_call_events_reach_the_proxy(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, _ = run_with_proxy(cfg_factory, run_dir, "decode_inline")
     assert summary["n_failed"] == 0
     events = _events(run_dir, "tool_call")
@@ -174,8 +190,9 @@ def test_tool_call_events_reach_the_proxy(cfg_factory, run_dir):
     assert len(_events(run_dir, "session_end")) == N_SESSIONS
 
 
-def test_analysis_on_a_run(cfg_factory, run_dir):
-    run_with_proxy(cfg_factory, run_dir, "upstream_offload")
+def test_analysis_on_a_run(cfg_factory: ConfigFactory, run_dir: Path) -> None:
+    summary, _ = run_with_proxy(cfg_factory, run_dir, "upstream_offload")
+    assert summary["n_failed"] == 0
     s = summarize_run(run_dir)
     assert s["n_requests"] == N_REQUESTS and s["n_errors"] == 0
     assert s["resume_ttft_s"]["n"] == N_REQUESTS - N_SESSIONS
@@ -188,7 +205,7 @@ def test_analysis_on_a_run(cfg_factory, run_dir):
     assert (run_dir / "metrics" / "poll.jsonl").exists()
 
 
-def test_equivalence_check_across_policies(cfg_factory, tmp_path):
+def test_equivalence_check_across_policies(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
     dirs = {}
     for policy in ("decode_inline", "upstream_offload"):
         d = tmp_path / policy

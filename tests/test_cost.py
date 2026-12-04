@@ -155,3 +155,8 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
 def test_rejects_invalid_cost_table(tmp_path: Path, old: str, new: str, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         _load(tmp_path, _WORKED_TABLE.replace(old, new))
+
+
+def test_staging_validates_waits_before_returning_no_missing_prefix(cost: CostModel) -> None:
+    with pytest.raises(ValueError, match="waits_s"):
+        cost.should_stage(StageInputs(b=0, m_h=0, m_r=0, p_long=0.5, waits_s=(-1.0,)))

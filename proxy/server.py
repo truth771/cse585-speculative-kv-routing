@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -125,6 +126,7 @@ class _StagingSettings(_Metadata):
 
 
 class _ProxySettings(_Metadata):
+    policy: str = "upstream_offload"
     upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
@@ -165,7 +167,6 @@ class _DecodeResponse(StreamingResponse):
 class _Service:
     def __init__(self, cfg: dict[str, Any], log_path: str | Path | None, run_id: str) -> None:
         settings = cfg.get("proxy", {})
-        policy_name = settings.get("policy", "upstream_offload")
         kv = cfg.get("vllm", {}).get("kv_transfer", {}).get("kv_connector_extra_config", {})
         worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
         if type(worker_ttl_s) not in (int, float) or not 0 < worker_ttl_s < float("inf"):
@@ -173,6 +174,7 @@ class _Service:
         proxy_settings = _ProxySettings.model_validate({"d_handle_ttl_s": max(0, worker_ttl_s - 30), **settings})
         if proxy_settings.d_handle_ttl_s >= worker_ttl_s:
             raise ValueError("proxy.d_handle_ttl_s must be shorter than decoder_kv_blocks_ttl")
+        policy_name = proxy_settings.policy
         self.ttl_s = proxy_settings.d_handle_ttl_s
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
@@ -191,7 +193,7 @@ class _Service:
                 raise ValueError("staging.reuse_align_tokens must match the worker block-size")
             self.stage_config = StagingConfig(**validated.model_dump())
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
-        if self.stage_config is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
+        if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
             raise ValueError("kv_recompute_threshold must be a nonnegative integer")
         if self.cost is not None and self.cost.theta_r_tokens != self.threshold_tokens:
             raise ValueError("the cost table's theta_r_tokens must match kv_recompute_threshold")
@@ -209,9 +211,9 @@ class _Service:
         self.log_path = log_path
         self.run_id = run_id
 
-    def start(self, executor: Executor) -> None:
+    def start(self, executor: Executor, log: DecisionLog) -> None:
         self.executor = executor
-        self.log = DecisionLog(self.log_path, self.run_id, self.policy.name)
+        self.log = log
         if self.preload is not None:
             self.log.write(self.preload)
         self.staging = None
@@ -224,16 +226,12 @@ class _Service:
             await asyncio.sleep(self.load_log_s)
 
     async def stop(self) -> None:
-        try:
-            if self.staging is not None:
+        if self.staging is not None:
+            try:
                 for session in self.sessions.values():
                     self._abandon(session)
-                await self.staging.aclose()
-        finally:
-            try:
-                await self.executor.aclose()
             finally:
-                self.log.close()
+                await self.staging.aclose()
 
     def _abandon(self, session: SessionState) -> int:
         session.ended = True
@@ -323,7 +321,7 @@ class _Service:
         inputs = ToolEvent(
             event.turn_idx,
             event.prefix_len,
-            log.categories,
+            tuple(log.categories),
             self.executor.b,
             log.m_h,
             log.m_r,
@@ -331,7 +329,7 @@ class _Service:
             truth,
             monotonic() - turn.event_at,
         )
-        decision = self.policy.decide_staging(session, inputs)
+        decision = self.policy.decide_staging(inputs)
 
         log.category_source = decision.source
         log.history_n = decision.history_n
@@ -432,7 +430,7 @@ class _Service:
         snapshot = ValidatedRequest(
             kind, n, m_h, m_r, self.executor.b, state, warmup.state if warmup else None, mismatch
         )
-        plan = self.policy.route(current, snapshot)
+        plan = self.policy.route(snapshot)
         entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
         if current is not None and current.d_handle is not None:
             entry.handle_covered_tokens = current.d_handle.covered_tokens
@@ -491,7 +489,7 @@ class _Service:
                 plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
             elif warmup.state == StageState.SKIPPED:
                 refreshed = replace(snapshot, staging_state=StageState.SKIPPED)
-                plan = self.policy.route(session, refreshed)
+                plan = self.policy.route(refreshed)
 
         if warmup.fields.final_state is None:
             if snapshot.prefix_mismatch:
@@ -603,12 +601,23 @@ class _Service:
         capture = DecodeCapture()
 
         async def chunks() -> AsyncGenerator[bytes, None]:
+            needs_delimiter = False
             try:
-                async with aclosing(self.executor.relay(upstream, phase, capture)) as lines:
+                relay = self.executor.relay(upstream, phase, capture, require_token_ids=session is not None)
+                async with aclosing(relay) as lines:
                     async for chunk in lines:
                         if chunk == b"data: [DONE]\n":
-                            self._commit_decode(body, capture, phase, entry, session, turn)
+                            self._commit_decode(body, capture, entry, session, turn)
+                        needs_delimiter = chunk != b"\n"
                         yield chunk
+            except WorkerError as exc:
+                entry.error = str(exc)
+                self._finish(entry, session, turn)
+                if not wants_stream:
+                    raise
+                if needs_delimiter:
+                    yield b"\n"
+                yield f"data: {json.dumps({'error': entry.error})}\n\n".encode()
             except BaseException as exc:
                 if entry.t_done is None:
                     entry.error = str(exc) or type(exc).__name__
@@ -633,27 +642,19 @@ class _Service:
 
         async for _ in chunks():
             pass
-        if entry.error is not None:
-            raise ValueError(entry.error)
 
-        self._finish(entry, session, turn)
         return JSONResponse(nonstream_body(body, entry.request_id, capture), headers=self._headers(entry))
 
     def _commit_decode(
         self,
         body: dict[str, Any],
         capture: DecodeCapture,
-        phase: WorkerPhase,
         entry: RequestRecord,
         session: SessionState | None,
         turn: Turn | None,
     ) -> None:
         """Publish the finalized session before the client receives the terminal event."""
-        if not capture.success:
-            entry.error = phase.error or "decode stream did not complete successfully"
-        elif session is not None and capture.missing_token_ids:
-            entry.error = "decode response omitted token IDs for generated text"
-        elif session is not None and turn is not None and not session.ended:
+        if session is not None and turn is not None and not session.ended:
             session.prefix = body["prompt"] + capture.token_ids
             turn.succeeded = True
             if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
@@ -704,18 +705,23 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        executor = Executor(
-            instance_url(cfg, p), instance_url(cfg, d), service.timeout_s, transport, p_name=p_name, d_name=d_name
-        )
-        service.start(executor)
-        monitor = asyncio.create_task(service.sample_load())
-        try:
-            yield
-        finally:
-            monitor.cancel()
-            with suppress(asyncio.CancelledError):
-                await monitor
-            await service.stop()
+        async with AsyncExitStack() as cleanup:
+            executor = Executor(
+                instance_url(cfg, p), instance_url(cfg, d), service.timeout_s, transport, p_name=p_name, d_name=d_name
+            )
+            cleanup.push_async_callback(executor.aclose)
+            log = DecisionLog(service.log_path, service.run_id, service.policy.name)
+            cleanup.callback(log.close)
+            service.start(executor, log)
+            cleanup.push_async_callback(service.stop)
+
+            monitor = asyncio.create_task(service.sample_load())
+            try:
+                yield
+            finally:
+                monitor.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor
 
     app = FastAPI(lifespan=lifespan)
     app.add_api_route("/v1/completions", service.complete, methods=["POST"], response_model=None)

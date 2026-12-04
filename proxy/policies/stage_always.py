@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from proxy.policies.base import StageDecision, StagingPolicy, ToolEvent
 from proxy.records import Reason
-from proxy.session import SessionState
 
 
 class StageAlways(StagingPolicy):
@@ -12,7 +11,7 @@ class StageAlways(StagingPolicy):
 
     name = "stage_always"
 
-    def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
+    def decide_staging(self, event: ToolEvent) -> StageDecision:
         """Request staging only for a turn with a tool observation."""
         if not any(event.categories):
             return StageDecision.no(Reason.NON_TOOL)

@@ -15,19 +15,10 @@ import json
 from pathlib import Path
 from typing import TypedDict
 
-from analysis._predictor_traces import (
-    DEFAULT_REPLAY_SETTINGS,
-    PlannerProvenance,
-    ReplaySettings,
-    add_replay_options,
-    planner_provenance,
-    replay_settings,
-    replay_turns,
-)
-from common.util import sha256_file, write_jsonl
-from proxy.category import BENCHMARKS
-from proxy.predictor import HistoryHeader, HistoryRow, TurnWaitRow
-from traces.schema import Session, load_sessions, write_sessions
+from analysis import _predictor_traces
+from common import util
+from proxy import category, predictor
+from traces import schema
 
 DEFAULT_SPLIT_ROOT = Path("analysis/predictor")
 HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 2 (0=train, 1=eval)'
@@ -46,7 +37,7 @@ class Partition(TypedDict):
 class Split(Partition):
     """Bind the training history to the partition and planner inputs."""
 
-    planner: PlannerProvenance
+    planner: _predictor_traces.PlannerProvenance
     history_sha256: str
 
 
@@ -56,16 +47,28 @@ def is_training_session(session_id: str) -> bool:
     return int.from_bytes(digest[:8], "big") % 2 == 0
 
 
-def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, list[Session]]:
-    """Validate a benchmark's traces and return its manifest and trace-order sessions."""
-    if benchmark not in BENCHMARKS:
+def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, list[schema.Session]]:
+    """Partition a workload's sessions without changing their source order.
+
+    Args:
+        trace_path: Converted session JSONL for one workload.
+        benchmark: Supported workload slug. Known source slugs and any explicit
+            benchmark metadata must agree with it.
+
+    Returns:
+        The partition with sorted IDs in each half, and sessions in trace order.
+
+    Raises:
+        ValueError: If trace data, session IDs, or workload labels are invalid.
+    """
+    if benchmark not in category.BENCHMARKS:
         raise ValueError(f"unknown benchmark {benchmark!r}")
 
-    sessions = load_sessions(trace_path)
+    sessions = schema.load_sessions(trace_path)
     for session in sessions:
         source_benchmark = session.source.partition("/")[0]
         declared_benchmark = session.meta.get("benchmark")
-        if (source_benchmark in BENCHMARKS and source_benchmark != benchmark) or (
+        if (source_benchmark in category.BENCHMARKS and source_benchmark != benchmark) or (
             declared_benchmark is not None and declared_benchmark != benchmark
         ):
             raise ValueError(f"{trace_path}: session {session.session_id!r} does not belong to {benchmark}")
@@ -81,7 +84,7 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
     return {
         "benchmark": benchmark,
         "hash_rule": HASH_RULE,
-        "source_sha256": sha256_file(trace_path),
+        "source_sha256": util.sha256_file(trace_path),
         "train": train,
         "eval": evaluation,
     }, sessions
@@ -91,11 +94,13 @@ def write_split(
     trace_path: Path,
     benchmark: str,
     output_dir: Path,
-    settings: ReplaySettings = DEFAULT_REPLAY_SETTINGS,
+    settings: _predictor_traces.ReplaySettings = _predictor_traces.DEFAULT_REPLAY_SETTINGS,
     *,
     eval_jsonl: Path | None = None,
 ) -> Split:
     """Write the manifest and training history without planning evaluation turns.
+
+    The manifest is written after the history and any requested export.
 
     Args:
         trace_path: Converted session JSONL for one benchmark.
@@ -108,60 +113,55 @@ def write_split(
         The manifest with the partition, planner provenance, and history digest.
 
     Raises:
-        ValueError: If trace data or replay settings are invalid.
+        ValueError: If inputs are invalid or an output path conflicts.
     """
-    partition, sessions = partition_sessions(trace_path, benchmark)
     history_file = output_dir / "history.jsonl"
     split_file = output_dir / "split.json"
+    outputs = [history_file, split_file]
+    if eval_jsonl is not None:
+        outputs.append(eval_jsonl)
+    _predictor_traces.validate_output_paths(outputs, [trace_path, *settings.resource_paths()])
 
-    protected = [trace_path, settings.latency_model, history_file, split_file]
-    if settings.filler_corpus is not None:
-        protected.append(settings.filler_corpus)
-    if eval_jsonl is not None and any(
-        eval_jsonl.resolve() == path.resolve() or (eval_jsonl.exists() and path.exists() and eval_jsonl.samefile(path))
-        for path in protected
-    ):
-        raise ValueError("--eval-jsonl must not overwrite the source trace, a planner resource, or a split artifact")
-
-    planner = planner_provenance(sessions, settings)
+    partition, sessions = partition_sessions(trace_path, benchmark)
+    planner = _predictor_traces.planner_provenance(sessions, settings)
     train_ids = set(partition["train"])
-    non_tool_waits: list[TurnWaitRow] = []
-    rows: list[HistoryRow] = []
+    train_sessions = [session for session in sessions if session.session_id in train_ids]
 
-    for turn in replay_turns(benchmark, [s for s in sessions if s.session_id in train_ids], settings):
-        wait: TurnWaitRow = {"session_id": turn.session_id, "turn_idx": turn.turn_idx, "wait_s": turn.wait_s}
-        tools = [
-            (category, length)
-            for category, length in zip(turn.categories, turn.lengths, strict=True)
-            if category is not None
-        ]
+    non_tool_waits: list[predictor.TurnWaitRow] = []
+    rows: list[predictor.HistoryRow] = []
+    for turn in _predictor_traces.replay_turns(train_sessions, settings):
+        wait: predictor.TurnWaitRow = {"session_id": turn.session_id, "turn_idx": turn.turn_idx, "wait_s": turn.wait_s}
+        tools = [(key, length) for key, length in zip(turn.categories, turn.lengths, strict=True) if key is not None]
 
         if not tools:
             non_tool_waits.append(wait)
 
-        for category, length in tools:
+        for key, length in tools:
             rows.append(
                 {
                     **wait,
-                    "category": category,
+                    "category": key,
                     "output_len_tokens": length,
                     "observation_count": len(turn.categories),
                 }
             )
 
-    header: HistoryHeader = {
+    header: predictor.HistoryHeader = {
         "benchmark": benchmark,
         "source_sha256": partition["source_sha256"],
         "train_session_ids": partition["train"],
         "non_tool_turn_waits": non_tool_waits,
     }
-    write_jsonl(history_file, [dict(header), *(dict(row) for row in rows)])
-
     if eval_jsonl is not None:
         eval_ids = set(partition["eval"])
-        write_sessions(eval_jsonl, (s for s in sessions if s.session_id in eval_ids))
+        schema.write_sessions(eval_jsonl, (session for session in sessions if session.session_id in eval_ids))
+        # A newly created file can reveal aliases on a case-insensitive filesystem.
+        _predictor_traces.validate_output_paths([history_file, split_file], [eval_jsonl])
 
-    split: Split = {**partition, "planner": planner, "history_sha256": sha256_file(history_file)}
+    util.write_jsonl(history_file, [dict(header), *(dict(row) for row in rows)])
+    _predictor_traces.validate_output_paths([split_file], [history_file])
+    split: Split = {**partition, "planner": planner, "history_sha256": util.sha256_file(history_file)}
+
     split_file.write_text(json.dumps(split, indent=2) + "\n", encoding="utf-8")
     return split
 
@@ -170,14 +170,16 @@ def main(argv: list[str] | None = None) -> int:
     """Run the split command."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", type=Path)
-    parser.add_argument("--benchmark", choices=BENCHMARKS, required=True)
+    parser.add_argument("--benchmark", choices=category.BENCHMARKS, required=True)
     parser.add_argument("--output-dir", type=Path, help="Defaults to analysis/predictor/<benchmark>.")
     parser.add_argument("--eval-jsonl", type=Path, help="Write held-out sessions in source order for the replayer.")
-    add_replay_options(parser)
+    _predictor_traces.add_replay_options(parser)
     args = parser.parse_args(argv)
     output_dir = args.output_dir or DEFAULT_SPLIT_ROOT / args.benchmark
+
     try:
-        write_split(args.traces, args.benchmark, output_dir, replay_settings(args), eval_jsonl=args.eval_jsonl)
+        settings = _predictor_traces.replay_settings(args)
+        write_split(args.traces, args.benchmark, output_dir, settings, eval_jsonl=args.eval_jsonl)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0

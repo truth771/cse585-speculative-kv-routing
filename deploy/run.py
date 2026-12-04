@@ -23,36 +23,23 @@ from typing import Any
 import yaml
 
 from analysis.metrics import summarize_run
-from common.config import deployment_instances, load_config, resolve_path
+from common.config import load_config, resolve_path
 from common.util import git_commit, now
 from deploy import launch
 from deploy.capture_env import capture
-from proxy.policies import POLICIES
 from proxy.server import create_app
 from replayer.replay import ReplayOptions, build_plans, replay
 
 
-def check_policy_deployment(cfg: dict[str, Any]) -> None:
-    """Require a registered policy and a P/D pair for proxy replay."""
-    if cfg["replay"].get("target", "proxy") != "proxy":
-        return
-
-    policy = cfg["proxy"]["policy"]
-    if policy not in POLICIES:
-        raise SystemExit(f"unknown policy {policy!r}; available: {sorted(POLICIES)}")
-    roles = [inst.get("kv_role") for inst in deployment_instances(cfg).values()]
-    if len(roles) != 2 or "kv_producer" not in roles or "kv_consumer" not in roles:
-        raise SystemExit(f"policy {policy} needs the pd deployment (one kv_producer, one kv_consumer); "
-                         f"deployment {cfg['deployment']!r} has roles {roles}")
-
-
 def make_run_id(cfg: dict[str, Any]) -> str:
+    """Build the run directory name from the resolved configuration."""
     r = cfg["replay"]
     label = cfg["proxy"]["policy"] if r.get("target", "proxy") == "proxy" else "direct"
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{cfg['deployment']}-{label}-ls{r.get('latency_scale')}-s{r.get('seed')}"
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the deployment CLI and return whether replay succeeded."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None)
     p.add_argument("--deployment", default=None)
@@ -69,12 +56,15 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     overrides = list(args.set)
-    for flag, key in ((args.deployment, "deployment"), (args.policy, "proxy.policy"),
-                      (args.target, "replay.target"), (args.sessions, "replay.sessions_file")):
+    for flag, key in (
+        (args.deployment, "deployment"),
+        (args.policy, "proxy.policy"),
+        (args.target, "replay.target"),
+        (args.sessions, "replay.sessions_file"),
+    ):
         if flag:
             overrides.append(f"{key}={flag}")
     cfg = load_config(args.config, overrides)
-    check_policy_deployment(cfg)
     if cfg["replay"].get("target", "proxy") == "proxy":
         # App construction validates policy inputs without opening worker clients.
         try:
@@ -87,8 +77,11 @@ def main(argv: list[str] | None = None) -> int:
     # Plan first: a bad trace or an unfilled latency placeholder fails here,
     # before any GPU time is spent.
     planned = build_plans(ReplayOptions.from_config(cfg, run_id))
-    print(f"[run] {run_id}: {planned[1]['n_planned']} sessions planned "
-          f"({planned[1]['n_truncated']} truncated, {planned[1]['n_dropped']} dropped)", flush=True)
+    print(
+        f"[run] {run_id}: {planned[1]['n_planned']} sessions planned "
+        f"({planned[1]['n_truncated']} truncated, {planned[1]['n_dropped']} dropped)",
+        flush=True,
+    )
     if args.dry_run:
         launch.up(cfg, Path("/dev/null"), dry_run=True)
         print(json.dumps(planned[1], indent=2))
@@ -98,10 +91,19 @@ def main(argv: list[str] | None = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=False)
     config_path = run_dir / "config.yaml"
     config_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
-    (run_dir / "run_meta.json").write_text(json.dumps({
-        "run_id": run_id, "argv": sys.argv, "started_at": now(), "git_commit": git_commit(),
-        "sessions_file_sha256": planned[1]["sessions_file_sha256"],
-    }, indent=2) + "\n")
+    (run_dir / "run_meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "argv": sys.argv,
+                "started_at": now(),
+                "git_commit": git_commit(),
+                "sessions_file_sha256": planned[1]["sessions_file_sha256"],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     capture(run_dir)
 
     servers: list[launch.Launched] = []

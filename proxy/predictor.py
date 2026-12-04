@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
@@ -100,7 +101,7 @@ class Predictor:
         self._global = _History()
         self._categories: dict[str, _History] = defaultdict(_History)
 
-    def predict(self, categories: list[str | None], threshold_tokens: float) -> Estimate:
+    def predict(self, categories: Sequence[str | None], threshold_tokens: float) -> Estimate:
         """Return the largest probability and its wait history without updating.
 
         For tied probabilities, use the first tool observation. A non-tool turn
@@ -134,7 +135,7 @@ class Predictor:
 
         return Estimate(best_p, tuple(best_history.waits_s), best_source, len(best_history.lengths))
 
-    def update(self, categories: list[str | None], lengths: list[int], wait_s: float) -> None:
+    def update(self, categories: Sequence[str | None], lengths: Sequence[int], wait_s: float) -> None:
         """Record one resumed turn after its decision.
 
         Categories and output lengths align by position. ``None`` categories

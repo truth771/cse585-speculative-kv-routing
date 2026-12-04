@@ -7,17 +7,14 @@ import inspect
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
-from common.config import load_config, resolve_path
-from common.util import sha256_file
-from proxy.category import category_key
-from replayer.latency import LatencyModel
-from replayer.session import DroppedSession, plan_session
-from replayer.tokens import ChatTokenizer
-from traces.schema import Session
+from common import config, util
+from proxy import category
+from replayer import latency, session, tokens
+from traces import schema
 
-_CONFIG = load_config()
+_CONFIG = config.load_config()
 _REPLAY_CONFIG = _CONFIG["replay"]
 
 
@@ -36,13 +33,61 @@ class ReplaySettings:
 
     max_model_len: int = _CONFIG["model"]["max_model_len"]
     margin_tokens: int = _REPLAY_CONFIG["margin_tokens"]
-    latency_model: Path = resolve_path(_REPLAY_CONFIG["latency_model"])
+    latency_model: Path = config.resolve_path(_REPLAY_CONFIG["latency_model"])
     seed: int = _REPLAY_CONFIG["seed"]
-    filler_corpus: Path | None = resolve_path(_REPLAY_CONFIG["filler_corpus"])
+    filler_corpus: Path | None = config.resolve_path(_REPLAY_CONFIG["filler_corpus"])
     filler_seed: int = _REPLAY_CONFIG["filler_seed"]
+
+    def resource_paths(self) -> tuple[Path, ...]:
+        """Return the input files used by the replay planner."""
+        if self.filler_corpus is None:
+            return (self.latency_model,)
+        return self.latency_model, self.filler_corpus
 
 
 DEFAULT_REPLAY_SETTINGS = ReplaySettings()
+
+
+def validate_output_paths(outputs: list[Path], inputs: list[Path]) -> None:
+    """Reject file outputs that would overwrite inputs or interfere with one another.
+
+    Check resolved paths even if their targets do not exist. Check file identity
+    for existing paths as well, since resolution does not detect hard links.
+    Recheck pending outputs when a peer is created: some aliases, such as case
+    variants on a case-insensitive filesystem, only become detectable then.
+
+    Args:
+        outputs: Files the command will write.
+        inputs: Files the command must preserve.
+
+    Raises:
+        ValueError: If an output is a directory or conflicts with another path.
+    """
+    protected = [(path, path.resolve(), _file_identity(path)) for path in inputs]
+    for output in outputs:
+        resolved = output.resolve()
+        identity = _file_identity(output)
+        if output.is_dir():
+            raise ValueError(f"output path {output} is a directory")
+
+        for path, target, file_identity in protected:
+            if (
+                resolved == target
+                or resolved in target.parents
+                or target in resolved.parents
+                or (identity is not None and identity == file_identity)
+            ):
+                raise ValueError(f"output path {output} conflicts with {path}")
+
+        protected.append((output, resolved, identity))
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return stat.st_dev, stat.st_ino
 
 
 class TokenizerIdentity(TypedDict):
@@ -56,6 +101,7 @@ class TokenizerIdentity(TypedDict):
 class PlannerProvenance(TypedDict):
     """Identify planning inputs, using content hashes for relocatable files."""
 
+    category_source: Literal["session.source"]
     max_model_len: int
     margin_tokens: int
     seed: int
@@ -65,20 +111,20 @@ class PlannerProvenance(TypedDict):
     tokenizer: TokenizerIdentity | None
 
 
-def _tokenizer_identity(session: Session) -> TokenizerIdentity:
+def _tokenizer_identity(trace_session: schema.Session) -> TokenizerIdentity:
     return {
-        "name": session.tokenizer,
-        "revision": session.meta.get("tokenizer_revision"),
-        "chat_template_kwargs": getattr(session, "chat_template_kwargs", None),
+        "name": trace_session.tokenizer,
+        "revision": trace_session.meta.get("tokenizer_revision"),
+        "chat_template_kwargs": getattr(trace_session, "chat_template_kwargs", None),
     }
 
 
-def _trace_tokenizer(sessions: list[Session]) -> TokenizerIdentity | None:
+def _trace_tokenizer(sessions: list[schema.Session]) -> TokenizerIdentity | None:
     if not sessions:
         return None
 
     identity = _tokenizer_identity(sessions[0])
-    if any(_tokenizer_identity(session) != identity for session in sessions):
+    if any(_tokenizer_identity(trace_session) != identity for trace_session in sessions):
         raise ValueError("trace mixes tokenizers, tokenizer revisions or chat templates")
 
     return identity
@@ -92,7 +138,7 @@ def _tokenizer_options(identity: TokenizerIdentity) -> dict[str, Any]:
     options = {key: value for key, value in requested.items() if value is not None}
 
     if options:
-        parameters = inspect.signature(ChatTokenizer).parameters
+        parameters = inspect.signature(tokens.ChatTokenizer).parameters
         unsupported = [
             key
             for key in options
@@ -113,20 +159,34 @@ def _validate_settings(settings: ReplaySettings) -> None:
         raise ValueError("margin_tokens must be nonnegative and below max_model_len")
 
 
-def planner_provenance(sessions: list[Session], settings: ReplaySettings) -> PlannerProvenance:
-    """Validate shared planner inputs and fingerprint the trace's planning resources."""
+def planner_provenance(sessions: list[schema.Session], settings: ReplaySettings) -> PlannerProvenance:
+    """Fingerprint the settings and resources needed to reproduce planned turns.
+
+    Args:
+        sessions: All sessions from one source trace file.
+        settings: Replay inputs to record in the split manifest.
+
+    Returns:
+        The planner settings, resource digests, and shared trace tokenizer.
+
+    Raises:
+        ValueError: If the context settings or trace tokenizer are incompatible.
+    """
     _validate_settings(settings)
     identity = _trace_tokenizer(sessions)
     if identity is not None:
         _tokenizer_options(identity)
 
     return {
+        "category_source": "session.source",
         "max_model_len": settings.max_model_len,
         "margin_tokens": settings.margin_tokens,
         "seed": settings.seed,
         "filler_seed": settings.filler_seed,
-        "latency_model_sha256": sha256_file(settings.latency_model),
-        "filler_corpus_sha256": sha256_file(settings.filler_corpus) if settings.filler_corpus is not None else None,
+        "latency_model_sha256": util.sha256_file(settings.latency_model),
+        "filler_corpus_sha256": util.sha256_file(settings.filler_corpus)
+        if settings.filler_corpus is not None
+        else None,
         "tokenizer": identity,
     }
 
@@ -152,29 +212,37 @@ class ReplayTurn:
     wait_s: float
 
 
-def replay_turns(benchmark: str, sessions: list[Session], settings: ReplaySettings) -> Iterator[ReplayTurn]:
-    """Yield replayable turns in trace order, with the exact append and wait."""
+def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> Iterator[ReplayTurn]:
+    """Yield replayable turns in trace order, keyed by source as in the proxy.
+
+    Args:
+        sessions: Converted sessions to plan with their shared trace tokenizer.
+        settings: Replay inputs used to determine append lengths and waits.
+
+    Yields:
+        Turns that fit the replay context, with unscaled waits.
+    """
     _validate_settings(settings)
     identity = _trace_tokenizer(sessions)
     if identity is None:
         return
 
-    tokenizer = ChatTokenizer(
+    tokenizer = tokens.ChatTokenizer(
         identity["name"], settings.filler_corpus, settings.filler_seed, **_tokenizer_options(identity)
     )
-    latency = LatencyModel.from_file(settings.latency_model, settings.seed)
+    model = latency.LatencyModel.from_file(settings.latency_model, settings.seed)
 
-    for session in sessions:
+    for trace_session in sessions:
         try:
-            plan = plan_session(session, tokenizer, latency, settings.max_model_len, settings.margin_tokens)
-        except DroppedSession:
+            plan = session.plan_session(trace_session, tokenizer, model, settings.max_model_len, settings.margin_tokens)
+        except session.DroppedSession:
             continue
 
         for turn in plan.turns:
             yield ReplayTurn(
-                session.session_id,
+                trace_session.session_id,
                 turn.turn_idx,
-                [category_key(benchmark, call) for call in turn.tool_calls],
+                [category.category_key(trace_session.source, call) for call in turn.tool_calls],
                 [observation["output_len_tokens"] for observation in turn.observations],
                 len(turn.segment_ids),
                 turn.wait_s,

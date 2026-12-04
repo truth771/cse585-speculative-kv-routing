@@ -2,7 +2,7 @@
 
 Imitates what the replayer and proxy rely on in vLLM 0.34's /v1/completions:
 token-ID prompts, streaming with ``return_token_ids`` (prompt IDs echoed in the
-first chunk), ``ignore_eos`` lengths, ``include_usage`` with
+first chunk), deterministic output lengths, ``include_usage`` with
 ``prompt_tokens_details.cached_tokens`` from a block-level prefix cache, and
 the NixlConnector kv_transfer_params handshake:
 
@@ -12,12 +12,13 @@ the NixlConnector kv_transfer_params handshake:
         (recorded), unless the count is below kv_recompute_threshold.
     role=consumer (D): a request with do_remote_prefill pulls from P
         (recorded); in bidirectional mode the final stream chunk carries D's
-        params (do_remote_decode=True, remote_num_tokens, expiry).
+        params (do_remote_decode=True, optional remote_num_tokens, expiry).
     role=plain: no connector.
 
-It rejects any unknown top-level field named "agentic" (HTTP 400), so a
-proxy that forgets to strip metadata fails the tests. In-process P and D apps
-can share a MockFabric to check handle ownership and inject P failures.
+It rejects the top-level "agentic" field (HTTP 400). Shared MockFabric
+instances enforce D-handle lifetime and single use by request ID; they do
+not validate transferred block contents or P handles. Generated IDs depend
+on prompt length, not token values, so tests must check prompts separately.
 
     python -m tests.mock_vllm --port 8100 --role producer --name P
 """
@@ -31,7 +32,8 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,8 +47,20 @@ BLOCK = 16
 @dataclass
 class _PrefillFault:
     predicate: Callable[[dict[str, Any]], bool]
-    delay_s: float
-    status_code: int | None
+    delay_s: float = 0
+    status_code: int | None = None
+    gate: PrefillGate | None = None
+
+
+@dataclass
+class PrefillGate:
+    """Pause one P request in a test running on the same event loop."""
+
+    arrived: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wait_for_arrival(self) -> None:
+        await asyncio.wait_for(self.arrived.wait(), timeout=2)
 
 
 @dataclass
@@ -58,7 +72,8 @@ class MockFabric:
         direct_returns_handle: Whether an inline D request may export a handle.
         cache_align_tokens: Full cache block size.
         clock: Monotonic time source, injectable for deterministic expiry.
-        requests: Recorded traffic across both workers in arrival order.
+        requests: Traffic across both workers in arrival order. Records
+            gain cache, pull, and export details as the request progresses.
     """
 
     handle_ttl_s: float = 480
@@ -77,14 +92,31 @@ class MockFabric:
     def fail_next_prefill(self, predicate: Callable[[dict[str, Any]], bool], status_code: int = 500) -> None:
         """Return the given status for the next P request whose body matches."""
         with self._lock:
-            self._prefill_faults.append(_PrefillFault(predicate, 0, status_code))
+            self._prefill_faults.append(_PrefillFault(predicate, status_code=status_code))
 
     def delay_next_prefill(self, predicate: Callable[[dict[str, Any]], bool], delay_s: float) -> None:
         """Delay the next P request whose body matches."""
         with self._lock:
-            self._prefill_faults.append(_PrefillFault(predicate, delay_s, None))
+            self._prefill_faults.append(_PrefillFault(predicate, delay_s=delay_s))
+
+    @contextmanager
+    def gate_next_prefill(self, predicate: Callable[[dict[str, Any]], bool]) -> Iterator[PrefillGate]:
+        """Pause the next matching P request until released or the context exits."""
+        gate = PrefillGate()
+        fault = _PrefillFault(predicate, gate=gate)
+        with self._lock:
+            self._prefill_faults.append(fault)
+        try:
+            yield gate
+        finally:
+            with self._lock:
+                if fault in self._prefill_faults:
+                    self._prefill_faults.remove(fault)
+            gate.release.set()
+        return gate
 
     async def prefill_fault(self, body: dict[str, Any]) -> int | None:
+        """Apply and remove the first queued fault whose predicate matches."""
         with self._lock:
             for i, fault in enumerate(self._prefill_faults):
                 if fault.predicate(body):
@@ -92,6 +124,10 @@ class MockFabric:
                     break
             else:
                 return None
+
+        if fault.gate is not None:
+            fault.gate.arrived.set()
+            await fault.gate.release.wait()
         if fault.delay_s:
             await asyncio.sleep(fault.delay_s)
         return fault.status_code
@@ -144,6 +180,7 @@ class MockState:
         held: Connector request IDs mapped to the number of held blocks.
         fabric: Shared lease state, if testing both workers together.
         report_decode_coverage: Include the optional token count in D's lease.
+        omit_prefill_export: Omit P's KV response field on matching requests.
     """
 
     name: str
@@ -160,6 +197,7 @@ class MockState:
     held: dict[str, int] = field(default_factory=dict)  # request id -> blocks held for a remote pull
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
+    omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None
 
     @property
     def block_size(self) -> int:
@@ -243,12 +281,14 @@ def create_app(state: MockState) -> FastAPI:
             "max_tokens": max_tokens,
             "stream": bool(body.get("stream")),
             "kv_in": kv_in,
+            "kv_out": None,
             "cached": None,
             "pulled_from": None,
             "pulled_tokens": 0,
             "pull_skipped": False,
         }
         state.requests.append(rec)
+
         fabric = state.fabric
         if fabric is not None:
             fabric.requests.append(rec)
@@ -262,7 +302,9 @@ def create_app(state: MockState) -> FastAPI:
         state.prefix_hits += cached
         block = state.block_size
         kv_out: dict[str, Any] | None = None
-        if state.role == "producer" and kv_in and kv_in.get("do_remote_decode"):
+        remote_decode = state.role == "producer" and kv_in and kv_in.get("do_remote_decode")
+        omit_export = bool(remote_decode and state.omit_prefill_export and state.omit_prefill_export(body))
+        if remote_decode:
             if kv_in.get("remote_block_ids"):
                 if fabric is not None and not fabric.consume_handle(kv_in.get("remote_request_id")):
                     return JSONResponse({"error": "unknown, expired or consumed decode handle"}, status_code=500)
@@ -272,6 +314,8 @@ def create_app(state: MockState) -> FastAPI:
                     rec["pulled_tokens"] = remote
                 else:
                     rec["pull_skipped"] = True
+
+        if remote_decode and not omit_export:
             n_blocks = (len(prompt) + block - 1) // block
             state.held[req_id] = n_blocks
             kv_out = {
@@ -285,6 +329,8 @@ def create_app(state: MockState) -> FastAPI:
                 "remote_num_tokens": len(prompt),
                 "tp_size": 1,
             }
+            rec["kv_out"] = kv_out
+
         if state.role == "consumer" and kv_in and kv_in.get("do_remote_prefill"):
             rec["pulled_from"] = kv_in.get("remote_engine_id")
             rec["pulled_tokens"] = len(prompt) - cached
@@ -314,6 +360,7 @@ def create_app(state: MockState) -> FastAPI:
             }
             if state.report_decode_coverage:
                 lease["remote_num_tokens"] = len(prompt) + len(out) - 1
+            rec["kv_out"] = lease
             return lease
 
         usage = {
@@ -334,7 +381,7 @@ def create_app(state: MockState) -> FastAPI:
                     "model": body.get("model"),
                     "choices": [{"index": 0, "text": "x" * len(out), "token_ids": out, "finish_reason": "length"}],
                     "usage": usage,
-                    "kv_transfer_params": kv_out,
+                    **({} if omit_export else {"kv_transfer_params": kv_out}),
                 }
             )
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from proxy.policies.base import Policy, RoutePlan, ValidatedRequest, initial_route
 from proxy.records import Reason
-from proxy.session import SessionState
 
 
 class DecodeInline(Policy):
@@ -12,6 +11,6 @@ class DecodeInline(Policy):
 
     name = "decode_inline"
 
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+    def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the forced prefill or a direct D route."""
         return initial_route(req) or RoutePlan("D", Reason.INLINE)

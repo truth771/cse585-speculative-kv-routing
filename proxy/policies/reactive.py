@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from proxy.cost import CostModel
 from proxy.policies.base import Policy, RoutePlan, ValidatedRequest, final_route
-from proxy.session import SessionState
 
 
 class Reactive(Policy):
@@ -16,6 +15,6 @@ class Reactive(Policy):
         """Bind the thresholds used for unstaged resumes."""
         self.cost = cost
 
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+    def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the lower-cost route under the actual append length."""
         return final_route(self.cost, req, staging=False)

@@ -10,7 +10,6 @@ from typing import ClassVar
 
 from proxy.cost import CostModel, StageInputs
 from proxy.records import HandleState, Reason, StageState
-from proxy.session import SessionState
 
 
 class Phase(StrEnum):
@@ -101,7 +100,7 @@ class ToolEvent:
 
     turn_idx: int
     prefix_len: int
-    categories: list[str | None]
+    categories: tuple[str | None, ...]
     b: int
     m_h: int
     m_r: int
@@ -126,7 +125,7 @@ class StageDecision:
     """
 
     stage: bool
-    reason: str
+    reason: Reason
     mode: str | None = None
     source: str | None = None
     history_n: int | None = None
@@ -146,10 +145,10 @@ class Policy(ABC):
     name: ClassVar[str]
 
     @abstractmethod
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+    def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the route given the validated per-request snapshot."""
 
-    def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
+    def decide_staging(self, event: ToolEvent) -> StageDecision:
         """Return the default no-staging decision."""
         return StageDecision.no()
 
@@ -161,7 +160,7 @@ class StagingPolicy(Policy):
         """Bind the final-route thresholds."""
         self.cost = cost
 
-    def route(self, session: SessionState | None, req: ValidatedRequest) -> RoutePlan:
+    def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the route given the actual append and staging state."""
         return final_route(self.cost, req)
 
@@ -207,6 +206,7 @@ def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True)
     """Select a resume route using actual tokens and the staging outcome."""
     if compulsory := initial_route(req):
         return compulsory
+
     thresholds = cost.final_thresholds(req.b, req.m_h, req.m_r)
     l_star_0, l_star_m = thresholds
     if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
@@ -215,6 +215,7 @@ def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True)
         if req.staging_state == StageState.FAILED:
             return RoutePlan("P>D", Reason.WARMUP_FAILED, thresholds)
         return RoutePlan("Pstaged>D", Reason.STAGED, thresholds)
+
     if req.n < l_star_m:
         return RoutePlan("D", Reason.SHORT, thresholds)
     return offload(req, thresholds)

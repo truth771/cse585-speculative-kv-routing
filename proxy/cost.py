@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from proxy.records import Reason
+
 
 @dataclass(frozen=True)
 class StageInputs:
@@ -171,11 +173,12 @@ class CostModel:
         return cls(batch_sizes, theta_r_tokens, tau_x_s, t_x_s_per_token, t_rc_s_per_token, grid, rows)
 
     def _prefix_times(self, m_h: int, m_r: int, mode: str = "pull") -> tuple[float, float]:
-        if m_h < 0 or m_r < 0:
-            raise ValueError("missing token counts must be nonnegative")
+        if type(m_h) is not int or type(m_r) is not int or m_h < 0 or m_r < 0:
+            raise ValueError("missing token counts must be nonnegative integers")
         if mode not in ("pull", "recompute"):
             raise ValueError("mode must be pull or recompute")
 
+        # A pull pays a fixed transfer cost; below the worker cutoff, all missing tokens are recomputed.
         if mode == "recompute" or not m_h or m_h < self.theta_r_tokens:
             return 0.0, (m_h + m_r) * self._t_rc_s_per_token
         return self._tau_x_s + m_h * self._t_x_s_per_token, m_r * self._t_rc_s_per_token
@@ -193,7 +196,7 @@ class CostModel:
             Missing-prefix times past the table use its final column.
 
         Raises:
-            ValueError: If the batch size is not finite or a count is negative.
+            ValueError: If the batch size is negative or not finite, or a token count is invalid.
         """
         t_miss_s = sum(self._prefix_times(m_h, m_r))
 
@@ -236,7 +239,7 @@ class CostModel:
         c_w_rc = _lerp(left.c_w_rc, right.c_w_rc, fraction)
         return t_x_s + t_rc_s, c_w_x * t_x_s + c_w_rc * t_rc_s
 
-    def should_stage(self, inputs: StageInputs) -> tuple[bool, str]:
+    def should_stage(self, inputs: StageInputs) -> tuple[bool, Reason]:
         """Decide whether expected savings during the wait exceed staging waste.
 
         Args:
@@ -253,22 +256,24 @@ class CostModel:
         if p_long > 1:
             raise ValueError("p_long must be at most one")
         t_pred_s = _number(inputs.t_pred_s, "t_pred_s")
+        waits_s = tuple(_number(wait_s, "waits_s") for wait_s in inputs.waits_s)
 
         if inputs.m_h + inputs.m_r == 0:
-            return False, "m_zero"
-        if not inputs.waits_s:
-            return False, "cold_start"
+            return False, Reason.M_ZERO
+        if not waits_s:
+            return False, Reason.COLD_START
         if math.isinf(self.final_thresholds(inputs.b, 0, 0)[0]):
-            return False, "below_threshold"
+            return False, Reason.BELOW_THRESHOLD
 
         # The append length is not known yet. Estimate gain against an
         # unstaged offload, counting only warm-up time hidden by the tool wait.
         t_miss_s = sum(self._prefix_times(inputs.m_h, inputs.m_r))
-        hidden_s = fmean(min(t_stage_s, max(0.0, _number(wait_s, "waits_s") - t_pred_s)) for wait_s in inputs.waits_s)
+        hidden_s = fmean(min(t_stage_s, max(0.0, wait_s - t_pred_s)) for wait_s in waits_s)
         gain_s = hidden_s - (t_stage_s - t_miss_s)
 
+        # Staging pays when p_long * gain exceeds (1 - p_long) * waste.
         if t_miss_s <= 0 or p_long <= c_waste_s / (c_waste_s + t_miss_s):
-            return False, "below_threshold"
+            return False, Reason.BELOW_THRESHOLD
         if gain_s <= 0 or p_long <= c_waste_s / (c_waste_s + gain_s):
-            return False, "wait_too_short"
-        return True, "staged"
+            return False, Reason.WAIT_TOO_SHORT
+        return True, Reason.STAGED

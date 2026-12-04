@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from analysis.equivalence import compare
-from common.config import REPO_ROOT
+from common.config import REPO_ROOT, instance_host
 from common.util import read_jsonl
 from proxy.server import create_app
 from replayer.latency import LatencyModel
 from replayer.replay import replay
-from replayer.session import plan_session
+from replayer.session import SessionPlan, plan_session
 from tests.conftest import ServerThread, free_port
-from tests.mock_vllm import MockFabric, MockState
+from tests.mock_vllm import MockFabric, MockState, gen_tokens
 from tests.mock_vllm import create_app as mock_app
 from traces.schema import Observation, Session, iter_sessions
 
 
 class FixtureTokenizer:
+    """Provide deterministic prompt segments without downloading a tokenizer."""
+
     def initial_prompt_ids(self, session: Session) -> list[int]:
         return list(range(session.initial_len_tokens))
 
@@ -27,7 +31,7 @@ class FixtureTokenizer:
         self, observations: list[Observation], seed: tuple[str, int]
     ) -> tuple[list[int], list[int]]:
         lengths = [observation.output_len_tokens for observation in observations]
-        return [6000] * sum(lengths), lengths
+        return [6000 + seed[1]] * sum(lengths), lengths
 
 
 def _preload(path: Path) -> None:
@@ -39,7 +43,79 @@ def _preload(path: Path) -> None:
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
-def test_real_replayer_routes_and_equivalent_outputs(cfg_factory, tmp_path):
+def _assert_worker_traffic(
+    plan: SessionPlan,
+    run_dir: Path,
+    p: MockState,
+    d: MockState,
+    records: list[dict[str, Any]],
+    *,
+    p_host: str,
+    d_host: str,
+) -> None:
+    decode_outputs = list(read_jsonl(run_dir / "requests.jsonl"))
+    max_tokens = [turn.max_tokens for turn in plan.turns] + [plan.final_max_tokens]
+    prefill_by_id = {rec["request_id"]: rec for rec in p.requests}
+    sent_stages = [row for row in records if row["event"] == "staging" and row["t_send"] is not None]
+    stage_by_turn = {stage["turn_idx"]: stage for stage in sent_stages}
+    assert len(prefill_by_id) == len(p.requests)
+    assert len(stage_by_turn) == len(sent_stages)
+    assert len(d.requests) == len(decode_outputs) == len(max_tokens)
+
+    prompt = plan.initial_ids.copy()
+    available_export: dict[str, Any] | None = None
+
+    def assert_pull(params: dict[str, Any]) -> None:
+        nonlocal available_export
+        assert available_export is not None
+        assert params == {**available_export, "remote_host": d_host}
+        assert available_export["remote_request_id"] not in d.held
+        available_export = None
+
+    for turn_idx, (decode, row, limit) in enumerate(zip(d.requests, decode_outputs, max_tokens, strict=True)):
+        assert row["turn_idx"] == turn_idx
+        assert decode["prompt"] == prompt
+        assert decode["max_tokens"] == limit
+        assert row["output_token_ids"] == gen_tokens(prompt, limit)
+
+        kv_in = decode["kv_in"]
+        if row["routed_to"] == "D":
+            assert kv_in is None
+            assert decode["request_id"] not in prefill_by_id
+        else:
+            prefill = prefill_by_id.pop(decode["request_id"])
+            assert prefill["prompt"] == prompt
+            assert prefill["kv_out"] is not None
+            assert kv_in == {**prefill["kv_out"], "remote_host": p_host}
+            params = prefill["kv_in"]
+            if row["routed_to"] == "D>P>D":
+                assert_pull(params)
+            else:
+                assert params["remote_block_ids"] is None
+
+        # An inline decode may not export a lease, leaving the previous export available.
+        if decode["kv_out"] is not None:
+            available_export = decode["kv_out"]
+
+        prefix = prompt + row["output_token_ids"]
+        if stage := stage_by_turn.pop(turn_idx, None):
+            warmup = prefill_by_id.pop(stage["staging_id"])
+            assert warmup["prompt"] == prefix
+            if stage["handle_consumed"]:
+                assert_pull(warmup["kv_in"])
+            else:
+                assert warmup["kv_in"] is None
+
+        if turn_idx < len(plan.turns):
+            prompt = prefix + plan.turns[turn_idx].segment_ids
+
+    assert not stage_by_turn
+    assert not prefill_by_id
+
+
+def test_real_replayer_routes_and_equivalent_outputs(
+    cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path
+) -> None:
     latency = LatencyModel.from_file(cfg_factory("pd", {})["replay"]["latency_model"])
     source = REPO_ROOT / "traces/fixtures/staging_sessions.jsonl"
     [session] = iter_sessions(source)
@@ -88,9 +164,21 @@ def test_real_replayer_routes_and_equivalent_outputs(cfg_factory, tmp_path):
         requests = [row for row in records if row["event"] == "request"]
         assert [row["route"] for row in requests] == routes, policy
         assert not any(row["reuse_miss"] for row in requests), policy
+        instances = cfg["deployments"]["pd"]["instances"]
+        _assert_worker_traffic(
+            planned[0],
+            run_dir,
+            p,
+            d,
+            records,
+            p_host=instance_host(cfg, instances["P"]),
+            d_host=instance_host(cfg, instances["D"]),
+        )
+
         if policy == "reactive":
             assert requests[2]["m_h"] == 95 and requests[2]["m_r"] == 98
             assert p.requests[1]["pulled_tokens"] == 95
+            assert p.requests[1]["kv_in"]["remote_request_id"] == d.requests[0]["request_id"]
         if policy == "predictive":
             events = [row["event"] for row in records]
             assert events.count("predictor_preload") == 1

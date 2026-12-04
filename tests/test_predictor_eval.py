@@ -1,4 +1,4 @@
-"""Verify offline online-learning order, operating points, and report outputs."""
+"""Verify scoring order, operating points, and offline predictor reports."""
 
 from __future__ import annotations
 
@@ -9,24 +9,24 @@ from pathlib import Path
 
 import pytest
 
-from analysis._predictor_traces import ReplaySettings
-from analysis.predictor_eval import Scenario, evaluate
-from analysis.predictor_split import write_split
-from common.util import sha256_file
-from tests.test_predictor_split import synthetic_session, synthetic_settings
-from traces.schema import Observation, Turn, write_sessions
+from analysis import _predictor_traces, predictor_eval, predictor_split
+from common import util
+from tests import predictor_helpers as helpers
+from traces import schema
 
 SWE = "swebench-verified"
 BROWSE = "browsecomp-plus"
+EvalInputs = tuple[dict[str, Path], Path, Path, _predictor_traces.ReplaySettings]
 
 
 @pytest.fixture
-def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[dict[str, Path], Path, Path, ReplaySettings]:
-    settings = synthetic_settings(monkeypatch, tmp_path)
+def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> EvalInputs:
+    settings = helpers.synthetic_settings(monkeypatch, tmp_path)
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("synthetic filler", encoding="utf-8")
     settings = replace(settings, filler_corpus=corpus)
     split_root = tmp_path / "splits"
+
     traces = {}
     for benchmark, tool, train_lengths, eval_lengths in (
         (SWE, "cat", [10], [45, 80, 10]),
@@ -35,19 +35,25 @@ def eval_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[dict[s
         path = tmp_path / f"{benchmark}.jsonl"
         sessions = []
         for is_train, lengths in ((True, train_lengths), (False, eval_lengths)):
+            args = {"command": "/bin/grep pattern file"} if benchmark == SWE else None
             turns = [
-                Turn(
+                schema.Turn(
                     turn_idx=i,
                     assistant_len_tokens=1,
-                    observations=[Observation(name=tool, output_len_tokens=length)],
+                    observations=[schema.Observation(name=tool, args=args, output_len_tokens=length)],
                     wait_s=0.25 if is_train else 1.0,
                 )
                 for i, length in enumerate(lengths)
             ]
-            sessions.append(synthetic_session(benchmark, is_train, turns))
-        write_sessions(path, sessions)
-        write_split(path, benchmark, split_root / benchmark, settings)
+            session = helpers.synthetic_session(benchmark, is_train, turns)
+            if benchmark == SWE:
+                session = session.model_copy(update={"source": "swe-bench/swe-agent"})
+            sessions.append(session)
+
+        schema.write_sessions(path, sessions)
+        predictor_split.write_split(path, benchmark, split_root / benchmark, settings)
         traces[benchmark] = path
+
     thresholds = tmp_path / "thresholds.yaml"
     thresholds.write_text(
         """objective: completion_time
@@ -65,26 +71,30 @@ by_b:
     return traces, thresholds, split_root, settings
 
 
-def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     output = tmp_path / "report"
-    report = evaluate(
+    report = predictor_eval.evaluate(
         traces,
         thresholds,
         split_root,
         output,
         settings=settings,
-        scenarios=(Scenario("pull", 100, 0), Scenario("recompute", 0, 50)),
+        scenarios=(predictor_eval.Scenario("pull", 100, 0), predictor_eval.Scenario("recompute", 0, 50)),
         min_history=0,
         latency_scale=0.5,
     )
-    assert json.loads((output / "report.json").read_text()) == report
+
+    assert json.loads((output / "report.json").read_text(encoding="utf-8")) == report
     for benchmark in (SWE, BROWSE):
-        manifest = json.loads((split_root / benchmark / "split.json").read_text())
+        manifest = json.loads((split_root / benchmark / "split.json").read_text(encoding="utf-8"))
         provenance = report["inputs"][benchmark]
-        assert provenance["history_sha256"] == manifest["history_sha256"] == sha256_file(provenance["history_file"])
+        assert (
+            provenance["history_sha256"] == manifest["history_sha256"] == util.sha256_file(provenance["history_file"])
+        )
         assert provenance["planner"] == manifest["planner"]
-        assert provenance["planner"]["filler_corpus_sha256"] == sha256_file(settings.filler_corpus)
+        assert provenance["planner"]["filler_corpus_sha256"] == util.sha256_file(settings.filler_corpus)
+
     points = {(r["b"], r["mode"], r["configuration"]): r for r in report["results"]}
     assert len(points) == 3 * 2 * 3
     cross = points[4, "pull", "cross_workload"]
@@ -121,16 +131,17 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: tuple, 
     assert {(row["benchmark"], row["category"]) for row in rows} == {(SWE, "cat"), (BROWSE, "search")}
 
 
-def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
-    report = evaluate(
+    report = predictor_eval.evaluate(
         traces,
         thresholds,
         split_root,
         tmp_path / "report",
         settings=settings,
-        scenarios=(Scenario("pull", 32, 0), Scenario("recompute", 100, 0)),
+        scenarios=(predictor_eval.Scenario("pull", 32, 0), predictor_eval.Scenario("recompute", 100, 0)),
     )
+
     results = [r for r in report["results"] if r["b"] == 4 and r["configuration"] == "in_domain"]
     pull, recompute = results
     assert pull["t_stage_s"] == 0.32  # Below the minimum transfer, so use recompute cost.
@@ -140,64 +151,133 @@ def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: t
     assert recompute["p_threshold"] == pytest.approx(5 / 6)
 
 
-def test_rejects_split_with_wrong_source_hash(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_rejects_split_with_wrong_source_hash(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     path = split_root / SWE / "split.json"
-    split = json.loads(path.read_text())
+    split = json.loads(path.read_text(encoding="utf-8"))
     split["source_sha256"] = "0" * 64
     path.write_text(json.dumps(split), encoding="utf-8")
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="split does not match"):
-        evaluate(traces, thresholds, split_root, output, settings=settings)
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
     assert not output.exists()
 
 
 @pytest.mark.parametrize("setting", ["max_model_len", "margin_tokens", "seed", "filler_seed"])
-def test_rejects_mismatched_planner_setting(eval_inputs: tuple, tmp_path: Path, setting: str) -> None:
+def test_rejects_mismatched_planner_setting(eval_inputs: EvalInputs, tmp_path: Path, setting: str) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="planner provenance does not match"):
-        evaluate(traces, thresholds, split_root, output, settings=replace(settings, **{setting: 17}))
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=replace(settings, **{setting: 17}))
     assert not output.exists()
 
 
 @pytest.mark.parametrize("resource", ["latency_model", "filler_corpus"])
-def test_rejects_modified_planner_resource_at_same_path(eval_inputs: tuple, tmp_path: Path, resource: str) -> None:
+def test_rejects_modified_planner_resource_at_same_path(eval_inputs: EvalInputs, tmp_path: Path, resource: str) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     path = getattr(settings, resource)
     with path.open("a", encoding="utf-8") as file:
         file.write("\n# changed\n")
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="planner provenance does not match"):
-        evaluate(traces, thresholds, split_root, output, settings=settings)
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
     assert not output.exists()
 
 
-def test_accepts_identical_planner_resource_at_different_path(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_accepts_identical_planner_resource_at_different_path(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     relocated = settings.latency_model.rename(tmp_path / "compatible.yaml")
-    report = evaluate(
+    report = predictor_eval.evaluate(
         traces, thresholds, split_root, tmp_path / "report", settings=replace(settings, latency_model=relocated)
     )
     assert report["replay"]["latency_model"] == str(relocated)
 
 
-def test_rejects_history_with_compatible_header_but_changed_rows(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_rejects_history_with_compatible_header_but_changed_rows(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     path = split_root / SWE / "history.jsonl"
-    header, row = path.read_text().splitlines()
+    header, row = path.read_text(encoding="utf-8").splitlines()
     path.write_text(header + "\n" + json.dumps({**json.loads(row), "wait_s": 1.0}) + "\n", encoding="utf-8")
     output = tmp_path / "report"
     with pytest.raises(ValueError, match="history digest does not match"):
-        evaluate(traces, thresholds, split_root, output, settings=settings)
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
     assert not output.exists()
 
 
-def test_rejects_legacy_split_without_planner_provenance(eval_inputs: tuple, tmp_path: Path) -> None:
+def test_rejects_legacy_split_without_planner_provenance(eval_inputs: EvalInputs, tmp_path: Path) -> None:
     traces, thresholds, split_root, settings = eval_inputs
     path = split_root / SWE / "split.json"
-    split = json.loads(path.read_text())
+    split = json.loads(path.read_text(encoding="utf-8"))
     del split["planner"]
     path.write_text(json.dumps(split), encoding="utf-8")
     with pytest.raises(ValueError, match="regenerate the split"):
-        evaluate(traces, thresholds, split_root, tmp_path / "report", settings=settings)
+        predictor_eval.evaluate(traces, thresholds, split_root, tmp_path / "report", settings=settings)
+
+
+def test_rejects_history_without_source_based_category_provenance(eval_inputs: EvalInputs, tmp_path: Path) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    path = split_root / SWE / "split.json"
+    split = json.loads(path.read_text(encoding="utf-8"))
+    del split["planner"]["category_source"]
+    path.write_text(json.dumps(split), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="regenerate the split"):
+        predictor_eval.evaluate(traces, thresholds, split_root, tmp_path / "report", settings=settings)
+
+
+@pytest.mark.parametrize("filename", ["report.json", "per_category.csv"])
+@pytest.mark.parametrize("target_name", ["trace", "thresholds", "latency", "corpus", "manifest", "history"])
+@pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
+def test_rejects_report_aliases_of_inputs(
+    eval_inputs: EvalInputs, tmp_path: Path, filename: str, target_name: str, link_method: str
+) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    target = {
+        "trace": traces[SWE],
+        "thresholds": thresholds,
+        "latency": settings.latency_model,
+        "corpus": settings.filler_corpus,
+        "manifest": split_root / BROWSE / "split.json",
+        "history": split_root / BROWSE / "history.jsonl",
+    }[target_name]
+    assert target is not None
+    original = target.read_bytes()
+    output = tmp_path / "report"
+    output.mkdir()
+
+    alias = output / filename
+    getattr(alias, link_method)(target)
+
+    with pytest.raises(ValueError, match="output path .* conflicts"):
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
+
+    assert target.read_bytes() == original
+    assert list(output.iterdir()) == [alias]
+
+
+@pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
+def test_rejects_aliased_report_artifacts(eval_inputs: EvalInputs, tmp_path: Path, link_method: str) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    report, categories = tmp_path / "report.json", tmp_path / "per_category.csv"
+    report.write_text("previous report", encoding="utf-8")
+    getattr(categories, link_method)(report)
+
+    with pytest.raises(ValueError, match=r"per_category\.csv conflicts with .*report\.json"):
+        predictor_eval.evaluate(traces, thresholds, split_root, tmp_path, settings=settings)
+
+    assert report.read_text(encoding="utf-8") == "previous report"
+
+
+def test_does_not_overwrite_new_category_csv_through_dangling_alias(eval_inputs: EvalInputs, tmp_path: Path) -> None:
+    traces, thresholds, split_root, settings = eval_inputs
+    if not thresholds.with_name("THRESHOLDS.YAML").exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    output = tmp_path / "report"
+    output.mkdir()
+    (output / "report.json").symlink_to(output / "PER_CATEGORY.CSV")
+
+    with pytest.raises(ValueError, match=r"report\.json conflicts with .*per_category\.csv"):
+        predictor_eval.evaluate(traces, thresholds, split_root, output, settings=settings)
+
+    assert (output / "per_category.csv").read_text(encoding="utf-8").startswith("b,mode,")

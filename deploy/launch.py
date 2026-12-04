@@ -22,11 +22,20 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import httpx
 
-from common.config import deployment_instances, instance_host, instance_url, load_config, proxy_url, resolve_path
+from common.config import (
+    REPO_ROOT,
+    deployment_instances,
+    instance_host,
+    instance_url,
+    load_config,
+    proxy_url,
+    resolve_path,
+)
 
 
 @dataclass
@@ -148,21 +157,46 @@ def up(cfg: dict[str, Any], run_dir: Path, dry_run: bool = False) -> list[Launch
 
 
 def start_proxy(config_path: Path, run_dir: Path, run_id: str) -> Launched:
-    """Start the proxy with the resolved run configuration and decision log."""
+    """Start and register the proxy process for a run.
+
+    Args:
+        config_path: Saved configuration the proxy subprocess will read.
+        run_dir: Directory for the proxy logs and process registry.
+        run_id: Run identifier used in decision records.
+
+    Returns:
+        The registered process and its health-check URL.
+    """
     cfg = load_config(config_path)
+    url = proxy_url(cfg)
+    pids = _read_pids(run_dir)
+
     log_path = run_dir / "logs" / "proxy.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, "-m", "proxy.server", "--config", str(config_path),
-            "--log", str(run_dir / "proxy.jsonl"), "--run-id", run_id]
+    argv = [
+        sys.executable,
+        "-m",
+        "proxy.server",
+        "--config",
+        str(config_path),
+        "--log",
+        str(run_dir / "proxy.jsonl"),
+        "--run-id",
+        run_id,
+    ]
     with log_path.open("ab") as log:
-        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                cwd=str(Path(__file__).resolve().parent.parent))
-    url = proxy_url(cfg)
-    print(f"[launch] proxy: pid {proc.pid}, {url}, log {log_path}", flush=True)
-    pids = _read_pids(run_dir)
-    pids["proxy"] = proc.pid
-    _write_pids(run_dir, pids)
-    return Launched("proxy", url, proc, log_path)
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=REPO_ROOT)
+
+    proxy = Launched("proxy", url, proc, log_path)
+    try:
+        print(f"[launch] proxy: pid {proc.pid}, {url}, log {log_path}", flush=True)
+        pids["proxy"] = proc.pid
+        _write_pids(run_dir, pids)
+    except BaseException:
+        stop([proxy])
+        raise
+
+    return proxy
 
 
 def stop(launched: list[Launched], grace_s: float = 30.0) -> None:
@@ -221,12 +255,26 @@ def _alive(pid: int) -> bool:
 
 def _read_pids(run_dir: Path) -> dict[str, int]:
     path = run_dir / "pids.json"
-    return json.loads(path.read_text()) if path.exists() else {}
+    if not path.exists():
+        return {}
+
+    pids = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(pids, dict) or any(type(pid) is not int or pid <= 0 for pid in pids.values()):
+        raise ValueError(f"{path}: expected a mapping of instance names to positive process IDs")
+    return pids
 
 
 def _write_pids(run_dir: Path, pids: dict[str, int]) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "pids.json").write_text(json.dumps(pids, indent=2) + "\n")
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(json.dumps(pids, indent=2) + "\n")
+        temporary.replace(run_dir / "pids.json")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _quote(arg: str) -> str:

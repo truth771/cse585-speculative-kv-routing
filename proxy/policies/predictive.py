@@ -6,7 +6,6 @@ from proxy.cost import CostModel
 from proxy.policies.base import StageDecision, StagingPolicy, ToolEvent, estimated_decision
 from proxy.predictor import Predictor
 from proxy.records import Reason
-from proxy.session import SessionState
 
 
 class Predictive(StagingPolicy):
@@ -19,7 +18,7 @@ class Predictive(StagingPolicy):
         super().__init__(cost)
         self.predictor = predictor
 
-    def decide_staging(self, session: SessionState, event: ToolEvent) -> StageDecision:
+    def decide_staging(self, event: ToolEvent) -> StageDecision:
         """Return the staging decision without learning this turn's outcome."""
         if not any(event.categories):
             return StageDecision.no(Reason.NON_TOOL)
