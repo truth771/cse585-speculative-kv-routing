@@ -13,7 +13,7 @@ from replayer.latency import LatencyModel
 from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
-from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER
+from tests.conftest import FIXTURES, TEST_LATENCY, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import Observation, Session, load_sessions, write_sessions
 
 
@@ -21,7 +21,7 @@ from traces.schema import Observation, Session, load_sessions, write_sessions
 def tok(tokenizer_available: bool) -> ChatTokenizer:
     if not tokenizer_available:
         pytest.skip(f"tokenizer {TOKENIZER} not available")
-    return ChatTokenizer(TOKENIZER)
+    return ChatTokenizer(TOKENIZER, revision=TOKENIZER_REVISION, chat_template_kwargs={"enable_thinking": False})
 
 
 @pytest.fixture(scope="module")
@@ -29,11 +29,19 @@ def sessions():
     return {s.session_id: s for s in load_sessions(FIXTURES)}
 
 
-def test_incremental_ids_equal_full_template_render(tok, sessions):
-    """Initial prompt + assistant tokens + observation segments, built
-    incrementally, must equal tokenizing the whole conversation rendered by the
-    chat template: the exact-prefix property prefix caching and NIXL
-    bidirectional transfer depend on."""
+def _render_append_only_reference(tok, messages, tools):
+    rendered = tok.hf.apply_chat_template(
+        messages, tools=tools, tokenize=False, add_generation_prompt=True, enable_thinking=False
+    )
+    header = "<|im_start|>assistant\n"
+    preamble = "<think>\n\n</think>\n\n"
+    before, *assistant_turns = rendered.split(header)
+    assert assistant_turns[-1] == preamble
+    # Full template rendering omits earlier generation-only preambles.
+    return before + "".join(header + preamble + turn.removeprefix(preamble) for turn in assistant_turns)
+
+
+def test_incremental_ids_preserve_generation_prompts(tok, sessions):
     s = sessions["fixture:swe-like"]
     ids = tok.initial_prompt_ids(s)
     messages = [{"role": "system", "content": s.system_prompt}, {"role": "user", "content": s.initial_user}]
@@ -43,8 +51,7 @@ def test_incremental_ids_equal_full_template_render(tok, sessions):
         ids += seg
         messages.append({"role": "assistant", "content": turn.assistant_text})
         messages += [{"role": "tool", "content": o.output_text} for o in turn.observations]
-    full = tok.encode(tok.hf.apply_chat_template(messages, tools=s.tools, tokenize=False, add_generation_prompt=True))
-    assert ids == full
+    assert ids == tok.encode(_render_append_only_reference(tok, messages, s.tools))
 
 
 def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
@@ -58,8 +65,7 @@ def test_parallel_and_user_observations_render_like_the_template(tok, sessions):
         messages += [
             {"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations
         ]
-    full = tok.encode(tok.hf.apply_chat_template(messages, tools=s.tools, tokenize=False, add_generation_prompt=True))
-    assert ids == full
+    assert ids == tok.encode(_render_append_only_reference(tok, messages, s.tools))
 
 
 def test_textless_session_uses_recorded_lengths_and_no_special_tokens(tok, sessions):
@@ -89,7 +95,7 @@ def test_count_assistant_tokens_excludes_end_of_turn(tok):
 def test_plan_truncates_to_budget_and_drops_impossible(tok, sessions):
     lm = LatencyModel(TEST_LATENCY)
     s = sessions["fixture:swe-like"]
-    full = plan_session(s, tok, lm, max_model_len=32768, margin=512)
+    full = plan_session(s, tok, lm, max_model_len=40960, margin=512)
     assert not full.truncated and len(full.turns) == len(s.turns)
     assert (
         full.total_tokens
