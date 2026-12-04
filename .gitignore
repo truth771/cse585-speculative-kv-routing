@@ -5,8 +5,7 @@ __pycache__/
 .pytest_cache/
 
 # Run outputs and data (large; regenerate from configs)
-runs/*
-!runs/.gitkeep
+/runs/
 data/
 
 # Editors / OS

@@ -1,9 +1,8 @@
 """Record the software and hardware a run used: package versions (checked
 against deploy/versions.lock), driver, GPUs and the GPU topology.
 
-Never imports torch or vllm (the GPUs are in Exclusive Process mode; a CUDA
-context here would block vLLM). Versions come from package metadata and
-hardware from nvidia-smi.
+Uses package metadata for versions and nvidia-smi for hardware, without
+importing torch or vLLM or creating a CUDA context.
 
     python -m deploy.capture_env RUN_DIR
 """
@@ -92,7 +91,6 @@ def capture(run_dir: Path | None = None) -> dict[str, Any]:
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
         "python": sys.version.split()[0],
-        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "git_commit": git_commit(),
         "packages": packages,

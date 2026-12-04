@@ -39,7 +39,7 @@ def _args_after(argv: list[str], flag: str) -> str:
 def test_pd_serve_commands_map_gpus_ports_and_kv_roles():
     cfg = load_config(overrides=["deployment=pd"])
     insts = cfg["deployments"]["pd"]["instances"]
-    gpus = ["3", "5"]  # what Slurm put in the job's CUDA_VISIBLE_DEVICES
+    gpus = ["3", "5"]  # GPUs visible to the launcher
     p_argv, p_env = launch.serve_command(cfg, "P", insts["P"], gpus)
     d_argv, d_env = launch.serve_command(cfg, "D", insts["D"], gpus)
 
