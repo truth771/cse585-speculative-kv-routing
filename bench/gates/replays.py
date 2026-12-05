@@ -152,9 +152,9 @@ def equivalence_verdict(runs: dict[str, list[Path]]) -> tuple[bool, dict[str, An
 def functional_worker_ttl(env: str | None, sessions_files: list[Path], overrides: list[str]) -> str:
     """Return the shortest worker TTL override that covers every input's longest wait plus 60 s.
 
-    Replays on reused workers wait for the previous run's held D blocks to
-    expire before the prefix-cache reset succeeds, so a short TTL keeps
-    each policy's start isolated without restarting the workers.
+    Each reused-worker replay waits for the previous run's handles to expire
+    before its prefix-cache reset succeeds (see ``deploy.workers``), so the
+    shortest valid TTL keeps runs isolated without restarting the workers.
     """
     longest = 0.0
     for path in sessions_files:

@@ -19,7 +19,7 @@ from bench.gates.pd_correctness import check_d_to_p, check_p_to_d, guarded, run_
 from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequences
 from bench.gates.verdict import Check, overall
 from common.config import read_model_pin
-from deploy.capture_env import capture
+from deploy.capture_env import capture, read_lock
 
 UCX_RETRY_TLS = "cuda_ipc,cuda_copy,tcp"
 
@@ -161,14 +161,15 @@ def tokenizer_check() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - recorded in the verdict
         ok, error = False, f"{type(exc).__name__}: {exc}"
     version = metadata.version("transformers")
-    return {"transformers": version, "ok": ok and version == "5.22.2", "error": error}
+    pinned = read_lock()["transformers"]
+    return {"transformers": version, "pinned": pinned, "ok": ok and version == pinned, "error": error}
 
 
 async def _metric_presence(pd: dict[str, Any], seq: Sequence) -> dict[str, Any]:
     """Check the reset endpoint on the fresh workers, then the metrics after one P-to-D transfer.
 
-    The reset runs first: after a transfer, D holds the handle's blocks until
-    ``decoder_kv_blocks_ttl`` expires and declines the reset until then.
+    The reset runs before any transfer leaves D holding handle blocks, which
+    would make D decline it (see ``deploy.workers.reset_prefix_caches``).
     """
     cs = clients(pd)
     pair = PDPair(cs["P"], cs["D"])

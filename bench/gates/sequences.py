@@ -1,7 +1,6 @@
 """Build the P/D correctness prompt sequences and their plain-server references.
 
-Prompts are windows of the repository's own documentation text, so greedy
-outputs are rarely decided by near-tied logits. The plain server generates
+Prompts come from ``bench.client.text_prompt``. The plain server generates
 each turn of each sequence with the top-2 logprob margin of every token.
 P/D checks build later prompts from the tokens P/D generated, and compare a
 turn with the reference only while the prompts agree.

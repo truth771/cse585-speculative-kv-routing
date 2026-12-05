@@ -154,9 +154,7 @@ class WorkerClient:
     async def reset_prefix_cache(self, timeout_s: float = 90.0) -> float:
         """Clear the worker's prefix cache, retrying while blocks are still held.
 
-        vLLM answers ``{"success": false}`` while blocks are in use, for example
-        by an unread P lease (``kv_lease_duration``), so the call retries until
-        the reset succeeds.
+        The retry contract matches ``deploy.workers.reset_prefix_caches``.
 
         Returns:
             Seconds spent waiting for the reset to succeed.

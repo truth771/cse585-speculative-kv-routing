@@ -142,8 +142,10 @@ def reset_succeeded(response: httpx.Response) -> bool:
 def reset_prefix_caches(http: httpx.Client, urls: dict[str, str], timeout_s: float = 90.0) -> None:
     """Clear every worker's prefix cache, retrying while blocks are still held.
 
-    vLLM declines the reset while blocks are in use, such as a P lease that
-    has not expired, and reports it in the reply rather than the status.
+    vLLM declines the reset while blocks are in use and reports it in the
+    reply rather than the status. A P lease holds blocks for up to
+    ``kv_lease_duration``; D holds an unread handle's blocks until
+    ``decoder_kv_blocks_ttl`` expires, so a reused D may need that long.
 
     Raises:
         RuntimeError: If a worker rejects the reset or it never succeeds.
@@ -184,7 +186,6 @@ def prepare_fresh(
             reset. Reused workers can still hold D blocks from an earlier run.
         idle_timeout_s: Maximum wait for idle workers, in seconds.
         reset_timeout_s: Maximum wait for the prefix-cache reset, in seconds.
-            Reused D workers decline it until held handle blocks expire.
 
     Returns:
         The check record. ``ok`` is False when any check failed; the caller decides

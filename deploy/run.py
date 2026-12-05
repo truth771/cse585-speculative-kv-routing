@@ -247,7 +247,7 @@ def _execute(
                 status["effective_problems"] = record_effective(run_dir, cfg)["problems"]
 
         status["stage"] = "prepare"
-        # Reused workers can hold D blocks from the previous run until the worker TTL expires.
+        # A reused D can decline the reset until the previous run's handles expire; see deploy.workers.
         worker_ttl_s = float(get_dotted(cfg, "vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl", 480))
         prepared = workers.prepare_fresh(
             cfg,
