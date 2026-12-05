@@ -12,7 +12,7 @@ from analysis.model import cost, solver, spec
 
 @pytest.fixture(scope="module")
 def p() -> cost.Parameters:
-    return spec.spec_parameters()
+    return spec.comparison_points(spec.spec_parameters())["Qwen3-1.7B / A40"]
 
 
 @pytest.mark.parametrize(("victims", "worked_tokens"), [(4, [537, 690, 2691]), (16, [1115, 1152, 1559])])

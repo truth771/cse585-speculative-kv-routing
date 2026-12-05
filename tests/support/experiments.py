@@ -18,9 +18,9 @@ FIXTURE_TABLE = REPO_ROOT / "tests" / "fixtures" / "staging_thresholds.yaml"
 
 def calibrated_table(tmp_path: Path) -> Path:
     table = yaml.safe_load(FIXTURE_TABLE.read_text())
-    table.update(params="a40", model_revision=read_model_pin()[1])
+    table.update(params="a100", model_revision=read_model_pin()[1])
     table["by_b"] = [{**table["by_b"][0], "b": b} for b in (0, 4, 16)]
-    path = tmp_path / "a40.yaml"
+    path = tmp_path / "a100.yaml"
     path.write_text(yaml.safe_dump(table))
     return path
 

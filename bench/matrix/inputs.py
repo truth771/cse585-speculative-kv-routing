@@ -6,7 +6,7 @@ sessions, or a checked-in sessions file. A bundle is usable only when the
 held-out export and the history match the digests in its split manifest, and
 its planner settings match the experiments' shared replay settings. A routing
 table is usable only for the pinned model revision and the workers'
-``kv_recompute_threshold``. The core and full matrices also require the calibrated A40 table.
+``kv_recompute_threshold``. The core and full matrices also require the calibrated A100 table.
 """
 
 from __future__ import annotations
@@ -141,8 +141,8 @@ def verify_table(path: Path, cfg: dict[str, Any], require_calibrated: bool) -> d
     if model.theta_r_tokens != threshold:
         raise ValueError(f"{path}: theta_r_tokens {model.theta_r_tokens} != kv_recompute_threshold {threshold}")
 
-    if require_calibrated and data.get("params") != "a40":
-        raise ValueError(f"{path}: params is {data.get('params')!r}; the policy matrix needs the calibrated a40 table")
+    if require_calibrated and data.get("params") != "a100":
+        raise ValueError(f"{path}: params is {data.get('params')!r}; the policy matrix needs the calibrated a100 table")
 
     return {
         "path": str(path),

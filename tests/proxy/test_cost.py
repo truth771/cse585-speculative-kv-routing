@@ -65,7 +65,7 @@ def cost() -> CostModel:
 
 @pytest.mark.parametrize(
     ("b", "staged", "pulled", "recomputed"),
-    [(4, 537, 690, 2691), (16, 1115, 1152, 1559)],
+    [(4, 452, 485, 2542), (16, 810, 819, 1273)],
 )
 def test_worked_thresholds(cost: CostModel, b: int, staged: int, pulled: int, recomputed: int) -> None:
     assert cost.theta_r_tokens == 64
@@ -92,8 +92,8 @@ def test_missing_span_longer_than_the_reference_prefix_extends_it(cost: CostMode
 def test_published_rows_define_low_load_and_clamp_above(cost: CostModel) -> None:
     assert cost.batch_sizes == tuple(range(17))
     assert cost.final_thresholds(0, 8192, 0) == (math.inf, math.inf)
-    assert [cost.final_thresholds(b, 0, 0)[0] for b in (1, 2, 3)] == [692, 530, 516]
-    assert cost.final_thresholds(32, 8192, 0) == (1115, 1152)
+    assert [cost.final_thresholds(b, 0, 0)[0] for b in (1, 2, 3)] == [764, 516, 460]
+    assert cost.final_thresholds(32, 8192, 0) == (810, 819)
     assert not cost.should_stage(StageInputs(0, 8192, 0, 1, (1.0,)))[0]
 
 
@@ -158,7 +158,7 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
 def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) -> None:
     oracle = Oracle(cost)
     m_h = 8192
-    expected_threshold = 537
+    expected_threshold = 452
     staged, unstaged = cost.final_thresholds(4, m_h, 0)
     assert staged == expected_threshold < unstaged
 

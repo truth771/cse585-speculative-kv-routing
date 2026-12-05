@@ -24,7 +24,7 @@ flowchart LR
     RUN --> PX["Proxy (03)"]
     RUN --> RP[replayer/]
     RP --> PX --> W
-    MI -->|A40 measurements| CAL["Calibration (01)"]
+    MI -->|A100 measurements| CAL["Calibration (01)"]
     MX -->|confirmed baseline pilot rates| CAL
     CAL --> TH[(thresholds.yaml)]
     TH --> PX
@@ -46,7 +46,7 @@ flowchart LR
 | Machine | Runs | Reportable results |
 |---|---|---|
 | 4090 host (`agent-box`): one RTX 4090, 24 GB, sm_89 | Bring-up, the same-GPU NIXL probe and the G1 correctness checks with P and D on one GPU. Functional runs of every policy. | Gate verdicts only. No timing. |
-| RunPod pod: 2x A40, 48 GB each, sm_86 | Bring-up with G1b and G1c, G2, G4, G5, every microbenchmark, the pilot and E1. | All timing. |
+| RunPod pod: 2x A100 SXM4 80 GB joined by NVLink, sm_80 | Bring-up with G1b and G1c, G2, G4, G5, every microbenchmark, the pilot and E1. | All timing. |
 
 Both machines run the same `deploy/` code as host processes in the `uv` environment from [05_tools_and_conventions.md](05_tools_and_conventions.md). On `agent-box`, every run holds its single-task lock.
 
@@ -79,9 +79,9 @@ At 0.45 utilization per instance, confirm both workers have the KV capacity requ
 3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred_sum` and zero `vllm:nixl_num_failed_transfers_total`. Output is compared with the plain-server reference for information only.
 4. Record the UCX transport. Any transport passes.
 
-On failure, retry once with `UCX_TLS=cuda_ipc,cuda_copy,tcp`. If that fails, the G1 checks and functional runs move to RunPod. The verdict goes to `results/gates/nixl_same_gpu.json`.
+On failure, the G1 checks and functional runs move to RunPod. The verdict goes to `results/gates/nixl_same_gpu.json`.
 
-### RunPod pod with 2x A40
+### RunPod pod with 2x A100 SXM
 
 RunPod pods are containers without Docker, so every component runs as a process in the pod.
 
@@ -90,7 +90,7 @@ flowchart LR
     subgraph pod["RunPod pod (one container)"]
         P["vLLM P :8100<br/>GPU 0, kv_producer"]
         D["vLLM D :8200<br/>GPU 1, kv_consumer"]
-        VOL[("Network volume at /workspace:<br/>repo, venv, HF cache, runs")]
+        VOL[("Container disk at /workspace:<br/>repo, venv, HF cache, runs")]
         subgraph cpu["CPU processes"]
             MX[bench.matrix in tmux] --> RP[replayer]
             RP --> PX["proxy :8000"]
@@ -102,16 +102,17 @@ flowchart LR
         P <-->|NIXL over UCX| D
         RP --> VOL
     end
-    VOL -->|rsync over SSH| WS[Team result storage]
+    VOL -->|copy over SSH| WS[Team result storage]
 ```
 
 Pod and template:
 
-- 2x A40 on Secure Cloud, with a 100 GB network volume in the same data center, mounted at `/workspace`. Container disk 50 GB.
+- 2x A100 SXM4 80 GB on Secure Cloud, joined by NVLink. Container disk 50 GB, holding `/workspace`.
+- A network volume is optional. A100 SXM data centers often lack high-performance volumes, and the volume's NFS path makes startup several times slower. Install the environment and model on the container disk.
 - A host driver that supports the CUDA build of the pinned torch wheel.
 - A RunPod PyTorch base image pinned by digest. It provides only the OS, SSH and Python. Serving packages come from `uv.lock`.
 - Environment variables: `HF_HOME=/workspace/hf`, `UV_CACHE_DIR=/workspace/uv-cache`, `VLLM_CACHE_ROOT=/workspace/vllm-cache` (keeps the compile cache across restarts) and `BENCH_IMAGE` (the image digest, recorded in `env.json`).
-- SSH over TCP only. Every service listens on 127.0.0.1.
+- SSH only. Every service listens on 127.0.0.1.
 
 `deploy/runpod/bootstrap.sh` sets up the pod idempotently:
 
@@ -119,6 +120,10 @@ Pod and template:
 2. Run `uv sync --group serve --frozen`.
 3. Download `Qwen/Qwen3-1.7B` at the pinned revision.
 4. Run `python -m deploy.capture_env runs/env-$RUNPOD_POD_ID`, then the bring-up check.
+
+`deploy/config.yaml` sets `UCX_CUDA_IPC_ENABLE_GET_ZCOPY: "y"` in `vllm.env`. NIXL pulls KV with RMA reads, and UCX enables `cuda_ipc` reads only when it detects NVLink. Without the setting, a PCIe-only host such as the 4090 would read over TCP.
+
+Every pod first runs a pre-flight. `nvidia-smi topo -m` must show `NV#` between GPU 0 and GPU 1, and `python -m bench.link_probe` must report valid, which includes verifying the copied bytes in both directions. Terminate a pod that fails either check.
 
 `capture_env` records these hardware facts once per pod and in every run's `env.json`:
 
@@ -130,8 +135,8 @@ Pod and template:
 
 Persistence:
 
-- Every run writes to `/workspace/repo/runs/` on the network volume, which survives pod termination.
-- Pull results to team storage with rsync over SSH before terminating the pod. The network volume holds intermediate results during unattended batches.
+- Every run writes to `/workspace/repo/runs/`. Pod termination deletes the container disk.
+- Copy results to team storage over SSH after each step and before terminating the pod. An optional network volume can hold intermediate results during unattended batches.
 - Raw runs are archived to team storage as tarballs. The repo keeps only aggregated tables and figures under `results/`.
 
 Follow the [measurement sequence](#ordered-steps). Dry-plan RunPod settings on a development machine before allocating the pod.
@@ -139,8 +144,8 @@ Follow the [measurement sequence](#ordered-steps). Dry-plan RunPod settings on a
 Cost and concurrency discipline:
 
 - **Incremental validation:** Validate gates (`bringup`, `link_probe`, `pd_correctness`) and short runs (`bench.micro`, `pilot`) to confirm promising results before expanding to `core` or `full` matrix sweeps.
-- **Single-pod concurrency before the matrix:** Run setup, gates, microbenchmarks, and the pilot with at most one active `2x A40` pod (`guard.py` defaults to `--max-pods 1`) so pods never race on `/workspace/repo/.git` or `.venv`. Only fan out (up to 4 concurrent pods with `--max-pods 4`) for independent `bench.matrix` runs after `/workspace` is bootstrapped, and repeat the pilot noise check on any additional pod (each pod is a separate hardware sample).
-- **Terminate when idle:** Terminate (`delete`) A40 pods between sessions (including during the offline calibration handoff) rather than leaving them running or stopped. Run long batches under `deploy/runpod/run_guarded.sh` in `tmux` and verify the result sync before terminating.
+- **Single-pod concurrency before the matrix:** Run setup, gates, microbenchmarks, and the pilot with at most one active 2x A100 SXM pod (`guard.py` defaults to `--max-pods 1`) so pods never race on `/workspace/repo/.git` or `.venv`. Only fan out (up to 4 concurrent pods with `--max-pods 4`) for independent `bench.matrix` runs after `/workspace` is bootstrapped on each pod, and repeat the pilot noise check on any additional pod (each pod is a separate hardware sample).
+- **Terminate when idle:** Terminate (`delete`) pods between sessions (including during the offline calibration handoff) rather than leaving them running or stopped. Run long batches under `deploy/runpod/run_guarded.sh` in `tmux` and verify the result sync before terminating.
 
 ### Changes to existing `deploy/` code
 
@@ -162,7 +167,7 @@ Every server gets the same settings under every policy. Only the utilization dif
 | `--max-num-batched-tokens` | 2048 | Sets the chunked-prefill chunk size. An explicit value removes vLLM's device-dependent default. |
 | `--enable-prefix-caching` | Set | |
 | `--no-enable-extensible-kv-cache` | Set | Fixes KV capacity to the utilization, lets two instances share the 4090, and avoids CUDA VMM constraints on intra-node NIXL transfers. |
-| `--gpu-memory-utilization` | 0.90 on the A40s and the 4090 `single` server; 0.45 per instance for the 4090 `pd` pair | |
+| `--gpu-memory-utilization` | 0.90 on the A100s and the 4090 `single` server; 0.45 per instance for the 4090 `pd` pair | |
 | `--block-size` (B) | 16, as set in `deploy/config.yaml` | Verify the workers use this size at bring-up. The proxy reads the same setting for staged-prefix reuse accounting. |
 | Maximum model length | vLLM default (40,960 tokens), not set | The bring-up check confirms it. |
 | `--kv-transfer-config` (P/D) | NixlConnector, `kv_producer` / `kv_consumer`, `kv_load_failure_policy: fail`, `kv_connector_extra_config.bidirectional_kv_xfer: true` | Bidirectional mode enables D-to-P pulls. `fail` makes failed or expired pulls visible instead of silently recomputing. |
@@ -264,7 +269,7 @@ The loaded [retention check](#microbenchmarks) runs with D decodes and competing
 
 ### G2: measurable interference
 
-Run the interference microbenchmark on the A40 at b = 16 and A = 8k and 16k, with five matched no-append controls per point. Compare equivalent steady-decode windows. Both points must meet these criteria:
+Run the interference microbenchmark on the A100s at b = 16 and A = 8k and 16k, with five matched no-append controls per point. Compare equivalent steady-decode windows. Both points must meet these criteria:
 
 - the victim mean inter-token gap during the append's prefill is at least 1.2x the no-append gap; and
 - the mean paired difference exceeds 3 standard deviations of the repeated control gaps.
@@ -278,7 +283,7 @@ On failure, report the inflation curve to plan 01 and the project team before E1
 
 G4 passes when the device-copy probe and both NIXL directions produce valid measurements, the UCX transport is identified, and transfer-time variation is below 10% of the mean over 10 repeats at each transfer point.
 
-If UCX picks `tcp` while peer access is available, rerun with `UCX_TLS=cuda_ipc,cuda_copy,tcp` and record both.
+Check that `UCX_PROTO_INFO=y` shows `cuda_ipc` for CUDA-memory reads.
 
 ### G5: staging gain
 
@@ -288,7 +293,7 @@ After calibration, use points whose append length meets the calibrated unstaged 
 
 ## Microbenchmarks
 
-All microbenchmarks run on the A40s. They cover the parameter list in [01_math_model.md](01_math_model.md).
+All microbenchmarks run on the A100 pod. They cover the parameter list in [01_math_model.md](01_math_model.md).
 
 Common rules:
 
@@ -298,7 +303,8 @@ Common rules:
 - Each point runs 5 times. Transfer points run 10 times.
 - Validate each worker's capacity and the prompt-plus-generation budget at each point. Include the appending session and held blocks in the capacity check. Report excluded points.
 - Keep the target victim count active during the measured interval. For long waits, replenish streams or time the victim measurement around the transfer or append. Record achieved load.
-- Output goes to `runs/micro/a40/<name>/` as CSV, with the standard provenance files.
+- Output goes to `runs/micro/a100/<name>/` as CSV, with the standard provenance files.
+- `--only KEY=V1,V2` restricts a sweep to grid points whose KEY has one of the listed values. Values are parsed as YAML scalars, and the option can repeat to filter several keys.
 
 | Benchmark | Command | Procedure | Grid |
 |---|---|---|---|
@@ -449,7 +455,7 @@ For each (workload, load point, seed), the SLOs are k x the `upstream_offload` r
 
 ## Comparison with the cost model
 
-`analysis/model_compare.py` calls plan 01's `analysis.model.cost` with the A40 parameters and each run's observed routes, appends, waits and staging outcomes. It reports:
+`analysis/model_compare.py` calls plan 01's `analysis.model.cost` with the A100 parameters and each run's observed routes, appends, waits and staging outcomes. It reports:
 
 - per resume, predicted versus measured resume TTFT, with median absolute percentage error per policy;
 - predicted versus measured victim inflation on controlled interference points, with the E1 overlap metric reported separately;
@@ -520,20 +526,20 @@ After replay, require the current run's `proxy_drained` event and wait for both 
 |---|---|---|---|
 | 1 | Local | Add environment overlays, worker preparation, gate and microbenchmark drivers, and experiment input validation. | Dry runs show both profiles. Mock tests cover request flows, run isolation and invalid inputs. |
 | 2 | 4090 | Bring up the host. Run the same-GPU probe, G1a through G1d and G1g, then fixture-based G1e and G1f. | Record the applicable verdicts. If the same-GPU probe fails, move P/D correctness checks to RunPod before dependent work. |
-| 3 | A40 | Verify bidirectional transfer and loaded reuse, then run G4, G2 and the microbenchmarks, including raw G5 points. | Record blocking verdicts and save the measured inputs for plan 01. |
+| 3 | A100 | Verify bidirectional transfer and loaded reuse, then run G4, G2 and the microbenchmarks, including raw G5 points. | Record blocking verdicts and save the measured inputs for plan 01. |
 | 4 | Local | Verify G3, combine every accepted capture run per workload, produce the split and dry-plan the evaluation exports. | Input digests match, no session repeats across runs, and both workloads meet the replay contract. |
-| 5 | 4090 or A40 | Complete the G1f workload sample on the available P/D host. | The sample replays without failure and logs validate. |
-| 6 | A40 | Run the baseline pilot as a feasibility and power study. | Save confirmed rates, achieved load, capacity checks and the power estimate. Agree on each workload's load point and on which staging comparisons are primary. |
+| 5 | 4090 or A100 | Complete the G1f workload sample on the available P/D host. | The sample replays without failure and logs validate. |
+| 6 | A100 | Run the baseline pilot as a feasibility and power study. | Save confirmed rates, achieved load, capacity checks and the power estimate. Agree on each workload's load point and on which staging comparisons are primary. |
 | 7 | Local | Calibrate and validate the table using plan 01. Score G5 using its recorded sweep. Verify report generation on mock runs. | Publish the table and calibration report. Record G5 regardless of outcome. |
-| 8 | A40 | Run the core E1 matrix. | All 30 cells have valid results for the planned settings and input digests. Sync before stopping the pod. |
+| 8 | A100 | Run the core E1 matrix. | All 30 cells have valid results for the planned settings and input digests. Sync before stopping the pod. |
 | 9 | Local | Generate the paired report and model comparison. | The report regenerates from saved inputs and records eligibility and variation. |
 
 ## Risks
 
 | Risk | Early signal | Response |
 |---|---|---|
-| No GPU peer access, so UCX stages through the host | Link probe, `UCX_PROTO_INFO` | Use the measured link, or try another pod before E1. |
-| 2x A40 unavailable | Pod creation fails | Create the network volume early in a data center with A40 stock. |
+| No NVLink or GPU peer access, so UCX stages through the host | `nvidia-smi topo -m`, link probe, `UCX_PROTO_INFO` | Terminate the pod and try another before E1. |
+| 2x A100 SXM unavailable | Pod creation fails | Try another Secure Cloud data center with A100 SXM stock. |
 | Proxy or replayer CPU saturation distorts timing | Event-loop lag, CPU load in polls | Pin the proxy and replayer to separate cores with `taskset` and record it in `run_meta.json`. |
 | D runs out of KV capacity at b = 16 with long SWE-bench contexts | Pilot preemptions, peak KV usage | Use the highest verified rate or b = 4 for that workload, as the pilot exit describes. |
 | Long appends concentrate in a few source sessions | Per-session shares, leave-one-session-out intervals | Combine every accepted capture run, and report the staging comparison as exploratory when the power estimate requires it. |

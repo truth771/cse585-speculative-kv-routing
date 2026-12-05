@@ -1,7 +1,7 @@
 """Compare the cost model with measured policy-matrix resumes and controlled interference points.
 
 Parameters come from the cost model's calibration output, the YAML parameter file
-(``runs/model/params_a40.yaml``) whose ``parameters`` mapping overrides fields
+(``runs/model/params_a100.yaml``) whose ``parameters`` mapping overrides fields
 of ``analysis.model.spec.spec_parameters()`` by name. Without that file the
 comparison uses the spec parameters and labels every result ``spec``.
 
@@ -26,7 +26,7 @@ The report has four parts:
 
 - Predicted staging savings per tool-wait and append bucket, beside the paired measured changes.
 
-``uv run python -m analysis.model_compare runs/core [--params runs/model/params_a40.yaml] [--micro runs/micro/a40]``
+``uv run python -m analysis.model_compare runs/core [--params runs/model/params_a100.yaml] [--micro runs/micro/a100]``
 """
 
 from __future__ import annotations
@@ -274,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     """Write ``model_compare.json`` for an experiment directory."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("exp_dir", type=Path)
-    parser.add_argument("--params", type=Path, default=Path("runs/model/params_a40.yaml"))
-    parser.add_argument("--micro", type=Path, default=Path("runs/micro/a40"))
+    parser.add_argument("--params", type=Path, default=Path("runs/model/params_a100.yaml"))
+    parser.add_argument("--micro", type=Path, default=Path("runs/micro/a100"))
 
     args = parser.parse_args(argv)
     result = model_compare(args.exp_dir, args.params, args.micro)

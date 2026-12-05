@@ -2,8 +2,7 @@
 
 Bring-up checks package versions, the tokenizer, the bundled UCX transport,
 the workers' effective settings and the required metrics. The same-GPU probe
-runs one transfer in each direction against a plain-server reference and
-retries once with ``UCX_TLS`` pinned when the first attempt fails.
+runs one transfer in each direction against a plain-server reference.
 """
 
 from __future__ import annotations
@@ -21,9 +20,6 @@ from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequence
 from bench.gates.verdict import Check, overall
 from common.config import read_model_pin
 from deploy.capture_env import capture, read_lock, torch_cuda_version
-
-UCX_RETRY_TLS = "cuda_ipc,cuda_copy,tcp"
-
 
 REQUIRED_METRICS = (
     "vllm:prefix_cache_hits_total",
@@ -84,35 +80,29 @@ def run_transfer_pair(env: str | None, run_dir: Path, overrides: list[str], extr
 
 
 def run_nixl_same_gpu(env: str | None, run_root: Path, overrides: list[str]) -> tuple[str, dict[str, Any]]:
-    """Run the same-GPU probe, retrying once with ``UCX_TLS`` pinned on failure."""
-    attempts = []
-    for label, extra in (
-        ("default", {"UCX_PROTO_INFO": "y"}),
-        ("ucx_tls_retry", {"UCX_PROTO_INFO": "y", "UCX_TLS": UCX_RETRY_TLS}),
-    ):
-        run_dir = run_root / label
-        try:
-            checks = run_transfer_pair(env, run_dir, overrides, extra)
-            error = None
-        except Exception as exc:  # noqa: BLE001 - recorded in the verdict
-            checks, error = [], f"{type(exc).__name__}: {exc}"
-        ok = bool(checks) and overall(checks) == "pass"
-        attempts.append(
-            {
-                "label": label,
-                "env": extra,
-                "run_dir": run_dir,
-                "checks": checks,
-                "error": error,
-                "ucx_transports": ucx_transports(run_dir / "pd"),
-                "ok": ok,
-            }
-        )
-        if ok:
-            break
-    verdict = "pass" if attempts[-1]["ok"] else "fail"
-    note = None if verdict == "pass" else "P/D correctness checks and functional P/D runs move to RunPod"
-    return verdict, {"attempts": attempts, "note": note}
+    """Run the same-GPU probe once and record the UCX transports the workers chose."""
+    run_dir = run_root / "default"
+    extra = {"UCX_PROTO_INFO": "y"}
+
+    try:
+        checks = run_transfer_pair(env, run_dir, overrides, extra)
+        error = None
+    except Exception as exc:  # noqa: BLE001 - recorded in the verdict
+        checks, error = [], f"{type(exc).__name__}: {exc}"
+    ok = bool(checks) and overall(checks) == "pass"
+
+    attempt = {
+        "label": "default",
+        "env": extra,
+        "run_dir": run_dir,
+        "checks": checks,
+        "error": error,
+        "ucx_transports": ucx_transports(run_dir / "pd"),
+        "ok": ok,
+    }
+    verdict = "pass" if ok else "fail"
+    note = None if ok else "P/D correctness checks and functional P/D runs move to RunPod"
+    return verdict, {"attempts": [attempt], "note": note}
 
 
 def nixl_has_cuda_ipc() -> dict[str, Any]:

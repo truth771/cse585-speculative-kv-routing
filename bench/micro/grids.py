@@ -38,8 +38,9 @@ DECODE_MAX_TOKENS = 256
 SEED_GEN = 64
 
 
-# A40 estimate for dry runs: about 38 GB of KV at 114,688 bytes per token.
-DRY_RUN_CAPACITY = 330_000
+# A100 80GB estimate for dry runs: about 626,000 KV tokens at gpu-memory-utilization 0.90
+# and 114,688 bytes per token.
+DRY_RUN_CAPACITY = 626_000
 
 
 def decode_grid() -> list[dict[str, Any]]:
@@ -126,18 +127,6 @@ def resume_grid(retention: bool = False) -> list[dict[str, Any]]:
                     }
                 )
     return [p for p in points if resume_context(p) + int(p["append_tokens"]) <= MAX_PROMPT]
-
-
-def resume_smoke_grid() -> list[dict[str, Any]]:
-    """Return the resume points that decide whether staging beats the other routes.
-
-    The subset keeps handle-covered prefixes of 8k and 32k, appends of 1k and 4k,
-    and b in {0, 16}, with every route those states allow. It is a short check to
-    run before the full sweep, not a calibration input.
-    """
-    return [
-        p for p in resume_grid() if p["m_r"] == 0 and p["m_h"] in (8 * K, 32 * K) and p["append_tokens"] in (K, 4 * K)
-    ]
 
 
 def queue_grid() -> list[dict[str, Any]]:

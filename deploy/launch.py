@@ -83,28 +83,6 @@ def vllm_executable() -> list[str]:
     return [exe] if exe else [sys.executable, "-m", "vllm.entrypoints.cli.main"]
 
 
-# NIXL pulls KV with RMA reads. UCX enables cuda_ipc reads ("get zcopy") only when it
-# detects NVLink, so on PCIe-only GPUs reads fall back to TCP unless forced on.
-READ_TRANSPORT_ENV = {
-    "cuda_ipc": {"UCX_CUDA_IPC_ENABLE_GET_ZCOPY": "y"},
-    "tcp": {"UCX_CUDA_IPC_ENABLE_GET_ZCOPY": "n"},
-}
-
-
-def read_transport_env(cfg: dict[str, Any]) -> dict[str, str]:
-    """Return the UCX settings for ``vllm.kv_transfer.read_transport``.
-
-    Raises:
-        ValueError: If the setting is not ``cuda_ipc`` or ``tcp``.
-    """
-    transport = cfg["vllm"]["kv_transfer"].get("read_transport", "cuda_ipc")
-    if transport not in READ_TRANSPORT_ENV:
-        raise ValueError(
-            f"vllm.kv_transfer.read_transport must be one of {sorted(READ_TRANSPORT_ENV)}, got {transport!r}"
-        )
-    return READ_TRANSPORT_ENV[transport]
-
-
 def kv_transfer_config(cfg: dict[str, Any], kv_role: str) -> dict[str, Any]:
     """Build the transfer configuration for one worker role."""
     kt = cfg["vllm"]["kv_transfer"]
@@ -174,7 +152,6 @@ def serve_command(
         env["CUDA_VISIBLE_DEVICES"] = str(idx)
 
     if inst.get("kv_role"):
-        env.update(read_transport_env(cfg))
         env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(inst["side_channel_port"])
         env["VLLM_NIXL_SIDE_CHANNEL_HOST"] = host
     hf_home = cfg.get("paths", {}).get("hf_home")

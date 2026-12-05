@@ -12,7 +12,7 @@ This repository replays captured agent sessions against a prefill (P) and decode
 | `bench/matrix` | Input bundles, dry plans, the rate pilot and the experiment matrix |
 | `analysis/` | Per-run metrics, paired comparisons, the cost-model comparison and report figures |
 
-Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the two-A40 pod, and `--env mock` for local smoke runs.
+Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the two-A100 pod, and `--env mock` for local smoke runs.
 
 Gates are `bringup`, `nixl_same_gpu`, `pd_correctness`, `output_equivalence`, `functional_runs`, `retention`, `interference`, `link` and `staging_gain`. The `pd_correctness` checks are `prefix_cache`, `p_to_d`, `d_to_p`, `staged_reuse` and `direct_d_probe`.
 
@@ -94,27 +94,26 @@ uv run --frozen python -m bench.gates output_equivalence --env 4090
 uv run --frozen python -m bench.gates functional_runs --env 4090
 ```
 
-The 4090 reports correctness verdicts only. Timing comes from the A40 pod.
+The 4090 reports correctness verdicts only. Timing comes from the A100 pod.
 
 ## RunPod runbook
 
-> **Execution policy:** Follow the cost, single-pod-before-matrix, and terminate-when-idle rules in [plan/04_benchmarking.md](plan/04_benchmarking.md#runpod-pod-with-2x-a40).
+> **Execution policy:** Follow the cost, single-pod-before-matrix, and terminate-when-idle rules in [plan/04_benchmarking.md](plan/04_benchmarking.md#runpod-pod-with-2x-a100-sxm).
 
-Run the steps in order. On the pod, every command runs from `/workspace/repo` after `source /workspace/bench.env`.
+Run the steps in order, and terminate the pod when it is idle. On the pod, every command runs from `/workspace/repo` after `source /workspace/bench.env`.
 
 ### 1. Pod and template
 
-- 2x A40 on Secure Cloud.
-- A 100 GB network volume in the same data center, mounted at `/workspace`.
-- A 50 GB container disk.
+- 2x A100 SXM4 80 GB on Secure Cloud, joined by NVLink.
+- A 50 GB container disk, which holds `/workspace`. The environment and model install there, because a network volume's NFS path makes startup several times slower. A network volume is optional.
 - A RunPod PyTorch base image pinned by digest. Serving packages come from `uv.lock`.
-- SSH over TCP. Every service listens on 127.0.0.1.
+- SSH. Every service listens on 127.0.0.1.
 
-Use `deploy/runpod/guard.py` to validate and provision pods with a boot-level hard TTL and `/workspace` network volume:
+Use `deploy/runpod/guard.py` to validate and provision pods with a boot-level hard TTL:
 
 ```bash
 uv run python -m deploy.runpod.guard plan \
-    --name bench-a40 --image <image@sha256:...> --network-volume-id <vol-id> --max-hours 4
+    --name bench-a100 --image <image@sha256:...> --max-hours 4
 ```
 
 Set `BENCH_IMAGE` to the image digest so it is recorded with each run.
@@ -129,12 +128,13 @@ bash deploy/runpod/bootstrap.sh
 
 The script installs `uv` under `/workspace/bin`, checks out the commit in `/workspace/repo`, installs the serving environment, downloads the pinned model, records the environment, starts `deploy/runpod/watchdog.sh` detached, and runs the `bringup` gate. Use `--skip-bringup` to stop before the gate. It is safe to rerun. For long `tmux` runs, wrap commands with `bash deploy/runpod/run_guarded.sh --stop-on-exit -- <cmd>` so the pod stops automatically when the batch finishes.
 
-### 3. Link probe and transfer checks
+### 3. Pre-flight, link probe and transfer checks
 
-Run the link probe before any worker starts:
+`nvidia-smi topo -m` must show `NV#` between GPU0 and GPU1. Run the link probe before any worker starts. It must report valid, which includes verifying the copied bytes in both directions. Terminate the pod if either check fails.
 
 ```bash
-uv run --frozen python -m bench.link_probe --out runs/micro/a40/link --env runpod
+nvidia-smi topo -m
+uv run --frozen python -m bench.link_probe --out runs/micro/a100/link --env runpod
 ```
 
 Bring-up on RunPod also runs the cross-GPU transfer checks. To repeat them alone:
@@ -143,11 +143,13 @@ Bring-up on RunPod also runs the cross-GPU transfer checks. To repeat them alone
 uv run --frozen python -m bench.gates pd_correctness --env runpod --checks p_to_d,d_to_p
 ```
 
-NIXL reads KV with `cuda_ipc` by default (`vllm.kv_transfer.read_transport`). To reproduce the slower TCP transport for comparison, add `--set vllm.kv_transfer.read_transport=tcp` to any command that starts workers.
+NIXL pulls KV with RMA reads. `deploy/config.yaml` sets `UCX_CUDA_IPC_ENABLE_GET_ZCOPY` in `vllm.env`, because UCX enables `cuda_ipc` reads only when it detects NVLink. Check that `UCX_PROTO_INFO=y` shows `cuda_ipc` for CUDA-memory reads.
 
 ### 4. Microbenchmarks
 
-Run long sweeps in `tmux`. Each writes a CSV under `runs/micro/a40/<name>/`.
+Run long sweeps in `tmux`. Each writes a CSV under `runs/micro/a100/<name>/`. Copy the results off the pod over SSH after each sweep.
+
+`--only KEY=V1,V2` restricts a sweep to the grid points whose KEY has one of the listed values. Values are parsed as YAML scalars, and the option can repeat to filter several keys.
 
 ```bash
 uv run --frozen python -m bench.micro decode --env runpod
@@ -160,8 +162,6 @@ uv run --frozen python -m bench.micro resume --env runpod
 uv run --frozen python -m bench.micro resume --env runpod --retention
 uv run --frozen python -m bench.micro queue --env runpod
 ```
-
-`resume --smoke` runs 32 of the resume points: 8k and 32k handle-covered prefixes, 1k and 4k appends, and b in {0, 16}, across every route. Run it before the full sweep to check whether staging beats the other routes.
 
 ### 5. Gate scoring
 
@@ -210,7 +210,7 @@ uv run --frozen python -m bench.matrix pilot pilot --env runpod
 
 ### 9. Calibration handoff
 
-Copy `runs/micro/a40/` and `bench/load_points.yaml` to the cost-model owner. They publish `analysis/model/thresholds.yaml` with `params: a40` and `runs/model/params_a40.yaml`. Then score the staging gain:
+Copy `runs/micro/a100/` and `bench/load_points.yaml` to the cost-model owner. They publish `analysis/model/thresholds.yaml` with `params: a100` and `runs/model/params_a100.yaml`. `uv run python -m analysis.model.calibrate MICRO_DIR --out PARAMS.json` fits the cost-model parameters from the microbenchmark output. Then score the staging gain:
 
 ```bash
 uv run --frozen python -m bench.gates staging_gain --thresholds analysis/model/thresholds.yaml
@@ -231,13 +231,12 @@ uv run --frozen python -m bench.matrix run core --env runpod
 uv run --frozen python -m analysis.report core
 ```
 
-### 12. Sync results, then stop the pod
+### 12. Copy results, then terminate the pod
 
-Pull results to team storage over SSH before stopping the pod:
+Copy results to team storage over SSH before terminating the pod. Pod termination deletes the container disk.
 
 ```bash
-rsync -az --partial root@<pod>:/workspace/repo/runs/ <team storage>/runs/
-rsync -az --partial root@<pod>:/workspace/repo/results/ <team storage>/results/
+ssh root@<pod> 'tar -C /workspace/repo -cz runs results' | tar -C <team storage> -xz
 ```
 
 Archive raw runs as tarballs in team storage. The repository keeps only aggregated tables and figures under `results/`.
@@ -246,4 +245,4 @@ Archive raw runs as tarballs in team storage. The repository keeps only aggregat
 tar -C <team storage>/runs -czf <team storage>/runs-core.tar.gz core
 ```
 
-Compare file counts or checksums between the pod and team storage. Stop the pod only after the sync is verified.
+Compare file counts or checksums between the pod and team storage. Terminate the pod only after the copy is verified.

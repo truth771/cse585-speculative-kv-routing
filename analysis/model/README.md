@@ -1,8 +1,10 @@
 # Spec model and TraceLab reference run
 
 The model estimates resume latency and decode interference for Qwen3-1.7B
-on two A40s. It uses hardware specs, not fitted measurements, and needs no GPU,
-serving deployment, or model download.
+on two NVIDIA A100 SXM4 80GB GPUs of one HGX board joined by NVLink. It uses
+hardware specs, not fitted measurements, and needs no GPU, serving deployment,
+or model download. Its comparison points also cover Qwen3 models on A40s and
+Llama-3.1-8B on an H100.
 
 ## Generate the routing table
 
@@ -22,6 +24,21 @@ The table applies to the Qwen3-1.7B revision in `deploy/versions.lock` with
 a 40,960-token context.
 [Plan 01 section 7.1](../../plan/01_math_model.md#71-offload-thresholds)
 defines its format.
+
+## Fit the model to measurements
+
+`calibrate` fits the cost parameters to one machine's microbenchmarks and
+checks them on held-out points. `MICRO_DIR` holds the `prefill/`,
+`interference/`, `resume/`, `resume_recompute/` and `transfer/` CSV folders
+written by `bench.micro`. The result is a JSON file with the fitted
+parameters, fit errors and checks.
+
+```bash
+uv run python -m analysis.model.calibrate MICRO_DIR --out PARAMS.json
+```
+
+[Plan 01 section 4](../../plan/01_math_model.md#4-validation-against-measurements)
+defines the fit and the checks.
 
 ## Generate the TraceLab reports
 

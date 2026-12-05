@@ -235,7 +235,7 @@ def test_counterfactual_does_not_consume_a_live_return_handle() -> None:
 
 def test_counterfactual_charges_waste_when_classifier_positive_work_goes_unused() -> None:
     window = _window((600, 32, 1))
-    p = spec.spec_parameters()
+    p = spec.comparison_points(spec.spec_parameters())["Qwen3-1.7B / A40"]
     reactive = gap.replay(p, (window,), 4, "reactive").iloc[0]
     staged = gap.replay(p, (window,), 4, "stage_always").iloc[0]
 
@@ -435,7 +435,7 @@ def test_predictor_scores_history_without_seeing_the_current_outcome() -> None:
 
 
 def test_predictor_target_is_distinct_from_actual_prefix_route() -> None:
-    p = spec.spec_parameters()
+    p = spec.comparison_points(spec.spec_parameters())["Qwen3-1.7B / A40"]
     rows = gap.replay(p, (_window((600, 32, 1)),), 4, "reactive")
     assert rows.iloc[0]["predictor_target"]
     assert not rows.iloc[0]["long"]

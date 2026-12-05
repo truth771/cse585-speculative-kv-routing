@@ -63,7 +63,7 @@ def test_policy_matrix_requires_a_calibrated_table(tmp_path: Path) -> None:
     spec = experiment_spec(tmp_path)
     spec["thresholds"] = str(REPO_ROOT / "analysis" / "model" / "thresholds.yaml")
 
-    with pytest.raises(ValueError, match="calibrated a40 table"):
+    with pytest.raises(ValueError, match="calibrated a100 table"):
         cells.expand(spec, "core", cell_plan(spec, "core", tmp_path), tmp_path)
     assert cells.expand(spec, "core", cell_plan(spec, "core", tmp_path), tmp_path, allow_uncalibrated=True)
 

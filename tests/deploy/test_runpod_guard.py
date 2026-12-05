@@ -19,7 +19,7 @@ VALID_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404@sha256:" + "a" * 
 
 def _valid_spec(**overrides: Any) -> PodSpec:
     defaults: dict[str, Any] = {
-        "name": "bench-a40",
+        "name": "bench-a100",
         "image": VALID_IMAGE,
         "network_volume_id": "vol_abc123",
     }
@@ -31,7 +31,7 @@ def test_validate_and_build_payload_injects_watchdog_and_volume() -> None:
     payload = validate_and_build_payload(_valid_spec(max_hours=2.5, idle_minutes=10, action="delete"))
 
     assert payload["cloudType"] == "SECURE"
-    assert payload["gpu"] == {"id": "NVIDIA A40", "count": 2}
+    assert payload["gpu"] == {"id": "NVIDIA A100-SXM4-80GB", "count": 2}
     assert payload["startSsh"] is True
     assert payload["ports"] == ["22/tcp"]
     assert payload["mounts"] == {"network": [{"volumeId": "vol_abc123", "path": "/workspace"}]}
@@ -43,6 +43,12 @@ def test_validate_and_build_payload_injects_watchdog_and_volume() -> None:
 
     assert "sleep 9000; runpodctl pod delete $RUNPOD_POD_ID" in payload["cmd"][2]
     assert "exec /start.sh" in payload["cmd"][2]
+
+
+def test_spec_without_network_volume_requests_no_mount() -> None:
+    payload = validate_and_build_payload(_valid_spec(network_volume_id=None))
+
+    assert "mounts" not in payload
 
 
 @pytest.mark.parametrize(
@@ -71,14 +77,14 @@ def test_validate_rejects_policy_violations(overrides: dict[str, Any], match: st
 
 
 def test_cli_plan_prints_valid_json_without_api_key(capsys: pytest.CaptureFixture[str]) -> None:
-    rc = main(["plan", "--name", "bench-a40", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"])
+    rc = main(["plan", "--name", "bench-a100", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["gpu"] == {"id": "NVIDIA A40", "count": 2}
+    assert out["gpu"] == {"id": "NVIDIA A100-SXM4-80GB", "count": 2}
 
 
 def test_cli_create_requires_yes_flag(capsys: pytest.CaptureFixture[str]) -> None:
-    rc = main(["create", "--name", "bench-a40", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"])
+    rc = main(["create", "--name", "bench-a100", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"])
     assert rc == 2
     assert "Refusing to create billable pod without --yes" in capsys.readouterr().err
 
@@ -118,7 +124,7 @@ def test_cli_create_status_stop_terminate(monkeypatch: pytest.MonkeyPatch, capsy
                 "--max-pods",
                 "2",
                 "--name",
-                "bench-a40",
+                "bench-a100",
                 "--image",
                 VALID_IMAGE,
                 "--network-volume-id",
@@ -157,7 +163,7 @@ def test_concurrency_limit_blocks_past_cap(monkeypatch: pytest.MonkeyPatch) -> N
 
     with pytest.raises(PolicyError, match="1/1 active pods"):
         main(
-            ["create", "--yes", "--name", "bench-a40", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"],
+            ["create", "--yes", "--name", "bench-a100", "--image", VALID_IMAGE, "--network-volume-id", "vol_1"],
             client_factory=_OneActiveClient,  # type: ignore[arg-type]
         )
 

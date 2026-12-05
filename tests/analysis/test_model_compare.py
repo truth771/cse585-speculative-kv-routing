@@ -38,11 +38,11 @@ def test_model_compare_prices_each_resume_on_its_logged_route(tmp_path: Path) ->
         ],
     )
     params = tmp_path / "params.yaml"
-    params.write_text(yaml.safe_dump({"params": "a40-test", "parameters": {"link_bytes_per_s": 16e9}}))
+    params.write_text(yaml.safe_dump({"params": "a100-test", "parameters": {"link_bytes_per_s": 16e9}}))
 
     result = model_compare.model_compare(tmp_path, params, None)
 
-    assert result["parameters"] == "a40-test" and result["n_resumes"] == 2
+    assert result["parameters"] == "a100-test" and result["n_resumes"] == 2
     per = pd.read_csv(tmp_path / "analysis" / "per_resume.csv").set_index("session_id")
     assert per.loc["s0", "predicted_s"] > per.loc["s1", "predicted_s"] > 0
     assert result["resume_ttft_mape"]["reactive"]["n"] == 2

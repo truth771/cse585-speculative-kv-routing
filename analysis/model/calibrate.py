@@ -7,17 +7,17 @@ The fit uses three sweeps, each for the terms it isolates:
 - ``interference``: D's effective memory bandwidth from the no-append control
   gaps, then D's mixed-batch efficiency ``eta_d`` from victim gaps during
   inline appends.
-- ``resume``: the offload round trip, fitted to the measured TTFT difference
-  between offload with a ready prefix and inline on the same cell. Client
-  request time is common to both routes, so it cancels in the difference. The
-  link rate comes from the staged pull warm-up and the transfer overhead from
-  the smallest ``transfer`` point.
+- ``resume``: the offload round trip. It is fitted to the measured TTFT
+  difference between offload with a ready prefix and inline on the same cell,
+  so client request time, which both routes pay, cancels.
+- ``resume`` and ``transfer``: the link rate from the staged pull warm-up, and
+  the transfer overhead from the smallest ``transfer`` point.
 
 Held-out checks compare predicted and measured staged recompute warm-ups and
 unstaged offload TTFT, again as differences from inline where client time
 would otherwise enter.
 
-``uv run python -m analysis.model.calibrate runs/a100-calib-2026-12-05/runs/micro/a100 --out PARAMS.json``
+``uv run python -m analysis.model.calibrate results/measure-first-2026-12-05/a100 --out PARAMS.json``
 """
 
 from __future__ import annotations
@@ -37,7 +37,10 @@ from analysis.model import cost, spec
 
 K = 1024
 SEED_GEN = 64
-VICTIM_CONTEXT = 4 * K + 768  # bench.micro victims: 4k prompts that have decoded part of their output
+# bench.micro victims are 4k prompts that have decoded part of their output.
+VICTIM_CONTEXT = 4 * K + 768
+
+Cells = dict[tuple[int, int, int, int], dict[str, list[dict[str, str]]]]
 
 
 @dataclass(frozen=True)
@@ -138,8 +141,8 @@ def fit_link(p: cost.Parameters, resume: list[dict[str, str]], transfer: list[di
     return overhead, p.model.kv_bytes_per_token * pulled / (warmup - overhead)
 
 
-def _resume_cells(rows: list[dict[str, str]]) -> dict[tuple, dict[str, list[dict[str, str]]]]:
-    cells: dict[tuple, dict[str, list[dict[str, str]]]] = defaultdict(lambda: defaultdict(list))
+def _resume_cells(rows: list[dict[str, str]]) -> Cells:
+    cells: Cells = defaultdict(lambda: defaultdict(list))
     for r in rows:
         route = r["route"] + (f"/{r['stage_mode']}" if r["stage_mode"] else "")
         cells[(int(r["m_h"]), int(r["m_r"]), int(r["append_tokens"]), int(r["b"]))][route].append(r)
@@ -150,7 +153,7 @@ def _ttft(rows: list[dict[str, str]]) -> float:
     return statistics.median(float(r["resume_ttft_s"]) for r in rows)
 
 
-def fit_round_trip(p: cost.Parameters, cells) -> tuple[float, list[dict[str, Any]]]:
+def fit_round_trip(p: cost.Parameters, cells: Cells) -> tuple[float, list[dict[str, Any]]]:
     """Fit the offload round trip to (staged offload - inline) TTFT at ready prefixes."""
     pairs = []
     for (m_h, m_r, n, b), routes in cells.items():
@@ -167,7 +170,7 @@ def fit_round_trip(p: cost.Parameters, cells) -> tuple[float, list[dict[str, Any
     return round_trip, pairs
 
 
-def check(p: cost.Parameters, cells) -> list[dict[str, Any]]:
+def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
     """Compare predictions with held-out measurements."""
     out = []
     for (m_h, m_r, n, b), routes in sorted(cells.items()):
@@ -250,9 +253,11 @@ def main() -> None:
     parser.add_argument("micro_dir", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+
     result = calibrate(args.micro_dir)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, default=list) + "\n")
+
     p = result["parameters"]
     print(
         f"eta_p={p['eta_p']:.3f} overhead={p['overhead_s'] * 1e3:.2f} ms eta_d={p['eta_d']:.3f} "

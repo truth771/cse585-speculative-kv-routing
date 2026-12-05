@@ -24,7 +24,7 @@ flowchart LR
     G --> RP[gap_reports.py]
     RP --> GR[(Reference replay reports)]
     TY -.-> P03[Policies, 03]
-    MB[(A40 microbenchmarks, 04)] -.-> CAL[calibrate.py]
+    MB[(A100 microbenchmarks, 04)] -.-> CAL[calibrate.py]
     C -.-> CAL
     CAL -.->|fitted parameters| TH
     CAL -.->|fitted parameters| G
@@ -47,7 +47,7 @@ calibration and project replay.
 | `gap.py` | The replay CLI, per-policy replay and free-staging bound | Passes validated replay rows to `gap_reports.py` |
 | `gap_reports.py` | Replay CSVs and figures | Aggregates replay results and computes fixed-state projections |
 | `paths.py` | File conflict checks, temporary output storage, and atomic file replacement | Used by both CLIs and the routing-table writer |
-| `calibrate.py` (planned) | Fitting cost parameters to the A40 measurements and checking them on held-out points | Reads plan 04's CSVs and writes the parameter file |
+| `calibrate.py` | Fitting $\eta_P$, iteration overhead, memory bandwidth, $\eta_D$, link rate and transfer overhead, and the offload round trip, then checking held-out resume points | Reads the prefill, interference, resume and transfer CSVs from plan 04's microbenchmarks and writes a JSON result with parameters, fit errors and checks |
 
 ## 1 Key factors
 
@@ -100,10 +100,10 @@ A resume is the request that follows a tool return.
 | $T_{miss}(M_h, M_r)$ | Critical-path time to bring P's prefix up to date | Section 2.3 |
 | $J_i$ | Cost of resume $i$ | Section 2.6 |
 
-### 1.2 Experiment point: Qwen3-1.7B on an A40
+### 1.2 Experiment point: Qwen3-1.7B on an A100 SXM
 
-The experiment point is `Qwen/Qwen3-1.7B` on one A40 per instance, with
-P and D joined by PCIe Gen4. `spec.py` reads the
+The experiment point is `Qwen/Qwen3-1.7B` on one NVIDIA A100 SXM4 80GB per instance.
+P and D run on two GPUs of one HGX board joined by NVLink 3. `spec.py` reads the
 [pinned config](../analysis/model/qwen3_1_7b.json), which contains the model
 dimensions and the checkpoint revision published in the routing YAML.
 The revision matches `deploy/versions.lock`.
@@ -120,7 +120,7 @@ $$a = 4 \cdot 28 \cdot 16 \cdot 128 = 229{,}376\ \text{FLOPs per query-key pair}
 
 **Attention term.** At a 16k prefix, attention costs 3.76 GFLOPs per prefill token against 3.44 GFLOPs of dense compute. Every prefill and recompute time therefore includes the attention term.
 
-**KV capacity.** At `gpu-memory-utilization` 0.90, about 40 GB remains after weights. So $K_P = K_D \approx 350\text{k}$ tokens. The startup log gives the exact value.
+**KV capacity.** At `gpu-memory-utilization` 0.90, each instance holds about 626,000 tokens of KV (the workers report 626,624), so $K_P = K_D \approx 626\text{k}$ tokens. `spec.py` uses 626,000. The startup log gives the exact value.
 
 **Context bound.** $X_i + L_i < 40{,}960$, so $M_{h,i} + M_{r,i} \le X_i$.
 
@@ -131,13 +131,15 @@ Values are spec-sheet rooflines per GPU with $\eta = 1$. Link bandwidths are the
 | Model | Hardware, link | $P_m$ | $\kappa$ | $S_w/B_{mem}$ (ms) | $2P_m/F$ (us/token) | $\kappa/B_x$ (us/token) | $\Gamma$ | $T_x$(32k) |
 |---|---|---|---|---|---|---|---|---|
 | Qwen3-0.6B | A40, PCIe Gen4 | 0.60B | 112 KiB | 1.7 | 8.0 | 3.6 | 0.45 | 117 ms |
-| **Qwen3-1.7B** | **A40, PCIe Gen4** | 1.72B | 112 KiB | 4.9 | 23.0 | 3.6 | 0.16 | 117 ms |
+| Qwen3-1.7B | A40, PCIe Gen4 | 1.72B | 112 KiB | 4.9 | 23.0 | 3.6 | 0.16 | 117 ms |
+| **Qwen3-1.7B** | **A100 SXM, NVLink 3** | 1.72B | 112 KiB | 1.7 | 11.0 | 0.38 | 0.035 | 12.5 ms |
 | Qwen3-4B | A40, PCIe Gen4 | 4.02B | 144 KiB | 11.6 | 53.7 | 4.6 | 0.086 | 151 ms |
 | Qwen3-8B | A40, PCIe Gen4 | 7.57B | 144 KiB | 21.7 | 101 | 4.6 | 0.046 | 151 ms |
 | Llama-3.1-8B | H100, RDMA 400G | 7.50B | 128 KiB | 4.5 | 15 | 2.6 | 0.17 | 86 ms |
 
 Sources:
 
+- A100: A100 SXM4 80GB datasheet. 2,039 GB/s, 312 dense BF16 TFLOPS, NVLink 3 at 600 GB/s total, 300 GB/s per direction.
 - A40: NVIDIA A40 datasheet. 696 GB/s, 149.7 dense BF16 TFLOPS, PCIe Gen4 32 GB/s per direction.
 - H100: NanoFlow Table 1, with one 400 Gb/s NIC per GPU (50 GB/s).
 - Model shapes: Hugging Face configs for [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json),
@@ -206,7 +208,7 @@ Under `upstream_offload`, $M_h$ is about the last assistant output and $M_r$ is 
 
 $$T^P_{rc}(m) \approx m\,\left(t_{rc,0} + t_{rc,1}\left(X - \frac{m}{2}\right)\right)$$
 
-The fit equals the exact cost when $m$ is a whole number of compute-bound prefill chunks, because the attention term sums exactly over any split of the suffix. Otherwise it underestimates. It charges a partial final chunk only its share of one iteration's overhead. A suffix below about 160 tokens is memory-bound. Its exact cost is close to one full iteration, about 11 ms at the experiment point. The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$, corresponding to 24.5 us and 1.53 ns per token of prefix at the experiment point.
+The fit equals the exact cost when $m$ is a whole number of compute-bound prefill chunks, because the attention term sums exactly over any split of the suffix. Otherwise it underestimates. It charges a partial final chunk only its share of one iteration's overhead. A suffix below about 110 tokens is memory-bound. Its exact cost is close to one full iteration, about 5.6 ms at the experiment point. The roofline gives $t_{rc,0} = 2P_m/(\eta_P F) + T_{ovh}/C$ and $t_{rc,1} = a/(\eta_P F)$, corresponding to 12.5 us and 0.735 ns per token of prefix at the experiment point.
 
 At a fixed ending context, increasing the recomputed suffix can shift chunk
 boundaries and slightly lower the roofline estimate. The replay keeps that
@@ -217,7 +219,7 @@ preserve the free-staging bound.
 
 $$T_{miss}(M_h, M_r) = \begin{cases} T_x(M_h) + T^P_{rc}(M_r) & M_h \ge \theta_r \\ T^P_{rc}(M_h + M_r) & M_h < \theta_r \end{cases}$$
 
-Recomputing a token at prefix $X$ costs about $(2P_m + aX)/(\eta_P F)$, and pulling it costs $\kappa/B_x$. At the experiment point the ratio is 8.2 at a 4k prefix, 13.4 at 16k and 20.4 at 32k.
+Recomputing a token at prefix $X$ costs about $(2P_m + aX)/(\eta_P F)$, and pulling it costs $\kappa/B_x$. At the experiment point the ratio is 37 at a 4k prefix, 60 at 16k and 92 at 32k.
 
 ### 2.4 Offload resume on P
 
@@ -246,7 +248,7 @@ Staging for an append that turns out short wastes work:
 
 $$C_{waste}(M_h, M_r) = c_{w,x}\, T_x(M_h) + c_{w,rc}\, T^P_{rc}(M_r) + q_{ev}\, \mathbb{E}\left[T_{miss}(M_h', M_r')\right]$$
 
-- **Transfer waste.** $c_{w,x} = b\, \epsilon_x + \rho_x$. The first term is D's slowdown while P reads D's memory, with $\epsilon_x \lesssim B_x / B_{mem} \approx 0.05$. $\rho_x$ is the link utilization from critical-path transfers, which the staged bytes delay.
+- **Transfer waste.** $c_{w,x} = b\, \epsilon_x + \rho_x$. The first term is D's slowdown while P reads D's memory, with $\epsilon_x \lesssim B_x / B_{mem}$. $\rho_x$ is the link utilization from critical-path transfers, which the staged bytes delay.
 - **Recompute waste.** A wasted recompute delays the requests queued behind it on P. Under the M/G/1 model in section 2.6, the delay per second of added work is:
 
 $$c_{w,rc} = \frac{\rho_P\,(1 + v_S^2)}{2\,(1 - \rho_P)^2}$$
@@ -297,25 +299,25 @@ $\Gamma$ is a constant per model and hardware pair. It compares moving one token
 
 `thresholds.py` draws two heatmaps, with panels $b \in \{4, 16\}$ at $\bar X = 16\text{k}$:
 
-- **$\Phi$ heatmap.** Rows are the comparison points. Columns use TraceLab Figure 2's lower bucket edges (10, 100, 1k and 10k), with the last bucket capped at 40,960. Step and token shares pool providers. The project version will add the calibrated A40 point and use project-trace shares.
+- **$\Phi$ heatmap.** Rows are the comparison points. Columns use TraceLab Figure 2's lower bucket edges (10, 100, 1k and 10k), with the last bucket capped at 40,960. Step and token shares pool providers. The project version will add the calibrated A100 point and use project-trace shares.
 - **$R_x$ heatmap.** The same rows. Columns are $(L; M_h, M_r)$ points: (1k; 8k, 0), (1k; 0, 8k), (4k; 8k, 0), (4k; 0, 8k), (4k; 32k, 0) and (4k; 0, 32k). Cells above 0.1 are marked. The project version will also show each benchmark's median long resume under `reactive`.
 
 ### 3.3 Projected benefits at the experiment point
 
-These projections use the spec-sheet roofline with $\eta = 1$, $T_{ovh} = 3$ ms, $T_{rt} = 7.5$ ms, $B_x = 32$ GB/s, and $\tau_x = \epsilon_x = Q_P = 0$. Victims and the resuming session are at 16k context.
+These projections use the spec-sheet roofline with $\eta = 1$, $T_{ovh} = 3$ ms, $T_{rt} = 7.5$ ms, $B_x = 300$ GB/s, and $\tau_x = \epsilon_x = Q_P = 0$. Victims and the resuming session are at 16k context.
 
 **Decode and interference.**
 
 | Quantity | $b = 4$ | $b = 16$ |
 |---|---|---|
-| $T_{dec}$ | 21 ms | 54 ms |
-| One full chunk ($C - b$ tokens) | 105 ms | 104 ms |
-| $L_{free}$ | about 380 tokens | about 1,050 tokens |
-| Short-append saving in $J$ over ready offload, $L = 128$ | 19 ms | 18 ms |
-| Short-append saving in $J$ over ready offload, $L = 512$ | 5 ms | 36 ms |
-| Mean decode slowdown, 16k append (9 chunks) | 5.4x | 2.2x |
-| Stall per victim, $\Delta T(16\text{k})$ | 0.85 s | 0.58 s |
-| Victim delay $V^{in}(16\text{k})$ | 3.4 s | 9.3 s |
+| $T_{dec}$ | 9.3 ms | 20 ms |
+| One full chunk ($C - b$ tokens) | 52 ms | 52 ms |
+| $L_{free}$ | about 270 tokens | about 740 tokens |
+| Short-append saving in $J$ over ready offload, $L = 128$ | 13 ms | 13 ms |
+| Short-append saving in $J$ over ready offload, $L = 512$ | -6 ms | 22 ms |
+| Mean decode slowdown, 16k append (9 chunks) | 6.1x | 2.8x |
+| Stall per victim, $\Delta T(16\text{k})$ | 0.43 s | 0.34 s |
+| Victim delay $V^{in}(16\text{k})$ | 1.7 s | 5.4 s |
 
 **Staged versus unstaged offload.** Take a 4k-token resume where P holds
 nothing of the session, so $X = M_h + M_r$. If the unstaged route offloads,
@@ -326,26 +328,26 @@ against that route.
 
 | $M_h$ | $M_r$ | $T_{miss}$ | Unstaged / staged offload TTFT, $b = 4$ | Share, $b = 4$ | Unstaged / staged offload TTFT, $b = 16$ | Share, $b = 16$ |
 |---|---|---|---|---|---|---|
-| 8k | 0 | 29 ms | 236 / 207 ms | 12% | 268 / 239 ms | 11% |
-| 32k | 0 | 117 ms | 482 / 365 ms | 24% | 515 / 397 ms | 23% |
-| 0 | 8k | 252 ms | 458 / 207 ms | 55% | 491 / 239 ms | 51% |
-| 0 | 32k | 1.62 s | 1.99 s / 365 ms | 82% | 2.02 s / 397 ms | 80% |
+| 8k | 0 | 3.1 ms | 103 / 100 ms | 3% | 114 / 111 ms | 3% |
+| 32k | 0 | 12.5 ms | 188 / 175 ms | 7% | 199 / 186 ms | 6% |
+| 0 | 8k | 127 ms | 227 / 100 ms | 56% | 238 / 111 ms | 53% |
+| 0 | 32k | 804 ms | 979 / 175 ms | 82% | 990 / 186 ms | 81% |
 
 ### 3.4 Gate predictions
 
-**Interference is measurable.** Each chunk of a long append raises the victims' inter-token gap from 54 ms to about 104 ms at $b = 16$, and from 21 ms to about 105 ms at $b = 4$. Appends below $L_{free}$ show no measurable interference. The gate passes for appends of 2k tokens or more at either load point.
+**Interference is measurable.** Each chunk of a long append raises the victims' inter-token gap from 20 ms to about 52 ms at $b = 16$, and from 9 ms to about 52 ms at $b = 4$. Appends below $L_{free}$ show no measurable interference. The gate passes for appends of 2k tokens or more at either load point.
 
 **Staging can reduce TTFT when reactive offloads.** In the matched-pull
 case, staging hides $\min(T_{miss}, (W - t_{pred})^+)$ of the refresh.
 The table gives the fully hidden limit for the controlled offload comparison.
 When reactive instead chooses inline, TTFT and the completion objective can
-move in opposite directions: at $b=4$, $M_r=32\text{k}$, inline takes 343 ms
-and staged offload takes 365 ms, but staged offload avoids victim delay.
+move in opposite directions: at $b=4$, $M_r=32\text{k}$, inline takes 166 ms
+and staged offload takes 175 ms, but staged offload avoids victim delay.
 The hardware gate must measure the actual route comparison.
 
 ## 4 Validation against measurements
 
-Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validation uses the A40 measurements.
+Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validation uses the A100 measurements.
 
 ### 4.1 Parameters that must be measured
 
@@ -365,7 +367,7 @@ Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validat
 
 ### 4.2 Comparisons
 
-`calibrate.py` is the only place parameters are fitted. It reads plan 04's CSVs under `runs/micro/a40/`. It groups repeats by measurement point and fixes a train/validation partition before fitting, with coverage across relevant loads, lengths and transfer directions. Fit the iteration, recompute and transfer coefficients using the corresponding sweeps. Estimate round-trip overhead, transfer interference and service-time variation from their dedicated measurements. Keep all repeats of a point in the same partition. Report transfer fit errors separately by direction, even when the serving table uses one effective transfer curve.
+`calibrate.py` is the only place parameters are fitted. It reads plan 04's CSVs under `runs/micro/a100/`. It groups repeats by measurement point and fixes a train/validation partition before fitting, with coverage across relevant loads, lengths and transfer directions. Fit the iteration, recompute and transfer coefficients using the corresponding sweeps. Estimate round-trip overhead, transfer interference and service-time variation from their dedicated measurements. Keep all repeats of a point in the same partition. Report transfer fit errors separately by direction, even when the serving table uses one effective transfer curve.
 
 The validation table follows NanoFlow Table 2:
 
@@ -460,36 +462,36 @@ never applies the linear threshold formula. The spec file uses this format:
 
 ```yaml
 objective: completion_time      # lambda = 1. The proxy rejects any other value.
-params: spec                    # spec, or a40 after calibration.
+params: spec                    # spec, or a100 after calibration.
 model_revision: 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
 x_eval_tokens: 16384            # Fixed reference context for the spec file.
 transfer:
   tau_x_s: 0.0
-  b_x_bytes_per_s: 32000000000.0
+  b_x_bytes_per_s: 300000000000.0
   kappa_bytes_per_token: 114688
   theta_r_tokens: 64
 recompute:
-  t_rc0_s_per_token: 2.45e-5
-  t_rc1_s_per_token_per_context_token: 1.53e-9
-t_miss_grid_s: [0.0, 0.02936, 0.35455]
+  t_rc0_s_per_token: 1.25e-5
+  t_rc1_s_per_token_per_context_token: 7.35e-10
+t_miss_grid_s: [0.0, 0.00313, 0.17636]
 by_b:                           # One row per integer b from 0 to 16; b = 0, 4 and 16 shown.
   - b: 0
     l_star_tokens: [.inf, .inf, .inf]
     c_w_x: 0.02
     c_w_rc: 0.31
   - b: 4
-    l_star_tokens: [537, 690, 2691]
+    l_star_tokens: [452, 485, 2542]
     c_w_x: 0.20
     c_w_rc: 0.31
   - b: 16
-    l_star_tokens: [1115, 1152, 1559]
+    l_star_tokens: [810, 819, 1273]
     c_w_x: 0.76
     c_w_rc: 0.31
 ```
 
 - `l_star_tokens[i]` is $L^*(b)$ when the missing prefix costs `t_miss_grid_s[i]`. Its first entry, at $T_{miss} = 0$, is $L^*_0(b)$. An unreachable crossing is published as `.inf`. Every spec crossing at $b = 0$ is unreachable, so threshold-based policies keep valid resumes on D at that load.
 - Rows start at $b = 0$ and cover every integer $b$ up to the largest modeled load, so the proxy reads an observed $b$ from its own row.
-- The grid covers both the exact time to recompute 40,960 tokens and the proxy's recompute estimate on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 355 ms; the 252 ms in section 3.3 is for a full 8k prefix recomputed from zero.
+- The grid covers both the exact time to recompute 40,960 tokens and the proxy's recompute estimate on every legal missing prefix. The example shows only the worked points. Recomputing the last 8k tokens of a 16k prefix costs 176 ms; the 127 ms in section 3.3 is for a full 8k prefix recomputed from zero.
 - The spec table uses $\rho_P = 0.2$ for the recompute waste coefficient (section 7.2).
 
 The proxy computes $T_{miss}(m_h, m_r)$ from `transfer` and `recompute` as in section 2.3, with $X = \max(X_{eval}, m_h + m_r)$: the table assumes the reference prefix, and a longer missing span implies a longer prefix. At the worked points this reproduces the grid's exact times. The proxy then interpolates `l_star_tokens` linearly in $T_{miss}$ and in $b$, and uses the last row for any larger $b$. The sustained-crossing guarantee applies to exact grid entries at their modeled load and exposure. Interpolation and the integrated recompute fit are approximations; in particular, interpolating across a chunk boundary can underestimate the exact threshold.
@@ -561,8 +563,8 @@ when $W > t_{pred}$. Gain saturates at $W = t_{pred} + T_{stage}$, which can
 differ from $t_{pred} + T_{miss}$ in recompute mode. The spec panels show the
 TraceLab reference density. The planned project panels are:
 
-- the calibrated A40 point at the project traces' median $(M_h, M_r)$ of long resumes under `reactive`;
-- the calibrated A40 point with pulled tokens only, if it helps explain the project result.
+- the calibrated A100 point at the project traces' median $(M_h, M_r)$ of long resumes under `reactive`;
+- the calibrated A100 point with pulled tokens only, if it helps explain the project result.
 
 The hardware comparison points in section 1.3 are reference projections.
 
@@ -701,7 +703,7 @@ The spec checks cover:
 
 The project evaluation still needs:
 
-1. Fit `runs/model/params_a40.yaml` using the A40 microbenchmarks. Check the
+1. Fit `runs/model/params_a100.yaml` using the A100 microbenchmarks. Check the
    fit against section 4.2 and document any interpolation used.
 2. Use the confirmed baseline pilot rates to replay the training traces under
    `reactive` and publish the calibrated routing table. Record its parameter
@@ -711,5 +713,5 @@ The project evaluation still needs:
 
 ## Open questions
 
-1. **Link bandwidth and $\tau_x$.** The projections assume 32 GB/s and $\tau_x = 0$. The measured bandwidth on the RunPod pod depends on whether UCX uses GPU peer access or stages through host memory. This sets the pulled part of $T_{miss}$.
+1. **Link bandwidth and $\tau_x$.** The projections assume 300 GB/s and $\tau_x = 0$. The measured bandwidth depends on whether UCX uses NVLink peer access or stages through host memory. This sets the pulled part of $T_{miss}$.
 2. **The size of $\epsilon_x$.** It sets most of $c_{w,x}$ at $b = 16$, so it decides whether `predictive` beats `stage_always` for pulled prefixes (section 7.3).

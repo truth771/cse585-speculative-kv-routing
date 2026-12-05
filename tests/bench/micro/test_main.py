@@ -108,7 +108,7 @@ def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixtur
 
     text = capsys.readouterr().out
     report = json.loads(text[text.index('{\n  "benchmark"') :])
-    assert report["points"] == 15 and report["excluded"] == 4
+    assert report["points"] == 15 and report["excluded"] == 2
 
 
 def test_only_filters_combine_and_parse_scalars() -> None:

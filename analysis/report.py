@@ -26,7 +26,7 @@ and ``analysis.figures`` holds the shared helpers.
 - ``slo_attainment``: SLO attainment against load point per policy and k.
 
 Example:
-    uv run python -m analysis.report core --micro runs/micro/a40 --out results/core
+    uv run python -m analysis.report core --micro runs/micro/a100 --out results/core
 """
 
 from __future__ import annotations
@@ -315,8 +315,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("experiment")
     parser.add_argument("--runs-root", type=Path, default=Path("runs"))
-    parser.add_argument("--micro", type=Path, default=Path("runs/micro/a40"))
-    parser.add_argument("--params", type=Path, default=Path("runs/model/params_a40.yaml"))
+    parser.add_argument("--micro", type=Path, default=Path("runs/micro/a100"))
+    parser.add_argument("--params", type=Path, default=Path("runs/model/params_a100.yaml"))
 
     parser.add_argument("--out", type=Path, default=None, help="default results/EXPERIMENT")
     parser.add_argument("--load-point", default="b16")

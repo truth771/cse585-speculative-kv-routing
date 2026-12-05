@@ -1,8 +1,8 @@
 """Policy-enforced RunPod pod provisioning and lifecycle CLI.
 
 Validates pod creation requests against project invariants before calling the
-RunPod REST v2 API. Enforces 2x A40 Secure Cloud, a `/workspace` network volume,
-a digest-pinned image, SSH access, a 4-pod concurrency cap, and a boot-level
+RunPod REST v2 API. Enforces 2x A100 SXM4 80GB Secure Cloud, a digest-pinned image, an optional
+`/workspace` network volume, SSH access, a 4-pod concurrency cap, and a boot-level
 watchdog timer.
 
 Usage:
@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 RUNPOD_API_BASE = "https://api.runpod.io/v2"
-DEFAULT_ALLOWED_GPUS = ("NVIDIA A40",)
+DEFAULT_ALLOWED_GPUS = ("NVIDIA A100-SXM4-80GB",)
 DEFAULT_MAX_GPUS = 2
 DEFAULT_MAX_CONCURRENT_PODS = 1
 MAX_CONCURRENT_PODS_CAP = 4
@@ -41,10 +41,10 @@ class PodSpec:
 
     name: str
     image: str
-    network_volume_id: str
 
+    network_volume_id: str | None = None
     volume_mount_path: str = "/workspace"
-    gpu_id: str = "NVIDIA A40"
+    gpu_id: str = "NVIDIA A100-SXM4-80GB"
     gpu_count: int = 2
     cloud_type: str = "SECURE"
     container_disk_gb: int = 50
@@ -69,8 +69,8 @@ def _validate_spec(spec: PodSpec) -> None:
     if "@sha256:" not in spec.image or spec.image.endswith(":latest"):
         raise PolicyError("image must be pinned by @sha256: digest (never :latest or mutable tag)")
 
-    if not spec.network_volume_id.strip():
-        raise PolicyError("network_volume_id is required so results survive pod termination")
+    if spec.network_volume_id is not None and not spec.network_volume_id.strip():
+        raise PolicyError("network_volume_id must be non-empty when given")
     if spec.volume_mount_path != "/workspace":
         raise PolicyError(f"volume_mount_path must be /workspace, got {spec.volume_mount_path!r}")
 
@@ -118,7 +118,7 @@ def validate_and_build_payload(spec: PodSpec) -> dict[str, Any]:
         ">/dev/null 2>&1 < /dev/null & exec /start.sh"
     )
 
-    return {
+    payload: dict[str, Any] = {
         "name": spec.name,
         "image": spec.image,
         "cloudType": spec.cloud_type,
@@ -127,14 +127,6 @@ def validate_and_build_payload(spec: PodSpec) -> dict[str, Any]:
         "disk": spec.container_disk_gb,
         "startSsh": True,
         "ports": list(spec.ports),
-        "mounts": {
-            "network": [
-                {
-                    "volumeId": spec.network_volume_id,
-                    "path": spec.volume_mount_path,
-                }
-            ]
-        },
         "env": {
             "BENCH_IMAGE": spec.image,
             "HF_HOME": "/workspace/hf",
@@ -146,6 +138,9 @@ def validate_and_build_payload(spec: PodSpec) -> dict[str, Any]:
         },
         "cmd": ["/bin/bash", "-c", boot_cmd],
     }
+    if spec.network_volume_id is not None:
+        payload["mounts"] = {"network": [{"volumeId": spec.network_volume_id, "path": spec.volume_mount_path}]}
+    return payload
 
 
 class RunPodClient:
@@ -208,9 +203,13 @@ def _spec_from_args(args: argparse.Namespace) -> PodSpec:
 def _add_pod_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--name", required=True, help="Pod name")
     parser.add_argument("--image", required=True, help="Digest-pinned container image (... @sha256:...)")
-    parser.add_argument("--network-volume-id", required=True, help="Network volume ID to mount at /workspace")
+    parser.add_argument(
+        "--network-volume-id", default=None, help="Network volume ID to mount at /workspace (default: none)"
+    )
 
-    parser.add_argument("--gpu-id", default="NVIDIA A40", help="GPU type ID (default: NVIDIA A40)")
+    parser.add_argument(
+        "--gpu-id", default="NVIDIA A100-SXM4-80GB", help="GPU type ID (default: NVIDIA A100-SXM4-80GB)"
+    )
     parser.add_argument("--gpu-count", type=int, default=2, help="Number of GPUs (default: 2)")
     parser.add_argument("--disk-gb", type=int, default=50, help="Container disk size in GB (default: 50)")
     parser.add_argument("--min-cuda", default="12.8", help="Minimum CUDA version (default: 12.8)")

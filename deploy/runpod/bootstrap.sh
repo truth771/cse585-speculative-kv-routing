@@ -24,7 +24,7 @@ step() {
   echo "[bootstrap] $*"
 }
 
-# Caches live on the network volume so they survive pod restarts.
+# Caches live under /workspace, on the container disk unless a network volume is mounted there.
 step "writing $WORKSPACE/bench.env"
 mkdir -p "$WORKSPACE/bin" "$WORKSPACE/hf" "$WORKSPACE/uv-cache" "$WORKSPACE/vllm-cache"
 cat > "$WORKSPACE/bench.env" <<ENV
@@ -36,7 +36,7 @@ export BENCH_IMAGE=${BENCH_IMAGE:-}
 ENV
 source "$WORKSPACE/bench.env"
 
-# The official installer places uv on the volume without editing shell profiles.
+# The official installer places uv under /workspace without editing shell profiles.
 if ! command -v uv >/dev/null 2>&1; then
   step "installing uv into $WORKSPACE/bin"
   curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$WORKSPACE/bin" UV_NO_MODIFY_PATH=1 sh

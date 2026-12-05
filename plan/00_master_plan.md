@@ -41,7 +41,7 @@ flowchart LR
     SP -->|training history| PO
     J -->|coverage verdict| G3[G3 capture gate]
 
-    subgraph experiment["Replay benchmarks on 2xA40 (04)"]
+    subgraph experiment["Replay benchmarks on 2xA100 (04)"]
         RP[Replayer] --> PX
         subgraph policies["Proxy (03)"]
             PX[Extended vLLM proxy] --- PO[Policy and predictor]
@@ -55,7 +55,7 @@ flowchart LR
     E --> RP
     E --> M["Cost model (01)"]
     M -->|thresholds and staging condition| PO
-    MIC["A40 microbenchmarks (04)"] -->|calibration measurements| M
+    MIC["A100 microbenchmarks (04)"] -->|calibration measurements| M
     L -->|pilot load and observed outcomes| M
 ```
 
@@ -71,11 +71,11 @@ Tools run only during capture. Experiments replay recorded token lengths and too
 - **Policy baseline:** vLLM's multi-turn disaggregation proxy. Every policy extends it ([03_policies.md](03_policies.md)).
 - **Machines:**
   - **4090 host (`agent-box`):** trace capture, P/D correctness gates and functional policy runs, with P and D on one GPU. Access and locking: [05_tools_and_conventions.md](05_tools_and_conventions.md).
-  - **RunPod pod with two A40 GPUs:** every timed measurement.
+  - **RunPod pod with two NVLink-connected A100 SXM GPUs:** every timed measurement.
 
 ## Workstreams and interfaces
 
-Synthetic checks can run independently of capture and calibration. The workload pilot uses the upstream baseline and the verified evaluation exports. E1 uses a routing table informed by the A40 microbenchmarks and the confirmed pilot rates.
+Synthetic checks can run independently of capture and calibration. The workload pilot uses the upstream baseline and the verified evaluation exports. E1 uses a routing table informed by the A100 microbenchmarks and the confirmed pilot rates.
 
 | Plan | Goal |
 |---|---|
@@ -101,16 +101,16 @@ Each blocking gate stops its dependent work. A fallback that changes a global de
 | Gate | Owner |
 |---|---|
 | G1 · P/D correctness, output equivalence and staged reuse | [04](04_benchmarking.md#hardware-gates) |
-| G2 · Measurable decode interference on the A40s | [04](04_benchmarking.md#g2-measurable-interference) |
+| G2 · Measurable decode interference on the A100s | [04](04_benchmarking.md#g2-measurable-interference) |
 | G3 · Capture coverage and replayable long tool outputs | [02](02_agent_traces.md#coverage-and-expansion) |
-| G4 · Repeatable link and NIXL measurements on the A40s | [04](04_benchmarking.md#g4-link-bandwidth-and-latency) |
+| G4 · Repeatable link and NIXL measurements on the A100s | [04](04_benchmarking.md#g4-link-bandwidth-and-latency) |
 
 The [staging-gain check](04_benchmarking.md#g5-staging-gain) tests a model prediction. Its verdict is reported either way and E1 proceeds when the blocking gates pass.
 
 ## Priorities
 
 1. **Core.** Together these give a complete result:
-   - the cost model calibrated on the A40 ([01](01_math_model.md));
+   - the cost model calibrated on the A100 ([01](01_math_model.md));
    - traces that meet their coverage targets ([02](02_agent_traces.md));
    - the proxy with `upstream_offload`, `decode_inline`, `reactive`, `stage_always` and `predictive` ([03](03_policies.md));
    - the 30-run E1 matrix at the b = 16 load point with paired results and the model comparison ([04](04_benchmarking.md)).

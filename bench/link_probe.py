@@ -2,9 +2,9 @@
 
 Sizes run from 64 KB to 1 GB in powers of two. For each size the probe times
 device-to-device copies from GPU 0 to GPU 1 with CUDA events, after warm-up
-copies. Every size is also copied from GPU 1 to GPU 0, and both copies are
+copies. Every size is also copied from GPU 1 to GPU 0. Both copies are
 compared byte for byte with random source data, because a driver can report
-peer access on a platform where peer copies lose data. On a machine with one
+peer access while peer copies lose data. On a machine with one
 GPU it times copies within GPU 0 and reports peer access as unavailable. The
 output directory gets ``link_probe.json``, ``link_probe.csv`` and ``env.json``.
 
@@ -12,7 +12,7 @@ The link gate reads ``valid``, which requires a positive, finite time at every
 size and exact data in both directions, and the bandwidth curve.
 ``bench.gates link`` scores it with the NIXL transfer sweep.
 
-    uv run python -m bench.link_probe --out runs/micro/a40/link [--repeats 10]
+    uv run python -m bench.link_probe --out runs/micro/a100/link [--repeats 10]
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ def probe(repeats: int, sizes: list[int]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """Run the probe and write JSON, CSV and provenance."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", type=Path, default=Path("runs/micro/a40/link"))
+    parser.add_argument("--out", type=Path, default=Path("runs/micro/a100/link"))
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--env", default=None, help="environment name recorded in env.json")
     parser.add_argument("--dry-run", action="store_true", help="print the sizes and exit")

@@ -6,7 +6,7 @@ Example:
     uv run python -m bench.gates pd_correctness --env 4090
     uv run python -m bench.gates output_equivalence --env 4090
     uv run python -m bench.gates functional_runs --env 4090 --sample swe=EVAL.jsonl
-    uv run python -m bench.gates interference --micro-dir runs/micro/a40
+    uv run python -m bench.gates interference --micro-dir runs/micro/a100
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--samples-only", action="store_true", help="functional_runs: skip the fixture runs validated on another host"
     )
-    parser.add_argument("--micro-dir", type=Path, default=REPO_ROOT / "runs" / "micro" / "a40")
+    parser.add_argument("--micro-dir", type=Path, default=REPO_ROOT / "runs" / "micro" / "a100")
     parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "analysis" / "model" / "thresholds.yaml")
 
     parser.add_argument("--target-b", type=int, default=16)

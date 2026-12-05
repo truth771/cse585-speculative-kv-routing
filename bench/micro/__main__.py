@@ -11,7 +11,6 @@ Example:
     uv run python -m bench.micro interference --env runpod --gate-points
     uv run python -m bench.micro transfer --env runpod --victims
     uv run python -m bench.micro resume --env runpod --retention
-    uv run python -m bench.micro resume --env runpod --smoke
     uv run python -m bench.micro interference --env runpod --only b=16 --only append_tokens=4096,8192
     uv run python -m bench.micro queue --env runpod --dry-run
 """
@@ -42,7 +41,6 @@ from bench.micro.grids import (
     prefill_grid,
     queue_grid,
     resume_grid,
-    resume_smoke_grid,
     transfer_grid,
 )
 from bench.micro.resume import run_resume
@@ -55,7 +53,7 @@ from deploy.capture_env import capture, record_effective
 MICRO_OVERRIDES = ["vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl=150"]
 
 
-MACHINE = {"runpod": "a40", "4090": "4090", "mock": "mock"}
+MACHINE = {"runpod": "a100", "4090": "4090", "mock": "mock"}
 
 
 BENCHMARKS: dict[str, tuple[Callable[..., list[dict[str, Any]]], Callable[..., Any], int]] = {
@@ -75,8 +73,6 @@ def grid_for(name: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         return grid_fn(args.gate_points)
     if name == "transfer":
         return grid_fn(args.victims)
-    if name == "resume" and args.smoke:
-        return resume_smoke_grid()
     if name == "resume":
         return grid_fn(args.retention)
     return grid_fn()
@@ -108,8 +104,6 @@ def output_name(name: str, args: argparse.Namespace) -> str:
         return "transfer_victims"
     if name == "resume" and args.retention:
         return "retention"
-    if name == "resume" and args.smoke:
-        return "resume_smoke"
     if name == "interference" and args.gate_points:
         return "interference"
     return name
@@ -175,11 +169,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--victims", action="store_true", help="transfer: run b = 16 victims on D")
     parser.add_argument("--retention", action="store_true", help="resume: run the retention sweep")
-    parser.add_argument("--smoke", action="store_true", help="resume: run only the staging smoke-test points")
 
     parser.add_argument("--gate-points", action="store_true", help="interference: only the interference-gate points")
     parser.add_argument("--repeats", type=int, default=None)
     parser.add_argument("--max-points", type=int, default=None, help="run only the first N points")
+
     parser.add_argument(
         "--only",
         action="append",

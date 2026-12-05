@@ -1,4 +1,4 @@
-"""Score the A40 gates from saved microbenchmark output, without starting workers.
+"""Score the A100 gates from saved microbenchmark output, without starting workers.
 
 Each scorer returns a verdict and its measured values. A missing input gives
 ``pending``. The staging-gain gate is nonblocking and can also give ``insufficient_coverage``.
@@ -27,7 +27,7 @@ def score_interference(csv_path: Path) -> tuple[str, dict[str, Any]]:
     paired difference exceeds 3 standard deviations of the control gaps.
     """
     if not csv_path.exists():
-        return "pending", {"error": f"{csv_path} not found; run bench.micro interference --gate-points on the A40s"}
+        return "pending", {"error": f"{csv_path} not found; run bench.micro interference --gate-points on the A100s"}
     df = pd.read_csv(csv_path)
     df = df[df["gate_point"].astype(bool)] if "gate_point" in df else df.iloc[0:0]
     points = {}
@@ -54,7 +54,7 @@ def score_interference(csv_path: Path) -> tuple[str, dict[str, Any]]:
 def score_link(link_json: Path, transfer_csv: Path, transfer_env: Path | None) -> tuple[str, dict[str, Any]]:
     """Score the link gate: valid link and NIXL measurements, identified transport, transfer CV below 10%."""
     if not link_json.exists() or not transfer_csv.exists():
-        return "pending", {"error": "run bench.link_probe and bench.micro transfer on the A40s first"}
+        return "pending", {"error": "run bench.link_probe and bench.micro transfer on the A100s first"}
     link = json.loads(link_json.read_text())
     df = pd.read_csv(transfer_csv)
     df = df[~df.get("victims", pd.Series(False, index=df.index)).astype(bool)] if "victims" in df else df
@@ -93,7 +93,7 @@ def score_staging_gain(resume_csv: Path, thresholds: Path, target_b: int) -> tup
     points are reported separately.
     """
     if not resume_csv.exists():
-        return "pending", {"error": f"{resume_csv} not found; run bench.micro resume on the A40s"}
+        return "pending", {"error": f"{resume_csv} not found; run bench.micro resume on the A100s"}
 
     if not thresholds.exists():
         return "pending", {"error": f"{thresholds} not found; publish the calibrated routing table first"}

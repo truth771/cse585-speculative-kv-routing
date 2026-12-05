@@ -25,7 +25,7 @@ session_counts:
   swe: null
   bcp: null
 
-# Calibrated routing table from the cost model. The core and full matrices require `params: a40`.
+# Calibrated routing table from the cost model. The core and full matrices require `params: a100`.
 thresholds: analysis/model/thresholds.yaml
 # Confirmed pilot rates, written by `bench.matrix pilot`.
 load_points_file: bench/load_points.yaml
@@ -44,7 +44,7 @@ experiments:
     overrides: [replay.margin_tokens=0]
 
   pilot:
-    description: Baseline rate sweep, rate confirmation and noise check on the A40s.
+    description: Baseline rate sweep, rate confirmation and noise check on the A100s.
     workloads: [swe, bcp]
     load_points: [b16]
     max_rates: 6

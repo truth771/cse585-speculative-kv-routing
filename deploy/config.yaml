@@ -29,9 +29,6 @@ vllm:
   kv_transfer:
     kv_connector: NixlConnector
     kv_load_failure_policy: fail        # failed/expired pulls error out instead of recomputing silently
-    # How NIXL reads KV across workers: cuda_ipc (GPU copies) or tcp (UCX's fallback without
-    # NVLink, ~0.3 GB/s; use only for comparison). deploy.launch maps it to UCX settings.
-    read_transport: cuda_ipc
     kv_connector_extra_config:
       bidirectional_kv_xfer: true
       kv_recompute_threshold: 64        # vLLM default: P recomputes instead of pulling < 64 tokens
@@ -39,6 +36,9 @@ vllm:
       kv_lease_duration: 30             # vLLM default
   env:
     UCX_NET_DEVICES: all
+    # NIXL pulls KV with RMA reads. UCX enables cuda_ipc reads only when it detects NVLink,
+    # so PCIe-only hosts would read over TCP.
+    UCX_CUDA_IPC_ENABLE_GET_ZCOPY: "y"
     VLLM_SERVER_DEV_MODE: "1"           # enables POST /reset_prefix_cache (fresh-run isolation)
     # Set UCX_PROTO_INFO to "y" during bring-up to log the KV transport; reads should use cuda_ipc.
 

@@ -185,16 +185,16 @@ def test_cli_worked_report_values(worked_reports: Path) -> None:
     assert [
         tuple(int(row[key]) for key in ("b", "handle_tokens", "recompute_tokens", "l_star_tokens")) for row in rows
     ] == [
-        (4, 0, 0, 537),
-        (4, 8192, 0, 690),
-        (4, 0, 8192, 2691),
-        (16, 0, 0, 1115),
-        (16, 8192, 0, 1152),
-        (16, 0, 8192, 1559),
+        (4, 0, 0, 452),
+        (4, 8192, 0, 485),
+        (4, 0, 8192, 2542),
+        (16, 0, 0, 810),
+        (16, 8192, 0, 819),
+        (16, 0, 8192, 1273),
     ]
     assert {row["calculation_scope"] for row in rows} == {"Exact model exposure and crossing; not proxy routing"}
 
-    assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.029360128, 0.3545493960593187] * 2)
+    assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.0031317469866666667, 0.1763578352246154] * 2)
     assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
     assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
     assert [float(row["p_min_pull"]) for row in rows] == pytest.approx([0.16943521595] * 3 + [0.4305239180] * 3)
@@ -209,26 +209,26 @@ def test_ttft_projection_distinguishes_forced_offload_from_reactive_choice(worke
 
     recompute = by_case[4, 0, 32768]
     assert recompute["reactive_route"] == "inline"
-    assert float(recompute["reactive_offload_ttft_s"]) == pytest.approx(1.989, abs=0.0005)
-    assert float(recompute["ttft_share_hidden_if_offloaded"]) == pytest.approx(0.8165, abs=0.0001)
-    assert float(recompute["reactive_ttft_s"]) == pytest.approx(0.343, abs=0.0005)
-    assert float(recompute["staged_ttft_s"]) == pytest.approx(0.365, abs=0.0005)
-    assert float(recompute["staged_minus_reactive_ttft_s"]) == pytest.approx(0.022, abs=0.0005)
+    assert float(recompute["reactive_offload_ttft_s"]) == pytest.approx(0.979, abs=0.0005)
+    assert float(recompute["ttft_share_hidden_if_offloaded"]) == pytest.approx(0.8210, abs=0.0001)
+    assert float(recompute["reactive_ttft_s"]) == pytest.approx(0.166, abs=0.0005)
+    assert float(recompute["staged_ttft_s"]) == pytest.approx(0.175, abs=0.0005)
+    assert float(recompute["staged_minus_reactive_ttft_s"]) == pytest.approx(0.009, abs=0.0005)
 
     pull = by_case[4, 8192, 0]
     assert pull["reactive_route"] == "offload"
     assert pull["reactive_ttft_s"] == pull["reactive_offload_ttft_s"]
-    assert float(pull["staged_minus_reactive_ttft_s"]) == pytest.approx(-0.029360128)
+    assert float(pull["staged_minus_reactive_ttft_s"]) == pytest.approx(-0.0031317469866666667)
 
 
 def test_cli_comparison_points_are_labeled_as_extrapolations(worked_reports: Path) -> None:
     with (worked_reports / "T-M2_constants.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
-    assert len(rows) == 10
-    assert {row["projection_scope"] for row in rows if row["model_hardware"] == "Qwen3-1.7B / A40"} == {
+    assert len(rows) == 12
+    assert {row["projection_scope"] for row in rows if row["model_hardware"] == spec.EXPERIMENT_POINT} == {
         "Reference roofline"
     }
-    assert {row["projection_scope"] for row in rows if row["model_hardware"] != "Qwen3-1.7B / A40"} == {
+    assert {row["projection_scope"] for row in rows if row["model_hardware"] != spec.EXPERIMENT_POINT} == {
         "Roofline extrapolation; VRAM fit not modeled"
     }
 

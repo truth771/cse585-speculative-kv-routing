@@ -18,6 +18,7 @@ from analysis.model.cost import Model, Parameters, waste_coefficients
 MODEL_SNAPSHOT = Path(__file__).with_name("qwen3_1_7b.json")
 X_EVAL_TOKENS = 16_384
 LOADS = (4, 16)
+EXPERIMENT_POINT = "Qwen3-1.7B / A100 SXM"
 
 SPEC_UTILIZATION = 0.2
 SPEC_WASTE_SLOWDOWN = 0.046
@@ -78,7 +79,7 @@ def _model_shape(config: dict[str, object]) -> tuple[Model, int]:
 
 
 def load_spec() -> tuple[Parameters, str]:
-    """Load the pinned Qwen3-1.7B snapshot for the uncalibrated A40 serving point.
+    """Load the pinned Qwen3-1.7B snapshot for the uncalibrated A100 SXM serving point.
 
     Returns:
         Validated serving parameters (rates in SI units, context in tokens) and
@@ -97,19 +98,21 @@ def load_spec() -> tuple[Parameters, str]:
         raise ValueError("model_revision must be a full lowercase Git commit hash in the Qwen snapshot")
     model, context_limit_tokens = _model_shape(config)
 
-    # Use dense BF16 throughput and per-direction PCIe bandwidth from the A40 specs.
+    # Use dense BF16 throughput, HBM bandwidth and per-direction NVLink 3 bandwidth between
+    # the two GPUs of one A100 SXM4 80GB HGX board. KV capacity is the reported size at
+    # gpu-memory-utilization 0.90.
     parameters = Parameters(
         model=model,
-        peak_flops_per_s=149.7e12,
-        memory_bytes_per_s=696e9,
-        link_bytes_per_s=32e9,
+        peak_flops_per_s=312e12,
+        memory_bytes_per_s=2.039e12,
+        link_bytes_per_s=300e9,
         overhead_s=0.003,
         round_trip_s=0.0075,
         budget_tokens=2048,
         context_limit_tokens=context_limit_tokens,
         block_tokens=16,
         recompute_threshold_tokens=64,
-        p_capacity_tokens=350_000,
+        p_capacity_tokens=626_000,
         transfer_slowdown=0.0,
     )
 
@@ -149,19 +152,41 @@ def llama_h100_parameters(base: Parameters) -> Parameters:
     )
 
 
-def comparison_points(base: Parameters) -> dict[str, Parameters]:
-    """Return the five uncalibrated model and hardware comparison points.
+def a40_parameters(base: Parameters, model: Model) -> Parameters:
+    """Use an A40 pair joined by PCIe Gen4 at the base serving settings.
 
     Args:
-        base: Validated reference serving parameters.
+        base: Serving point supplying settings such as the chunk and context limits.
+        model: Model shape served on the A40s.
 
     Returns:
-        Serving parameters keyed by model and hardware display name.
+        The comparison point with A40 compute, memory and per-direction PCIe rates.
+    """
+    return replace(
+        base,
+        model=model,
+        peak_flops_per_s=149.7e12,
+        memory_bytes_per_s=696e9,
+        link_bytes_per_s=32e9,
+        p_capacity_tokens=350_000,
+    )
+
+
+def comparison_points(base: Parameters) -> dict[str, Parameters]:
+    """Return the experiment point and the uncalibrated comparison points.
+
+    Args:
+        base: Validated reference serving parameters (Qwen3-1.7B on A100 SXM).
+
+    Returns:
+        Serving parameters keyed by model and hardware display name. The
+        experiment point is keyed by ``EXPERIMENT_POINT``.
     """
     return {
-        "Qwen3-0.6B / A40": replace(base, model=Model(600_000_000, 28, 16, 8, 128)),
-        "Qwen3-1.7B / A40": base,
-        "Qwen3-4B / A40": replace(base, model=Model(4_020_000_000, 36, 32, 8, 128)),
-        "Qwen3-8B / A40": replace(base, model=Model(7_570_000_000, 36, 32, 8, 128)),
+        "Qwen3-0.6B / A40": a40_parameters(base, Model(600_000_000, 28, 16, 8, 128)),
+        "Qwen3-1.7B / A40": a40_parameters(base, base.model),
+        "Qwen3-4B / A40": a40_parameters(base, Model(4_020_000_000, 36, 32, 8, 128)),
+        "Qwen3-8B / A40": a40_parameters(base, Model(7_570_000_000, 36, 32, 8, 128)),
+        EXPERIMENT_POINT: base,
         "Llama-3.1-8B / H100": llama_h100_parameters(base),
     }

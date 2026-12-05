@@ -1,6 +1,6 @@
-# RunPod pod with two A40 GPUs (48 GB each). Every timed measurement runs here.
-# The network volume is mounted at /workspace; bootstrap.sh exports HF_HOME,
-# UV_CACHE_DIR and VLLM_CACHE_ROOT there, so these paths only name the cache.
+# RunPod pod with two NVIDIA A100 SXM4 80GB GPUs (NVLink). Every timed measurement runs here.
+# bootstrap.sh exports HF_HOME, UV_CACHE_DIR and VLLM_CACHE_ROOT under
+# /workspace on the container disk, so these paths only name the cache.
 deployments:
   pd:
     instances:

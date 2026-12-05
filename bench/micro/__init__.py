@@ -1,4 +1,4 @@
-"""Run the A40 microbenchmarks that supply the cost model's calibration measurements.
+"""Run the A100 microbenchmarks that supply the cost model's calibration measurements.
 
 - ``grids`` defines every sweep and the capacity check that excludes points.
 
