@@ -2,12 +2,15 @@
 
 Sizes run from 64 KB to 1 GB in powers of two. For each size the probe times
 device-to-device copies from GPU 0 to GPU 1 with CUDA events, after warm-up
-copies. It records peer access in both directions. On a machine with one GPU
-it times copies within GPU 0 and reports peer access as unavailable. The
+copies. Every size is also copied from GPU 1 to GPU 0, and both copies are
+compared byte for byte with random source data, because a driver can report
+peer access on a platform where peer copies lose data. On a machine with one
+GPU it times copies within GPU 0 and reports peer access as unavailable. The
 output directory gets ``link_probe.json``, ``link_probe.csv`` and ``env.json``.
 
-The link gate reads ``valid``, which requires a positive, finite time at every size, and
-the bandwidth curve. ``bench.gates link`` scores it with the NIXL transfer sweep.
+The link gate reads ``valid``, which requires a positive, finite time at every
+size and exact data in both directions, and the bandwidth curve.
+``bench.gates link`` scores it with the NIXL transfer sweep.
 
     uv run python -m bench.link_probe --out runs/micro/a40/link [--repeats 10]
 """
@@ -46,9 +49,16 @@ def probe(repeats: int, sizes: list[int]) -> dict[str, Any]:
         "1->0": torch.cuda.can_device_access_peer(1, 0) if n > 1 else None,
     }
 
+    def copy_matches(src: Any, dst: Any) -> bool:
+        dst.copy_(src)
+        torch.cuda.synchronize(src.device)
+        torch.cuda.synchronize(dst.device)
+        return bool(torch.equal(src.cpu(), dst.cpu()))
+
     rows = []
+    data_ok = {"0->1": True, "1->0": True}
     for size in sizes:
-        src = torch.empty(size, dtype=torch.uint8, device=f"cuda:{src_dev}")
+        src = torch.randint(0, 256, (size,), dtype=torch.uint8, device=f"cuda:{src_dev}")
         dst = torch.empty(size, dtype=torch.uint8, device=f"cuda:{dst_dev}")
         for _ in range(3):
             dst.copy_(src)
@@ -67,17 +77,22 @@ def probe(repeats: int, sizes: list[int]) -> dict[str, Any]:
             seconds = start.elapsed_time(end) / 1000
             times.append(seconds)
             rows.append({"size_bytes": size, "repeat": repeat, "time_s": seconds, "gb_per_s": size / seconds / 1e9})
-        del src, dst
+
+        data_ok["0->1"] &= copy_matches(src, dst)
+        reverse_src = torch.randint(0, 256, (size,), dtype=torch.uint8, device=f"cuda:{dst_dev}")
+        data_ok["1->0"] &= copy_matches(reverse_src, src)
+        del src, dst, reverse_src
         torch.cuda.empty_cache()
 
     by_size = {}
     for size in sizes:
         t = [r["time_s"] for r in rows if r["size_bytes"] == size]
         by_size[size] = {"median_s": statistics.median(t), "median_gb_per_s": size / statistics.median(t) / 1e9}
-    valid = all(r["time_s"] > 0 for r in rows)
+    valid = all(r["time_s"] > 0 for r in rows) and all(data_ok.values())
     return {
         "devices": {"source": src_dev, "destination": dst_dev, "count": n, "names": torch.cuda.get_device_name(0)},
         "peer_access": peer,
+        "data_ok": data_ok,
         "latency_s": by_size[sizes[0]]["median_s"],
         "peak_gb_per_s": max(v["median_gb_per_s"] for v in by_size.values()),
         "by_size": by_size,
@@ -109,7 +124,9 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {k: v for k, v in result.items() if k != "rows"}
     (args.out / "link_probe.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps({k: summary[k] for k in ("peer_access", "latency_s", "peak_gb_per_s", "valid")}, indent=2))
+    print(
+        json.dumps({k: summary[k] for k in ("peer_access", "data_ok", "latency_s", "peak_gb_per_s", "valid")}, indent=2)
+    )
 
     return 0 if result["valid"] else 1
 
