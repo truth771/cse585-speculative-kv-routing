@@ -33,6 +33,7 @@ from starlette.types import Send
 
 from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, resolve_path
 from common.util import now
+from proxy.admission import Admission, AdmissionSettings, AdmissionUnavailable
 from proxy.category import category_key
 from proxy.cost import CostModel
 from proxy.executor import (
@@ -49,6 +50,7 @@ from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, Valida
 from proxy.predictor import Predictor
 from proxy.records import (
     DecisionLog,
+    DecodeAdmission,
     HandleState,
     Load,
     PredictorPreload,
@@ -144,12 +146,14 @@ class _ProxySettings(_Metadata):
         upstream_timeout_s: Positive worker HTTP timeout in seconds.
         d_handle_ttl_s: Nonnegative proxy lifetime for a D handle in seconds.
         load_log_s: Positive interval between worker load samples in seconds.
+        admission: Optional decode capacity and resume headroom for agentic completions.
     """
 
     policy: str = "upstream_offload"
     upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    admission: AdmissionSettings | None = None
 
 
 def _staging_block_size(vllm: dict[str, Any]) -> int:
@@ -218,6 +222,13 @@ class _Service:
 
         policy_name = proxy_settings.policy
         self.ttl_s = proxy_settings.d_handle_ttl_s
+        self.worker_ttl_s = worker_ttl_s
+
+        self.admission_settings = proxy_settings.admission
+        self.admission_block_size = vllm.get("serve_args", {}).get("block-size", 16)
+        if self.admission_settings and (type(self.admission_block_size) is not int or self.admission_block_size <= 0):
+            raise ValueError("admission requires a positive worker block-size")
+
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
 
@@ -264,6 +275,9 @@ class _Service:
         """Bind worker execution and logging for the application lifespan."""
         self.executor = executor
         self.log = log
+        self.admission = (
+            Admission(self.admission_settings, executor.decode_kv_usage) if self.admission_settings else None
+        )
         if self.preload is not None:
             self.log.write(self.preload)
 
@@ -482,6 +496,12 @@ class _Service:
             elif current is not None and len(prompt_ids) - len(current.prefix) != n:
                 return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
 
+        resume = kind != "initial" and not mismatch
+        try:
+            reserved_tokens = self._reservation_tokens(meta, body, resume=resume)
+        except ValueError as exc:
+            return _bad_request(exc)
+
         matched_event = previous.tool_event if previous is not None and not mismatch else None
         if matched_event is not None and meta is not None:
             if tuple((obs.kind, obs.name) for obs in meta.observations) != matched_event.observations:
@@ -499,19 +519,7 @@ class _Service:
             t_recv=t_recv,
         )
 
-        stamp = monotonic()
-        state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
-        m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
         warmup = previous.staging if previous is not None else None
-        snapshot = ValidatedRequest(
-            kind, n, m_h, m_r, self.executor.b, state, warmup.progress if warmup else None, mismatch
-        )
-
-        plan = self.policy.route(snapshot)
-        entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
-        if current is not None and current.d_handle is not None:
-            entry.handle_covered_tokens = current.d_handle.covered_tokens
-
         turn = Turn(meta.turn_idx) if meta else None
         if meta is not None and turn is not None:
             if current is None:
@@ -522,7 +530,30 @@ class _Service:
                 current.model = body["model"]
                 current.cache_salt = body.get("cache_salt")
 
+        release = None
+        streaming = False
         try:
+            if reserved_tokens is not None and self.admission is not None:
+                queued_at = monotonic()
+                release = await self.admission.acquire(
+                    reserved_tokens, resume=resume, disconnected=request.is_disconnected
+                )
+                self.log.write(DecodeAdmission(entry.request_id, kind, reserved_tokens, monotonic() - queued_at), sid)
+            if current is not None and current.ended:
+                raise ValueError("session ended before the request was dispatched")
+
+            stamp = monotonic()
+            state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
+            m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
+            snapshot = ValidatedRequest(
+                kind, n, m_h, m_r, self.executor.b, state, warmup.progress if warmup else None, mismatch
+            )
+
+            plan = self.policy.route(snapshot)
+            entry.b, entry.m_h, entry.m_r, entry.handle_state = snapshot.b, m_h, m_r, state
+            if current is not None and current.d_handle is not None:
+                entry.handle_covered_tokens = current.d_handle.covered_tokens
+
             if warmup is not None and current is not None:
                 plan = await self._settle_staging(current, warmup, snapshot, plan, entry)
             if plan.thresholds is not None:
@@ -534,10 +565,14 @@ class _Service:
             if matched_event is not None and meta is not None and previous is not None:
                 self._update(meta, previous.idx, matched_event, recv_mono)
 
-            return await self._execute(body, request.url.path, plan, entry, current, turn, prompt_ids)
+            response = await self._execute(body, request.url.path, plan, entry, current, turn, prompt_ids, release)
+            streaming = isinstance(response, _DecodeResponse)
+            return response
+        except AdmissionUnavailable as exc:
+            entry.error = str(exc)
+            self._finish(entry, current, turn)
+            return JSONResponse({"error": entry.error}, status_code=503)
         except asyncio.CancelledError:
-            if warmup is not None and self.staging is not None:
-                self.staging.close(warmup, StageState.ABANDONED)
             entry.error = "request cancelled"
             self._finish(entry, current, turn)
             raise
@@ -548,6 +583,25 @@ class _Service:
                 entry.phases.append(phase)
             self._finish(entry, current, turn)
             return JSONResponse({"error": entry.error}, status_code=502, headers=self._headers(entry))
+        finally:
+            if warmup is not None and self.staging is not None and warmup.fields.final_state is None:
+                self.staging.close(warmup, StageState.ABANDONED)
+            if release is not None and not streaming:
+                release()
+
+    def _reservation_tokens(self, meta: _Completion | None, body: dict[str, Any], *, resume: bool) -> int | None:
+        if self.admission is None or meta is None:
+            return None
+        generation = body.get("max_tokens")
+        if type(generation) is not int or generation <= 0:
+            raise ValueError("admission requires a positive integer max_tokens")
+
+        block = self.admission_block_size
+        tokens = ((meta.prompt_len + generation + block - 1) // block) * block
+        limit = self.admission.capacity_tokens if resume else self.admission.initial_limit_tokens
+        if tokens > limit:
+            raise ValueError(f"request requires {tokens} KV tokens but the admission budget is {limit}")
+        return tokens
 
     async def _settle_staging(
         self, session: SessionState, warmup: Warmup, snapshot: ValidatedRequest, plan: RoutePlan, entry: RequestRecord
@@ -637,20 +691,31 @@ class _Service:
     ) -> dict[str, Any]:
         """Run the planned prefill and return the transfer params D should use."""
         params = fresh_remote_decode_params()
+        handle = None
         if plan.label == "D>P>D" and session is not None:
             handle = session.take_handle(monotonic(), self.ttl_s)
-            if handle is not None:
-                params = pull_from_d_params(handle.params)
-                entry.handle_state = HandleState.TAKEN
-            else:
+            if handle is None:
                 entry.handle_state = HandleState.EXPIRED
                 entry.route, entry.route_reason = "P>D", Reason.NO_HANDLE
+            else:
+                params = pull_from_d_params(handle.params)
+                entry.handle_state = HandleState.TAKEN
 
+        prefill_request = partial(
+            self.executor.prefill, body, endpoint=endpoint, require_export=self.policy.name != "upstream_offload"
+        )
         try:
-            response, prefill = await self.executor.prefill(
-                body, params, entry.request_id, endpoint, require_export=self.policy.name != "upstream_offload"
-            )
-        except (WorkerError, asyncio.CancelledError):
+            response, prefill = await prefill_request(params, entry.request_id)
+        except WorkerError as exc:
+            if handle is None or exc.phase.status != 500 or not handle.worker_expired(monotonic(), self.worker_ttl_s):
+                if plan.label == "Pstaged>D" and session is not None:
+                    session.p_len = 0
+                raise
+            entry.phases.append(exc.phase)
+            entry.handle_state = HandleState.EXPIRED
+            entry.route, entry.route_reason = "P>D", Reason.HANDLE_EXPIRED
+            response, prefill = await prefill_request(fresh_remote_decode_params(), f"{entry.request_id}-retry")
+        except asyncio.CancelledError:
             if plan.label == "Pstaged>D" and session is not None:
                 session.p_len = 0
             raise
@@ -675,6 +740,7 @@ class _Service:
         session: SessionState | None,
         turn: Turn | None,
         prompt_ids: list[int] | None,
+        release: Callable[[], None] | None,
     ) -> Response:
         wants_stream = body.get("stream", False)
         agentic = prompt_ids is not None
@@ -727,6 +793,8 @@ class _Service:
                 try:
                     await upstream.aclose()
                 finally:
+                    if release is not None:
+                        release()
                     if entry.t_done is None:
                         phase.t_done = now()
                         entry.error = phase.error = "decode stream closed before relay"

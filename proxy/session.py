@@ -31,6 +31,13 @@ class DHandle:
     covered_tokens: int
     t_issued: float
 
+    def worker_expired(self, now_s: float, ttl_s: float) -> bool:
+        """Check the lease deadline on the worker and proxy's shared monotonic clock."""
+        expiry = self.params.get("remote_blocks_expiry_time")
+        if isinstance(expiry, (int, float)) and self.t_issued < expiry <= self.t_issued + ttl_s:
+            return now_s >= expiry
+        return now_s >= self.t_issued + ttl_s
+
 
 @dataclass(frozen=True)
 class MatchedToolEvent:

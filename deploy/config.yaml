@@ -59,6 +59,7 @@ proxy:
   upstream_timeout_s: 900
   # When d_handle_ttl_s is unset, it defaults to decoder_kv_blocks_ttl minus 30 seconds.
   load_log_s: 1.0
+  admission: null                       # agentic decode reservations, configured per deployment
 
 cost:
   thresholds_file: analysis/model/thresholds.yaml

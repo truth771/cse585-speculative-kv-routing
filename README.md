@@ -59,6 +59,14 @@ uv run python -m bench.matrix run smoke --env mock
 uv run python -m analysis.report smoke
 ```
 
+## Decode admission
+
+`proxy.admission` is off by default. Set it for a deployment that serves agentic token-ID completions. Set `decode_capacity_tokens` to the decode worker's reported KV capacity and `resume_reserve_tokens` to the headroom kept for existing-session resumes.
+
+The proxy queues resumes ahead of new starts and reserves the block-rounded prompt and generation budget until decode finishes. Before it admits a new start, it also checks live decode KV usage. Agentic requests must set a positive integer `max_tokens`. Requests that exceed their token budget receive HTTP 400. Requests that wait longer than `wait_timeout_s` (default 90 seconds) receive HTTP 503.
+
+Only agentic completions take reservations. Send other completion traffic to a separate worker pair so that it cannot use the reserved KV.
+
 ## 4090 host (`agent-box`)
 
 Only one task may use `agent-box` at a time. Take the host lock before any GPU or Docker command:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,7 @@ from starlette.types import Message, Scope
 
 from common.config import REPO_ROOT, ROUTE_HEADER
 from common.util import read_jsonl
-from proxy import server
+from proxy import executor, server
 from proxy.records import Load
 from replayer.replay import CompletionClient, ReplayOptions, RequestFailed
 from tests.support.config import ConfigFactory
@@ -539,3 +539,125 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
     assert stage["staging_id"] == worker_id and stage["session_id"] == sid
     assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
     assert not any(row["event"] == "proxy_drained" for row in read_jsonl(path))
+
+
+@pytest.mark.parametrize("expired", [True, False])
+async def test_failed_pull_only_retries_after_worker_lease_expires(
+    cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    clock = 100.0
+    monkeypatch.setattr(server, "monotonic", lambda: clock)
+    monkeypatch.setattr(executor, "monotonic", lambda: clock)
+    p_payloads: list[dict[str, Any]] = []
+    d_export = {
+        **P_EXPORT,
+        "do_remote_prefill": False,
+        "do_remote_decode": True,
+        "remote_engine_id": "D",
+        "remote_request_id": "decode",
+        "remote_port": 5601,
+        "remote_num_tokens": 2,
+        "remote_blocks_expiry_time": 160.0,
+    }
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        nonlocal clock
+        body = json.loads(request.content)
+        if request.url.port == 8100:
+            p_payloads.append(body)
+            if body["kv_transfer_params"]["remote_engine_id"] == "D":
+                clock = 161.0 if expired else 159.0
+                return httpx.Response(500, json={"error": {"message": "Internal server error"}})
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        finish = (
+            b"data: " + json.dumps({"choices": [{"finish_reason": "stop"}], "kv_transfer_params": d_export}).encode()
+        )
+        return httpx.Response(200, content=TOKEN + finish + b"\n\n" + DONE)
+
+    path = tmp_path / "decisions.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    first = _initial()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        initial = await client.post("/v1/completions", json=first)
+        assert initial.status_code == 200
+        resume = {
+            **first,
+            "prompt": [1, 2, 7],
+            "agentic": {**_meta(), "turn_idx": 1, "request_kind": "final", "prompt_len": 3},
+        }
+        response = await client.post("/v1/completions", json=resume)
+
+    row = [r for r in read_jsonl(path) if r["event"] == "request"][-1]
+    assert len(p_payloads) == (3 if expired else 2)
+    assert row["phases"][0]["status"] == 500
+    assert response.status_code == (200 if expired else 502)
+    if expired:
+        assert p_payloads[-1]["kv_transfer_params"]["remote_engine_id"] is None
+        assert p_payloads[-1]["prompt"] == [1, 2, 7]
+        assert response.headers[ROUTE_HEADER] == "P>D"
+        assert row["route_reason"] == "handle_expired" and row["error"] is None
+    else:
+        assert row["route_reason"] == "handle_valid" and row["error"]
+
+
+async def test_admission_holds_reservation_until_decode_stream_finishes(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
+    decoding = asyncio.Event()
+    finish = asyncio.Event()
+    queue_checks = asyncio.Event()
+    prefill_count = 0
+
+    class HeldDecode(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield TOKEN
+            decoding.set()
+            await finish.wait()
+            yield FINISH + DONE
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        nonlocal prefill_count
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text='vllm:kv_cache_usage_perc{engine="0"} 0.0\n')
+        if request.url.port == 8100:
+            prefill_count += 1
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        if prefill_count == 1:
+            return httpx.Response(200, stream=HeldDecode())
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    real_acquire = server.Admission.acquire
+
+    async def check_acquire(
+        self: server.Admission, tokens: int, *, resume: bool, disconnected: Callable[[], Awaitable[bool]]
+    ) -> Callable[[], None]:
+        if decoding.is_set():
+            queue_checks.set()
+        return await real_acquire(self, tokens, resume=resume, disconnected=disconnected)
+
+    path = tmp_path / "proxy.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(server.Admission, "acquire", check_acquire)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+            asyncio.timeout(3),
+            asyncio.TaskGroup() as tasks,
+        ):
+            first = tasks.create_task(client.post("/v1/completions", json={**_initial("one"), "max_tokens": 1}))
+            await decoding.wait()
+            second = tasks.create_task(client.post("/v1/completions", json={**_initial("two"), "max_tokens": 1}))
+            await queue_checks.wait()
+            assert prefill_count == 1
+            finish.set()
+        assert first.result().content == second.result().content == TOKEN + FINISH + DONE
+
+    rows = [row for row in read_jsonl(path) if row["event"] == "decode_admission"]
+    assert [row["reserved_tokens"] for row in rows] == [16, 16]

@@ -244,6 +244,20 @@ class Executor:
         """Close the worker HTTP client after callers finish their requests."""
         await self._client.aclose()
 
+    async def decode_kv_usage(self) -> float | None:
+        """Return the decode worker's KV cache usage fraction, or None if it is unavailable."""
+        try:
+            response = await self._client.get(self._d_url + "/metrics", headers=_headers("admission"), timeout=1.0)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            return None
+        values = re.findall(r"^vllm:kv_cache_usage_perc(?:\{[^}]*\})?\s+(\S+)", response.text, re.MULTILINE)
+        try:
+            usage = max(map(float, values), default=-1.0)
+        except ValueError:
+            return None
+        return usage if 0 <= usage <= 1 else None
+
     async def prefill(
         self,
         body: dict[str, Any],

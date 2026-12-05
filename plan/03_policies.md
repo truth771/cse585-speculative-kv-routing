@@ -318,9 +318,9 @@ Each failed check logs a reason code.
 A `DHandle` holds D's params, `covered_tokens` (`remote_num_tokens`), and `t_issued` on the proxy clock.
 
 - **Single owner.** `SessionState.take_handle()` returns the handle and clears it. The completion handler takes it for `D>P>D`; the staging manager takes it for `pull`.
-- **Validity.** A handle is valid while `now - t_issued < proxy.d_handle_ttl_s`. The proxy TTL must be shorter than the worker TTL. D's `remote_blocks_expiry_time` is on D's monotonic clock, so the proxy does not use it.
+- **Validity.** A handle is valid while `now - t_issued < proxy.d_handle_ttl_s`. The proxy TTL must be shorter than the worker TTL. D's `remote_blocks_expiry_time` is on the host monotonic clock that the proxy also reads. The proxy uses it only to recognize a pull that failed because the lease expired.
 - **Issuers.** P-initiated routes normally yield a D handle. When a direct `D` request returns no handle, the previous valid handle still covers only its original prefix. If D returns a new handle with coverage, it supersedes the older one.
-- **Failure.** A handle taken by a request that then fails is treated as consumed.
+- **Failure.** A handle taken by a request that then fails is treated as consumed. If a D→P pull fails with HTTP 500 after D's lease deadline, the proxy prefills the full prompt once with fresh transfer parameters and records the route as `P>D` with reason `handle_expired`. The decision record keeps the failed prefill phase.
 - **Overwrite and session end.** A new handle overwrites the stored one, and session end drops it. D's held blocks then expire by `decoder_kv_blocks_ttl`.
 
 `deploy/config.yaml` sets `kv_load_failure_policy: fail`, so a pull with an invalid handle fails loudly instead of recomputing. The proxy never sends a handle it knows is invalid.

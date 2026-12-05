@@ -22,6 +22,7 @@ class Reason(StrEnum):
     SHORT = "short"
     STAGED = "staged"
     HANDLE_VALID = "handle_valid"
+    HANDLE_EXPIRED = "handle_expired"
     NO_HANDLE = "no_handle"
     PREFIX_MISMATCH = "prefix_mismatch"
 
@@ -301,6 +302,16 @@ class Load:
 
 
 @dataclass(frozen=True)
+class DecodeAdmission:
+    """Record the queue wait and token reservation for a dispatched request."""
+
+    request_id: str
+    request_kind: str
+    reserved_tokens: int
+    wait_s: float
+
+
+@dataclass(frozen=True)
 class SessionEnd:
     """Record session teardown.
 
@@ -321,7 +332,15 @@ class ProxyDrained:
 
 
 _Record = (
-    RequestRecord | ToolCallRecord | StagingLog | PredictorUpdate | PredictorPreload | Load | SessionEnd | ProxyDrained
+    RequestRecord
+    | ToolCallRecord
+    | StagingLog
+    | PredictorUpdate
+    | PredictorPreload
+    | Load
+    | DecodeAdmission
+    | SessionEnd
+    | ProxyDrained
 )
 _EVENTS: dict[type[_Record], str] = {
     RequestRecord: "request",
@@ -330,6 +349,7 @@ _EVENTS: dict[type[_Record], str] = {
     PredictorUpdate: "predictor_update",
     PredictorPreload: "predictor_preload",
     Load: "load",
+    DecodeAdmission: "decode_admission",
     SessionEnd: "session_end",
     ProxyDrained: "proxy_drained",
 }
