@@ -12,7 +12,7 @@ This repository replays captured agent sessions against one vLLM prefill server 
 | `bench/matrix` | Input bundles, dry plans, the rate pilot and the experiment matrix |
 | `analysis/` | Per-run metrics, paired comparisons, the cost-model comparison and report figures |
 
-Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the two-A100 pod, `--env vastai` on the four-A100 40 GB allocation, and `--env mock` for local smoke runs. See the [Vast.ai runbook](deploy/vastai.md) for offer inspection, SSH bootstrap and calibration.
+Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the RunPod A100 pair, `--env vastai` for four 40 GB A100s or `--env vastai-2gpu` for two, and `--env mock` for local smoke runs. [Vast.ai runbook](deploy/vastai.md)
 
 Gates are `bringup`, `nixl_same_gpu`, `pd_correctness`, `output_equivalence`, `functional_runs`, `retention`, `interference`, `link` and `staging_gain`. The `pd_correctness` checks are `prefix_cache`, `p_to_d`, `d_to_p`, `staged_reuse` and `direct_d_probe`.
 

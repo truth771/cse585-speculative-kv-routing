@@ -1,0 +1,6 @@
+# The base deployment assigns prefill to GPU 0 and decode to GPU 1.
+cost:
+  thresholds_file: runs/vastai-2gpu/model/thresholds.yaml
+
+paths:
+  hf_home: /workspace/hf

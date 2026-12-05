@@ -6,11 +6,13 @@
 # Pass --skip-bringup to stop before the bring-up gate.
 set -euo pipefail
 
-PROVIDER="${1:-}"
-case "$PROVIDER" in
-  runpod|vastai) shift ;;
-  *) echo "usage: bash deploy/bootstrap.sh {runpod|vastai} [--skip-bringup]" >&2; exit 2 ;;
+BENCH_ENV="${1:-}"
+case "$BENCH_ENV" in
+  runpod) PROVIDER=runpod ;;
+  vastai|vastai-2gpu) PROVIDER=vastai ;;
+  *) echo "usage: bash deploy/bootstrap.sh {runpod|vastai|vastai-2gpu} [--skip-bringup]" >&2; exit 2 ;;
 esac
+shift
 
 SKIP_BRINGUP=0
 for arg in "$@"; do
@@ -97,11 +99,11 @@ print(snapshot_download(model, revision=revision))
 
 step "recording the environment"
 if [ "$PROVIDER" = "vastai" ]; then
-  ENV_RUN="runs/env-vastai-${CONTAINER_ID:-local}"
+  ENV_RUN="runs/env-$BENCH_ENV-${CONTAINER_ID:-local}"
 else
   ENV_RUN="runs/env-${RUNPOD_POD_ID:-local}"
 fi
-uv run --frozen python -m deploy.capture_env "$ENV_RUN" --env "$PROVIDER" > /dev/null
+uv run --frozen python -m deploy.capture_env "$ENV_RUN" --env "$BENCH_ENV" > /dev/null
 
 if [ "$SKIP_BRINGUP" -eq 1 ]; then
   step "skipping the bring-up gate"
@@ -110,5 +112,5 @@ fi
 
 # Workers listen on 127.0.0.1 only; reach them through SSH.
 step "running the bring-up gate"
-uv run --frozen python -m bench.gates bringup --env "$PROVIDER"
+uv run --frozen python -m bench.gates bringup --env "$BENCH_ENV"
 step "done"

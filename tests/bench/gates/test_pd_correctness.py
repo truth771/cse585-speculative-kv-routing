@@ -27,24 +27,31 @@ def test_correctness_checks_pass_against_mock_workers(tmp_path: Path, monkeypatc
     assert verdict.overall(checks) == "pass"
 
 
-def test_vastai_checks_bidirectional_transfers_on_each_decoder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("env", "extra_decoders"), [("vastai", ("D2", "D3")), ("vastai-2gpu", ())])
+def test_vastai_checks_bidirectional_transfers_on_each_decoder(
+    env: str, extra_decoders: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(sequences, "text_prompt", lambda n, seed: [1000 + (seed * 31 + i) % 5000 for i in range(n)])
     overrides = ["vllm.launcher=mock", f"deployments.single.instances.S0.port={free_port()}"]
-    overrides.extend(f"deployments.pd.instances.{name}.port={free_port()}" for name in ("P", "D", "D2", "D3"))
+    overrides.extend(f"deployments.pd.instances.{name}.port={free_port()}" for name in ("P", "D", *extra_decoders))
 
-    checks = pd_correctness.run_pd_correctness("vastai", {"p_to_d", "d_to_p"}, tmp_path, overrides)
+    checks = pd_correctness.run_pd_correctness(env, {"p_to_d", "d_to_p"}, tmp_path, overrides)
 
-    assert [c.name for c in checks] == ["p_to_d", "d_to_p", "p_to_d_D2", "d_to_p_D2", "p_to_d_D3", "d_to_p_D3"]
+    expected = ["p_to_d", "d_to_p"]
+    for decoder in extra_decoders:
+        expected.extend((f"p_to_d_{decoder}", f"d_to_p_{decoder}"))
+    assert [c.name for c in checks] == expected
     assert all(c.ok for c in checks), [(c.name, c.error, c.values) for c in checks]
 
 
+@pytest.mark.parametrize("env", ["vastai", "vastai-2gpu"])
 def test_vastai_bringup_checks_transfers_and_writes_a_campaign_verdict(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    env: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gates, "REPO_ROOT", tmp_path)
     bringup = Mock(return_value=("pass", {}))
     monkeypatch.setattr(gates, "run_bringup", bringup)
 
-    assert gates.main(["bringup", "--env", "vastai", "--run-root", str(tmp_path)]) == 0
-    bringup.assert_called_once_with("vastai", tmp_path, [], True)
-    assert json.loads((tmp_path / "runs/vastai/gates/bringup.json").read_text())["verdict"] == "pass"
+    assert gates.main(["bringup", "--env", env, "--run-root", str(tmp_path)]) == 0
+    bringup.assert_called_once_with(env, tmp_path, [], True)
+    assert json.loads((tmp_path / "runs" / env / "gates" / "bringup.json").read_text())["verdict"] == "pass"

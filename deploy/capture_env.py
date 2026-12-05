@@ -155,7 +155,7 @@ def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[st
         "gpus": _gpus(),
         "host": _host_facts(),
     }
-    if env_name == "vastai":
+    if env_name in {"vastai", "vastai-2gpu"}:
         info["vastai_instance_id"] = os.environ.get("CONTAINER_ID") or None
         info["vastai_offer_id"] = os.environ.get("BENCH_VAST_OFFER_ID") or None
 

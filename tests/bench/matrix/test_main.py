@@ -53,13 +53,16 @@ def test_mock_smoke_runs_every_cell_then_reuses_them(tmp_path: Path) -> None:
     assert all(s["reuse"] for s in status)
 
 
-def test_vastai_matrix_uses_its_own_thresholds_and_pilot_rates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("env", ["vastai", "vastai-2gpu"])
+def test_vastai_matrix_uses_its_own_thresholds_and_pilot_rates(
+    env: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(matrix, "REPO_ROOT", tmp_path)
     dryplan = Mock(return_value={})
     monkeypatch.setattr(matrix, "dryplan", dryplan)
 
-    assert matrix.main(["dryplan", "core", "--env", "vastai"]) == 0
+    assert matrix.main(["dryplan", "core", "--env", env]) == 0
     spec, experiment, inputs = dryplan.call_args.args
-    assert experiment == "core" and inputs == tmp_path / "runs/vastai/core/inputs"
-    assert spec["thresholds"] == "runs/vastai/model/thresholds.yaml"
-    assert Path(spec["load_points_file"]) == tmp_path / "runs/vastai/load_points.yaml"
+    assert experiment == "core" and inputs == tmp_path / "runs" / env / "core" / "inputs"
+    assert spec["thresholds"] == f"runs/{env}/model/thresholds.yaml"
+    assert Path(spec["load_points_file"]) == tmp_path / "runs" / env / "load_points.yaml"
