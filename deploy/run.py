@@ -43,6 +43,7 @@ from common.util import git_commit, now, sha256_file
 from deploy import launch, workers
 from deploy.capture_env import capture, record_effective
 from proxy.policies import COST_POLICIES
+from proxy.predictors import PREDICTORS
 from proxy.server import create_app
 from replayer.replay import ReplayOptions, build_plans, replay, snapshot_metrics
 from replayer.session import SessionPlan
@@ -55,6 +56,12 @@ def make_run_id(cfg: dict[str, Any]) -> str:
     """Build the run directory name from the resolved configuration."""
     r = cfg["replay"]
     label = cfg["proxy"]["policy"] if r.get("target", "proxy") == "proxy" else "direct"
+    if (
+        label == "predictive"
+        and (pred_name := get_dotted(cfg, "predictor.name", "baseline_empirical"))
+        and pred_name != "baseline_empirical"
+    ):
+        label = f"predictive-{pred_name}"
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{cfg['deployment']}-{label}-ls{r.get('latency_scale')}-s{r.get('seed')}"
 
 
@@ -93,7 +100,8 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
     """Return SHA-256 digests of the input files this run applies.
 
     The sessions file always applies. The thresholds table applies to
-    cost-based policies and the history file to a preloaded ``predictive`` run.
+    cost-based policies, and history or checkpoint files apply to ``predictive``
+    runs.
     """
     digests = {"sessions": sessions_sha256}
     if get_dotted(cfg, "replay.target", "proxy") != "proxy":
@@ -101,8 +109,11 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
     policy = get_dotted(cfg, "proxy.policy")
     if policy in COST_POLICIES and (path := resolve_path(get_dotted(cfg, "cost.thresholds_file"))):
         digests["thresholds"] = sha256_file(path)
-    if policy == "predictive" and (path := resolve_path(get_dotted(cfg, "predictor.history_file"))):
-        digests["history"] = sha256_file(path)
+    if policy == "predictive":
+        if path := resolve_path(get_dotted(cfg, "predictor.history_file")):
+            digests["history"] = sha256_file(path)
+        if path := resolve_path(get_dotted(cfg, "predictor.checkpoint_file")):
+            digests["checkpoint"] = sha256_file(path)
     return digests
 
 
@@ -116,6 +127,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--env", default=None, help="overlay in deploy/env, such as 4090 or runpod")
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
+    p.add_argument("--predictor", default=None, choices=sorted(PREDICTORS))
     p.add_argument("--target", choices=["proxy", "vllm"], default=None)
 
     p.add_argument("--sessions", default=None)
@@ -142,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     for flag, key in (
         (args.deployment, "deployment"),
         (args.policy, "proxy.policy"),
+        (args.predictor, "predictor.name"),
         (args.target, "replay.target"),
         (args.sessions, "replay.sessions_file"),
     ):

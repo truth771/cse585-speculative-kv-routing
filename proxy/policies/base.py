@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import StrEnum
 from statistics import median
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from proxy.cost import CostModel, StageInputs
 from proxy.records import HandleState, Reason, StageState
@@ -100,6 +100,12 @@ class ToolEvent:
         mode: Eligible warm-up mechanism.
         oracle: Ground truth, available only to oracle.
         t_pred_s: Time elapsed since the tool call reached the proxy.
+        session_id: Active proxy session identifier.
+        turn_idx: Zero-based turn index within the session.
+        source: Benchmark slug associated with the session.
+        tool_calls: Normalized tool metadata dictionaries in observation order.
+        prefix_len: Accumulated prompt token length at tool-call time.
+        assistant_tokens: Assistant generation length for this turn, if known.
     """
 
     categories: tuple[str | None, ...]
@@ -109,6 +115,13 @@ class ToolEvent:
     mode: str
     oracle: OracleTruth | None = None
     t_pred_s: float = 0.0
+
+    session_id: str = ""
+    turn_idx: int = 0
+    source: str = ""
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    prefix_len: int | None = None
+    assistant_tokens: int | None = None
 
 
 @dataclass(frozen=True)

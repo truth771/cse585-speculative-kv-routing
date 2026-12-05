@@ -10,7 +10,7 @@ from proxy.policies.predictive import Predictive
 from proxy.policies.reactive import Reactive
 from proxy.policies.stage_always import StageAlways
 from proxy.policies.upstream_offload import UpstreamOffload
-from proxy.predictor import Predictor
+from proxy.predictor import PredictorProtocol
 
 POLICIES: dict[str, type[Policy]] = {
     cls.name: cls for cls in (UpstreamOffload, DecodeInline, Reactive, Predictive, StageAlways, Oracle)
@@ -19,7 +19,7 @@ STAGING_POLICIES = frozenset(name for name, cls in POLICIES.items() if issubclas
 COST_POLICIES = STAGING_POLICIES | {Reactive.name}
 
 
-def make_policy(name: str, cost: CostModel | None = None, predictor: Predictor | None = None) -> Policy:
+def make_policy(name: str, cost: CostModel | None = None, predictor: PredictorProtocol | None = None) -> Policy:
     """Construct a registered policy with its runtime inputs.
 
     Args:

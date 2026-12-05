@@ -47,7 +47,8 @@ from proxy.executor import (
 )
 from proxy.policies import COST_POLICIES, POLICIES, STAGING_POLICIES, make_policy
 from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, ValidatedRequest
-from proxy.predictor import Predictor
+from proxy.predictor import PredictorProtocol, TurnContext
+from proxy.predictors import PREDICTORS, make_predictor
 from proxy.records import (
     DecisionLog,
     DecodeAdmission,
@@ -156,6 +157,17 @@ class _ProxySettings(_Metadata):
     admission: AdmissionSettings | None = None
 
 
+class _PredictorSettings(_Metadata):
+    """Validate proxy predictor selection and initialization options."""
+
+    name: str = "baseline_empirical"
+    min_history: _TokenCount = 20
+    default_p_long: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    history_file: str | None = None
+    checkpoint_file: str | None = None
+    online_adapt: bool = True
+
+
 def _staging_block_size(vllm: dict[str, Any]) -> int:
     serve_args = vllm.get("serve_args") or {}
     extra_args = vllm.get("extra_args") or []
@@ -257,14 +269,22 @@ class _Service:
         if self.cost is not None and self.cost.theta_r_tokens != self.threshold_tokens:
             raise ValueError("the cost table's theta_r_tokens must match kv_recompute_threshold")
 
-        self.predictor = None
+        self.predictor: PredictorProtocol | None = None
         self.preload = None
         if policy_name == "predictive":
-            options = cfg.get("predictor", {})
-            self.predictor = Predictor(options.get("min_history", 20), options.get("default_p_long", 0.0))
-            if path := resolve_path(options.get("history_file")):
-                scale = cfg.get("replay", {}).get("latency_scale", 1.0)
-                self.preload = PredictorPreload(**self.predictor.preload(path, scale))
+            pred_settings = _PredictorSettings.model_validate(cfg.get("predictor", {}))
+            predictor = make_predictor(
+                pred_settings.name,
+                pred_settings.min_history,
+                pred_settings.default_p_long,
+                online_adapt=pred_settings.online_adapt,
+            )
+            scale = cfg.get("replay", {}).get("latency_scale", 1.0)
+            if ckpt_path := resolve_path(pred_settings.checkpoint_file):
+                predictor.load_checkpoint(ckpt_path, online_adapt=pred_settings.online_adapt, latency_scale=scale)
+            if path := resolve_path(pred_settings.history_file):
+                self.preload = PredictorPreload(**predictor.preload(path, scale))
+            self.predictor = predictor
 
         self.policy = make_policy(policy_name, self.cost, self.predictor)
         self.sessions: dict[str, SessionState] = {}
@@ -341,7 +361,8 @@ class _Service:
         session = self.sessions.get(event.session_id)
         turn = session.turn if session is not None else None
         source = session.source if session is not None else ""
-        categories = [category_key(source, call.model_dump()) for call in event.tool_calls]
+        tool_calls = tuple(call.model_dump() for call in event.tool_calls)
+        categories = [category_key(source, call) for call in tool_calls]
         log = ToolCallRecord(event.turn_idx, event.prefix_len, len(categories), categories)
 
         if event.oracle is not None:
@@ -356,7 +377,13 @@ class _Service:
             log.reason = rejected
         else:
             matched = MatchedToolEvent(
-                event_at, tuple(categories), tuple((call.kind, call.name) for call in event.tool_calls)
+                event_at,
+                tuple(categories),
+                tuple((call.kind, call.name) for call in event.tool_calls),
+                tool_calls=tool_calls,
+                prefix_len=event.prefix_len,
+                source=source,
+                assistant_tokens=turn.assistant_tokens,
             )
             turn.tool_event = matched
             if self.staging is not None:
@@ -409,6 +436,12 @@ class _Service:
             mode=mode,
             oracle=truth,
             t_pred_s=monotonic() - matched.received_at_s,
+            session_id=session.session_id,
+            turn_idx=turn.idx,
+            source=matched.source,
+            tool_calls=matched.tool_calls,
+            prefix_len=matched.prefix_len,
+            assistant_tokens=matched.assistant_tokens,
         )
         decision = self.policy.decide_staging(inputs)
 
@@ -679,7 +712,16 @@ class _Service:
             return
 
         wait_s = max(0.0, recv_mono - event.received_at_s)
-        self.predictor.update(event.categories, meta.new_tokens, wait_s)
+        turn_ctx = TurnContext(
+            session_id=meta.session_id,
+            turn_idx=previous_idx,
+            benchmark=event.source or meta.source,
+            categories=event.categories,
+            tool_calls=event.tool_calls,
+            prefix_tokens=event.prefix_len,
+            assistant_tokens=event.assistant_tokens,
+        )
+        self.predictor.update_turn(turn_ctx, meta.new_tokens, wait_s)
         self.log.write(PredictorUpdate(previous_idx, list(event.categories), meta.new_tokens, wait_s), meta.session_id)
 
     @staticmethod
@@ -820,6 +862,7 @@ class _Service:
         """Publish the finalized session before the client receives the terminal event."""
         if prompt_ids is not None and session is not None and turn is not None and not session.ended:
             session.prefix = prompt_ids + capture.token_ids
+            turn.assistant_tokens = len(capture.token_ids)
             turn.succeeded = True
             if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
                 # The upstream lease can still be forwarded without a coverage
@@ -914,12 +957,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config")
     parser.add_argument("--policy", choices=POLICIES)
+    parser.add_argument("--predictor", choices=sorted(PREDICTORS.keys()))
     parser.add_argument("--log")
     parser.add_argument("--run-id", default="local")
     parser.add_argument("--set", dest="overrides", action="append", default=[])
+
     args = parser.parse_args()
 
-    overrides = args.overrides + ([f"proxy.policy={args.policy}"] if args.policy else [])
+    overrides = list(args.overrides)
+    if args.policy:
+        overrides.append(f"proxy.policy={args.policy}")
+    if args.predictor:
+        overrides.append(f"predictor.name={args.predictor}")
     cfg = load_config(args.config, overrides)
     settings = cfg.get("proxy", {})
     uvicorn.run(
