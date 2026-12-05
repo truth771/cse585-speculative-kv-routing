@@ -21,6 +21,7 @@ These files back the numbers in [plan 06](../../plan/06_measure_first.md). They 
 | `predictor/report_split25_a100_summary.json` | Aggregate scores for the 8k pull scenario at b = 4, 8 and 16. Includes input and table hashes. | Local `analysis.predictor_eval` |
 | `a40-tcp-baseline/` | RunPod A40 runs whose KV moved over TCP. A labeled baseline only; transfer-dependent numbers are inflated. | See its README |
 | `a40-p2p-fault/p2p_suite.log` | Raw CUDA and NIXL peer-copy tests on a RunPod A40 host: lost writes, hung reads, GPU failure | `scripts/p2p_suite.sh` with `scripts/p2p_rw.py` and `scripts/nixl_pair.py` |
+| [`reactive-oracle-d-handles-r0075.json`](reactive-oracle-d-handles-r0075.json) | Matched A100 trials with D handles. Both saturated D's KV cache; zero handle-eligible foreground turns paired. Not a speedup measurement. | `bench/reactive_oracle.sh` at the recorded source commit |
 
 ## Reproduce
 
