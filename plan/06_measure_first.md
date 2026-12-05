@@ -98,10 +98,67 @@ A direct `D` request can return a handle covering the whole context when it carr
 
 ## Next steps
 
-1. Build and test the [sustained-load harness](04_benchmarking.md#load-design) locally. Check single replay per held-out session, paired arrival schedules, and automatic detection of load drift, queue growth, and D preemption.
-2. On one A100 pair, pilot BrowseComp-Plus near b = 16 under the baseline. At the same offered load, compare `decode_inline`, `reactive` and `predictive`. Measure paired resume TTFT, victim gaps, session completion time, P queueing and KV occupancy. If pull-mode staging dominates, add a matched pull cell at a qualifying append size to establish hardware coverage.
-3. Implement and validate D handles on inline turns before the SWE-bench comparison. Compare `reactive` with and without handles at matched load and record D KV residency and preemptions. Keep finer command categories as a separate offline experiment if the project expands the [predictor feature scope](03_policies.md#category-key).
-4. Lead the write-up with reactive routing. Report staging and handles by workload, along with the model's transfer and residency limitations and the use of synthetic token content at real lengths.
+The project no longer captures its own traces. Experiments replay the Azure GitHub Copilot coding-agent trace.
+
+1. Run the [quick Copilot test](#quick-copilot-test) of `reactive` against `oracle`.
+2. If staging shows a gain, run the full Vast.ai calibration, add the `upstream_offload` arm, repeat with a second seed, and convert more days of the trace before reporting an effect size. Consider Qwen3-4B or Qwen3-8B only if the 1.7B effect is real but small.
+3. If P does not evict or staging shows no gain, stop the staging work. Lead the write-up with the comparison of `reactive` and `upstream_offload`, and report the staging result with the measured eviction rate.
+
+## Quick Copilot test
+
+This test decides, in one short instance rental, whether staging during the tool wait helps when P actually evicts. [The comparison design](#adaptive-routing-and-oracle-recompute-comparison) defines the trials and scoring. [The setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials) cover conversion and launch.
+
+### Setup
+
+| Item | Choice |
+|---|---|
+| Hardware | Vast.ai offer with four 40 GB A100 SXM4 GPUs. P on GPU 0, decoders on GPUs 1 to 3. |
+| Model | Qwen3-1.7B, as pinned. It keeps the existing calibration and fits about 250,000 KV tokens per worker. |
+| Workload | `data/traces/copilot-2026-06-06.jsonl`: 2,429 whole sessions from 2026-06-06 at or under 40,960 tokens, waits capped at 60 s. SHA-256 `24d45a58ec69d334393a1a78dd7917860577b400ac2c6336039f1017f2eb98f8`. |
+| Load | 36 sessions in flight, about 12 per decoder |
+| Routing table | `thresholds_a100.yaml` from the 80 GB pod, if the transfer check below passes |
+| Trials | `reactive`, then `oracle`, each 10 minutes with seed 0. `upstream_offload` is optional. |
+
+### Expected result
+
+An offline model predicts the result. It routes the converted sessions as `reactive` does and tracks P's copy of each prefix. It estimates eviction from P's token write rate at 36 sessions and P's 250,000-token capacity. Applied with no eviction to the SWE-bench capture, the same model reproduced the null A100 result: a median missing prefix of 110 tokens, against 96 recovered live.
+
+- About 28% of resumes go to P.
+- P has evicted the prefix on about 20% of those.
+- Oracle cuts P's prefill on those offloaded resumes from about 222 ms to 133 ms on average, about 89 ms.
+- About 19 offloaded resumes occur per minute, so the scoring window holds about 130 pairs.
+
+The eviction estimate is an approximation that has not been checked live. The live gain in resume TTFT also includes transfer and D queueing, so expect less than 89 ms.
+
+### Steps
+
+| Step | Time | Output |
+|---|---|---|
+| 1. Inspect and rent the offer. Copy the converted trace to the same path on the instance and check its SHA-256. | 10 min | Running instance with the trace |
+| 2. Bootstrap, then run the link probe and bring-up gate. | 40 min | `runs/vastai/gates/bringup.json` |
+| 3. Run the `transfer` microbenchmark and the link gate. | 15 min | Transfer fit for this instance |
+| 4. Run `reactive`, then check gates A and B. | 13 min | Reactive run and eviction share |
+| 5. Run `oracle`, then check gate C. | 13 min | Oracle run and staging outcomes |
+| 6. Run `analysis.compare`. Copy all run directories off the instance. | 10 min | Paired comparison |
+
+The whole test takes about 1.5 to 2 hours of rental. Stop at the first failed gate.
+
+### Gates
+
+- **Transfer.** Fit the per-request overhead and rate from step 3. Reuse the 80 GB routing table only if both are within 25% of its fit: 40.5 ms per request and 59.5 GB/s. Otherwise, calibrate this instance before running trials.
+- **A. Valid load.** During scoring, D reports no preemptions and peak KV usage stays below 0.95, and no request fails. If D saturates, rerun `reactive` at 30 sessions. P's KV usage must be full by minute 3; if it is not, lengthen the warm-up.
+- **B. Eviction.** On resumes routed to P in the `reactive` run, compare P's cached tokens with the resume's prefix. The model expects about 20% to miss at least 1,000 prefix tokens. Below 5%, staging has nothing to recover; skip `oracle` and record the result.
+- **C. Staging works.** In the `oracle` run, at least 80% of dispatched stages finish as used, and few are skipped at the P in-flight cap.
+
+### Result
+
+The primary result is the paired difference in resume TTFT between `oracle` and `reactive` on resumes routed to P in both runs, with session-clustered bootstrap intervals from `analysis.compare`. Report the measured eviction share and the share of offloaded resumes that oracle staged alongside it.
+
+- **Gain:** the interval excludes zero, and oracle is faster. Continue with step 2 of the next steps.
+- **No gain:** the interval includes zero after gates A to C pass. Continue with step 3 of the next steps.
+- **Borderline:** rerun both trials with seed 1 before deciding.
+
+Archive the runs as a new folder under `results/`, with a README in the style of the [measure-first results](../results/measure-first-2026-12-05/README.md).
 
 ## Adaptive routing and oracle recompute comparison
 
@@ -116,4 +173,4 @@ Each run lasts 10 minutes. The first three minutes are a warm-up while P absorbs
 
 Check P's eviction directly before reading the latency comparison. In the reactive trial, compare P's cached tokens on offloaded resumes with each resume's prefix. In the oracle trial, verify that staged prefixes were dispatched and used before eviction. If P keeps nearly the whole prefix, the trial cannot show a staging gain.
 
-Count unfinished sessions separately from completed sessions. See [the setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials).
+Count unfinished sessions separately from completed sessions. The [quick Copilot test](#quick-copilot-test) sets the order, load and decision gates for these trials. See [the setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials).
