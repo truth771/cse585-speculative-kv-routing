@@ -21,7 +21,7 @@ from traces import schema
 
 def test_hash_is_stable_across_processes() -> None:
     ids = ["alpha", "beta", "gamma", "delta", "ε"]
-    expected = [True, False, True, False, True]
+    expected = [False, False, False, False, True]
     script = (
         "import json, sys; from analysis import predictor_split;"
         " print(json.dumps([predictor_split.is_training_session(s) for s in sys.argv[1:]]))"
@@ -31,6 +31,16 @@ def test_hash_is_stable_across_processes() -> None:
             [sys.executable, "-c", script, *ids], env={**os.environ, "PYTHONHASHSEED": seed}, text=True
         )
         assert json.loads(output) == expected
+
+
+def test_train_percent_sets_the_training_share() -> None:
+    ids = [f"session-{i}" for i in range(2000)]
+    for percent in (25, 50):
+        share = sum(predictor_split.is_training_session(s, percent) for s in ids) / len(ids)
+        assert abs(share - percent / 100) < 0.04
+    assert all(predictor_split.is_training_session(s, 25) <= predictor_split.is_training_session(s, 50) for s in ids)
+    with pytest.raises(ValueError, match="train_percent"):
+        predictor_split.is_training_session("alpha", 0)
 
 
 def test_split_rejects_a_mislabeled_workload(tmp_path: Path) -> None:

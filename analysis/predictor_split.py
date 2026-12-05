@@ -4,7 +4,7 @@ The manifest identifies every source session and binds the planner inputs,
 training history, and optional held-out export by digest. Only replayable
 training turns contribute to the history.
 
-``uv run python -m analysis.predictor_split TRACES.jsonl --benchmark swebench-verified``
+``uv run python -m analysis.predictor_split TRACES.jsonl --benchmark swebench-verified [--train-percent 25]``
 """
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from proxy import category, predictor
 from traces import schema
 
 DEFAULT_SPLIT_ROOT = Path("analysis/predictor")
-HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 2 (0=train, 1=eval)'
+DEFAULT_TRAIN_PERCENT = 50
+HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 100 < train_percent (train, else eval)'
 
 
 class Partition(TypedDict):
@@ -29,6 +30,7 @@ class Partition(TypedDict):
 
     benchmark: str
     hash_rule: str
+    train_percent: int
     source_sha256: str
     train: list[str]
     eval: list[str]
@@ -42,19 +44,28 @@ class Split(Partition):
     eval_sha256: NotRequired[str]
 
 
-def is_training_session(session_id: str) -> bool:
-    """Return whether the trace ID hashes into the training half."""
+def is_training_session(session_id: str, train_percent: int = DEFAULT_TRAIN_PERCENT) -> bool:
+    """Return whether the trace ID hashes into the training split.
+
+    Raises:
+        ValueError: If ``train_percent`` is not an integer from 1 to 99.
+    """
+    if type(train_percent) is not int or not 1 <= train_percent <= 99:
+        raise ValueError("train_percent must be an integer from 1 to 99")
     digest = hashlib.sha256(session_id.encode()).digest()
-    return int.from_bytes(digest[:8], "big") % 2 == 0
+    return int.from_bytes(digest[:8], "big") % 100 < train_percent
 
 
-def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, list[schema.Session]]:
+def partition_sessions(
+    trace_path: Path, benchmark: str, train_percent: int = DEFAULT_TRAIN_PERCENT
+) -> tuple[Partition, list[schema.Session]]:
     """Partition a workload's sessions without changing their source order.
 
     Args:
         trace_path: Converted session JSONL for one workload.
         benchmark: Supported workload slug. Known source slugs and any explicit
             benchmark metadata must agree with it.
+        train_percent: Share of sessions, in percent, that hash into training.
 
     Returns:
         The partition with sorted IDs in each half, and sessions in trace order.
@@ -80,11 +91,12 @@ def partition_sessions(trace_path: Path, benchmark: str) -> tuple[Partition, lis
 
     train, evaluation = [], []
     for session_id in ids:
-        (train if is_training_session(session_id) else evaluation).append(session_id)
+        (train if is_training_session(session_id, train_percent) else evaluation).append(session_id)
 
     return {
         "benchmark": benchmark,
         "hash_rule": HASH_RULE,
+        "train_percent": train_percent,
         "source_sha256": util.sha256_file(trace_path),
         "train": train,
         "eval": evaluation,
@@ -108,6 +120,7 @@ def write_split(
     settings: _predictor_traces.ReplaySettings = _predictor_traces.DEFAULT_REPLAY_SETTINGS,
     *,
     eval_jsonl: Path | None = None,
+    train_percent: int = DEFAULT_TRAIN_PERCENT,
 ) -> Split:
     """Write the manifest and training history without planning evaluation turns.
 
@@ -119,6 +132,7 @@ def write_split(
         output_dir: Directory for ``split.json`` and ``history.jsonl``.
         settings: Planner settings used to determine replayable turns and waits.
         eval_jsonl: Optional output for the full held-out sessions in source order.
+        train_percent: Share of sessions, in percent, that hash into training.
 
     Returns:
         The manifest with the partition, planner provenance, and output digests.
@@ -133,7 +147,7 @@ def write_split(
         outputs.append(eval_jsonl)
     _predictor_traces.validate_output_paths(outputs, [trace_path, *settings.resource_paths()])
 
-    partition, sessions = partition_sessions(trace_path, benchmark)
+    partition, sessions = partition_sessions(trace_path, benchmark, train_percent)
     planner = _predictor_traces.planner_provenance(sessions, settings)
 
     train_ids = set(partition["train"])
@@ -168,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--benchmark", choices=category.BENCHMARKS, required=True)
     parser.add_argument("--output-dir", type=Path, help="Defaults to analysis/predictor/<benchmark>.")
     parser.add_argument("--eval-jsonl", type=Path, help="Write held-out sessions in source order for the replayer.")
+    parser.add_argument(
+        "--train-percent", type=int, default=DEFAULT_TRAIN_PERCENT, help="Share of sessions in the training split."
+    )
 
     _predictor_traces.add_replay_options(parser)
     args = parser.parse_args(argv)
@@ -175,7 +192,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = _predictor_traces.replay_settings(args)
-        write_split(args.traces, args.benchmark, output_dir, settings, eval_jsonl=args.eval_jsonl)
+        write_split(
+            args.traces,
+            args.benchmark,
+            output_dir,
+            settings,
+            eval_jsonl=args.eval_jsonl,
+            train_percent=args.train_percent,
+        )
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0

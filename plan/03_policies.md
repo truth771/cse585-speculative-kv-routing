@@ -81,7 +81,7 @@ flowchart TB
 | Cost inputs | `proxy/cost.py` | Loads the thresholds file. Exposes `final_thresholds` and `should_stage`. | Nothing; values come from the thresholds file |
 | Staging manager | `proxy/staging.py` | Admits warm-ups using the executor's P counter and pending reservations. Runs warm-ups through the executor and closes staging records. | Background tasks, reservations and staging records |
 | Decision log | `proxy/records.py` | Typed records for every decision and outcome | The log schema |
-| Split tool | `analysis/predictor_split.py` | Splits each benchmark's sessions into halves. Writes the split file and the training-half history file. | The split rule |
+| Split tool | `analysis/predictor_split.py` | Splits each benchmark's sessions into training and evaluation sets. Writes the split file and the training history file. | The split rule |
 | Offline evaluation | `analysis/predictor_eval.py` | Runs the predictor over traces and reports accuracy, in-domain and cross-workload | Evaluation reports |
 
 Policies send no HTTP requests and do not mutate session state. The server and staging manager update session state through `proxy/session.py`; the executor has no session state.
@@ -253,14 +253,14 @@ A turn with several tool observations uses the largest `p_long` and the wait CDF
 
 ### Train/eval split
 
-[`analysis/predictor_split.py`](../analysis/predictor_split.py) partitions sessions by a deterministic hash of their IDs.
+[`analysis/predictor_split.py`](../analysis/predictor_split.py) partitions sessions by a deterministic hash of their IDs. A session trains when its hash modulo 100 falls below `--train-percent`, which defaults to 50. Lowering it leaves more distinct sessions to replay.
 It builds history only from replayable training turns, using the [predictor's history format](../proxy/predictor.py).
-The manifest binds both halves to the source trace, planner inputs, training history, and any held-out export.
+The manifest records the training share and binds both sets to the source trace, planner inputs, training history, and any held-out export. The offline evaluation re-derives the split with the recorded share.
 
 Contract for project workload runs with [hardware benchmarking](04_benchmarking.md#replay):
 
 - Generate the held-out export with `--eval-jsonl`. The split tool requires unique session IDs in the accepted source. The manifest binds the export and training history to the same source and planner settings.
-- Every policy replays the `eval` half from `split.json`. A preloaded `predictive` run uses the same manifest's `history.jsonl`. Plan 04 owns verification and run provenance.
+- Every policy replays the `eval` set from `split.json`. A preloaded `predictive` run uses the same manifest's `history.jsonl`. Plan 04 owns verification and run provenance.
 - Preloaded waits are multiplied by `replay.latency_scale`, matching the replayer's wait scaling.
 - With `predictor.history_file` unset, the predictor starts empty and learns online.
 
@@ -384,7 +384,7 @@ Unit and mock end-to-end tests run locally with `tests/support/mock_vllm.py`. Ha
 
 - `test_category.py`: `cd` stripping, environment assignments, paths, fallback to `name`, BrowseComp-Plus names.
 - `test_predictor.py`: the CDF formula, the three selection branches at `K` and `K+1`, only single-tool turns training `L[f]` and `W[f]`, update after routing, preload scaling by `latency_scale`, and rejection of invalid turns.
-- `test_predictor_split.py`: the hash is stable across processes; the halves are disjoint and cover every session; the history file holds one row per replayable `train` turn, with its append length; the header matches `split.json`.
+- `test_predictor_split.py`: the hash is stable across processes; the training share follows `--train-percent`; the sets are disjoint and cover every session; the history file holds one row per replayable `train` turn, with its append length; the header matches `split.json`.
 - `test_predictor_eval.py`: report coverage across both workloads and all preload configurations; reject split and history artifacts that do not match the trace and planner inputs.
 - `test_cost.py`: `final_thresholds` and `should_stage` against 01's worked examples; rejection of a wrong `objective`.
 - `test_staging.py`, with an httpx mock transport: single-owner handle use, each staging check and shutdown draining.

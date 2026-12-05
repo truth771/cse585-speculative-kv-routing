@@ -225,8 +225,11 @@ def _load_eval_turns(
         trace = traces[benchmark]
         history_file = histories[benchmark]
         split_file = manifests[benchmark]
-        split, sessions = predictor_split.partition_sessions(trace, benchmark)
         persisted = json.loads(split_file.read_text(encoding="utf-8"))
+        train_percent = persisted.get("train_percent") if isinstance(persisted, dict) else None
+        if type(train_percent) is not int:
+            raise ValueError(f"{split_file}: split has no integer train_percent; regenerate the split")
+        split, sessions = predictor_split.partition_sessions(trace, benchmark, train_percent)
         if not isinstance(persisted, dict) or any(persisted.get(key) != value for key, value in split.items()):
             raise ValueError(f"{split_file}: split does not match the trace and hash rule")
 

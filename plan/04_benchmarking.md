@@ -344,7 +344,7 @@ Synthetic adaptive-policy checks can use the checked-in spec table. The `upstrea
 
 The [core experiment](00_master_plan.md#priorities) has 5 policies, 2 workloads, the b = 16 load point and 3 seeds, for 30 runs. The full matrix adds `oracle` and b = 4, for 72 runs total.
 
-- `predictive` preloads plan 03's history file from the training half of the same workload. Other policies run without a history file.
+- `predictive` preloads plan 03's history file from the training set of the same workload. Other policies run without a history file.
 - Each run replays every held-out session once as a tagged session over steady background load. See [Load design](#load-design). Within a workload, load point and seed, all policies get the same tagged sessions, background sessions and arrival offsets. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same tagged sessions and turns.
 - The runner varies the policy order across seeds, so slow drift does not bias one policy.
 
