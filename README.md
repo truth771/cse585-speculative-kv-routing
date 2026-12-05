@@ -143,6 +143,8 @@ Bring-up on RunPod also runs the cross-GPU transfer checks. To repeat them alone
 uv run --frozen python -m bench.gates pd_correctness --env runpod --checks p_to_d,d_to_p
 ```
 
+NIXL reads KV with `cuda_ipc` by default (`vllm.kv_transfer.read_transport`). To reproduce the slower TCP transport for comparison, add `--set vllm.kv_transfer.read_transport=tcp` to any command that starts workers.
+
 ### 4. Microbenchmarks
 
 Run long sweeps in `tmux`. Each writes a CSV under `runs/micro/a40/<name>/`.

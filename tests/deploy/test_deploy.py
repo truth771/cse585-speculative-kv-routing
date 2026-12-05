@@ -66,6 +66,21 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles() -> None:
     assert "--enable-prompt-tokens-details" in p_argv and "--enable-per-request-metrics" in d_argv
 
 
+@pytest.mark.parametrize(("transport", "value"), [(None, "y"), ("cuda_ipc", "y"), ("tcp", "n")])
+def test_read_transport_sets_cuda_ipc_reads_on_connector_workers(transport: str | None, value: str) -> None:
+    overrides = ["deployment=pd"] + ([f"vllm.kv_transfer.read_transport={transport}"] if transport else [])
+    cfg = load_config(overrides=overrides)
+    for name, inst in cfg["deployments"]["pd"]["instances"].items():
+        _, env = launch.serve_command(cfg, name, inst, ["0", "1"])
+        assert env["UCX_CUDA_IPC_ENABLE_GET_ZCOPY"] == value
+
+
+def test_unknown_read_transport_is_an_error() -> None:
+    cfg = load_config(overrides=["deployment=pd", "vllm.kv_transfer.read_transport=rdma"])
+    with pytest.raises(ValueError, match="read_transport"):
+        launch.serve_command(cfg, "P", cfg["deployments"]["pd"]["instances"]["P"], ["0", "1"])
+
+
 def test_single_server_has_no_connector() -> None:
     cfg = load_config(overrides=["deployment=single"])
     for name, inst in cfg["deployments"]["single"]["instances"].items():
