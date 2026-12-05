@@ -7,6 +7,7 @@ contacting a server.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,9 @@ class ReplayOptions:
         policy_label: Routing policy label recorded with the replay.
         run_id: Identifier for the replay run.
         metrics_servers: Server base URLs keyed by deployment instance.
+        duration_s: Optional wall-clock limit for an open-loop replay.
+        load_check_s: Optional elapsed time for the early P/D load checkpoint.
+        load_target_b: Optional target D load at the checkpoint.
     """
 
     sessions_file: Path
@@ -71,6 +75,9 @@ class ReplayOptions:
     policy_label: str
     run_id: str
     metrics_servers: dict[str, str] = field(default_factory=dict)
+    duration_s: float | None = None
+    load_check_s: float | None = None
+    load_target_b: float | None = None
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> ReplayOptions:
@@ -82,6 +89,36 @@ class ReplayOptions:
         if sessions_file is None:
             raise ValueError("replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...)")
 
+        mode = r.get("mode", "open")
+        duration = r.get("duration_s")
+        if duration is not None and (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not isfinite(duration)
+            or duration <= 0
+        ):
+            raise ValueError("replay.duration_s must be a positive finite number")
+        if duration is not None and mode != "open":
+            raise ValueError("replay.duration_s requires open-loop replay")
+        load_check = r.get("load_check_s")
+        target_b = r.get("load_target_b")
+        if load_check is not None and (
+            isinstance(load_check, bool)
+            or not isinstance(load_check, (int, float))
+            or duration is None
+            or not 0 < load_check < duration
+            or target != "proxy"
+        ):
+            raise ValueError("replay.load_check_s requires a proxy replay and must be between zero and duration_s")
+        if target_b is not None and (
+            isinstance(target_b, bool)
+            or not isinstance(target_b, (int, float))
+            or not isfinite(target_b)
+            or target_b <= 0
+            or load_check is None
+        ):
+            raise ValueError("replay.load_target_b must be positive and requires load_check_s")
+
         return cls(
             sessions_file=sessions_file,
             target=target,
@@ -90,7 +127,7 @@ class ReplayOptions:
             tokenizer=cfg["model"].get("tokenizer") or cfg["model"]["name"],
             max_model_len=int(cfg["model"]["max_model_len"]),
             margin_tokens=int(r.get("margin_tokens", 512)),
-            mode=r.get("mode", "open"),
+            mode=mode,
             rate=float(r.get("rate") or 0.0),
             concurrency=int(r.get("concurrency") or 1),
             num_sessions=r.get("num_sessions"),
@@ -107,6 +144,9 @@ class ReplayOptions:
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=metrics_servers(cfg),
+            duration_s=duration,
+            load_check_s=load_check,
+            load_target_b=target_b,
         )
 
 

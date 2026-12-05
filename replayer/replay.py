@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,16 @@ from replayer.planning import build_plans
 from replayer.session import SessionPlan, TurnPlan
 
 log = logging.getLogger("replayer")
+LOAD_CHECK_INTERVAL_S = 60.0
+
+
+def arrival_offsets(count: int, rate: float, seed: int) -> np.ndarray:
+    """Return the seeded Poisson arrival schedule, starting at offset zero."""
+    if count == 0:
+        return np.empty(0)
+    rng = np.random.default_rng([seed, stable_hash("arrivals")])
+    gaps = rng.exponential(1.0 / rate, size=count - 1)
+    return np.concatenate([[0.0], np.cumsum(gaps)])
 
 
 class RequestFailed(Exception):
@@ -186,6 +197,8 @@ class Replayer:
         self.client = CompletionClient(opts)
         self._bg: set[asyncio.Task] = set()
         self.arrival_interval: dict[str, Any] | None = None
+        self.started = 0
+        self.load_checks: list[dict[str, Any]] = []
 
     def _spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -357,7 +370,7 @@ class Replayer:
             "t_first": min(arrivals, default=t0),
             "t_last": max(arrivals, default=t0),
         }
-        return {
+        summary = {
             "run_id": self.opts.run_id,
             "mode": self.opts.mode,
             "n_sessions": len(results),
@@ -368,32 +381,102 @@ class Replayer:
             "duration_s": t1 - t0,
             "arrival_interval": interval,
         }
+        if self.opts.duration_s is not None:
+            summary["duration_limit_s"] = self.opts.duration_s
+            summary["n_scheduled"] = interval["n_sessions"]
+            summary["n_started"] = self.started
+            summary["n_censored"] = self.started - len(results)
+            summary["n_not_started"] = len(plans) - self.started
+        if self.opts.load_check_s is not None and self.opts.duration_s is not None:
+            summary["load_checks"] = self.load_checks
+            summary["load_checkpoint"] = (
+                self.load_checks[-1].copy()
+                if self.load_checks
+                else {
+                    "ok": False,
+                    "reasons": ["trial ended before checkpoint"],
+                }
+            )
+            if summary["load_checkpoint"]["ok"]:
+                start = interval["t_first"] + self.opts.load_check_s
+                tail = (self.opts.duration_s - self.opts.load_check_s) / 4
+                end = min(interval["t_last"], interval["t_first"] + self.opts.duration_s - tail)
+                if end > start:
+                    summary["measurement_window"] = [start, end]
+                else:
+                    summary["load_checkpoint"]["ok"] = False
+                    summary["load_checkpoint"]["reasons"].append("no arrivals after the checkpoint")
+        return summary
+
+    async def _check_load(self, delay: float, duration: float, start: float, limit: asyncio.Timeout) -> None:
+        from replayer.load_checkpoint import assess_load
+
+        while delay < duration:
+            await asyncio.sleep(max(0.0, start + delay - now()))
+            check = assess_load(self.run_dir, start + delay, min(180.0, delay), self.opts.load_target_b)
+            check["elapsed_s"] = delay
+            self.load_checks.append(check)
+            if not check["ok"]:
+                log.warning("stopping at load checkpoint: %s", check)
+                limit.reschedule(asyncio.get_running_loop().time())
+                return
+            delay += LOAD_CHECK_INTERVAL_S
 
     async def _open_loop(self, plans: list[SessionPlan]) -> list[dict[str, Any]]:
         if self.opts.rate <= 0:
             raise ValueError("open-loop replay needs replay.rate > 0 (sessions per second)")
-        rng = np.random.default_rng([self.opts.seed, stable_hash("arrivals")])
-        gaps = rng.exponential(1.0 / self.opts.rate, size=len(plans))
-        offsets = np.concatenate([[0.0], np.cumsum(gaps[:-1])])
+        offsets = arrival_offsets(len(plans), self.opts.rate, self.opts.seed)
         sem = asyncio.Semaphore(self.opts.max_in_flight) if self.opts.max_in_flight else None
         t0 = now()
+        last_offset = float(offsets[-1]) if len(plans) else 0.0
+        duration = self.opts.duration_s
+        scheduled = len(plans) if duration is None else int(np.searchsorted(offsets, duration))
         self.arrival_interval = {
             "planned": True,
             "t_first": t0 + float(offsets[0]) if len(plans) else t0,
-            "t_last": t0 + float(offsets[-1]) if len(plans) else t0,
+            "t_last": t0 + (min(last_offset, duration) if duration is not None else last_offset),
             "rate": self.opts.rate,
-            "n_sessions": len(plans),
+            "n_sessions": scheduled,
         }
 
-        async def one(plan: SessionPlan, offset: float) -> dict[str, Any]:
+        results: list[dict[str, Any]] = []
+
+        async def start(plan: SessionPlan, t_arrival: float, offset: float) -> None:
+            self.started += 1
+            results.append(await self.run_session(plan, t_arrival, offset))
+
+        async def one(plan: SessionPlan, offset: float) -> None:
             await asyncio.sleep(max(0.0, t0 + offset - now()))
             t_arrival = now()
             if sem is None:
-                return await self.run_session(plan, t_arrival, offset)
-            async with sem:
-                return await self.run_session(plan, t_arrival, offset)
+                await start(plan, t_arrival, offset)
+            else:
+                async with sem:
+                    await start(plan, t_arrival, offset)
 
-        return list(await asyncio.gather(*(one(p, float(o)) for p, o in zip(plans, offsets, strict=True))))
+        deadline = None if duration is None else max(0.0, duration - (now() - t0))
+        limit = asyncio.timeout(deadline)
+        try:
+            async with limit:
+                check = self.opts.load_check_s
+                monitor = (
+                    asyncio.create_task(self._check_load(check, duration, t0, limit))
+                    if check is not None and duration is not None
+                    else None
+                )
+                try:
+                    await asyncio.gather(
+                        *(one(p, float(o)) for p, o in zip(plans[:scheduled], offsets[:scheduled], strict=True))
+                    )
+                finally:
+                    if monitor is not None:
+                        monitor.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await monitor
+        except TimeoutError:
+            if not limit.expired():
+                raise
+        return results
 
     async def _closed_loop(self, plans: list[SessionPlan]) -> list[dict[str, Any]]:
         queue: asyncio.Queue[SessionPlan] = asyncio.Queue()
@@ -532,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = Path(args.run_dir) if args.run_dir else resolve_runs_dir(cfg) / run_id
     summary = asyncio.run(replay(cfg, run_dir, run_id))
     print(json.dumps(summary, indent=2))
-    return 0 if summary["n_failed"] == 0 else 1
+    return 0 if summary["n_failed"] == 0 and summary.get("load_checkpoint", {}).get("ok", True) else 1
 
 
 if __name__ == "__main__":

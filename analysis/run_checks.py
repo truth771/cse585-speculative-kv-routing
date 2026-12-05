@@ -37,7 +37,11 @@ def load_window(run_dir: Path) -> tuple[float, float] | None:
     path = Path(run_dir) / "replay_summary.json"
     if not path.exists():
         return None
-    interval = json.loads(path.read_text()).get("arrival_interval") or {}
+    summary = json.loads(path.read_text())
+    if "load_checkpoint" in summary:
+        window = summary.get("measurement_window")
+        return tuple(window) if window else None
+    interval = summary.get("arrival_interval") or {}
     t_first, t_last = interval.get("t_first"), interval.get("t_last")
     if t_first is None or t_last is None or t_last <= t_first:
         return None
@@ -120,7 +124,7 @@ def run_checks(
     preemptions = d_delta.get("vllm:num_preemptions_total", d_delta.get("vllm:num_preemptions", 0.0))
     peak = max((v for _, v in usage), default=None)
 
-    return {
+    checks = {
         "load_window": list(window) if window else None,
         "mean_b_window": time_average(loads, *window) if window and loads else None,
         "mean_b_full": time_average(loads) if loads else None,
@@ -136,3 +140,20 @@ def run_checks(
         "d_preemptions": preemptions,
         "capacity_ok": None if peak is None else bool(peak < 1.0 and preemptions == 0),
     }
+    if window and (cfg.get("replay") or {}).get("duration_s") is not None:
+        instances = cfg["deployments"][cfg["deployment"]]["instances"]
+        queues = {name: _poll_series(run_dir, name, "vllm:num_requests_waiting") for name in instances}
+        by_minute = []
+        for offset in range(0, int(np.ceil(window[1] - window[0])), 60):
+            start = window[0] + offset
+            end = min(start + 60, window[1])
+            by_minute.append(
+                {
+                    "offset_s": offset,
+                    "duration_s": end - start,
+                    "mean_b": time_average(loads, start, end),
+                    "mean_waiting": {name: time_average(samples, start, end) for name, samples in queues.items()},
+                }
+            )
+        checks["load_by_minute"] = by_minute
+    return checks

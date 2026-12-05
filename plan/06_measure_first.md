@@ -102,3 +102,13 @@ A direct `D` request can return a handle covering the whole context when it carr
 2. On one A100 pair, pilot BrowseComp-Plus near b = 16 under the baseline. At the same offered load, compare `decode_inline`, `reactive` and `predictive`. Measure paired resume TTFT, victim gaps, session completion time, P queueing and KV occupancy. If pull-mode staging dominates, add a matched pull cell at a qualifying append size to establish hardware coverage.
 3. Implement and validate D handles on inline turns before the SWE-bench comparison. Compare `reactive` with and without handles at matched load and record D KV residency and preemptions. Keep finer command categories as a separate offline experiment if the project expands the [predictor feature scope](03_policies.md#category-key).
 4. Lead the write-up with reactive routing. Report staging and handles by workload, along with the model's transfer and residency limitations and the use of synthetic token content at real lengths.
+
+## Reactive and oracle load comparison
+
+The reactive and oracle comparison draws a seeded subset from the SWE-bench capture. Each full trial lasts 15 minutes. Reactive determines the operating point. Check every minute starting at minute 7. Stop reactive if the mean of the last 3 minutes is outside 14.4 to 17.6 in-flight D requests. Stop either policy if telemetry is incomplete, D preempts, or D's KV occupancy reaches 90% during that window. Use observed load and queue depth to adjust the rate between probes. If the target exceeds capacity, report the highest stable load tested.
+
+After selecting the rate, use the same arrival schedule for both policies. A controller that adjusts admissions separately for each policy would measure sustainable throughput at a fixed occupancy. The paired test measures the effect of staging at a fixed demand, so any change in achieved decode load belongs in the result.
+
+Score matched, completed resumes whose tools returned from minute 7 through minute 13 in both trials, ending sooner if the planned arrivals end earlier. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference prefix state. Live cache residency and admission determine which stages actually occur.
+
+Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#15-minute-reactive-and-oracle-trials).

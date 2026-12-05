@@ -1,0 +1,50 @@
+"""Evaluate the early load check using the proxy and worker logs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from analysis.run_checks import time_average
+
+
+def _complete_rows(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    # The proxy may be writing the last line while this process reads.
+    complete, _, _ = path.read_text().rpartition("\n")
+    return [json.loads(line) for line in complete.splitlines()]
+
+
+def assess_load(run_dir: Path, end: float, window_s: float, target_b: float | None) -> dict[str, Any]:
+    """Check recent D load and worker capacity at the configured checkpoint."""
+    start = end - window_s
+    rows = _complete_rows(run_dir / "proxy.jsonl")
+    loads = [(row["t"], row["b"]) for row in rows if row.get("event") == "load" and start <= row["t"] <= end]
+    polls = [row for row in _complete_rows(run_dir / "metrics" / "poll.jsonl") if start <= row["t"] <= end]
+    d_polls = [row for row in polls if row["server"] == "D"]
+    mean_b = time_average(loads, start, end)
+    peak_kv = max(
+        (row["vllm:kv_cache_usage_perc"] for row in d_polls if "vllm:kv_cache_usage_perc" in row), default=None
+    )
+    preemptions = [row.get("vllm:num_preemptions_total", row.get("vllm:num_preemptions", 0)) for row in d_polls]
+    reasons = []
+    if len(loads) < 2 or loads[0][0] > start + 5 or loads[-1][0] < end - 5 or peak_kv is None:
+        reasons.append("incomplete load telemetry")
+    if target_b is not None and mean_b is not None and not 0.9 * target_b <= mean_b <= 1.1 * target_b:
+        reasons.append("reactive decode load outside target band")
+    if peak_kv is not None and peak_kv >= 0.90:
+        reasons.append("D KV occupancy reached 90%")
+    if any(preemptions):
+        reasons.append("D preempted")
+
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "window_s": window_s,
+        "target_b": target_b,
+        "mean_b": mean_b,
+        "d_kv_peak": peak_kv,
+        "d_preemptions": max(preemptions, default=None),
+    }

@@ -213,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         status["ok"] = (
             status.get("stage") == "done"
             and status.get("n_failed") == 0
+            and status.get("load_checkpoint", {}).get("ok", True)
             and (mock or not env_info["version_mismatches"])
             and not status.get("effective_problems")
             and all(check.get("ok") for check in status.get("isolation", {}).values())
@@ -268,6 +269,9 @@ def _execute(
             summary = asyncio.run(replay(cfg, run_dir, run_id, planned, final_snapshot=False))
             status["n_failed"] = summary["n_failed"]
             status["n_sessions"] = summary.get("n_sessions")
+            for key in ("n_scheduled", "n_started", "n_censored", "n_not_started", "load_checkpoint", "load_checks"):
+                if key in summary:
+                    status[key] = summary[key]
         finally:
             if proxy_proc is not None:
                 # Keep P and D up while the proxy drains any sent warm-ups.

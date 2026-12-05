@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 
 from analysis.metrics import RESUME_KINDS, load_requests, load_sessions, run_config
+from analysis.run_checks import load_window
 
 REFERENCES: dict[str, list[str]] = {
     "upstream_offload": ["decode_inline", "reactive", "stage_always", "predictive", "oracle"],
@@ -118,16 +119,22 @@ def source_session(replay_id: str) -> str:
 
 
 def resume_frame(run_dir: Path) -> pd.DataFrame:
-    """Return successful resume requests with their TTFT and append length."""
+    """Return successful resumes, restricted to the measurement window for capped trials."""
     req = load_requests(run_dir)
     if req.empty:
-        return req
+        return pd.DataFrame(columns=["session_id", "turn_idx", "resume_ttft_s", "new_tokens", "tpot_s"])
     ok = req[req["ok"] & req["request_kind"].isin(RESUME_KINDS)]
+    if run_config(run_dir).get("replay", {}).get("duration_s") is not None:
+        window = load_window(run_dir)
+        ok = ok[ok["t_tool_return"].between(*window)] if window else ok.iloc[:0]
     return ok[["session_id", "turn_idx", "resume_ttft_s", "new_tokens", "tpot_s"]].dropna(subset=["resume_ttft_s"])
 
 
 def session_frame(run_dir: Path) -> pd.DataFrame:
     """Return completed sessions with completion time and mean TPOT over eligible requests."""
+    if run_config(run_dir).get("replay", {}).get("duration_s") is not None:
+        # Finishing by a fixed deadline depends on the policy under test.
+        return pd.DataFrame(columns=["session_id", "completion_s", "mean_tpot_s"])
     sess = load_sessions(run_dir)
     req = load_requests(run_dir)
 
@@ -272,6 +279,8 @@ def compare_runs(runs: list[Run], n_boot: int = BOOTSTRAP) -> dict[str, Any]:
                         "seed": group[2],
                         "resume_ttft": _statistics(resume["diff"].to_numpy(), resume["log_ratio"].to_numpy()),
                         "n_resume_pairs": len(resume),
+                        "n_resume_reference": len(ref_res),
+                        "n_resume_policy": len(oth_res),
                         "per_run": {
                             k: {
                                 "reference": ref_vals[k],

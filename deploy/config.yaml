@@ -83,6 +83,9 @@ replay:
   target_url: null                       # default: derived from proxy / deployment
   mode: open                            # open (Poisson arrivals) | closed (fixed concurrency)
   rate: null                            # sessions per second, open loop; set per run
+  duration_s: null                      # optional open-loop cutoff; unfinished sessions are censored
+  load_check_s: null                    # optional elapsed time for a P/D replay load check
+  load_target_b: null                   # require the recent mean D load to be within 10% of this target
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop
