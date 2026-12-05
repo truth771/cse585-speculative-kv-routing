@@ -84,6 +84,37 @@ def test_capped_replay_counts_censored_and_unstarted_sessions(
         assert [check["ok"] for check in result["load_checks"]] == [True, False]
 
 
+def test_fixed_scoring_window_retains_tail_after_sessions_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(
+        overrides=[
+            "replay.sessions_file=traces/fixtures/sample_sessions.jsonl",
+            "replay.rate=0.1",
+            "replay.duration_s=0.05",
+            "replay.measurement_window_s=[0.02,0.05]",
+        ]
+    )
+    opts = ReplayOptions.from_config(cfg, "fixed-window")
+    plan = SessionPlan("s", "s", "fixture", [1], [], 1, 1, False, 2)
+
+    async def finish(_plan: SessionPlan, arrival: float, _offset: float) -> dict:
+        return {"t_arrival": arrival, "status": "ok"}
+
+    async def drive() -> dict:
+        player = Replayer(opts, tmp_path)
+        monkeypatch.setattr(player, "run_session", finish)
+        try:
+            return await player.run([plan])
+        finally:
+            await player.close()
+
+    result = asyncio.run(drive())
+    start = result["arrival_interval"]["t_first"]
+    assert result["measurement_window"] == [start + 0.02, start + 0.05]
+    assert result["n_ok"] == 1
+
+
 @pytest.mark.parametrize("ignore_eos", [True, False])
 def test_short_output_fails_only_fixed_length_replay(
     cfg_factory: ConfigFactory, tmp_path: Path, ignore_eos: bool

@@ -165,8 +165,10 @@ def test_real_replayer_routes_and_equivalent_outputs(
         )
         cfg["model"]["tokenizer"] = "synthetic"
         cfg["cost"]["thresholds_file"] = str(thresholds)
+        cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
         cfg["vllm"]["serve_args"]["block-size"] = fabric.cache_align_tokens
         cfg["predictor"].update(min_history=0, history_file=str(history))
+        cfg["staging"]["mode"] = "pull"
 
         planned = replay_module.build_plans(replay_module.ReplayOptions.from_config(cfg, "mock"))
         [session_plan] = planned[0]

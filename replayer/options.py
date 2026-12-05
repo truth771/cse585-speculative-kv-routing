@@ -7,7 +7,7 @@ contacting a server.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,10 @@ class ReplayOptions:
         duration_s: Optional wall-clock limit for an open-loop replay.
         load_check_s: Optional elapsed time for the early P/D load checkpoint.
         load_target_b: Optional target D load at the checkpoint.
+        background_target_b: Target occupancy for the scheduled background taper.
+        background_decodes_by_minute: Fixed background stream counts for a timed replay.
+        measurement_window_s: Optional scoring bounds relative to the start of replay.
+        preroll_s: Initial arrivals that contribute load but are excluded from paired scoring.
     """
 
     sessions_file: Path
@@ -78,6 +82,10 @@ class ReplayOptions:
     duration_s: float | None = None
     load_check_s: float | None = None
     load_target_b: float | None = None
+    background_target_b: int = 0
+    background_decodes_by_minute: tuple[int, ...] = ()
+    measurement_window_s: tuple[float, float] | None = None
+    preroll_s: float = 0
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> ReplayOptions:
@@ -118,6 +126,41 @@ class ReplayOptions:
             or load_check is None
         ):
             raise ValueError("replay.load_target_b must be positive and requires load_check_s")
+        background = r.get("background_target_b", 0)
+        schedule = r.get("background_decodes_by_minute")
+        window = r.get("measurement_window_s")
+        preroll = r.get("preroll_s", 0)
+        servers = metrics_servers(cfg)
+        if type(background) is not int or background < 0:
+            raise ValueError("replay.background_target_b must be a nonnegative integer")
+        if (background or schedule is not None) and (
+            target != "proxy" or "D" not in servers or duration is None or mode != "open"
+        ):
+            raise ValueError("background decodes require a timed open-loop P/D proxy replay")
+        if schedule is not None and (
+            background
+            or not isinstance(schedule, list)
+            or duration is None
+            or len(schedule) != ceil(duration / 60)
+            or any(type(count) is not int or count < 0 for count in schedule)
+        ):
+            raise ValueError("replay.background_decodes_by_minute must give one nonnegative count per minute")
+        if window is not None and (
+            not isinstance(window, list)
+            or len(window) != 2
+            or duration is None
+            or any(isinstance(bound, bool) or not isinstance(bound, (int, float)) for bound in window)
+            or not 0 <= window[0] < window[1] <= duration
+        ):
+            raise ValueError("replay.measurement_window_s must give increasing bounds within the replay")
+        if (
+            isinstance(preroll, bool)
+            or not isinstance(preroll, (int, float))
+            or not isfinite(preroll)
+            or preroll < 0
+            or (preroll > 0 and (window is None or preroll > window[0]))
+        ):
+            raise ValueError("replay.preroll_s must be nonnegative and end by the explicit scoring window")
 
         return cls(
             sessions_file=sessions_file,
@@ -143,10 +186,14 @@ class ReplayOptions:
             request_timeout_s=float(r.get("request_timeout_s", 900)),
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
-            metrics_servers=metrics_servers(cfg),
+            metrics_servers=servers,
             duration_s=duration,
             load_check_s=load_check,
             load_target_b=target_b,
+            background_target_b=background,
+            background_decodes_by_minute=tuple(schedule or ()),
+            measurement_window_s=(window[0], window[1]) if window is not None else None,
+            preroll_s=preroll,
         )
 
 

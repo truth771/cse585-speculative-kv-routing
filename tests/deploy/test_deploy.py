@@ -58,7 +58,7 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles() -> None:
     for kv in (p_kv, d_kv):
         assert kv["kv_connector"] == "NixlConnector"
         assert kv["kv_load_failure_policy"] == "fail"
-        assert kv["kv_connector_extra_config"]["bidirectional_kv_xfer"] is True
+        assert kv["kv_connector_extra_config"]["bidirectional_kv_xfer"] is False
 
     # Identical serving knobs on both instances.
     for flag in ("--max-num-batched-tokens", "--block-size", "--gpu-memory-utilization", "--generation-config"):

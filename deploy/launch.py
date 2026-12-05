@@ -175,6 +175,9 @@ def mock_command(cfg: dict[str, Any], name: str, inst: dict[str, Any]) -> tuple[
         "--name",
         name,
     ]
+    kv = cfg["vllm"].get("kv_transfer", {}).get("kv_connector_extra_config", {})
+    if not kv.get("bidirectional_kv_xfer", False):
+        argv.append("--no-decode-handles")
     return argv, {"CUDA_VISIBLE_DEVICES": str(inst["gpu"])}
 
 

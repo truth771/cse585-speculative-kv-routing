@@ -195,6 +195,7 @@ class MockState:
         fabric: Shared lease state, if testing both workers together.
         report_decode_coverage: Include the optional token count in D's lease.
         omit_prefill_export: Omit P's KV response field on matching requests.
+        export_decode_handles: Allow D to return a reverse-transfer lease.
     """
 
     name: str
@@ -218,6 +219,7 @@ class MockState:
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
     omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None
+    export_decode_handles: bool = True
 
     @property
     def block_size(self) -> int:
@@ -382,9 +384,10 @@ def create_app(state: MockState) -> FastAPI:
         state.sources["local_compute"] += max(0, len(prompt) - local_hit - rec["pulled_tokens"])
 
         out = gen_tokens(prompt, max_tokens)
-        exports = state.role == "consumer" and (
-            (kv_in and kv_in.get("do_remote_prefill"))
-            or (not kv_in and fabric is not None and fabric.direct_returns_handle)
+        exports = (
+            state.role == "consumer"
+            and state.export_decode_handles
+            and (bool(kv_in) or (fabric is not None and fabric.direct_returns_handle))
         )
 
         def publish_decode_handle() -> dict[str, Any]:
@@ -395,9 +398,11 @@ def create_app(state: MockState) -> FastAPI:
                 expiry = time.monotonic() + 480
                 state.held[req_id] = n_blocks
 
+            # NIXL classifies the request as P if this input flag is set.
+            as_prefill = bool(kv_in and kv_in.get("do_remote_decode"))
             lease = {
-                "do_remote_prefill": False,
-                "do_remote_decode": True,
+                "do_remote_prefill": as_prefill,
+                "do_remote_decode": not as_prefill,
                 "remote_block_ids": [list(range(n_blocks))],
                 "remote_engine_id": state.engine_id,
                 "remote_request_id": req_id,
@@ -491,10 +496,11 @@ def main() -> None:
     p.add_argument("--role", choices=["producer", "consumer", "plain"], default="plain")
     p.add_argument("--name", default="mock")
     p.add_argument("--token-delay", type=float, default=0.002)
+    p.add_argument("--no-decode-handles", action="store_true")
     args = p.parse_args()
 
     uvicorn.run(
-        create_app(MockState(args.name, args.role, args.token_delay)),
+        create_app(MockState(args.name, args.role, args.token_delay, export_decode_handles=not args.no_decode_handles)),
         host=args.host,
         port=args.port,
         log_level="warning",

@@ -29,16 +29,21 @@ def consumer_name(cfg: dict[str, Any]) -> str | None:
 
 
 def load_window(run_dir: Path) -> tuple[float, float] | None:
-    """Return the middle half of the run's recorded arrival interval on the run clock.
+    """Return the explicit scoring window or the middle half of the arrival interval.
 
     The replayer records the planned interval for open-loop runs, so runs with
     the same seed, rate and session count share the window rule.
     """
-    path = Path(run_dir) / "replay_summary.json"
-    if not path.exists():
-        return None
-    summary = json.loads(path.read_text())
-    if "load_checkpoint" in summary:
+    return _load_window(_replay_summary(run_dir))
+
+
+def _replay_summary(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / "replay_summary.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def _load_window(summary: dict[str, Any]) -> tuple[float, float] | None:
+    if "measurement_window" in summary or "load_checkpoint" in summary:
         window = summary.get("measurement_window")
         return tuple(window) if window else None
     interval = summary.get("arrival_interval") or {}
@@ -114,7 +119,8 @@ def run_checks(
         run did not record are None; ``capacity_ok`` is None without KV samples.
     """
     loads = [(row["t"], float(row["b"])) for row in events if row["event"] == "load"]
-    window = load_window(run_dir)
+    replay_summary = _replay_summary(run_dir)
+    window = _load_window(replay_summary)
     max_b = table_max_b(cfg)
     decisions = [row for row in events if row["event"] == "request"]
 
@@ -140,20 +146,41 @@ def run_checks(
         "d_preemptions": preemptions,
         "capacity_ok": None if peak is None else bool(peak < 1.0 and preemptions == 0),
     }
-    if window and (cfg.get("replay") or {}).get("duration_s") is not None:
+    if (cfg.get("replay") or {}).get("duration_s") is not None:
         instances = cfg["deployments"][cfg["deployment"]]["instances"]
         queues = {name: _poll_series(run_dir, name, "vllm:num_requests_waiting") for name in instances}
-        by_minute = []
-        for offset in range(0, int(np.ceil(window[1] - window[0])), 60):
-            start = window[0] + offset
-            end = min(start + 60, window[1])
-            by_minute.append(
-                {
-                    "offset_s": offset,
-                    "duration_s": end - start,
-                    "mean_b": time_average(loads, start, end),
-                    "mean_waiting": {name: time_average(samples, start, end) for name, samples in queues.items()},
-                }
-            )
-        checks["load_by_minute"] = by_minute
+        if window:
+            checks["load_by_minute"] = _minute_load(*window, loads, queues)
+        first = (replay_summary.get("arrival_interval") or {}).get("t_first")
+        end = replay_summary.get("t_end")
+        if first is not None and end is not None and end > first:
+            end = min(end, first + cfg["replay"]["duration_s"])
+            running = {name: _poll_series(run_dir, name, "vllm:num_requests_running") for name in instances}
+            minutes = _minute_load(first, end, loads, queues)
+            for row in minutes:
+                start = first + row["offset_s"]
+                stop = start + row["duration_s"]
+                row["mean_running"] = {name: time_average(samples, start, stop) for name, samples in running.items()}
+                row["d_kv_usage_avg"] = time_average(usage, start, stop)
+                row["d_kv_usage_peak"] = max((value for t, value in usage if start <= t < stop), default=None)
+                row["in_scoring_window"] = window is not None and window[0] <= start and stop <= window[1]
+            checks["full_replay_load_by_minute"] = minutes
     return checks
+
+
+def _minute_load(
+    first: float, last: float, loads: list[tuple[float, float]], queues: dict[str, list[tuple[float, float]]]
+) -> list[dict[str, Any]]:
+    rows = []
+    for offset in range(0, int(np.ceil(last - first)), 60):
+        start = first + offset
+        end = min(start + 60, last)
+        rows.append(
+            {
+                "offset_s": offset,
+                "duration_s": end - start,
+                "mean_b": time_average(loads, start, end),
+                "mean_waiting": {name: time_average(samples, start, end) for name, samples in queues.items()},
+            }
+        )
+    return rows

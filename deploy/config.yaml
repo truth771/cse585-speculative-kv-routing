@@ -30,7 +30,7 @@ vllm:
     kv_connector: NixlConnector
     kv_load_failure_policy: fail        # failed/expired pulls error out instead of recomputing silently
     kv_connector_extra_config:
-      bidirectional_kv_xfer: true
+      bidirectional_kv_xfer: false      # Keep P-to-D transfer; opt in for reverse-transfer diagnostics.
       kv_recompute_threshold: 64        # vLLM default: P recomputes instead of pulling < 64 tokens
       decoder_kv_blocks_ttl: 480        # vLLM default; deploy.run checks it covers the longest planned wait + 60 s
       kv_lease_duration: 30             # vLLM default
@@ -62,6 +62,7 @@ proxy:
   upstream_timeout_s: 900
   # When d_handle_ttl_s is unset, it defaults to decoder_kv_blocks_ttl minus 30 seconds.
   load_log_s: 1.0
+  inline_d_handles: false               # request a fresh D handle even on inline agentic turns
   admission: null                       # agentic decode reservations, configured per deployment
 
 cost:
@@ -76,7 +77,7 @@ predictor:
   online_adapt: true
 
 staging:
-  mode: pull                            # pull | recompute
+  mode: recompute                       # pull requires bidirectional_kv_xfer
   p_inflight_cap: 1
   response_wait_s: 1.0                   # tool-event wait for commit, for all policies
 
@@ -89,6 +90,10 @@ replay:
   duration_s: null                      # optional open-loop cutoff; unfinished sessions are censored
   load_check_s: null                    # optional elapsed time for a P/D replay load check
   load_target_b: null                   # require the recent mean D load to be within 10% of this target
+  background_target_b: 0                # use planned direct D streams to supplement foreground decode load
+  background_decodes_by_minute: null     # fixed schedule as integer stream counts, instead of background_target_b
+  measurement_window_s: null            # optional [start, end] within duration_s, independent of load checks
+  preroll_s: 0                          # exclude sessions arriving before this offset from paired scoring
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop
