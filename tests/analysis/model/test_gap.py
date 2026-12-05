@@ -46,6 +46,16 @@ def test_inline_turns_accumulate_recompute_without_extending_handle() -> None:
     assert rows["recompute_tokens"].iloc[2] == 64 + 144
 
 
+def test_inline_handles_make_the_inline_gap_pullable() -> None:
+    p = spec.spec_parameters()
+    window = _window((6500, 100, 1), (64, 144, 1), (6500, 33, 1))
+    rows = gap.replay(p, (window,), 4, "reactive", inline_handles=True)
+    assert rows["offload"].tolist() == [True, False, True]
+    third = rows.iloc[2]
+    assert third["handle_tokens"] == 100 + 64 + 144 + ((8192 + 6500) % p.block_tokens)
+    assert third["recompute_tokens"] == 0
+
+
 def test_handle_expiry_moves_coverage_into_recompute() -> None:
     p = spec.spec_parameters()
     window = _window((4096, 100, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S))

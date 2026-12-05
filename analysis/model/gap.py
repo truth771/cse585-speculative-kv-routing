@@ -239,8 +239,10 @@ class _Replay:
         prediction_s: float,
         force_recompute: bool,
         threshold_tokens: int | None,
+        inline_handles: bool = False,
     ) -> None:
         self.p = p
+        self.inline_handles = inline_handles
         self.b = b
         self.policy = policy
         self.prediction_s = prediction_s
@@ -510,7 +512,7 @@ class _Replay:
         if turn.index + 1 == len(turn.window.resumes):
             self.handles.pop(turn.session, None)
             return
-        if offload:
+        if offload or self.inline_handles:
             self.handles[turn.session] = _Handle(end_tokens, now + _event_ticks(spec.SPEC_HANDLE_TTL_S))
         self.tool_call(turn.window, turn.session, turn.index + 1, now)
 
@@ -612,6 +614,7 @@ def replay(
     *,
     prediction_s: float = 0.0,
     force_recompute: bool = False,
+    inline_handles: bool = False,
 ) -> pd.DataFrame:
     """Replay append-only windows and return one cost and loss breakdown per resume.
 
@@ -640,6 +643,11 @@ def replay(
         prediction_s: Finite nonnegative launch delay from the first emission;
             warm-up also waits for prefix readiness.
         force_recompute: Recompute warm-ups without pulling from D.
+        inline_handles: Let every turn kept on D also leave a handle covering
+            its whole context, as a direct D request with placeholder transfer
+            parameters does. Long resumes can then pull the prefix P lacks
+            instead of recomputing it. The model does not charge D for holding
+            these blocks.
 
     Returns:
         Rows in modeled return order, with source-ranked window and turn indices,
@@ -671,9 +679,11 @@ def replay(
         raise ValueError("prediction delay must be finite and nonnegative")
     if type(force_recompute) is not bool:
         raise ValueError("force_recompute must be a boolean")
+    if type(inline_handles) is not bool:
+        raise ValueError("inline_handles must be a boolean")
     _validate_windows(p, windows)
 
-    return _run_replay(p, windows, b, policy, prediction_s, force_recompute, _reference_threshold(p, b))
+    return _run_replay(p, windows, b, policy, prediction_s, force_recompute, _reference_threshold(p, b), inline_handles)
 
 
 def _run_replay(
@@ -684,8 +694,9 @@ def _run_replay(
     prediction_s: float,
     force_recompute: bool,
     threshold_tokens: int | None,
+    inline_handles: bool = False,
 ) -> pd.DataFrame:
-    engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens)
+    engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens, inline_handles)
     ranked_windows = sorted(windows, key=lambda window: (window.source_order is None, window.source_order))
     starts = [
         _event_ticks(window.start_s) if window.start_us is None else window.start_us * _TICKS_PER_MICROSECOND
