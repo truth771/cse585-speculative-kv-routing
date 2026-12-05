@@ -9,6 +9,7 @@ This plan states the problem, the global decisions, and how the workstreams fit 
 | [03_policies.md](03_policies.md) | Routing policies |
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
 | [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
+| [06_measure_first.md](06_measure_first.md) | Current order of work: calibration before the end-to-end matrix |
 
 The [original proposal](proposal/proposal.md) records the initial scope. The workstream plans define the current scope.
 
