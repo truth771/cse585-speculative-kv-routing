@@ -94,7 +94,7 @@ uv run --frozen python -m bench.gates output_equivalence --env 4090
 uv run --frozen python -m bench.gates functional_runs --env 4090
 ```
 
-The 4090 reports correctness verdicts only. Timing comes from the A100 pod.
+The 4090 is for bug and functional testing. It reports pass or fail verdicts only, and no timing or performance data comes from it. Every measurement comes from the A100 pod.
 
 ## RunPod runbook
 

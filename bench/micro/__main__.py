@@ -53,7 +53,9 @@ from deploy.capture_env import capture, record_effective
 MICRO_OVERRIDES = ["vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl=150"]
 
 
-MACHINE = {"runpod": "a100", "4090": "4090", "mock": "mock"}
+# Timing comes only from the A100 pod. The mock workers exercise the harness;
+# other hosts, such as the 4090, are for functional checks and produce no timing.
+MACHINE = {"runpod": "a100", "mock": "mock"}
 
 
 BENCHMARKS: dict[str, tuple[Callable[..., list[dict[str, Any]]], Callable[..., Any], int]] = {
@@ -188,13 +190,16 @@ def main(argv: list[str] | None = None) -> int:
 
     name = args.name
     cfg = load_config(overrides=["deployment=pd", *MICRO_OVERRIDES, *args.set], env=args.env)
+    machine = MACHINE.get(cfg.get("env") or "")
+    if machine is None:
+        parser.error(f"microbenchmarks run only with --env {' or '.join(MACHINE)}")
     try:
         points = select_points(grid_for(name, args), args.only)[: args.max_points]
     except ValueError as exc:
         parser.error(str(exc))
     repeats = args.repeats or BENCHMARKS[name][2]
     stem = output_name(name, args)
-    out = args.out or REPO_ROOT / "runs" / "micro" / MACHINE.get(cfg.get("env") or "", "local") / name
+    out = args.out or REPO_ROOT / "runs" / "micro" / machine / name
 
     if args.dry_run:
         caps = {"P": args.assume_capacity or DRY_RUN_CAPACITY, "D": args.assume_capacity or DRY_RUN_CAPACITY}

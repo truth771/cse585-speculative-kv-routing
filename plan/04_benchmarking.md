@@ -45,7 +45,7 @@ flowchart LR
 
 | Machine | Runs | Reportable results |
 |---|---|---|
-| 4090 host (`agent-box`): one RTX 4090, 24 GB, sm_89 | Bring-up, the same-GPU NIXL probe and the G1 correctness checks with P and D on one GPU. Functional runs of every policy. | Gate verdicts only. No timing. |
+| 4090 host (`agent-box`): one RTX 4090, 24 GB, sm_89 | Bring-up, the same-GPU NIXL probe and the G1 correctness checks with P and D on one GPU. Functional runs of every policy. | Pass or fail verdicts only. No timing, throughput or transfer-rate data; `bench.micro` refuses `--env 4090`. |
 | RunPod pod: 2x A100 SXM4 80 GB joined by NVLink, sm_80 | Bring-up with G1b and G1c, G2, G4, G5, every microbenchmark, the pilot and E1. | All timing. |
 
 Both machines run the same `deploy/` code as host processes in the `uv` environment from [05_tools_and_conventions.md](05_tools_and_conventions.md). On `agent-box`, every run holds its single-task lock.

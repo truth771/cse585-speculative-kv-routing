@@ -103,6 +103,13 @@ def test_benchmark_rows_carry_identifiers_and_measurements(name: str, point: dic
         assert all(float(r["p_local_hit_tokens"]) > 0 and int(r["competing_requests"]) >= 0 for r in rows)
 
 
+@pytest.mark.parametrize("env", ["4090", None])
+def test_microbenchmarks_refuse_hosts_without_timing(env: str | None) -> None:
+    args = ["decode", "--dry-run"] + (["--env", env] if env else [])
+    with pytest.raises(SystemExit):
+        main(args)
+
+
 def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["decode", "--env", "runpod", "--dry-run"]) == 0
 
