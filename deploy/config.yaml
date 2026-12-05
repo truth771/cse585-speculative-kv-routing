@@ -62,6 +62,7 @@ proxy:
   upstream_timeout_s: 900
   # When d_handle_ttl_s is unset, it defaults to decoder_kv_blocks_ttl minus 30 seconds.
   load_log_s: 1.0
+  inline_d_handles: false               # request a fresh D handle even on inline agentic turns
   admission: null                       # agentic decode reservations, configured per deployment
 
 cost:
@@ -86,6 +87,7 @@ replay:
   duration_s: null                      # optional open-loop cutoff; unfinished sessions are censored
   load_check_s: null                    # optional elapsed time for a P/D replay load check
   load_target_b: null                   # require the recent mean D load to be within 10% of this target
+  background_target_b: 0                # use planned direct D streams to supplement foreground decode load
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop

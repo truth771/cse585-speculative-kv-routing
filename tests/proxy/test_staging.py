@@ -69,6 +69,7 @@ async def _pair(
     mode: str = "pull",
     ttl: float = 450,
     direct_handle: bool = False,
+    request_inline_handle: bool = False,
     observe_terminal: Callable[[Path], None] | None = None,
     **settings: Any,
 ) -> AsyncGenerator[tuple[httpx.AsyncClient, MockFabric, MockState, MockState, Path], None]:
@@ -76,6 +77,7 @@ async def _pair(
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy=policy)
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["proxy"]["d_handle_ttl_s"] = ttl
+    cfg["proxy"]["inline_d_handles"] = request_inline_handle
     cfg["staging"].update({"mode": mode, **settings})
 
     fabric = MockFabric(direct_returns_handle=direct_handle)
@@ -434,10 +436,17 @@ async def test_competing_tool_calls_cannot_overbook_one_p_slot(cfg_factory: Conf
             assert len(p.requests) == 3
 
 
-async def test_direct_d_handle_supersedes_older_coverage(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path, policy="reactive", direct_handle=True) as (client, _, p, d, path):
+@pytest.mark.parametrize("request_handle", [False, True])
+async def test_direct_d_handle_supersedes_older_coverage(
+    cfg_factory: ConfigFactory, tmp_path: Path, request_handle: bool
+) -> None:
+    async with _pair(
+        cfg_factory, tmp_path, policy="reactive", direct_handle=not request_handle, request_inline_handle=request_handle
+    ) as (client, _, p, d, path):
         prefix = await _initial(client)
         assert await _resume(client, prefix, 1) == "D"
+        if request_handle:
+            assert d.requests[-1]["kv_in"]["do_remote_decode"] is True
 
         short_prompt = prefix + [6000]
         extended = short_prompt + gen_tokens(short_prompt, 96) + [6001] * 24

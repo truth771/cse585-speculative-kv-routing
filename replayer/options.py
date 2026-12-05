@@ -46,6 +46,7 @@ class ReplayOptions:
         duration_s: Optional wall-clock limit for an open-loop replay.
         load_check_s: Optional elapsed time for the early P/D load checkpoint.
         load_target_b: Optional target D load at the checkpoint.
+        background_target_b: Target occupancy for the scheduled background taper.
     """
 
     sessions_file: Path
@@ -78,6 +79,7 @@ class ReplayOptions:
     duration_s: float | None = None
     load_check_s: float | None = None
     load_target_b: float | None = None
+    background_target_b: int = 0
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> ReplayOptions:
@@ -118,6 +120,12 @@ class ReplayOptions:
             or load_check is None
         ):
             raise ValueError("replay.load_target_b must be positive and requires load_check_s")
+        background = r.get("background_target_b", 0)
+        servers = metrics_servers(cfg)
+        if type(background) is not int or background < 0:
+            raise ValueError("replay.background_target_b must be a nonnegative integer")
+        if background and (target != "proxy" or "D" not in servers or duration is None or mode != "open"):
+            raise ValueError("replay.background_target_b requires a timed open-loop P/D proxy replay")
 
         return cls(
             sessions_file=sessions_file,
@@ -143,10 +151,11 @@ class ReplayOptions:
             request_timeout_s=float(r.get("request_timeout_s", 900)),
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
-            metrics_servers=metrics_servers(cfg),
+            metrics_servers=servers,
             duration_s=duration,
             load_check_s=load_check,
             load_target_b=target_b,
+            background_target_b=background,
         )
 
 

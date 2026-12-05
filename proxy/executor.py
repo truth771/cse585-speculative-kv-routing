@@ -54,7 +54,7 @@ async def _sse_lines(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
 
 
 def fresh_remote_decode_params() -> dict[str, Any]:
-    """Return the upstream placeholder that asks P to export fresh KV."""
+    """Return the placeholder that requests a fresh KV export."""
     return {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -63,6 +63,14 @@ def fresh_remote_decode_params() -> dict[str, Any]:
         "remote_host": None,
         "remote_port": None,
     }
+
+
+def handle_tokens(handle: dict[str, Any], block_size: int) -> int:
+    """Return reported handle coverage or estimate it from exported blocks."""
+    if (covered := handle.get("remote_num_tokens")) is not None:
+        return covered
+    blocks = handle.get("remote_block_ids") or []
+    return (min(map(len, blocks)) if blocks and isinstance(blocks[0], list) else len(blocks)) * block_size
 
 
 def pull_from_d_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -246,17 +254,25 @@ class Executor:
 
     async def decode_kv_usage(self) -> float | None:
         """Return the decode worker's KV cache usage fraction, or None if it is unavailable."""
+        usage = await self._decode_metric("vllm:kv_cache_usage_perc")
+        return usage if usage is not None and 0 <= usage <= 1 else None
+
+    async def decode_running(self) -> int | None:
+        """Return the worker's running request count, including direct traffic."""
+        count = await self._decode_metric("vllm:num_requests_running")
+        return int(count) if count is not None and count >= 0 and float(count).is_integer() else None
+
+    async def _decode_metric(self, metric: str) -> float | None:
         try:
             response = await self._client.get(self._d_url + "/metrics", headers=_headers("admission"), timeout=1.0)
             response.raise_for_status()
         except httpx.HTTPError:
             return None
-        values = re.findall(r"^vllm:kv_cache_usage_perc(?:\{[^}]*\})?\s+(\S+)", response.text, re.MULTILINE)
+        values = re.findall(rf"^{re.escape(metric)}(?:\{{[^}}]*\}})?\s+(\S+)", response.text, re.MULTILINE)
         try:
-            usage = max(map(float, values), default=-1.0)
+            return max(map(float, values), default=None)
         except ValueError:
             return None
-        return usage if 0 <= usage <= 1 else None
 
     async def prefill(
         self,

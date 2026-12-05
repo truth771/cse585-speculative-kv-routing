@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from math import isfinite
 
 from common.config import load_config
 from proxy.category import category_key
@@ -12,17 +13,18 @@ from proxy.policies.base import OracleTruth, ToolEvent
 from proxy.policies.oracle import Oracle
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
-from replayer.replay import arrival_offsets
+from replayer.replay import arrival_offsets, background_schedule
 
 
 def main() -> int:
-    """Report stageable turns in a reference recompute scenario."""
+    """Estimate foreground decode occupancy and stageable turns with handles."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rate", type=float)
     parser.add_argument("seed", type=int)
+    parser.add_argument("--decode-ms", type=float, default=8.7, help="assumed time per generated token")
     args = parser.parse_args()
-    if args.rate <= 0:
-        parser.error("rate must be positive")
+    if any(not isfinite(value) or value <= 0 for value in (args.rate, args.decode_ms)):
+        parser.error("rate and decode time must be finite and positive")
 
     cfg = load_config(
         overrides=[
@@ -39,6 +41,12 @@ def main() -> int:
     scheduled = stageable = fitted = 0
     window_sessions = set()
     window_turns = 0
+    decode_seconds = 0.0
+    window_start, window_end = 180, 720
+
+    def decode_overlap(start: float, end: float) -> float:
+        return max(0.0, min(window_end, end) - max(window_start, start))
+
     for plan, offset in zip(plans, arrival_offsets(len(plans), args.rate, args.seed), strict=True):
         if offset >= 900:
             break
@@ -47,36 +55,45 @@ def main() -> int:
         elapsed = float(offset)
         for turn in plan.turns:
             prefix += turn.max_tokens
-            elapsed += turn.max_tokens * 0.025 + turn.wait_s
-            missing = min(prefix // 16 * 16, 16_384)
+            decode_end = elapsed + turn.max_tokens * args.decode_ms / 1_000
+            decode_seconds += decode_overlap(elapsed, decode_end)
+            elapsed = decode_end + turn.wait_s
+            missing = min(prefix // 16 * 16, 8_192)
             event = ToolEvent(
                 categories=tuple(category_key(plan.source, call) for call in turn.tool_calls),
                 b=16,
-                m_h=0,
-                m_r=missing,
-                mode="recompute",
+                m_h=missing,
+                m_r=1,
+                mode="pull",
                 oracle=OracleTruth(len(turn.segment_ids), turn.wait_s),
                 t_pred_s=0.05,
             )
             if oracle.decide_staging(event).stage:
                 stageable += 1
-                warmup, _ = table.staging_cost(16, 0, missing, "recompute")
+                warmup, _ = table.staging_cost(event.b, event.m_h, event.m_r, event.mode)
                 if warmup + event.t_pred_s <= turn.wait_s:
                     fitted += 1
-                    if 420 <= elapsed <= 780:
+                    if window_start <= elapsed <= window_end:
                         window_turns += 1
                         window_sessions.add(plan.replay_id)
             prefix += len(turn.segment_ids)
+        decode_seconds += decode_overlap(elapsed, elapsed + plan.final_max_tokens * args.decode_ms / 1_000)
+
+    foreground_b = decode_seconds / (window_end - window_start)
 
     print(
         json.dumps(
             {
                 "scheduled_sessions": scheduled,
+                "estimated_foreground_b_in_window": round(foreground_b, 2),
+                "background_decodes_by_minute": background_schedule(plans, args.rate, args.seed, 900, 16),
                 "stageable_turns_across_scheduled_sessions": stageable,
                 "full_wait_candidates_across_scheduled_sessions": fitted,
                 "estimated_window_full_wait_candidates": window_turns,
                 "estimated_window_sessions_with_full_wait_candidate": len(window_sessions),
-                "reference": "b=16, recompute up to 16K, 50 ms launch delay, 25 ms/token for window placement",
+                "reference": (
+                    f"b=16, pull up to 8K, 50 ms launch delay, {args.decode_ms:g} ms/token for window placement"
+                ),
             },
             indent=2,
         )

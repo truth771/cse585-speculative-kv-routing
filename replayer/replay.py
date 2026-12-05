@@ -26,7 +26,7 @@ import asyncio
 import json
 import logging
 import sys
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +51,29 @@ def arrival_offsets(count: int, rate: float, seed: int) -> np.ndarray:
     rng = np.random.default_rng([seed, stable_hash("arrivals")])
     gaps = rng.exponential(1.0 / rate, size=count - 1)
     return np.concatenate([[0.0], np.cumsum(gaps)])
+
+
+def background_schedule(plans: list[SessionPlan], rate: float, seed: int, duration: float, target: int) -> list[int]:
+    """Estimate foreground decode occupancy per minute and complement it to the target."""
+    spans = []
+    for plan, offset in zip(plans, arrival_offsets(len(plans), rate, seed), strict=True):
+        t = float(offset)
+        if t >= duration:
+            break
+        for turn in plan.turns:
+            end = t + turn.max_tokens * 0.0087
+            spans.append((t, end))
+            t = end + turn.wait_s
+        spans.append((t, t + plan.final_max_tokens * 0.0087))
+
+    counts = []
+    start = 0.0
+    while start < duration:
+        end = min(start + 60, duration)
+        decode_s = sum(max(0.0, min(end, hi) - max(start, lo)) for lo, hi in spans)
+        counts.append(max(0, round(target - decode_s / (end - start))))
+        start = end
+    return counts
 
 
 class RequestFailed(Exception):
@@ -411,9 +434,10 @@ class Replayer:
     async def _check_load(self, delay: float, duration: float, start: float, limit: asyncio.Timeout) -> None:
         from replayer.load_checkpoint import assess_load
 
+        settle = min(120.0, delay * 2 / 3)
         while delay < duration:
             await asyncio.sleep(max(0.0, start + delay - now()))
-            check = assess_load(self.run_dir, start + delay, min(180.0, delay), self.opts.load_target_b)
+            check = assess_load(self.run_dir, start + delay, min(180.0, delay - settle), self.opts.load_target_b)
             check["elapsed_s"] = delay
             self.load_checks.append(check)
             if not check["ok"]:
@@ -540,6 +564,42 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
     writer.close()
 
 
+@asynccontextmanager
+async def warm_background(opts: ReplayOptions, plans: list[SessionPlan]):
+    """Pre-roll direct D streams and keep them running until replay ends."""
+    if not opts.background_target_b or opts.duration_s is None:
+        yield []
+        return
+
+    from bench.client import WorkerClient
+    from bench.micro.context import VictimPool
+
+    schedule = background_schedule(plans, opts.rate, opts.seed, opts.duration_s, opts.background_target_b)
+    worker = WorkerClient(opts.metrics_servers["D"], opts.served_model)
+    pool = VictimPool(worker, schedule[0], 4096, opts.seed)
+    taper = None
+    try:
+        await pool.start(min_tokens=32, timeout_s=60)
+        log.info("started %d partial background decodes on D; per-minute counts: %s", schedule[0], schedule)
+
+        async def follow_schedule() -> None:
+            clock = asyncio.get_running_loop()
+            start = clock.time()
+            for minute, count in enumerate(schedule[1:], start=1):
+                await asyncio.sleep(max(0.0, start + minute * 60 - clock.time()))
+                await pool.resize(count)
+
+        taper = asyncio.create_task(follow_schedule())
+        yield schedule
+    finally:
+        if taper is not None:
+            taper.cancel()
+            with suppress(asyncio.CancelledError):
+                await taper
+        await pool.stop()
+        await worker.aclose()
+
+
 async def replay(
     cfg: dict[str, Any],
     run_dir: Path,
@@ -571,7 +631,8 @@ async def replay(
     )
     rep = Replayer(opts, run_dir)
     try:
-        summary = await rep.run(plans)
+        async with warm_background(opts, plans) as background:
+            summary = await rep.run(plans)
     finally:
         await rep.close()
         stop.set()
@@ -581,6 +642,8 @@ async def replay(
         await snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after")
 
     summary["plan"] = {k: report[k] for k in ("n_planned", "n_truncated", "n_dropped")}
+    if background:
+        summary["background_decodes_by_minute"] = background
     (run_dir / "replay_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 

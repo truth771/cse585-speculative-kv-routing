@@ -383,7 +383,7 @@ def create_app(state: MockState) -> FastAPI:
 
         out = gen_tokens(prompt, max_tokens)
         exports = state.role == "consumer" and (
-            (kv_in and kv_in.get("do_remote_prefill"))
+            (kv_in and (kv_in.get("do_remote_prefill") or kv_in.get("do_remote_decode")))
             or (not kv_in and fabric is not None and fabric.direct_returns_handle)
         )
 

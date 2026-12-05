@@ -213,19 +213,19 @@ uv run --frozen python -m bench.matrix pilot pilot --env runpod
 Place the full SWE-bench capture at `data/traces/swebench-verified.jsonl`. Both policies use this file directly. Dry-run both launch plans locally before provisioning an A100 pair.
 
 ```bash
-bash bench/reactive_oracle.sh reactive 0.05 0 --set paths.hf_home=null --dry-run
-bash bench/reactive_oracle.sh oracle 0.05 0 --set paths.hf_home=null --dry-run
-uv run --frozen python -m bench.oracle_coverage 0.05 0
+bash bench/reactive_oracle.sh reactive 0.15 0 --set paths.hf_home=null --dry-run
+bash bench/reactive_oracle.sh oracle 0.15 0 --set paths.hf_home=null --dry-run
+uv run --frozen python -m bench.oracle_coverage 0.15 0
 ```
 
 The trial command takes a policy, rate in sessions per second, and arrival seed. The coverage check takes the same rate and seed. It applies the live oracle to a reference recompute scenario and estimates which qualifying turns fall in the measurement window. Rerun it after changing the rate or seed.
 
-On the prepared pod, omit the local override and `--dry-run`. Start with reactive at `0.05` sessions/s. Inspect `run_status.json` for the checkpoint verdict and session counts, and `analysis/summary.json` for measured load and queue depth. Adjust the rate after a failed reactive load probe. Run oracle at the rate and seed that pass on reactive.
+On the prepared pod, omit the local override and `--dry-run`. Start with reactive at `0.15` sessions/s. The runner warms direct D streams before the foreground schedule and adjusts their count each minute using the same schedule for both policies. Both policies request fresh D handles on inline foreground turns. Inspect `run_status.json` for the checkpoint verdict and session counts, and `analysis/summary.json` for measured load and queue depth.
 
-Each trial has a 15-minute replay window, with load checks every minute starting at minute 7. Worker startup, cleanup, and result sync count toward the pod budget. [Plan 06](plan/06_measure_first.md#reactive-and-oracle-load-comparison) defines the early-stop criteria and the paired measurement window.
+Each trial has a 15-minute replay window, with load checks every minute starting at minute 3. Worker startup, cleanup, and result sync count toward the pod budget. [Plan 06](plan/06_measure_first.md#reactive-and-oracle-load-comparison) defines the early-stop criteria and the paired measurement window.
 
 ```bash
-uv run --frozen python -m analysis.compare runs/reactive-oracle/rate-0.05
+uv run --frozen python -m analysis.compare runs/reactive-oracle/rate-0.15
 ```
 
 ### 9. Calibration handoff

@@ -42,6 +42,7 @@ from proxy.executor import (
     WorkerError,
     WorkerPhase,
     fresh_remote_decode_params,
+    handle_tokens,
     nonstream_body,
     pull_from_d_params,
 )
@@ -147,6 +148,7 @@ class _ProxySettings(_Metadata):
         d_handle_ttl_s: Nonnegative proxy lifetime for a D handle in seconds.
         load_log_s: Positive interval between worker load samples in seconds.
         admission: Optional decode capacity and resume headroom for agentic completions.
+        inline_d_handles: Request a fresh D handle on agentic inline turns.
     """
 
     policy: str = "upstream_offload"
@@ -154,6 +156,7 @@ class _ProxySettings(_Metadata):
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
     admission: AdmissionSettings | None = None
+    inline_d_handles: bool = False
 
 
 def _staging_block_size(vllm: dict[str, Any]) -> int:
@@ -226,6 +229,7 @@ class _Service:
 
         self.admission_settings = proxy_settings.admission
         self.admission_block_size = vllm.get("serve_args", {}).get("block-size", 16)
+        self.inline_d_handles = proxy_settings.inline_d_handles
         if self.admission_settings and (type(self.admission_block_size) is not int or self.admission_block_size <= 0):
             raise ValueError("admission requires a positive worker block-size")
 
@@ -268,6 +272,8 @@ class _Service:
 
         self.policy = make_policy(policy_name, self.cost, self.predictor)
         self.sessions: dict[str, SessionState] = {}
+        self.count_worker_load = bool(cfg.get("replay", {}).get("background_target_b"))
+        self.worker_running: int | None = None
         self.log_path = log_path
         self.run_id = run_id
 
@@ -285,10 +291,16 @@ class _Service:
         if self.stage_config is not None:
             self.staging = StagingManager(executor, self.log, self.stage_config, self.ttl_s, self.threshold_tokens)
 
+    def decode_load(self) -> int:
+        """Include direct decoder traffic when the benchmark supplies it."""
+        return max(self.executor.b, self.worker_running or 0)
+
     async def sample_load(self) -> None:
         """Record worker load until the lifespan cancels this sampler."""
         while True:
-            self.log.write(Load(self.executor.b, self.executor.p_inflight))
+            if self.count_worker_load:
+                self.worker_running = await self.executor.decode_running()
+            self.log.write(Load(self.decode_load(), self.executor.p_inflight))
             await asyncio.sleep(self.load_log_s)
 
     async def stop(self) -> None:
@@ -403,7 +415,7 @@ class _Service:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
         inputs = ToolEvent(
             categories=matched.categories,
-            b=self.executor.b,
+            b=self.decode_load(),
             m_h=log.m_h,
             m_r=log.m_r,
             mode=mode,
@@ -546,7 +558,7 @@ class _Service:
             state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
             m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
             snapshot = ValidatedRequest(
-                kind, n, m_h, m_r, self.executor.b, state, warmup.progress if warmup else None, mismatch
+                kind, n, m_h, m_r, self.decode_load(), state, warmup.progress if warmup else None, mismatch
             )
 
             plan = self.policy.route(snapshot)
@@ -747,6 +759,8 @@ class _Service:
 
         if Phase.PREFILL in plan.phases:
             body["kv_transfer_params"] = await self._prefill_for_decode(body, endpoint, plan, entry, session)
+        elif self.inline_d_handles and agentic and plan.label == "D":
+            body["kv_transfer_params"] = fresh_remote_decode_params()
         else:
             body.pop("kv_transfer_params", None)
 
@@ -819,14 +833,24 @@ class _Service:
     ) -> None:
         """Publish the finalized session before the client receives the terminal event."""
         if prompt_ids is not None and session is not None and turn is not None and not session.ended:
-            session.prefix = prompt_ids + capture.token_ids
+            prefix = prompt_ids + capture.token_ids
+            if (
+                self.inline_d_handles
+                and entry.route == "D"
+                and (not capture.params or not handle_tokens(capture.params, self.admission_block_size))
+            ):
+                raise ValueError("inline decode did not export usable KV coverage")
+            session.prefix = prefix
             turn.succeeded = True
             if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
                 # The upstream lease can still be forwarded without a coverage
                 # count; it contributes no estimated tokens to the cost model.
-                session.d_handle = DHandle(
-                    capture.params, capture.params.get("remote_num_tokens") or 0, capture.t_issued
+                covered = (
+                    min(len(prefix), handle_tokens(capture.params, self.admission_block_size))
+                    if self.inline_d_handles
+                    else capture.params.get("remote_num_tokens") or 0
                 )
+                session.d_handle = DHandle(capture.params, covered, capture.t_issued)
 
         self._finish(entry, session, turn)
 
