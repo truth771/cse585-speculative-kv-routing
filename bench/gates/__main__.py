@@ -21,7 +21,7 @@ from bench.gates.deployment import gate_config
 from bench.gates.pd_correctness import CHECKS, run_pd_correctness
 from bench.gates.replays import run_functional_runs, run_output_equivalence
 from bench.gates.scores import score_interference, score_link, score_retention, score_staging_gain
-from bench.gates.verdict import RESULTS_DIR, overall, overall_allowing_ties, write_verdict
+from bench.gates.verdict import RESULTS_DIR, overall, write_verdict
 from common.config import REPO_ROOT
 from deploy import launch
 
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown checks {sorted(unknown)}; choose from {', '.join(CHECKS)}")
         checks = run_pd_correctness(args.env, selected, run_root, args.set)
         payload = {"env": args.env, "run_root": run_root, "checks": checks}
-        verdict, payload["verdict_allowing_ties"] = overall(checks), overall_allowing_ties(checks)
+        verdict = overall(checks)
     elif g == "output_equivalence":
         verdict, payload = run_output_equivalence(args.env, run_root, args.set)
     elif g == "functional_runs":

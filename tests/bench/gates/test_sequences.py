@@ -10,7 +10,6 @@ def test_divergence_at_an_exact_tie_is_reported_separately() -> None:
     tied = seq.compare(0, [[5, 4, 7]])
     assert tied == {"equal": False, "first_divergence": 1, "reference_margin": 0.0, "tie": True}
     assert seq.compare(1, [[5, 4, 7], [8, 9]])["equal"] is None
-    assert not sequences.outputs_equal(tied) and sequences.outputs_equal_or_tied(tied)
 
     real = seq.compare(0, [[4, 6, 7]])
-    assert real["tie"] is False and not sequences.outputs_equal_or_tied(real)
+    assert real == {"equal": False, "first_divergence": 0, "reference_margin": 1.0, "tie": False}

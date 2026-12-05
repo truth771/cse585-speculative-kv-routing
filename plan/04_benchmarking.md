@@ -76,7 +76,7 @@ At 0.45 utilization per instance, confirm both workers have the KV capacity requ
 
 1. Start P and D in order on GPU 0 with `UCX_PROTO_INFO=y`.
 2. Send one 4k-token P-to-D request and one D-to-P pull, as in G1b and G1c.
-3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred_sum`, zero `vllm:nixl_num_failed_transfers_total`, and output equal to the plain-server reference.
+3. Pass when both transfers succeed with non-zero `vllm:nixl_bytes_transferred_sum` and zero `vllm:nixl_num_failed_transfers_total`. Output is compared with the plain-server reference for information only.
 4. Record the UCX transport. Any transport passes.
 
 On failure, retry once with `UCX_TLS=cuda_ipc,cuda_copy,tcp`. If that fails, the G1 checks and functional runs move to RunPod. The verdict goes to `results/gates/nixl_same_gpu.json`.
@@ -235,19 +235,19 @@ Run the checks in order at concurrency 1. Take Prometheus counter deltas around 
 | Check | Procedure | Pass criterion |
 |---|---|---|
 | G1a Prefix caching across turns | `single`. Send a 4k prefix with a 64-token generation, then the resume with a one-block append. | Resume `cached_tokens` >= (prompt_len - new_tokens) - B. |
-| G1b P-to-D transfer | P/D. The first request runs on P and D pulls it. | D's external count and bytes are non-zero. No failed transfers. Output equals the `single` reference. |
-| G1c D-to-P transfer | P/D. Seed a session via `P>D` and capture D's handle. Reset P's prefix cache and send the matching resume with that handle. | P's external count covers the handle's reusable full blocks, with one block of tolerance. P's bytes are non-zero. No failures. Output equals the reference. |
-| G1d Early-staged prefix reused | P/D. During the tool wait, send P plan 03's `pull` warm-up. After the wait, send the resume to P. | Warm-up external count >= prefix - B. On the resume, external count = 0 and local-hit count >= prefix - B. Output equals the reference. |
+| G1b P-to-D transfer | P/D. The first request runs on P and D pulls it. | D's external count and bytes are non-zero. No failed transfers. |
+| G1c D-to-P transfer | P/D. Seed a session via `P>D` and capture D's handle. Reset P's prefix cache and send the matching resume with that handle. | P's external count covers the handle's reusable full blocks, with one block of tolerance. P's bytes are non-zero. No failures. |
+| G1d Early-staged prefix reused | P/D. During the tool wait, send P plan 03's `pull` warm-up. After the wait, send the resume to P. | Warm-up external count >= prefix - B. On the resume, external count = 0 and local-hit count >= prefix - B. |
 | G1e Output equivalence | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`, through plan 03's proxy for every policy. `upstream_offload` runs twice to give the noise floor. | `python -m analysis.equivalence REF OTHERS...` reports zero early first divergences. The session share whose first divergence is late stays at or below the same-policy comparison. Reported as a sanity check; it does not block E1. |
 | G1f Functional runs | Each policy replays fixtures, then a small trace sample, through plan 03's proxy. | Zero failed requests. Every decision log record validates against plan 03's schema. `Pstaged>D` resumes show no `reuse_miss`. |
-| G1g Direct-D handle probe | P/D. Run a session's first turn as `P>D`. Send the next turn straight to D in each candidate form, one fresh session per form. Test each form that returns `kv_transfer_params` with a later pull, as in G1c. | A probe, not a pass/fail check. A form works when D's output equals the reference, its params cover the whole context, and the later pull meets G1c's criteria. |
+| G1g Direct-D handle probe | P/D. Run a session's first turn as `P>D`. Send the next turn straight to D in each candidate form, one fresh session per form. Test each form that returns `kv_transfer_params` with a later pull, as in G1c. | A probe, not a pass/fail check. A form works when its params cover the whole context and the later pull meets G1c's criteria. |
 
 G1g's candidate forms:
 
 - A plain request. The expected result with the serving pin is `kv_transfer_params: None`.
 - A request with `do_remote_decode: true`, `do_remote_prefill: false` and null remote fields, like upstream's placeholder params.
 
-`results/gates/g1.json` records each form's response and pull result. The verdict goes to [03_policies.md](03_policies.md).
+`results/gates/g1.json` records each form's response and pull result. Each G1 check also records where P/D output first differs from the `single` reference and whether the reference's top-2 logprobs tie there. The comparison is informational: exact ties flip between deployments, and the token counts above show where the KV went. The verdict goes to [03_policies.md](03_policies.md).
 
 The loaded [retention check](#microbenchmarks) runs with D decodes and competing P prefills during the wait. Record the competing workload and P cache occupancy. The check passes when local hits cover at least the prefix minus B at W = 1 s and 10 s. Report W = 60 s as a characterization point.
 

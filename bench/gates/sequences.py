@@ -117,13 +117,3 @@ async def run_references(client: WorkerClient, seqs: dict[str, Sequence]) -> Non
             result = await client.complete(seq.prompt(turn), GEN_TOKENS, cache_salt=seq.salt, logprobs=2)
             seq.outputs.append(result.token_ids)
             seq.margins.append(result.top2_margins)
-
-
-def outputs_equal(*comparisons: dict[str, Any]) -> bool:
-    """Return whether every comparable turn matched and the first turn was comparable."""
-    return bool(comparisons) and comparisons[0]["equal"] is True and all(c["equal"] is not False for c in comparisons)
-
-
-def outputs_equal_or_tied(*comparisons: dict[str, Any]) -> bool:
-    """Return whether every turn matched, diverged at an exact tie, or follows such a tie."""
-    return all(c["equal"] is not False or c.get("tie") for c in comparisons)

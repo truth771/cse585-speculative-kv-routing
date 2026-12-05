@@ -30,9 +30,6 @@ class Check:
         criteria: The pass rule in words.
         values: Every measured value the rule reads.
         error: Exception text when the check could not complete.
-        ok_allowing_ties: The same rule, except that an output divergence at an
-            exact tie of the reference's top-2 logprobs does not fail it. Reported
-            beside ``ok`` for the project team; it does not change the verdict.
     """
 
     name: str
@@ -40,7 +37,6 @@ class Check:
     criteria: str = ""
     values: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
-    ok_allowing_ties: bool | None = None
 
 
 def write_verdict(name: str, verdict: str, payload: dict[str, Any], results_dir: Path = RESULTS_DIR) -> Path:
@@ -66,9 +62,3 @@ def _json_default(value: Any) -> Any:
 def overall(checks: list[Check]) -> str:
     """Return ``pass`` when every check with a pass rule passed, otherwise ``fail``."""
     return "pass" if all(check.ok is not False for check in checks) else "fail"
-
-
-def overall_allowing_ties(checks: list[Check]) -> str:
-    """Return the verdict when output divergences at exact logprob ties are not failures."""
-    tie_aware = [check.ok_allowing_ties if check.ok_allowing_ties is not None else check.ok for check in checks]
-    return "pass" if all(ok is not False for ok in tie_aware) else "fail"

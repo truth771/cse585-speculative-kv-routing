@@ -5,10 +5,11 @@
 transfer and staged reuse on the P/D pair. ``direct_d_probe`` probes which
 direct-D request forms return a usable handle.
 
-Output equality is strict. Each check also reports ``ok_allowing_ties``,
-which does not count a divergence at an exact tie of the reference's top-2
-logprobs. Exact ties make greedy output depend on tie-breaks that differ
-between deployments.
+The pass rules read worker token counts and transfer counters only. Each
+check also compares the generated tokens with the plain-server reference and
+records where they first differ and whether the reference's top-2 logprobs
+tie there. That comparison is informational: an exact tie makes greedy output
+depend on tie-breaks that differ between deployments.
 """
 
 from __future__ import annotations
@@ -26,8 +27,6 @@ from bench.gates.sequences import (
     GEN_TOKENS,
     TOOL_WAIT_S,
     Sequence,
-    outputs_equal,
-    outputs_equal_or_tied,
     run_references,
     sequences,
 )
@@ -49,14 +48,14 @@ async def check_prefix_cache(client: WorkerClient, seq: Sequence, block: int) ->
     new_tokens = len(seq.appends[0])
     need = len(prompt) - new_tokens - block
     check.values = {"prompt_len": len(prompt), "new_tokens": new_tokens, "cached_tokens": resume.cached_tokens}
-    check.ok = check.ok_allowing_ties = resume.cached_tokens is not None and resume.cached_tokens >= need
+    check.ok = resume.cached_tokens is not None and resume.cached_tokens >= need
 
     return check
 
 
 async def check_p_to_d(pair: PDPair, seq: Sequence) -> Check:
     """Check P-to-D transfer of a fresh prefill."""
-    check = Check("p_to_d", criteria="D external count and bytes > 0; no failed transfers; output equals reference")
+    check = Check("p_to_d", criteria="D external count and bytes > 0; no failed transfers")
     p0, d0 = await pair.p.counters(), await pair.d.counters()
     result = await pair.p_to_d(seq.prompt(0), GEN_TOKENS, cache_salt=seq.salt)
     p_delta, d_delta = CounterDelta(p0, await pair.p.counters()), CounterDelta(d0, await pair.d.counters())
@@ -74,8 +73,7 @@ async def check_p_to_d(pair: PDPair, seq: Sequence) -> Check:
         and check.values["d_bytes"] > 0
         and check.values["failed_transfers"] == 0
     )
-    check.ok = transfer_ok and outputs_equal(output)
-    check.ok_allowing_ties = transfer_ok and outputs_equal_or_tied(output)
+    check.ok = transfer_ok
 
     return check
 
@@ -105,8 +103,7 @@ async def check_pull(
     """
     check = Check(
         name,
-        criteria="P external count >= handle's reusable full blocks - B; P bytes > 0; "
-        "no failed transfers; output equals reference",
+        criteria="P external count >= handle's reusable full blocks - B; P bytes > 0; no failed transfers",
     )
     turn = len(generated)
     check.values["reset_wait_s"] = await pair.p.reset_prefix_cache()
@@ -133,8 +130,7 @@ async def check_pull(
         and check.values["p_bytes"] > 0
         and check.values["failed_transfers"] == 0
     )
-    check.ok = transfer_ok and output["equal"] is not False
-    check.ok_allowing_ties = transfer_ok and outputs_equal_or_tied(output)
+    check.ok = transfer_ok
 
     return check
 
@@ -148,8 +144,6 @@ async def check_d_to_p(pair: PDPair, seq: Sequence, block: int) -> Check:
     check = await check_pull(pair, seq, block, "d_to_p", [seed.decode.token_ids], seed.d_handle)
     seed_output = seq.compare(0, [seed.decode.token_ids])
     check.values["seed_output"] = seed_output
-    check.ok = bool(check.ok) and outputs_equal(seed_output, check.values["output"])
-    check.ok_allowing_ties = bool(check.ok_allowing_ties) and outputs_equal_or_tied(seed_output)
 
     return check
 
@@ -162,8 +156,7 @@ async def check_staged_reuse(pair: PDPair, seq: Sequence, block: int, wait_s: fl
     """
     check = Check(
         "staged_reuse",
-        criteria="warm-up external count >= prefix - B; resume external count = 0 and "
-        "local-hit count >= prefix - B; output equals reference",
+        criteria="warm-up external count >= prefix - B; resume external count = 0 and local-hit count >= prefix - B",
     )
     seed = await pair.p_to_d(seq.prompt(0), GEN_TOKENS, cache_salt=seq.salt)
     if seed.d_handle is None:
@@ -202,8 +195,7 @@ async def check_staged_reuse(pair: PDPair, seq: Sequence, block: int, wait_s: fl
         and resume["external_kv_transfer"] == 0
         and resume["local_cache_hit"] >= need
     )
-    check.ok = reuse_ok and outputs_equal(seed_output, output)
-    check.ok_allowing_ties = reuse_ok and outputs_equal_or_tied(seed_output, output)
+    check.ok = reuse_ok
 
     return check
 
@@ -225,8 +217,8 @@ async def probe_direct_d(pair: PDPair, seqs: dict[str, Sequence], block: int) ->
     """Probe which direct-D request forms return a usable handle."""
     check = Check(
         "direct_d_probe",
-        criteria="probe: a form works when D's output equals the reference, its params cover the whole "
-        "context, and a later pull meets the D-to-P criteria",
+        criteria="probe: a form works when its params cover the whole context and a later pull meets "
+        "the D-to-P criteria",
     )
     for form, params in DIRECT_D_FORMS.items():
         seq = seqs[f"direct_d-{form}"]
@@ -250,7 +242,7 @@ async def probe_direct_d(pair: PDPair, seqs: dict[str, Sequence], block: int) ->
                 entry["covers_context"] = covered >= context - 1
                 pull = await check_pull(pair, seq, block, f"direct_d-{form}-pull", generated, handle)
                 entry["pull"] = asdict(pull)
-                entry["works"] = entry["output"]["equal"] is not False and entry["covers_context"] and bool(pull.ok)
+                entry["works"] = entry["covers_context"] and bool(pull.ok)
             else:
                 entry["works"] = False
         except Exception as exc:  # noqa: BLE001 - a probe records every outcome

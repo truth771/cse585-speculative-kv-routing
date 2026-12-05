@@ -17,7 +17,7 @@ from bench.client import PDPair, WorkerError
 from bench.gates.deployment import block_size, clients, close_clients, gate_config, workers
 from bench.gates.pd_correctness import check_d_to_p, check_p_to_d, guarded, run_pd_correctness
 from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequences
-from bench.gates.verdict import Check, overall, overall_allowing_ties
+from bench.gates.verdict import Check, overall
 from common.config import read_model_pin
 from deploy.capture_env import capture
 
@@ -251,5 +251,4 @@ def run_bringup(env: str | None, run_dir: Path, overrides: list[str], transfer_c
     if transfer_checks:
         transfer_results = run_pd_correctness(env, {"p_to_d", "d_to_p"}, run_dir / "pd_correctness", overrides)
         checks.extend(transfer_results)
-    payload["verdict_allowing_ties"] = overall_allowing_ties(checks)
     return overall(checks), payload
