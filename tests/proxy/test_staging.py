@@ -446,7 +446,7 @@ async def test_direct_d_handle_supersedes_older_coverage(
         prefix = await _initial(client)
         assert await _resume(client, prefix, 1) == "D"
         if request_handle:
-            assert d.requests[-1]["kv_in"]["do_remote_decode"] is True
+            assert d.requests[-1]["kv_in"] == {"do_remote_decode": False, "do_remote_prefill": False}
 
         short_prompt = prefix + [6000]
         extended = short_prompt + gen_tokens(short_prompt, 96) + [6001] * 24

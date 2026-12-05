@@ -43,6 +43,7 @@ from proxy.executor import (
     WorkerPhase,
     fresh_remote_decode_params,
     handle_tokens,
+    inline_decode_export_params,
     nonstream_body,
     pull_from_d_params,
 )
@@ -760,7 +761,7 @@ class _Service:
         if Phase.PREFILL in plan.phases:
             body["kv_transfer_params"] = await self._prefill_for_decode(body, endpoint, plan, entry, session)
         elif self.inline_d_handles and agentic and plan.label == "D":
-            body["kv_transfer_params"] = fresh_remote_decode_params()
+            body["kv_transfer_params"] = inline_decode_export_params()
         else:
             body.pop("kv_transfer_params", None)
 

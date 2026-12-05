@@ -382,10 +382,7 @@ def create_app(state: MockState) -> FastAPI:
         state.sources["local_compute"] += max(0, len(prompt) - local_hit - rec["pulled_tokens"])
 
         out = gen_tokens(prompt, max_tokens)
-        exports = state.role == "consumer" and (
-            (kv_in and (kv_in.get("do_remote_prefill") or kv_in.get("do_remote_decode")))
-            or (not kv_in and fabric is not None and fabric.direct_returns_handle)
-        )
+        exports = state.role == "consumer" and (bool(kv_in) or (fabric is not None and fabric.direct_returns_handle))
 
         def publish_decode_handle() -> dict[str, Any]:
             n_blocks = (len(prompt) + len(out) + block - 1) // block
@@ -395,9 +392,11 @@ def create_app(state: MockState) -> FastAPI:
                 expiry = time.monotonic() + 480
                 state.held[req_id] = n_blocks
 
+            # NIXL classifies the request as P if this input flag is set.
+            as_prefill = bool(kv_in and kv_in.get("do_remote_decode"))
             lease = {
-                "do_remote_prefill": False,
-                "do_remote_decode": True,
+                "do_remote_prefill": as_prefill,
+                "do_remote_decode": not as_prefill,
                 "remote_block_ids": [list(range(n_blocks))],
                 "remote_engine_id": state.engine_id,
                 "remote_request_id": req_id,

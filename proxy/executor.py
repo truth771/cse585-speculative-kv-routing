@@ -54,7 +54,7 @@ async def _sse_lines(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
 
 
 def fresh_remote_decode_params() -> dict[str, Any]:
-    """Return the placeholder that requests a fresh KV export."""
+    """Request a P export for a subsequent decode on D."""
     return {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -63,6 +63,12 @@ def fresh_remote_decode_params() -> dict[str, Any]:
         "remote_host": None,
         "remote_port": None,
     }
+
+
+def inline_decode_export_params() -> dict[str, bool]:
+    """Enable a D lease without requesting a transfer for the current turn."""
+    # NIXL skips export for empty params and treats do_remote_decode=True as P.
+    return {"do_remote_decode": False, "do_remote_prefill": False}
 
 
 def handle_tokens(handle: dict[str, Any], block_size: int) -> int:
