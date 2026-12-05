@@ -214,7 +214,7 @@ def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
         cost.Resume(turn.append_tokens, turn.prefix_tokens, 4, spec.X_EVAL_TOKENS),
         prefix_transfer_s=launch_work.transfer_s,
     )
-    transfer_weight = 4 * spec.SPEC_WASTE_SLOWDOWN + spec.SPEC_LINK_UTILIZATION
+    transfer_weight = 4 * spec.SPEC_WASTE.transfer_slowdown + spec.SPEC_WASTE.link_utilization
 
     assert row["handle_tokens"] == 0
     assert row["recompute_tokens"] == output_tokens

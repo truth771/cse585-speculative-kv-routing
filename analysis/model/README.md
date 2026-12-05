@@ -29,12 +29,14 @@ defines its format.
 
 `calibrate` fits the cost parameters to one machine's microbenchmarks and
 checks them on held-out points. `MICRO_DIR` holds the `prefill/`,
-`interference/`, `resume/`, `resume_recompute/` and `transfer/` CSV folders
-written by `bench.micro`. The result is a JSON file with the fitted
-parameters, fit errors and checks.
+`interference/`, `transfer/`, `transfer_victims/` and `resume*/` CSV folders
+written by `bench.micro`. The transfer fit uses at least two unloaded
+sizes. The result contains the fitted parameters, staging-waste assumptions,
+fit errors and checks.
 
 ```bash
 uv run python -m analysis.model.calibrate MICRO_DIR --out PARAMS.json
+uv run python -m analysis.model.thresholds --calibration PARAMS.json --thresholds TABLE.yaml
 ```
 
 [Plan 01 section 4](../../plan/01_math_model.md#4-validation-against-measurements)

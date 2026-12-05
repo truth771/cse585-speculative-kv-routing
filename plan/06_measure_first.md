@@ -11,36 +11,17 @@ The [results folder](../results/measure-first-2026-12-05/README.md) holds the da
 | Result | Data |
 |---|---|
 | Trace characterization | [predictor/](../results/measure-first-2026-12-05/predictor/) |
-| Predictor accuracy on held-out halves | [predictor/report_summary.json](../results/measure-first-2026-12-05/predictor/report_summary.json) |
-| Spec-model replay of held-out traces | [model/gap_summary.csv](../results/measure-first-2026-12-05/model/gap_summary.csv) |
-| A100 pre-flight and calibration sweeps | [a100/](../results/measure-first-2026-12-05/a100/) |
-| Calibrated parameters and replay | [model/a100_calibration.json](../results/measure-first-2026-12-05/model/a100_calibration.json), [model/gap_calibrated.csv](../results/measure-first-2026-12-05/model/gap_calibrated.csv) |
+| Calibrated predictor accuracy, 25% training | [Predictor summary](../results/measure-first-2026-12-05/predictor/report_split25_a100_summary.json) |
+| A100 pre-flight and calibration sweeps | [A100 measurements](../results/measure-first-2026-12-05/a100/) |
+| Calibrated parameters and replay | [Parameters](../results/measure-first-2026-12-05/model/a100_calibration_v2.json), [routing table](../results/measure-first-2026-12-05/model/thresholds_a100.yaml), [replay CSV](../results/measure-first-2026-12-05/model/gap_calibrated_v2_split25.csv) |
 
-Findings:
-
-- Long appends are 6% of SWE-bench turns and 15% of BrowseComp-Plus turns but 65% and 96% of appended tokens. Median tool wait is 0.15 s overall and 0.5 s to 1.3 s for long turns.
-- Every accepted capture run combines into 100 distinct sessions per workload. With 25% training, 75 SWE-bench and 77 BrowseComp-Plus sessions remain for evaluation and replay. Against the 50% split on the same sessions, BrowseComp-Plus precision and recall stay above 0.9, and SWE-bench keeps its precision of about 0.33 while recall at b = 8 falls from 0.53 to 0.32.
-- At b = 16 the SWE-bench predictor stages no turn under either split. Long outputs concentrate in `export`, `pip`, `grep`, `cat` and `ls`, whose long-output shares stay below 30%, while the staging condition requires `p_long` above 0.43. That threshold comes from the uncalibrated staging-waste coefficients.
-- In the spec-model replay of 5,257 held-out turns, routing long appends wins on every setup. Reactive beats `decode_inline` by 21% to 82% and `upstream_offload` by 21% to 51%.
-- Staging adds 4% to 11% over reactive on SWE-bench and under 1% on BrowseComp-Plus at the spec setups. BrowseComp-Plus keeps P nearly current because long `get_document` turns are frequent.
-- On SWE-bench, short turns stay on D, so a long resume finds P missing about 15k tokens with no valid handle. P recomputes them, so staging's gain depends on P's recompute time against the tool wait. Link speed matters little.
+The 25% training split leaves 75 SWE-bench and 77 BrowseComp-Plus sessions for evaluation. Of these, 73 per workload have tool turns and contribute to the model replay. At the same spec thresholds, reducing training from 50% to 25% kept SWE-bench precision near 0.33 but reduced recall from 0.53 to 0.32 at b = 8. BrowseComp-Plus precision and recall stayed at 0.9 or higher. The larger held-out set is used for the calibrated comparison.
 
 ## Platform
 
 - **Hardware.** 2x A100 SXM4 80 GB on RunPod Secure Cloud. NVLink joins the GPUs, so KV moves without PCIe peer-to-peer.
 - **Pre-flight.** Every pod must show `NV#` between its two GPUs in `nvidia-smi topo -m` and pass the data-checked link probe in both directions before any worker starts. Otherwise terminate the pod.
 - **Storage.** Run with `paths.hf_home` on the container disk. Copy results off the pod after each sweep.
-
-## Spec-model result
-
-At the spec parameters, giving every `D` turn a handle beats staging on every fast-link setup, and staging adds little on top:
-
-| SWE-bench, b = 16 | `predictive` over `reactive` | `reactive` with handles over `reactive` | `predictive` over `reactive`, both with handles |
-|---|---|---|---|
-| 1.7B, A100 SXM | 11.1% | 14.3% | 0.1% |
-| 8B, H100 RDMA | 4.5% | 5.2% | 0.1% |
-
-The model does not charge `D` for holding handle blocks, so this favors the variant. The calibration sweeps therefore measure a pulled missing prefix against a recomputed one under the same load, and the calibrated replay reports both policies.
 
 ## Calibration sweeps
 
@@ -51,11 +32,12 @@ All points use `--env runpod` with 5 repeats unless noted. The [microbenchmark g
 | `resume` | b = 16, append in {1k, 4k}, every route, at (`m_h` = 1k, `m_r` in {4k, 16k}) and (`m_h` = 8k, `m_r` = 0) | Hidden recompute time (staged versus unstaged), the pulled-prefix cost that the handle variant pays, inline TTFT, and victim gaps under the same load |
 | `interference` | b = 16, append in {4k, 8k, 16k} | Inline victim slowdown for SWE-sized long appends |
 | `prefill` | Full grid | P's achieved prefill throughput and attention term |
-| `transfer` | Full grid, 10 repeats | Link cost for the handle variant and offload resumes |
+| `transfer` | 64 tokens, 10 repeats. 4k, 16k and 39k, 3 repeats each. Both directions. | Fixed cost and effective rate of a whole transfer request with D unloaded |
+| `transfer --victims` | 8k and 32k, b = 16, both directions, 3 repeats | Decode slowdown during pulls and pushes |
 
 ## A100 measurements
 
-Resume TTFT medians at b = 16, with ranges where they matter:
+The following resume TTFT medians use b = 16.
 
 | Missing prefix | Append | `inline` | `pull_on_return` (unstaged) | Staged | Staged warm-up |
 |---|---|---|---|---|---|
@@ -63,11 +45,11 @@ Resume TTFT medians at b = 16, with ranges where they matter:
 | 4k recomputed | 1k | 74 ms | 274 ms | 145 ms (`recompute`) | 153 ms |
 | 4k recomputed | 4k | 188 ms | 394 ms | 323 ms (`recompute`) | 160 ms |
 | 16k recomputed | 1k | 130 ms | 771 ms | 255 ms (`recompute`) | 598 ms |
-| 16k recomputed | 4k | 299 ms | 969 ms | Not run | 598 ms |
+| 16k recomputed | 4k | 299 ms | 969 ms | 421 ms (`recompute`) | 601 ms |
 
-Every staged run had its prefix ready before the tool returned, and P reused it. Recomputing 8k took 239 ms against 77 ms to pull it.
+Every staged run had its prefix ready before the tool returned, and P reused it. The 16k/4k staged median pools six repeats across two sweeps. The three repeats in the supplemental sweep had a median of 378 ms. Recomputing 8k took 239 ms, and pulling it took 77 ms.
 
-Inline interference at b = 16, with a no-append decode gap of 8.7 ms:
+The no-append decode gap for the b = 16 interference sweep was 8.7 ms.
 
 | Append | Append TTFT | Victim token gap |
 |---|---|---|
@@ -75,58 +57,48 @@ Inline interference at b = 16, with a no-append decode gap of 8.7 ms:
 | 8k | 277 ms | 28.3 ms |
 | 16k | 630 ms | 42 ms |
 
+At b = 16, the 8k and 32k D-to-P transfers had median victim gaps of 8.6 and 9.1 ms. The corresponding P-to-D gaps were 9.3 and 28.2 ms. The median raw NIXL copy for 32k under load took 271 to 343 ms across directions.
+
 ## Calibrated model
 
-`analysis/model/calibrate.py` fits these A100 parameters:
+The pooled unloaded transfer fit gives 40.5 ms per request plus 59.5 GB/s. It uses all repeats at 64, 4k, 16k and 39k tokens in both directions, including high-latency first repeats. The fitted offload round trip is 33.5 ms, iteration overhead is 2.25 ms, effective memory bandwidth is 1.92 TB/s, and P compute efficiency is 0.63.
 
-- `eta_p` 0.63.
-- Iteration overhead 2.25 ms.
-- Effective memory bandwidth 1.9 TB/s.
-- Link 12.4 GB/s with 0.9 ms per transfer.
-- Offload round trip 64 ms.
+The staging-waste model uses a 2.1% decode slowdown for D-to-P pulls. It reports the measured 3.2× victim gap for large P-to-D pushes separately. The replay omits push interference and uses the unloaded transfer fit at both loads. Link and P utilization remain assumptions, and the model omits D's extra KV residency for handles.
 
-The link rate comes from one 8k pull that includes request time, so it is unresolved.
+The predictor evaluation uses each workload's training history. These are the scores for the 8k pull scenario.
 
-Held-out unstaged offload costs fall within -9% to +20%. Staged recompute warm-ups run 15% to 29% longer than modeled because of client request time. The replay delays every warm-up launch by 50 ms.
+| Workload | b | Long turns | Precision | Recall |
+|---|---:|---:|---:|---:|
+| SWE-bench | 4 | 92 | 0.00 | 0.00 |
+| SWE-bench | 8 | 186 | 0.22 | 0.22 |
+| SWE-bench | 16 | 148 | 0.05 | 0.03 |
+| BrowseComp-Plus | 4 | 314 | 0.93 | 1.00 |
+| BrowseComp-Plus | 8 | 314 | 0.93 | 1.00 |
+| BrowseComp-Plus | 16 | 314 | 0.94 | 0.97 |
 
-Calibrated replay of the held-out turns, gain over `reactive` in total resume and victim cost:
+The offline cost replay learns online from the held-out turns and uses the prefix state at each resume. Its long-turn counts can differ from the fixed pull scenario above. The replay charges a 50 ms launch delay and reports the reduction in total resume and victim cost relative to reactive.
 
-| Workload, b = 16 | `predictive` | `reactive` with handles | `predictive` with handles over `reactive` with handles |
-|---|---|---|---|
-| SWE-bench, link 12.4 GB/s | 4.6% | 2.8% | 2.3% |
-| SWE-bench, link 25 GB/s | 4.8% | 6.3% | 1.5% |
-| BrowseComp-Plus, link 12.4 GB/s | 26.9% | 28.0% | 0.5% |
-| BrowseComp-Plus, link 25 GB/s | 0.7% | 0.6% | 0.3% |
+| Workload | b | Predictive | Always stage | Oracle | Reactive + handles | Predictive + handles | Always stage + handles | Oracle + handles |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SWE-bench | 4 | 0.0% | -10.9% | 4.9% | 3.8% | 4.2% | -17.0% | 6.6% |
+| SWE-bench | 16 | 0.0% | -1.0% | 5.5% | 4.8% | 5.9% | -37.5% | 8.8% |
+| BrowseComp-Plus | 4 | 15.3% | 13.4% | 17.3% | 9.9% | 16.6% | 9.8% | 17.3% |
+| BrowseComp-Plus | 16 | 6.5% | 4.0% | 7.2% | -0.3% | 6.2% | -14.5% | 7.2% |
 
-Routing long appends beats `upstream_offload` by 46% to 81% at every point. On SWE-bench, staging's gain is about 0.2 s per session. The BrowseComp-Plus staging and handle gains depend on the link rate. Between 12.4 and 25 GB/s, `reactive` switches long BrowseComp-Plus appends between D and P, which changes the prefix P is missing.
+Across these four points, reactive routing reduces modeled cost by 63% to 87% versus always offloading and by 9% to 63% versus always running inline.
 
 ## Handle-on-every-turn variant
 
 A direct `D` request can return a handle covering the whole context when it carries placeholder transfer parameters ([vLLM 0.34 behavior](03_policies.md#d-handle-ownership)). With such handles, a long resume's missing prefix becomes a pull instead of a recompute. This strengthens `reactive` and shrinks staging's gain, at the cost of D holding blocks for each turn until the handle is used or expires. The model replay reports policies with and without this variant through `gap.replay(..., inline_handles=True)` in `analysis/model/gap.py`.
 
-## Decision gate for step 4
+## Decision gate
 
-Run the end-to-end replay only if both hold:
-
-1. At the `resume` points, staged offload beats unstaged offload by more than the spread across repeats. This holds at every measured cell.
-2. The calibrated replay predicts that `predictive` beats `reactive` on SWE-bench by a clear margin, and that the margin survives the handle-on-every-turn variant of reactive. If only the handle variant wins, step 4 compares `reactive` with and without handles instead. This awaits the measured link rate.
-
-Otherwise report the calibrated model result, the measurements, and the conditions under which staging would pay.
+1. The [hardware staging gate](04_benchmarking.md#g5-staging-gain) passes in recompute mode. At b = 16, staging the missing 16k prefix before a 4k append reduced median resume TTFT by 548 ms across the pooled repeats. The repeat standard deviation used by the gate was 51 ms. No measured pull cell met the calibrated offload cutoff.
+2. BrowseComp-Plus passes the model criterion for predictive staging. It beats reactive both with and without handles. SWE-bench fails that criterion. Reactive with handles reduces modeled cost by 3.8% to 4.8%, so the SWE-bench comparison should measure the benefit and residency cost of handles.
 
 ## Next steps
 
-In order. Each step states what it decides.
-
-1. **Promote the replay drivers into `analysis/model/` with tests.** The trace export, the spec replay across setups and the calibrated replay are archived in `results/measure-first-2026-12-05/scripts/`. Rewrite them as a tested module that regenerates every replay number from `model/eval_turns.json`.
-2. **Measure the vLLM KV transfer rate and its effect on D's decodes on the A100.** Use one short pod with the pre-flight above. Run `bench.micro transfer` at 4k, 16k and 39k tokens in both directions, `transfer --victims` at b = 16, and the 16k-recompute, 4k-append staged `resume` cell, each with 3 repeats. The link rate decides the BrowseComp-Plus outcome, which swings from 27% to under 1% between 12.4 and 25 GB/s. The transfer slowdown sets the staging-waste coefficient behind the SWE-bench threshold.
-3. **Fit the transfer slowdown in `calibrate.py`** from the victim gaps during transfers, so the staging condition uses measured waste. Then rerun the predictor evaluation with the calibrated table.
-4. **Evaluate finer SWE-bench command keys offline** if SWE-bench still stages nothing at b = 16. Candidates are `pip install`, `grep -r`, `ls -R` and the command after `export ... &&`. These use command arguments, which [plan 03](03_policies.md#category-key) currently excludes, so adopt them only with the project team's agreement.
-5. **Recalibrate and rerun the replay** on the 25% split's held-out sessions with the measured parameters, then apply the [decision gate](#decision-gate-for-step-4). No GPU.
-6. **If the gate passes, build the load harness and run the end-to-end replay** on one A100 pod. Every held-out session arrives once on a Poisson schedule at a rate confirmed to hold about 16 decodes on D, with no background copies, so the online predictor never sees a session twice. The run fails automatically if decode load drifts, queues grow, or D preempts. Compare `decode_inline`, `reactive` and `predictive` on SWE-bench at least, and add `reactive` with handles after the proxy implements them (step 7).
-7. **If handles stay competitive, implement them in the proxy.** Direct `D` requests carry placeholder transfer parameters so D returns a handle every turn. Measure D's extra KV held by these handles under load, which the model does not charge.
-8. **Write up.** Lead with the routing result, which holds at every setup. Report staging and handles as conditional gains with the measured terms behind them. State the caveats: synthetic token content at real lengths, fast local tools with short waits, the 1.7B model, and NVLink between the GPUs.
-
-Smaller follow-ups:
-
-- Add a unit test for `calibrate.py` with a synthetic CSV whose parameters it must recover.
-- Shorten the `resume` microbenchmark's wait for prefix-cache resets between repeats, about 30 s per repeat, before any larger sweep.
+1. Build and test the [sustained-load harness](04_benchmarking.md#load-design) locally. Check single replay per held-out session, paired arrival schedules, and automatic detection of load drift, queue growth, and D preemption.
+2. On one A100 pair, pilot BrowseComp-Plus near b = 16 under the baseline. At the same offered load, compare `decode_inline`, `reactive` and `predictive`. Measure paired resume TTFT, victim gaps, session completion time, P queueing and KV occupancy. If pull-mode staging dominates, add a matched pull cell at a qualifying append size to establish hardware coverage.
+3. Implement and validate D handles on inline turns before the SWE-bench comparison. Compare `reactive` with and without handles at matched load and record D KV residency and preemptions. Keep finer command categories as a separate offline experiment if the project expands the [predictor feature scope](03_policies.md#category-key).
+4. Lead the write-up with reactive routing. Report staging and handles by workload, along with the model's transfer and residency limitations and the use of synthetic token content at real lengths.

@@ -1,0 +1,217 @@
+{
+  "label": "a100",
+  "parameters": {
+    "model": {
+      "parameters": 1720574976,
+      "layers": 28,
+      "query_heads": 16,
+      "kv_heads": 8,
+      "head_dim": 128,
+      "element_bytes": 2
+    },
+    "peak_flops_per_s": 312000000000000.0,
+    "memory_bytes_per_s": 1919402115831.5408,
+    "link_bytes_per_s": 59492280660.783806,
+    "overhead_s": 0.0022500000000000003,
+    "round_trip_s": 0.033539055792875076,
+    "budget_tokens": 2048,
+    "context_limit_tokens": 40960,
+    "block_tokens": 16,
+    "recompute_threshold_tokens": 64,
+    "p_capacity_tokens": 626624,
+    "eta_p": 0.63,
+    "eta_d": 0.98,
+    "transfer_overhead_s": 0.04050592260486369,
+    "transfer_slowdown": 0.0,
+    "queue_s": 0.0
+  },
+  "waste": {
+    "transfer_slowdown": 0.02059252173857662,
+    "link_utilization": 0.02,
+    "utilization": 0.2,
+    "service_cv": 1.0
+  },
+  "fit": {
+    "push_slowdown_by_tokens": {
+      "8192": 0.06832557789974891,
+      "32768": 2.243139177244981
+    },
+    "prefill_rms": 0.10538129755150281,
+    "prefill_request_s": 0.008900944817925742,
+    "victim_gap_rms": 0.10540981069697135,
+    "round_trip_pairs": [
+      {
+        "cell": [
+          8192,
+          0,
+          1024
+        ],
+        "route": "staged/pull",
+        "measured_gap_s": 0.09302878379821777,
+        "model_gap_s": 0.06163060763638518
+      },
+      {
+        "cell": [
+          8192,
+          0,
+          1024
+        ],
+        "route": "staged/recompute",
+        "measured_gap_s": 0.09731054306030273,
+        "model_gap_s": 0.06163060763638518
+      },
+      {
+        "cell": [
+          1024,
+          16384,
+          4096
+        ],
+        "route": "staged/recompute",
+        "measured_gap_s": 0.1217191219329834,
+        "model_gap_s": 0.10771784297343667
+      },
+      {
+        "cell": [
+          1024,
+          4096,
+          1024
+        ],
+        "route": "staged/recompute",
+        "measured_gap_s": 0.07137823104858398,
+        "model_gap_s": 0.060167147057778106
+      },
+      {
+        "cell": [
+          1024,
+          4096,
+          4096
+        ],
+        "route": "staged/recompute",
+        "measured_gap_s": 0.13456249237060547,
+        "model_gap_s": 0.08644621770554903
+      },
+      {
+        "cell": [
+          1024,
+          16384,
+          1024
+        ],
+        "route": "staged/recompute",
+        "measured_gap_s": 0.12514710426330566,
+        "model_gap_s": 0.06614553920868363
+      }
+    ]
+  },
+  "checks": [
+    {
+      "check": "recompute warm-up",
+      "cell": [
+        1024,
+        4096,
+        1024
+      ],
+      "model_s": 0.11357301383736265,
+      "measured_s": 0.15265130996704102,
+      "error": -0.25599712271133324
+    },
+    {
+      "check": "unstaged offload - inline",
+      "cell": [
+        1024,
+        4096,
+        1024
+      ],
+      "model_s": 0.23174026283699184,
+      "measured_s": 0.1997995376586914,
+      "error": 0.15986385930914082
+    },
+    {
+      "check": "recompute warm-up",
+      "cell": [
+        1024,
+        4096,
+        4096
+      ],
+      "model_s": 0.11357301383736265,
+      "measured_s": 0.15982341766357422,
+      "error": -0.28938439999805243
+    },
+    {
+      "check": "unstaged offload - inline",
+      "cell": [
+        1024,
+        4096,
+        4096
+      ],
+      "model_s": 0.2580193334847627,
+      "measured_s": 0.20519685745239258,
+      "error": 0.25742341616818076
+    },
+    {
+      "check": "recompute warm-up",
+      "cell": [
+        1024,
+        16384,
+        1024
+      ],
+      "model_s": 0.5055530001777778,
+      "measured_s": 0.5981388092041016,
+      "error": -0.15478983741168828
+    },
+    {
+      "check": "unstaged offload - inline",
+      "cell": [
+        1024,
+        16384,
+        1024
+      ],
+      "model_s": 0.629515145111941,
+      "measured_s": 0.6409475803375244,
+      "error": -0.017836771018876596
+    },
+    {
+      "check": "recompute warm-up",
+      "cell": [
+        1024,
+        16384,
+        4096
+      ],
+      "model_s": 0.5055530001777778,
+      "measured_s": 0.6005315780639648,
+      "error": -0.1581575080404356
+    },
+    {
+      "check": "unstaged offload - inline",
+      "cell": [
+        1024,
+        16384,
+        4096
+      ],
+      "model_s": 0.6710874488766939,
+      "measured_s": 0.6699345111846924,
+      "error": 0.001720970740800798
+    },
+    {
+      "check": "recompute warm-up",
+      "cell": [
+        8192,
+        0,
+        1024
+      ],
+      "model_s": 0.19218447743947906,
+      "measured_s": 0.23918581008911133,
+      "error": -0.1965055227654241
+    },
+    {
+      "check": "unstaged offload - inline",
+      "cell": [
+        8192,
+        0,
+        1024
+      ],
+      "model_s": 0.15146602804720416,
+      "measured_s": 0.18654608726501465,
+      "error": -0.18805036188174984
+    }
+  ]
+}

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from analysis.model.cost import Model, Parameters, waste_coefficients
@@ -20,19 +20,35 @@ X_EVAL_TOKENS = 16_384
 LOADS = (4, 16)
 EXPERIMENT_POINT = "Qwen3-1.7B / A100 SXM"
 
-SPEC_UTILIZATION = 0.2
-SPEC_WASTE_SLOWDOWN = 0.046
-SPEC_LINK_UTILIZATION = 0.02
-SPEC_SERVICE_CV = 1.0
+
+@dataclass(frozen=True)
+class WasteAssumptions:
+    """Load assumptions that price wasted staging work.
+
+    Attributes:
+        transfer_slowdown: Fractional slowdown of D's decodes while a staging pull reads D, in [0, 1].
+        link_utilization: Link utilization from critical-path transfers that staged bytes delay.
+        utilization: P utilization in the M/G/1 queueing term.
+        service_cv: Coefficient of variation of P's service time.
+    """
+
+    transfer_slowdown: float
+    link_utilization: float
+    utilization: float
+    service_cv: float
+
+
+SPEC_WASTE = WasteAssumptions(transfer_slowdown=0.046, link_utilization=0.02, utilization=0.2, service_cv=1.0)
 
 SPEC_HANDLE_TTL_S = 450.0
 
 
-def staging_waste_coefficients(victims: int) -> tuple[float, float]:
-    """Price wasted staging under the reference load assumptions.
+def staging_waste_coefficients(victims: int, waste: WasteAssumptions = SPEC_WASTE) -> tuple[float, float]:
+    """Price wasted staging under load assumptions.
 
     Args:
         victims: Nonnegative integer count of other decodes on D.
+        waste: Load assumptions; the spec values by default.
 
     Returns:
         Transfer and recompute weights, in objective seconds per second of work.
@@ -40,7 +56,9 @@ def staging_waste_coefficients(victims: int) -> tuple[float, float]:
     Raises:
         ValueError: If the victim count is not a nonnegative integer.
     """
-    return waste_coefficients(victims, SPEC_WASTE_SLOWDOWN, SPEC_LINK_UTILIZATION, SPEC_UTILIZATION, SPEC_SERVICE_CV)
+    return waste_coefficients(
+        victims, waste.transfer_slowdown, waste.link_utilization, waste.utilization, waste.service_cv
+    )
 
 
 def _positive_dimension(config: dict[str, object], name: str) -> int:

@@ -38,7 +38,7 @@ from analysis.model.tracelab import ReplayWindow, ToolResume
 
 EXPORT_MAX_MODEL_LEN = 40960
 WINDOW_START_S = 1_000_000.0
-HANDLE_POLICIES = ("reactive", "predictive", "oracle")
+HANDLE_POLICIES = ("reactive", "predictive", "stage_always", "oracle")
 SUMMARY_COLUMNS = (
     "cost_s",
     "resume_s",
@@ -192,6 +192,7 @@ def replay_policies(
     *,
     prediction_s: float = 0.0,
     handle_variants: Sequence[str] = HANDLE_POLICIES,
+    waste: spec.WasteAssumptions = spec.SPEC_WASTE,
 ) -> list[dict[str, Any]]:
     """Replay windows under each policy and summarize each run in one row.
 
@@ -203,6 +204,7 @@ def replay_policies(
         prediction_s: Launch delay of predicted warm-ups, in seconds.
         handle_variants: Policies to also run with ``inline_handles``. Their
             rows are named ``<policy>+handles``.
+        waste: Load assumptions that price wasted staging.
 
     Returns:
         One row per run with the ``policy`` name and ``SUMMARY_COLUMNS``.
@@ -210,7 +212,7 @@ def replay_policies(
     runs = [(name, False) for name in policies] + [(name, True) for name in handle_variants]
     rows = []
     for name, handles in runs:
-        df = gap.replay(p, windows, b, name, prediction_s=prediction_s, inline_handles=handles)
+        df = gap.replay(p, windows, b, name, prediction_s=prediction_s, inline_handles=handles, waste=waste)
         long = df[df["long"]]
         rows.append(
             {
@@ -228,26 +230,30 @@ def replay_policies(
     return rows
 
 
-def setups(params_path: Path | None, link_gbps: Sequence[float]) -> dict[str, cost.Parameters]:
-    """Return the named serving points to replay.
+Setup = tuple[cost.Parameters, spec.WasteAssumptions]
+
+
+def setups(params_path: Path | None, link_gbps: Sequence[float]) -> dict[str, Setup]:
+    """Return the named serving points to replay, each with its staging-waste assumptions.
 
     Args:
         params_path: Calibration JSON, or ``None`` for the spec comparison points.
         link_gbps: With a calibration, extra variants with this link rate in GB/s.
     """
     if params_path is None:
-        return spec.comparison_points(spec.spec_parameters())
+        return {name: (p, spec.SPEC_WASTE) for name, p in spec.comparison_points(spec.spec_parameters()).items()}
 
-    calibrated = calibrate.parameters_from(json.loads(params_path.read_text()))
-    points = {"calibrated": calibrated}
+    result = json.loads(params_path.read_text())
+    calibrated, waste = calibrate.parameters_from(result), calibrate.waste_from(result)
+    points = {"calibrated": (calibrated, waste)}
     for gbps in link_gbps:
-        points[f"calibrated, link {gbps:g} GB/s"] = replace(calibrated, link_bytes_per_s=gbps * 1e9)
+        points[f"calibrated, link {gbps:g} GB/s"] = (replace(calibrated, link_bytes_per_s=gbps * 1e9), waste)
     return points
 
 
 def run(
     sessions: list[dict[str, Any]],
-    points: dict[str, cost.Parameters],
+    points: dict[str, Setup],
     wait_scales: Sequence[float],
     victims: Sequence[int],
     prediction_s: float,
@@ -255,7 +261,7 @@ def run(
     """Replay every setup, benchmark, wait scale and victim count."""
     benchmarks = list(dict.fromkeys(s["benchmark"] for s in sessions))
     rows = []
-    for setup, p in points.items():
+    for setup, (p, waste) in points.items():
         for benchmark in benchmarks:
             for scale in wait_scales:
                 benchmark_windows = windows(sessions, benchmark, scale)
@@ -263,7 +269,7 @@ def run(
                     continue
                 for b in victims:
                     key = {"setup": setup, "benchmark": benchmark, "wait_scale": scale, "b": b}
-                    for row in replay_policies(p, benchmark_windows, b, prediction_s=prediction_s):
+                    for row in replay_policies(p, benchmark_windows, b, prediction_s=prediction_s, waste=waste):
                         rows.append({**key, **row})
     return pd.DataFrame(rows, columns=[*KEY_COLUMNS, *SUMMARY_COLUMNS])
 

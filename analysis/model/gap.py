@@ -240,6 +240,7 @@ class _Replay:
         force_recompute: bool,
         threshold_tokens: int | None,
         inline_handles: bool = False,
+        waste: spec.WasteAssumptions = spec.SPEC_WASTE,
     ) -> None:
         self.p = p
         self.inline_handles = inline_handles
@@ -254,7 +255,7 @@ class _Replay:
         self.order = count()
         self.rows: list[_Row] = []
 
-        self.waste_weights = spec.staging_waste_coefficients(b)
+        self.waste_weights = spec.staging_waste_coefficients(b, waste)
         self.history: dict[str, _History] = {}
         self.threshold_tokens = threshold_tokens
 
@@ -615,6 +616,7 @@ def replay(
     prediction_s: float = 0.0,
     force_recompute: bool = False,
     inline_handles: bool = False,
+    waste: spec.WasteAssumptions = spec.SPEC_WASTE,
 ) -> pd.DataFrame:
     """Replay append-only windows and return one cost and loss breakdown per resume.
 
@@ -648,6 +650,7 @@ def replay(
             parameters does. Long resumes can then pull the prefix P lacks
             instead of recomputing it. The model does not charge D for holding
             these blocks.
+        waste: Load assumptions that price wasted staging.
 
     Returns:
         Rows in modeled return order, with source-ranked window and turn indices,
@@ -683,7 +686,9 @@ def replay(
         raise ValueError("inline_handles must be a boolean")
     _validate_windows(p, windows)
 
-    return _run_replay(p, windows, b, policy, prediction_s, force_recompute, _reference_threshold(p, b), inline_handles)
+    return _run_replay(
+        p, windows, b, policy, prediction_s, force_recompute, _reference_threshold(p, b), inline_handles, waste
+    )
 
 
 def _run_replay(
@@ -695,8 +700,9 @@ def _run_replay(
     force_recompute: bool,
     threshold_tokens: int | None,
     inline_handles: bool = False,
+    waste: spec.WasteAssumptions = spec.SPEC_WASTE,
 ) -> pd.DataFrame:
-    engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens, inline_handles)
+    engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens, inline_handles, waste)
     ranked_windows = sorted(windows, key=lambda window: (window.source_order is None, window.source_order))
     starts = [
         _event_ticks(window.start_s) if window.start_us is None else window.start_us * _TICKS_PER_MICROSECOND

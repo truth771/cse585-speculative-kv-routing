@@ -94,16 +94,24 @@ class RoutingTable(TypedDict):
     by_b: list[LoadRow]
 
 
-def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable:
-    """Build the routing table for the pinned, uncalibrated serving setup.
+def build_routing_table(
+    p: cost.Parameters,
+    model_revision: str,
+    *,
+    params: str = "spec",
+    waste: spec.WasteAssumptions = spec.SPEC_WASTE,
+) -> RoutingTable:
+    """Build the routing table for the pinned serving setup.
 
-    The spec cost assumes zero D transfer slowdown, so exposed prefix time in
+    The routing grid assumes zero D transfer slowdown, so exposed prefix time in
     seconds is also the added objective cost. Staging waste uses separate load
     assumptions about P and link utilization.
 
     Args:
         p: Validated parameters for the pinned serving point.
         model_revision: Revision from the same model snapshot.
+        params: Source label of ``p``, such as ``spec`` or a calibrated machine label.
+        waste: Load assumptions that price wasted staging.
 
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
@@ -118,7 +126,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
     if not 0 < x < limit or cost.max_append_tokens(p, x) < 1:
         raise ValueError("the spec evaluation prefix must leave room for an append and its first output token")
     if p.transfer_slowdown != 0:
-        raise ValueError("the spec routing grid requires zero transfer slowdown")
+        raise ValueError("the routing grid requires zero transfer slowdown")
 
     rc0, rc1 = cost.recompute_fit(p)
     # The proxy prices each missing token as a transfer or a linear-fit
@@ -138,7 +146,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
 
     by_b: list[LoadRow] = []
     for victims in ROUTING_LOADS:
-        cw_x, cw_rc = spec.staging_waste_coefficients(victims)
+        cw_x, cw_rc = spec.staging_waste_coefficients(victims, waste)
         crossings = exact_thresholds(p, victims, x, x, grid)
         by_b.append(
             {
@@ -151,7 +159,7 @@ def build_routing_table(p: cost.Parameters, model_revision: str) -> RoutingTable
 
     return {
         "objective": "completion_time",
-        "params": "spec",
+        "params": params,
         "model_revision": model_revision,
         "x_eval_tokens": x,
         "transfer": {

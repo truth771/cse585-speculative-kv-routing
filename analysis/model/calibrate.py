@@ -1,17 +1,27 @@
 """Fit the cost model to one machine's microbenchmarks and check it on held-out points.
 
-The fit uses three sweeps, each for the terms it isolates:
+The prefill and interference sweeps fit compute and decode costs.
 
 - ``prefill``: P's compute efficiency ``eta_p`` and the per-iteration overhead,
   from server-side TTFT, which excludes client and HTTP time.
 - ``interference``: D's effective memory bandwidth from the no-append control
   gaps, then D's mixed-batch efficiency ``eta_d`` from victim gaps during
   inline appends.
-- ``resume``: the offload round trip. It is fitted to the measured TTFT
-  difference between offload with a ready prefix and inline on the same cell,
-  so client request time, which both routes pay, cancels.
-- ``resume`` and ``transfer``: the link rate from the staged pull warm-up, and
-  the transfer overhead from the smallest ``transfer`` point.
+
+The remaining sweeps fit offload and staging costs.
+
+- ``resume``: the offload round trip, fitted to the TTFT gap between offload
+  with a ready prefix and inline on the same cell. Client time cancels.
+- ``transfer``: the per-transfer overhead and effective link rate, from a
+  linear fit of whole-request transfer time (``phase_s``) against bytes at
+  b = 0. The request includes the handshake, which dominates small transfers.
+- ``transfer_victims``: the fractional slowdown of D's decodes while P pulls
+  from D, which prices wasted staging pulls. Pushes from P to D are reported
+  but not modeled: the cost model has one slowdown, capped at 1, and a 32k
+  push under load can exceed it.
+
+Link and P utilization in the staging waste stay at the spec assumptions until
+a loaded end-to-end run measures them.
 
 Held-out checks compare predicted and measured staged recompute warm-ups and
 unstaged offload TTFT, again as differences from inline where client time
@@ -45,14 +55,15 @@ Cells = dict[tuple[int, int, int, int], dict[str, list[dict[str, str]]]]
 
 @dataclass(frozen=True)
 class Hardware:
-    """Spec-sheet peaks for one GPU and the KV capacity the workers reported."""
+    """Spec-sheet peaks for one GPU, the KV capacity the workers reported, and the table label."""
 
+    label: str
     peak_flops_per_s: float
     memory_bytes_per_s: float
     p_capacity_tokens: int
 
 
-A100_SXM_80GB = Hardware(312e12, 2.039e12, 626_624)
+A100_SXM_80GB = Hardware("a100", 312e12, 2.039e12, 626_624)
 
 
 def _rows(path: Path) -> list[dict[str, str]]:
@@ -131,14 +142,39 @@ def fit_decode(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, f
     return memory_bytes_per_s, best[0], best[1]
 
 
-def fit_link(p: cost.Parameters, resume: list[dict[str, str]], transfer: list[dict[str, str]]) -> tuple[float, float]:
-    """Return ``(transfer_overhead_s, link_bytes_per_s)`` from the smallest transfer and the 8k staged pull."""
-    smallest = min(int(float(r["n_tokens"])) for r in transfer)
-    overhead = statistics.median(float(r["xfer_time_s"]) for r in transfer if int(float(r["n_tokens"])) == smallest)
-    pulls = [r for r in resume if r["route"] == "staged" and r["stage_mode"] == "pull" and r["warmup_s"]]
-    pulled = statistics.median(int(float(r["m_h_actual"])) for r in pulls)
-    warmup = statistics.median(float(r["warmup_s"]) for r in pulls)
-    return overhead, p.model.kv_bytes_per_token * pulled / (warmup - overhead)
+def fit_link(p: cost.Parameters, transfer: list[dict[str, str]]) -> tuple[float, float]:
+    """Fit ``(transfer_overhead_s, link_bytes_per_s)`` to unloaded whole-request transfer times.
+
+    Raises:
+        ValueError: If fewer than two transfer sizes were measured without victims.
+    """
+    rows = [r for r in transfer if int(float(r["b"])) == 0]
+    if len({r["n_tokens"] for r in rows}) < 2:
+        raise ValueError("the link fit needs at least two unloaded transfer sizes")
+    tokens = np.array([float(r["n_tokens"]) for r in rows])
+    seconds = np.array([float(r["phase_s"]) for r in rows])
+    slope, intercept = np.polyfit(tokens, seconds, 1)
+    return max(0.0, float(intercept)), p.model.kv_bytes_per_token / float(slope)
+
+
+def fit_transfer_slowdown(victims: list[dict[str, str]], control_gap_s: float) -> tuple[float, dict[str, float]]:
+    """Return D's slowdown during staging pulls and the per-size slowdowns of pushes to D.
+
+    The slowdown is the median victim token gap during transfers relative to the
+    no-transfer decode gap, minus one, clipped to [0, 1] for the pull.
+    """
+    gaps: dict[tuple[str, int], list[float]] = defaultdict(list)
+    for r in victims:
+        gaps[(r["direction"], int(float(r["n_tokens"])))].append(float(r["victim_gap_mean_s"]))
+
+    slowdown = {key: statistics.median(v) / control_gap_s - 1 for key, v in gaps.items()}
+    pulls = [value for (direction, _), value in slowdown.items() if direction == "d_to_p"]
+    if not pulls:
+        raise ValueError("the slowdown fit needs D-to-P transfers with victims")
+
+    pull = min(1.0, max(0.0, statistics.median(pulls)))
+    pushes = {str(n): value for (direction, n), value in sorted(slowdown.items()) if direction == "p_to_d"}
+    return pull, pushes
 
 
 def _resume_cells(rows: list[dict[str, str]]) -> Cells:
@@ -216,12 +252,20 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
     )
     eta_p, overhead, request, prefill_rms = fit_prefill(p, _rows(micro_dir / "prefill/prefill.csv"))
     p = replace(p, eta_p=eta_p, overhead_s=overhead)
-    memory, eta_d, decode_rms = fit_decode(p, _rows(micro_dir / "interference/interference.csv"))
+    interference = _rows(micro_dir / "interference/interference.csv")
+    memory, eta_d, decode_rms = fit_decode(p, interference)
     p = replace(p, memory_bytes_per_s=memory, eta_d=eta_d)
 
-    resume = _rows(micro_dir / "resume/resume.csv") + _rows(micro_dir / "resume_recompute/resume.csv")
-    transfer_overhead, link = fit_link(p, resume, _rows(micro_dir / "transfer/transfer.csv"))
+    resume = [row for path in sorted(micro_dir.glob("resume*/resume.csv")) for row in _rows(path)]
+    transfer_overhead, link = fit_link(p, _rows(micro_dir / "transfer/transfer.csv"))
     p = replace(p, transfer_overhead_s=transfer_overhead, link_bytes_per_s=link)
+
+    control_gap = statistics.median(float(r["control_gap_mean_s"]) for r in interference)
+    pull_slowdown, push_slowdowns = fit_transfer_slowdown(
+        _rows(micro_dir / "transfer_victims/transfer_victims.csv"), control_gap
+    )
+    waste = replace(spec.SPEC_WASTE, transfer_slowdown=pull_slowdown)
+
     cells = _resume_cells(resume)
     round_trip, pairs = fit_round_trip(p, cells)
     p = replace(p, round_trip_s=round_trip)
@@ -229,8 +273,11 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
     params = asdict(p)
     params["model"] = asdict(p.model)
     return {
+        "label": hw.label,
         "parameters": params,
+        "waste": asdict(waste),
         "fit": {
+            "push_slowdown_by_tokens": push_slowdowns,
             "prefill_rms": prefill_rms,
             "prefill_request_s": request,
             "victim_gap_rms": decode_rms,
@@ -238,6 +285,11 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
         },
         "checks": check(p, cells),
     }
+
+
+def waste_from(result: dict[str, Any]) -> spec.WasteAssumptions:
+    """Read staging-waste assumptions, using spec values for older results."""
+    return spec.WasteAssumptions(**result["waste"]) if "waste" in result else spec.SPEC_WASTE
 
 
 def parameters_from(result: dict[str, Any]) -> cost.Parameters:

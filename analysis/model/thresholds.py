@@ -10,6 +10,7 @@ when generating reports, which use a headless backend and default to runs/model.
 from __future__ import annotations
 
 import argparse
+import json
 import zlib
 from math import isinf, sqrt
 from pathlib import Path
@@ -19,7 +20,7 @@ import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from analysis.model import cost, provenance, routing_table, spec
+from analysis.model import calibrate, cost, provenance, routing_table, spec
 from analysis.model.paths import publish_output, stage_outputs, validate_output_paths
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
@@ -301,7 +302,28 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", type=Path, default=Path("runs/model"))
     parser.add_argument("--thresholds", type=Path, default=Path(__file__).with_name("thresholds.yaml"))
+    parser.add_argument(
+        "--calibration", type=Path, help="Publish the table from a calibrate.py result instead of the spec point"
+    )
     args = parser.parse_args()
+
+    if args.calibration is not None:
+        if args.tracelab is not None:
+            parser.error("--calibration publishes the routing table only; omit --tracelab")
+        try:
+            validate_output_paths([spec.MODEL_SNAPSHOT, args.calibration], (args.thresholds,))
+            result = json.loads(args.calibration.read_text(encoding="utf-8"))
+            _, revision = spec.load_spec()
+            table = routing_table.build_routing_table(
+                calibrate.parameters_from(result),
+                revision,
+                params=result["label"],
+                waste=calibrate.waste_from(result),
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            parser.error(str(exc))
+        routing_table.publish_table(args.thresholds, table)
+        return
 
     out = args.output_dir
     manifest = out / "thresholds_run.json"
