@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import importlib.machinery
+from pathlib import Path
+
+import pytest
+
 from common.config import load_config
+from deploy import capture_env
 from deploy.capture_env import check_effective, parse_worker_log
 
 LOG = """\
@@ -36,3 +42,17 @@ def test_effective_check_flags_mismatched_and_missing_settings() -> None:
     assert "P: block_size is 32, configured 16" in problems
     assert any(p.startswith("P: KV capacity 1000") for p in problems)
     assert "D: block_size not found in the startup log" in problems
+
+
+def test_torch_cuda_version_comes_from_the_torch_version_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = tmp_path / "torch"
+    package.mkdir()
+    (package / "version.py").write_text("__version__ = '2.14.0+cu130'\ncuda: Optional[str] = '13.0'\n")
+    spec = importlib.machinery.ModuleSpec("torch", None, is_package=True)
+    spec.submodule_search_locations = [str(package)]
+    monkeypatch.setattr(capture_env.importlib.util, "find_spec", lambda name: spec if name == "torch" else None)
+
+    assert capture_env.torch_cuda_version() == "13.0"
+
+    monkeypatch.setattr(capture_env.importlib.util, "find_spec", lambda name: None)
+    assert capture_env.torch_cuda_version() is None

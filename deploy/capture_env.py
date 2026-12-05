@@ -17,6 +17,7 @@ parsed worker settings to an existing ``env.json`` after workers have started.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -108,12 +109,18 @@ def _host_facts() -> dict[str, Any]:
     }
 
 
-def _torch_cuda() -> str | None:
-    try:
-        version = metadata.version("torch")
-    except metadata.PackageNotFoundError:
+def torch_cuda_version() -> str | None:
+    """Return the CUDA version torch was built for, such as ``13.0``, without importing torch.
+
+    Package metadata can omit the ``+cuXXX`` local version, so the value comes
+    from ``torch/version.py``. Returns None when torch or the value is absent.
+    """
+    spec = importlib.util.find_spec("torch")
+    if spec is None or not spec.submodule_search_locations:
         return None
-    return version.split("+", 1)[1] if "+" in version else None
+    path = Path(next(iter(spec.submodule_search_locations))) / "version.py"
+    match = re.search(r"^cuda[^=]*=\s*'([\d.]+)'", path.read_text(), re.MULTILINE) if path.exists() else None
+    return match.group(1) if match else None
 
 
 def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[str, Any]:
@@ -143,7 +150,7 @@ def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[st
         "packages": packages,
         "version_mismatches": mismatches,
         "nixl_variants": sorted(name for name in ("nixl-cu12", "nixl-cu13") if installed(name) is not None),
-        "torch_cuda": _torch_cuda(),
+        "torch_cuda": torch_cuda_version(),
         "cuda_driver_version": _cuda_driver_version(),
         "gpus": _gpus(),
         "host": _host_facts(),

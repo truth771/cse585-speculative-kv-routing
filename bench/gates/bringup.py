@@ -9,6 +9,7 @@ retries once with ``UCX_TLS`` pinned when the first attempt fails.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from bench.gates.pd_correctness import check_d_to_p, check_p_to_d, guarded, run_
 from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequences
 from bench.gates.verdict import Check, overall
 from common.config import read_model_pin
-from deploy.capture_env import capture, read_lock
+from deploy.capture_env import capture, read_lock, torch_cuda_version
 
 UCX_RETRY_TLS = "cuda_ipc,cuda_copy,tcp"
 
@@ -120,12 +121,8 @@ def nixl_has_cuda_ipc() -> dict[str, Any]:
     UCX builds ``cuda_ipc`` into ``libuct_cuda``, so the check looks for the
     transport name in that library of the matching ``nixl_cuXX`` variant.
     """
-    import importlib.util
-    from importlib import metadata
-
-    torch_version = metadata.version("torch") if importlib.util.find_spec("torch") else ""
-    cuda = torch_version.split("+cu", 1)[1] if "+cu" in torch_version else ""
-    variant = f"nixl_cu{cuda[:2]}" if cuda else None
+    cuda = torch_cuda_version()
+    variant = f"nixl_cu{cuda.split('.')[0]}" if cuda else None
     spec = importlib.util.find_spec(variant) if variant else None
     libraries: list[str] = []
     if spec is not None and spec.submodule_search_locations:
@@ -136,7 +133,7 @@ def nixl_has_cuda_ipc() -> dict[str, Any]:
             if b"cuda_ipc" in lib.read_bytes()
         ]
     return {
-        "torch": torch_version,
+        "torch_cuda": cuda,
         "nixl_variant": variant,
         "variant_installed": spec is not None,
         "cuda_ipc_libraries": libraries,
