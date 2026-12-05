@@ -29,7 +29,7 @@ def consumer_name(cfg: dict[str, Any]) -> str | None:
 
 
 def load_window(run_dir: Path) -> tuple[float, float] | None:
-    """Return the middle half of the run's recorded arrival interval on the run clock.
+    """Return the explicit scoring window or the middle half of the arrival interval.
 
     The replayer records the planned interval for open-loop runs, so runs with
     the same seed, rate and session count share the window rule.
@@ -38,7 +38,7 @@ def load_window(run_dir: Path) -> tuple[float, float] | None:
     if not path.exists():
         return None
     summary = json.loads(path.read_text())
-    if "load_checkpoint" in summary:
+    if "measurement_window" in summary or "load_checkpoint" in summary:
         window = summary.get("measurement_window")
         return tuple(window) if window else None
     interval = summary.get("arrival_interval") or {}

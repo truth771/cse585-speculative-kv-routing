@@ -88,6 +88,8 @@ replay:
   load_check_s: null                    # optional elapsed time for a P/D replay load check
   load_target_b: null                   # require the recent mean D load to be within 10% of this target
   background_target_b: 0                # use planned direct D streams to supplement foreground decode load
+  background_decodes_by_minute: null     # fixed schedule as integer stream counts, instead of background_target_b
+  measurement_window_s: null            # optional [start, end] within duration_s, independent of load checks
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop

@@ -420,7 +420,7 @@ class Replayer:
                     "reasons": ["trial ended before checkpoint"],
                 }
             )
-            if summary["load_checkpoint"]["ok"]:
+            if summary["load_checkpoint"]["ok"] and self.opts.measurement_window_s is None:
                 start = interval["t_first"] + self.opts.load_check_s
                 tail = (self.opts.duration_s - self.opts.load_check_s) / 4
                 end = min(interval["t_last"], interval["t_first"] + self.opts.duration_s - tail)
@@ -429,6 +429,11 @@ class Replayer:
                 else:
                     summary["load_checkpoint"]["ok"] = False
                     summary["load_checkpoint"]["reasons"].append("no arrivals after the checkpoint")
+        window = self.opts.measurement_window_s
+        if window is not None:
+            start = interval["t_first"]
+            complete = t1 >= start + window[1] and summary.get("load_checkpoint", {}).get("ok", True)
+            summary["measurement_window"] = [start + bound for bound in window] if complete else None
         return summary
 
     async def _check_load(self, delay: float, duration: float, start: float, limit: asyncio.Timeout) -> None:
@@ -567,14 +572,16 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
 @asynccontextmanager
 async def warm_background(opts: ReplayOptions, plans: list[SessionPlan]):
     """Pre-roll direct D streams and keep them running until replay ends."""
-    if not opts.background_target_b or opts.duration_s is None:
+    schedule = list(opts.background_decodes_by_minute)
+    if not schedule and opts.background_target_b and opts.duration_s is not None:
+        schedule = background_schedule(plans, opts.rate, opts.seed, opts.duration_s, opts.background_target_b)
+    if not any(schedule):
         yield []
         return
 
     from bench.client import WorkerClient
     from bench.micro.context import VictimPool
 
-    schedule = background_schedule(plans, opts.rate, opts.seed, opts.duration_s, opts.background_target_b)
     worker = WorkerClient(opts.metrics_servers["D"], opts.served_model)
     pool = VictimPool(worker, schedule[0], 4096, opts.seed)
     taper = None
