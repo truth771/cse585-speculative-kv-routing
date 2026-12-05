@@ -124,9 +124,14 @@ def resume_frame(run_dir: Path) -> pd.DataFrame:
     if req.empty:
         return pd.DataFrame(columns=["session_id", "turn_idx", "resume_ttft_s", "new_tokens", "tpot_s"])
     ok = req[req["ok"] & req["request_kind"].isin(RESUME_KINDS)]
-    if run_config(run_dir).get("replay", {}).get("duration_s") is not None:
+    replay = run_config(run_dir).get("replay", {})
+    if replay.get("duration_s") is not None:
         window = load_window(run_dir)
         ok = ok[ok["t_tool_return"].between(*window)] if window else ok.iloc[:0]
+        if window and replay.get("preroll_s"):
+            summary = json.loads((run_dir / "replay_summary.json").read_text())
+            warm_ids = summary["arrival_interval"]["preroll_session_ids"]
+            ok = ok[~ok["session_id"].isin(warm_ids)]
     return ok[["session_id", "turn_idx", "resume_ttft_s", "new_tokens", "tpot_s"]].dropna(subset=["resume_ttft_s"])
 
 

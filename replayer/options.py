@@ -49,6 +49,7 @@ class ReplayOptions:
         background_target_b: Target occupancy for the scheduled background taper.
         background_decodes_by_minute: Fixed background stream counts for a timed replay.
         measurement_window_s: Optional scoring bounds relative to the start of replay.
+        preroll_s: Initial arrivals that contribute load but are excluded from paired scoring.
     """
 
     sessions_file: Path
@@ -84,6 +85,7 @@ class ReplayOptions:
     background_target_b: int = 0
     background_decodes_by_minute: tuple[int, ...] = ()
     measurement_window_s: tuple[float, float] | None = None
+    preroll_s: float = 0
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any], run_id: str) -> ReplayOptions:
@@ -127,6 +129,7 @@ class ReplayOptions:
         background = r.get("background_target_b", 0)
         schedule = r.get("background_decodes_by_minute")
         window = r.get("measurement_window_s")
+        preroll = r.get("preroll_s", 0)
         servers = metrics_servers(cfg)
         if type(background) is not int or background < 0:
             raise ValueError("replay.background_target_b must be a nonnegative integer")
@@ -150,6 +153,14 @@ class ReplayOptions:
             or not 0 <= window[0] < window[1] <= duration
         ):
             raise ValueError("replay.measurement_window_s must give increasing bounds within the replay")
+        if (
+            isinstance(preroll, bool)
+            or not isinstance(preroll, (int, float))
+            or not isfinite(preroll)
+            or preroll < 0
+            or (preroll > 0 and (window is None or preroll > window[0]))
+        ):
+            raise ValueError("replay.preroll_s must be nonnegative and end by the explicit scoring window")
 
         return cls(
             sessions_file=sessions_file,
@@ -182,6 +193,7 @@ class ReplayOptions:
             background_target_b=background,
             background_decodes_by_minute=tuple(schedule or ()),
             measurement_window_s=(window[0], window[1]) if window is not None else None,
+            preroll_s=preroll,
         )
 
 

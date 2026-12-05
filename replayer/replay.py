@@ -467,6 +467,10 @@ class Replayer:
             "rate": self.opts.rate,
             "n_sessions": scheduled,
         }
+        if self.opts.preroll_s:
+            count = int(np.searchsorted(offsets, self.opts.preroll_s))
+            self.arrival_interval["preroll_s"] = self.opts.preroll_s
+            self.arrival_interval["preroll_session_ids"] = [p.replay_id for p in plans[:count]]
 
         results: list[dict[str, Any]] = []
 

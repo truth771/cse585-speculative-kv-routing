@@ -90,6 +90,7 @@ replay:
   background_target_b: 0                # use planned direct D streams to supplement foreground decode load
   background_decodes_by_minute: null     # fixed schedule as integer stream counts, instead of background_target_b
   measurement_window_s: null            # optional [start, end] within duration_s, independent of load checks
+  preroll_s: 0                          # exclude sessions arriving before this offset from paired scoring
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
   max_in_flight: null                   # optional cap on concurrent sessions in open loop
