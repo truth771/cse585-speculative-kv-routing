@@ -15,9 +15,8 @@ from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from replayer.replay import arrival_offsets
 
-PREROLL_S = 240
-DURATION_S = 840
-WINDOW = (420, 720)
+DURATION_S = 900
+WINDOW = (300, DURATION_S)
 
 
 def main() -> int:
@@ -42,7 +41,7 @@ def main() -> int:
     plans, _ = build_plans(opts)
     table = CostModel.load("results/measure-first-2026-12-05/model/thresholds_a100.yaml")
     oracle = Oracle(table)
-    preroll = scheduled = stageable = fitted = 0
+    scheduled = stageable = fitted = 0
     window_sessions = set()
     window_turns = 0
     decode_seconds = 0.0
@@ -55,8 +54,6 @@ def main() -> int:
         if offset >= DURATION_S:
             break
         scheduled += 1
-        is_foreground = offset >= PREROLL_S
-        preroll += not is_foreground
         prefix = len(plan.initial_ids)
         p_cached = prefix  # Initial P-to-D prefill, assuming its prefix stays resident.
         elapsed = float(offset)
@@ -82,7 +79,7 @@ def main() -> int:
                 if warmup + event.t_pred_s <= turn.wait_s:
                     fitted += 1
                     p_cached = prefix
-                    if is_foreground and window_start <= elapsed <= window_end:
+                    if window_start <= elapsed < window_end:
                         window_turns += 1
                         window_sessions.add(plan.replay_id)
             prefix += len(turn.segment_ids)
@@ -95,7 +92,6 @@ def main() -> int:
         json.dumps(
             {
                 "scheduled_sessions": scheduled,
-                "warm_sessions": preroll,
                 "estimated_aggregate_b_in_window": round(foreground_b, 2),
                 "stageable_turns_across_scheduled_sessions": stageable,
                 "full_wait_candidates_across_scheduled_sessions": fitted,

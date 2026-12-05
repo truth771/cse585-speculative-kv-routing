@@ -208,11 +208,12 @@ The pilot sweeps baseline arrival rates and writes `bench/load_points.yaml`. Use
 uv run --frozen python -m bench.matrix pilot pilot --env runpod
 ```
 
-#### Reactive and oracle recompute trials
+#### Adaptive routing and oracle recompute trials
 
-Place the full SWE-bench capture at `data/traces/swebench-verified.jsonl`. Both policies use this file directly. Dry-run both launch plans locally before provisioning an A100 pair.
+Place the full SWE-bench capture at `data/traces/swebench-verified.jsonl`. All policies use this file directly. Dry-run the launch plans locally before provisioning an A100 pair.
 
 ```bash
+bash bench/reactive_oracle.sh upstream_offload 0.075 0 --set paths.hf_home=null --dry-run
 bash bench/reactive_oracle.sh reactive 0.075 0 --set paths.hf_home=null --dry-run
 bash bench/reactive_oracle.sh oracle 0.075 0 --set paths.hf_home=null --dry-run
 uv run --frozen python -m bench.oracle_coverage 0.075 0
@@ -220,7 +221,7 @@ uv run --frozen python -m bench.oracle_coverage 0.075 0
 
 The trial command takes a policy, rate in sessions per second, and arrival seed. The coverage check takes the same rate and seed. It applies the live oracle to a reference recompute scenario and estimates which qualifying turns fall in the measurement window. Rerun it after changing the rate or seed.
 
-On the prepared pod, omit the local override and `--dry-run`. Run both policies at the same rate and seed. Both disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#reactive-and-oracle-load-comparison) defines the warm-up and scoring windows.
+On the prepared pod, omit the local override and `--dry-run`. Run the policies at the same rate and seed. All disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up, and scoring windows.
 
 ```bash
 uv run --frozen python -m analysis.compare runs/reactive-oracle/recompute/rate-0.075

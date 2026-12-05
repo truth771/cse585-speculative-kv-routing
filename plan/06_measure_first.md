@@ -103,14 +103,17 @@ A direct `D` request can return a handle covering the whole context when it carr
 3. Implement and validate D handles on inline turns before the SWE-bench comparison. Compare `reactive` with and without handles at matched load and record D KV residency and preemptions. Keep finer command categories as a separate offline experiment if the project expands the [predictor feature scope](03_policies.md#category-key).
 4. Lead the write-up with reactive routing. Report staging and handles by workload, along with the model's transfer and residency limitations and the use of synthetic token content at real lengths.
 
-## Reactive and oracle load comparison
+## Adaptive routing and oracle recompute comparison
 
-The reactive and oracle comparison uses matched seeded arrivals from the SWE-bench capture. P-to-D transfer stays enabled, but D does not export handles for reverse transfers. Oracle may prepare the prefix on P by recomputing tokens missing from P's local cache.
+The comparison uses matched seeded arrivals from the SWE-bench capture. P-to-D transfer stays enabled, but D does not export handles for reverse transfers.
 
-Each run begins with four minutes of real-session arrivals, then continues for ten more minutes without resetting the workers or changing the arrival rate. The warm-up cohort contributes to aggregate load but is excluded from paired latency. Evaluate D load, queueing, KV occupancy, and preemptions after the run.
+- Compare `upstream_offload` with `reactive` to measure adaptive routing against always-offloading prefill in a disaggregated vLLM setup.
+- Compare `reactive` with `oracle` to measure the additional effect of starting prefill during the tool wait. Oracle may recompute tokens missing from P's local cache before the resume.
+
+Each run lasts 15 minutes from the first session arrival. Use one fixed arrival schedule from empty session state. The first five minutes are a warm-up for analysis only; there is no reset, separate cohort, or rate change at minute five. Keep request and worker telemetry for the full replay. The `full_replay_load_by_minute` section of `analysis/summary.json` reports warm-up and scoring minutes separately so queue growth and KV saturation before scoring remain visible.
 
 After selecting the rate, use the same arrival schedule for both policies. A controller that adjusts admissions separately for each policy would measure sustainable throughput at a fixed occupancy. The paired test measures the effect of staging at a fixed demand, so any change in achieved decode load belongs in the result.
 
-Score matched, completed resumes from post-warm-up sessions whose tools returned during minutes 3 through 8 of both trials. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference P cache state. Live cache residency and admission determine which stages actually occur.
+Score matched, completed resumes whose tools returned between the 5- and 15-minute marks in both trials, even if their sessions began during warm-up. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference P cache state. Live cache residency and admission determine which stages actually occur.
 
-Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#reactive-and-oracle-recompute-trials).
+Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials).

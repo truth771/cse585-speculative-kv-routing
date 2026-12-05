@@ -501,6 +501,8 @@ class Replayer:
                     await asyncio.gather(
                         *(one(p, float(o)) for p, o in zip(plans[:scheduled], offsets[:scheduled], strict=True))
                     )
+                    if self.opts.measurement_window_s is not None:
+                        await asyncio.sleep(max(0.0, t0 + self.opts.measurement_window_s[1] - now()))
                 finally:
                     if monitor is not None:
                         monitor.cancel()

@@ -53,3 +53,28 @@ def test_capacity_check_fails_on_full_kv_or_preemption(tmp_path: Path) -> None:
     assert (
         run_checks.run_checks(tmp_path, D_CFG, [], {"D": {"vllm:num_preemptions_total": 3.0}})["capacity_ok"] is False
     )
+
+
+def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) -> None:
+    cfg = {**D_CFG, "replay": {"duration_s": 900, "measurement_window_s": [300, 900]}}
+    (tmp_path / "replay_summary.json").write_text(
+        json.dumps({"arrival_interval": {"t_first": 1000}, "t_end": 1900.1, "measurement_window": [1300, 1900]})
+    )
+    loads = [proxy_event("load", t=t, b=b, p_inflight=0) for t, b in [(1000, 2), (1300, 13)]]
+    write_jsonl(
+        tmp_path / "metrics" / "poll.jsonl",
+        [
+            {"t": t, "server": "D", "vllm:num_requests_running": b, "vllm:kv_cache_usage_perc": kv}
+            for t, b, kv in [(1000, 2, 0.1), (1300, 13, 0.6)]
+        ],
+    )
+    checks = run_checks.run_checks(tmp_path, cfg, loads, {})
+
+    assert checks["mean_b_window"] == 13
+    assert len(checks["load_by_minute"]) == 10
+    full = checks["full_replay_load_by_minute"]
+    assert len(full) == 15
+    assert [row["in_scoring_window"] for row in full] == [False] * 5 + [True] * 10
+    assert full[0]["mean_running"]["D"] == 2
+    assert full[0]["d_kv_usage_peak"] == 0.1
+    assert full[5]["mean_running"]["D"] == 13
