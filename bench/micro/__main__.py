@@ -29,11 +29,11 @@ from typing import Any
 
 import yaml
 
-from bench.gates.deployment import clients, require_idle_gpu
+from bench.environments import ENVIRONMENTS
+from bench.gates.deployment import BIDIRECTIONAL_KV_OVERRIDE, clients, require_idle_gpu
 from bench.micro.context import Context
 from bench.micro.grids import (
     DEFAULT_REPEATS,
-    DRY_RUN_CAPACITY,
     TRANSFER_REPEATS,
     decode_grid,
     exclusion,
@@ -45,19 +45,12 @@ from bench.micro.grids import (
 )
 from bench.micro.resume import run_resume
 from bench.micro.sweeps import run_decode, run_interference, run_prefill, run_queue, run_transfer
-from common.config import REPO_ROOT, load_config
+from common.config import REPO_ROOT, deployment_instances, load_config, pd_worker_names
 from deploy import launch
 from deploy.capture_env import capture, record_effective
 
 # Microbenchmarks wait at most 60 s, so a short worker TTL frees unread handles sooner.
 MICRO_OVERRIDES = ["vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl=150"]
-
-
-# Timing comes only from the A100 pod. The mock workers exercise the harness;
-# other hosts, such as the 4090, are for functional checks and produce no timing.
-MACHINE = {"runpod": "a100", "mock": "mock"}
-
-
 BENCHMARKS: dict[str, tuple[Callable[..., list[dict[str, Any]]], Callable[..., Any], int]] = {
     "decode": (decode_grid, run_decode, DEFAULT_REPEATS),
     "interference": (interference_grid, run_interference, DEFAULT_REPEATS),
@@ -128,13 +121,15 @@ def write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows([*existing, *rows])
 
 
-def capacities(run_dir: Path, fallback: int | None) -> dict[str, int]:
+def capacities(run_dir: Path, fallback: int | None, prefill: str = "P", decode: str = "D") -> dict[str, int]:
     """Read each worker's KV capacity from the recorded effective settings."""
     path = run_dir / "env.json"
     caps: dict[str, int] = {}
     if path.exists():
         workers = (json.loads(path.read_text()).get("effective_vllm") or {}).get("workers") or {}
-        caps = {name: info["kv_capacity_tokens"] for name, info in workers.items() if "kv_capacity_tokens" in info}
+        for role, name in (("P", prefill), ("D", decode)):
+            if "kv_capacity_tokens" in workers.get(name, {}):
+                caps[role] = workers[name]["kv_capacity_tokens"]
     if fallback is not None:
         caps = {"P": caps.get("P", fallback), "D": caps.get("D", fallback)}
     return caps
@@ -188,21 +183,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print the grid and exclusions")
     args = parser.parse_args(argv)
 
+    profile = ENVIRONMENTS.get(args.env)
+    if profile is None:
+        parser.error(f"microbenchmarks run only with --env {' or '.join(ENVIRONMENTS)}")
     name = args.name
-    cfg = load_config(overrides=["deployment=pd", *MICRO_OVERRIDES, *args.set], env=args.env)
-    machine = MACHINE.get(cfg.get("env") or "")
-    if machine is None:
-        parser.error(f"microbenchmarks run only with --env {' or '.join(MACHINE)}")
+    overrides = ["deployment=pd", *MICRO_OVERRIDES]
+    if name in {"transfer", "resume"}:
+        overrides.append(BIDIRECTIONAL_KV_OVERRIDE)
+    cfg = load_config(overrides=[*overrides, *args.set], env=args.env)
+
+    # Calibrate one prefill-to-decode pair. The replay pilot uses the whole deployment.
+    instances = deployment_instances(cfg)
+    producer, decoders = pd_worker_names(instances)
+    primary = "D" if "D" in decoders else decoders[0]
+    cfg["deployments"]["pd"]["instances"] = {name: instances[name] for name in (producer, primary)}
+
     try:
         points = select_points(grid_for(name, args), args.only)[: args.max_points]
     except ValueError as exc:
         parser.error(str(exc))
     repeats = args.repeats or BENCHMARKS[name][2]
     stem = output_name(name, args)
-    out = args.out or REPO_ROOT / "runs" / "micro" / machine / name
+    out = args.out or REPO_ROOT / profile.micro_dir / name
 
     if args.dry_run:
-        caps = {"P": args.assume_capacity or DRY_RUN_CAPACITY, "D": args.assume_capacity or DRY_RUN_CAPACITY}
+        capacity = args.assume_capacity or profile.dry_run_capacity
+        caps = {"P": capacity, "D": capacity}
         excluded = [(p, why) for p in points if (why := exclusion(name, p, caps))]
         launch.up(cfg, Path("/dev/null"), dry_run=True)
         print(
@@ -232,12 +238,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if cfg["vllm"].get("launcher") != "mock":
             record_effective(out, cfg)
-        caps = capacities(out, args.assume_capacity)
+        caps = capacities(out, args.assume_capacity, producer, primary)
         caps["budget"] = int(cfg["vllm"]["serve_args"]["max-num-batched-tokens"])
         runnable = [p for p in points if not exclusion(name, p, caps)]
         excluded = [{"point": p, "reason": exclusion(name, p, caps)} for p in points if exclusion(name, p, caps)]
         cs = clients(cfg)
-        ctx = Context(cs["P"], cs["D"], int(cfg["vllm"]["serve_args"]["block-size"]), caps)
+        ctx = Context(cs[producer], cs[primary], int(cfg["vllm"]["serve_args"]["block-size"]), caps)
 
         async def go() -> dict[str, Any]:
             try:

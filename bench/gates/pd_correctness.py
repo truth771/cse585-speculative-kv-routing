@@ -17,12 +17,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from bench.client import CounterDelta, PDPair, WorkerClient
-from bench.gates.deployment import block_size, clients, close_clients, gate_config, workers
+from bench.gates.deployment import BIDIRECTIONAL_KV_OVERRIDE, block_size, clients, close_clients, gate_config, workers
 from bench.gates.sequences import (
     GEN_TOKENS,
     TOOL_WAIT_S,
@@ -31,6 +31,7 @@ from bench.gates.sequences import (
     sequences,
 )
 from bench.gates.verdict import Check
+from common.config import deployment_instances, pd_worker_names
 
 FAILED_TRANSFERS = "vllm:nixl_num_failed_transfers_total"
 
@@ -255,7 +256,9 @@ async def probe_direct_d(pair: PDPair, seqs: dict[str, Sequence], block: int) ->
 async def guarded(name: str, coro: Any) -> Check:
     """Await a check, recording an exception as a failed check instead of raising it."""
     try:
-        return await coro
+        result = await coro
+        result.name = name
+        return result
     except Exception as exc:  # noqa: BLE001 - a failed check is recorded, not raised
         return Check(name, ok=False, error=f"{type(exc).__name__}: {exc}")
 
@@ -297,20 +300,36 @@ def run_pd_correctness(env: str | None, checks: set[str], run_dir: Path, overrid
     pd_checks = checks - {"prefix_cache"}
     if not pd_checks:
         return results
+    if pd_checks & {"d_to_p", "staged_reuse", "direct_d_probe"}:
+        overrides = [BIDIRECTIONAL_KV_OVERRIDE, *overrides]
     pd = gate_config(env, "pd", overrides)
+    prefill, decoders = pd_worker_names(deployment_instances(pd))
+    primary = "D" if "D" in decoders else decoders[0]
 
     async def on_pd() -> None:
         cs = clients(pd)
-        pair = PDPair(cs["P"], cs["D"])
         try:
-            if "p_to_d" in pd_checks:
-                results.append(await guarded("p_to_d", check_p_to_d(pair, seqs["p_to_d"])))
-            if "d_to_p" in pd_checks:
-                results.append(await guarded("d_to_p", check_d_to_p(pair, seqs["d_to_p"], block)))
-            if "staged_reuse" in pd_checks:
-                results.append(await guarded("staged_reuse", check_staged_reuse(pair, seqs["staged_reuse"], block)))
-            if "direct_d_probe" in pd_checks:
-                results.append(await guarded("direct_d_probe", probe_direct_d(pair, seqs, block)))
+            for decoder in decoders:
+                pair = PDPair(cs[prefill], cs[decoder])
+                suffix = f"_{decoder}" if decoder != primary else ""
+                sequences_for_d = {key: replace(seq, salt=seq.salt + suffix) for key, seq in seqs.items()}
+                if "p_to_d" in pd_checks:
+                    results.append(await guarded(f"p_to_d{suffix}", check_p_to_d(pair, sequences_for_d["p_to_d"])))
+                if "d_to_p" in pd_checks:
+                    results.append(
+                        await guarded(f"d_to_p{suffix}", check_d_to_p(pair, sequences_for_d["d_to_p"], block))
+                    )
+
+                if "staged_reuse" in pd_checks:
+                    results.append(
+                        await guarded(
+                            f"staged_reuse{suffix}", check_staged_reuse(pair, sequences_for_d["staged_reuse"], block)
+                        )
+                    )
+                if "direct_d_probe" in pd_checks:
+                    results.append(
+                        await guarded(f"direct_d_probe{suffix}", probe_direct_d(pair, sequences_for_d, block))
+                    )
         finally:
             await close_clients(cs)
 

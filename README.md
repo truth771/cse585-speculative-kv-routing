@@ -1,6 +1,6 @@
 # Tool-output-aware routing for disaggregated agent serving
 
-This repository replays captured agent sessions against a prefill (P) and decode (D) pair of vLLM workers. A routing proxy decides where each resume runs. The benchmark tooling checks correctness, measures the hardware, and compares routing policies.
+This repository replays captured agent sessions against one vLLM prefill server and one or more decode servers. The proxy assigns each session to a decode server and decides where each resume runs. The benchmark tooling checks correctness, measures the hardware, and compares routing policies.
 
 ## Overview
 
@@ -12,7 +12,7 @@ This repository replays captured agent sessions against a prefill (P) and decode
 | `bench/matrix` | Input bundles, dry plans, the rate pilot and the experiment matrix |
 | `analysis/` | Per-run metrics, paired comparisons, the cost-model comparison and report figures |
 
-Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the two-A100 pod, and `--env mock` for local smoke runs.
+Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the two-A100 pod, `--env vastai` on the four-A100 40 GB allocation, and `--env mock` for local smoke runs. See the [Vast.ai runbook](deploy/vastai.md) for offer inspection, SSH bootstrap and calibration.
 
 Gates are `bringup`, `nixl_same_gpu`, `pd_correctness`, `output_equivalence`, `functional_runs`, `retention`, `interference`, `link` and `staging_gain`. The `pd_correctness` checks are `prefix_cache`, `p_to_d`, `d_to_p`, `staged_reuse` and `direct_d_probe`.
 
@@ -31,11 +31,12 @@ The local environment has no GPU packages. Tests use mock workers from `tests/su
 
 ## Local dry runs
 
-Dry runs print worker commands and plans without starting anything. Check both profiles before using a machine.
+Dry runs print worker commands and plans without starting anything.
 
 ```bash
 uv run python -m deploy.launch up --env 4090 --deployment pd --dry-run
 uv run python -m deploy.launch up --env runpod --deployment pd --dry-run
+uv run python -m deploy.launch up --env vastai --deployment pd --dry-run
 uv run python -m deploy.run --env runpod --policy upstream_offload \
     --sessions traces/fixtures/sample_sessions.jsonl \
     --set replay.rate=0.5 --set replay.num_sessions=null --dry-run
@@ -94,7 +95,7 @@ uv run --frozen python -m bench.gates output_equivalence --env 4090
 uv run --frozen python -m bench.gates functional_runs --env 4090
 ```
 
-The 4090 is for bug and functional testing. It reports pass or fail verdicts only, and no timing or performance data comes from it. Every measurement comes from the A100 pod.
+The 4090 reports functional verdicts. Timing measurements come from the A100 environments.
 
 ## RunPod runbook
 
@@ -227,7 +228,7 @@ On the prepared pod, omit the local override and `--dry-run`. Run the policies a
 uv run --frozen python -m analysis.compare runs/reactive-oracle/recompute/rate-0.075
 ```
 
-Reverse-transfer diagnostics are separate from these trials. To reproduce a handle-specific gate or microbenchmark, opt in with `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
+The same-GPU probe, reverse-transfer P/D correctness checks, and `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, enable it with `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
 
 ### 9. Calibration handoff
 

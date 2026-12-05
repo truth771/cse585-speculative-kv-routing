@@ -402,7 +402,7 @@ def test_run_dry_run_rejects_a_missing_recorded_wait(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (["--deployment", "single"], "requires exactly one kv_producer and one kv_consumer"),
+        (["--deployment", "single"], "requires exactly one kv_producer and at least one kv_consumer"),
         (["--policy", "invalid"], "unknown policy"),
         (["--set", "proxy.policy=[]"], "Input should be a valid string"),
     ],

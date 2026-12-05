@@ -83,6 +83,7 @@ class SessionState:
         cache_salt: Cache namespace used by the workers.
         turn: Most recent started request.
         source: Benchmark used to categorize observations.
+        decode_worker: Decode endpoint that owns this session's cache.
         prefix: Most recent committed prompt plus generated tokens.
         p_len: Prefix length most recently materialized on P.
         cache_epoch: Generation of the current prefix and cache namespace.
@@ -96,6 +97,7 @@ class SessionState:
     cache_salt: str | None
     turn: Turn
     source: str = ""
+    decode_worker: str = field(kw_only=True)
 
     prefix: list[int] = field(default_factory=list)
     p_len: int = 0

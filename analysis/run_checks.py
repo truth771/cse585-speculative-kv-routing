@@ -1,10 +1,10 @@
-"""Check a run's decode load and D's capacity from proxy load records and metric polls.
+"""Check decode load and capacity from proxy load records and worker metric polls.
 
 The mean decode batch ``b`` is a time average of the proxy's ``load`` records.
 The load window is the middle half of the run's planned arrival interval, so
 runs with the same seed, rate and session count share the window rule. The
-full-run mean is reported separately. The capacity check passes when D's
-peak KV usage stays below 1.0 and D reports no preemptions.
+full-run mean is reported separately. The capacity check passes when every
+decoder's peak KV usage stays below 1.0 and no decoder reports preemptions.
 """
 
 from __future__ import annotations
@@ -18,14 +18,12 @@ import numpy as np
 from common.util import read_jsonl
 
 
-def consumer_name(cfg: dict[str, Any]) -> str | None:
-    """Return the decode worker's instance name: the ``kv_consumer``, or the only instance."""
+def consumer_names(cfg: dict[str, Any]) -> list[str]:
+    """Return the names of all decode workers, or the single combined worker."""
     deployment = (cfg.get("deployments") or {}).get(cfg.get("deployment")) or {}
     instances = deployment.get("instances") or {}
     consumers = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
-    if consumers:
-        return consumers[0]
-    return next(iter(instances), None) if len(instances) == 1 else None
+    return consumers or (list(instances) if len(instances) == 1 else [])
 
 
 def load_window(run_dir: Path) -> tuple[float, float] | None:
@@ -124,11 +122,20 @@ def run_checks(
     max_b = table_max_b(cfg)
     decisions = [row for row in events if row["event"] == "request"]
 
-    d_name = consumer_name(cfg)
-    usage = _poll_series(run_dir, d_name, "vllm:kv_cache_usage_perc") if d_name else []
-    d_delta = deltas.get(d_name or "", {})
-    preemptions = d_delta.get("vllm:num_preemptions_total", d_delta.get("vllm:num_preemptions", 0.0))
-    peak = max((v for _, v in usage), default=None)
+    decoders = consumer_names(cfg)
+    usage = [_poll_series(run_dir, name, "vllm:kv_cache_usage_perc") for name in decoders]
+    averages = [average for series in usage if (average := time_average(series)) is not None]
+    decoder_deltas = [deltas.get(name, {}) for name in decoders]
+    preemptions = sum(
+        delta.get("vllm:num_preemptions_total", delta.get("vllm:num_preemptions", 0.0)) for delta in decoder_deltas
+    )
+
+    peak = max((v for series in usage for _, v in series), default=None)
+    capacity_ok = None
+    if peak is not None and (preemptions or peak >= 1.0):
+        capacity_ok = False
+    elif peak is not None and all(usage):
+        capacity_ok = True
 
     checks = {
         "load_window": list(window) if window else None,
@@ -139,13 +146,15 @@ def run_checks(
         "share_above_table_b": (
             float(np.mean([row.get("b", 0) > max_b for row in decisions])) if max_b is not None and decisions else None
         ),
-        "d_instance": d_name,
-        "d_kv_usage_avg": time_average(usage) if usage else None,
+        "d_instance": next(iter(decoders), None),
+        "d_kv_usage_avg": float(np.mean(averages)) if averages else None,
         "d_kv_usage_peak": peak,
-        "d_expired_reqs": d_delta.get("vllm:nixl_num_kv_expired_reqs_total", 0.0),
+        "d_expired_reqs": sum(delta.get("vllm:nixl_num_kv_expired_reqs_total", 0.0) for delta in decoder_deltas),
         "d_preemptions": preemptions,
-        "capacity_ok": None if peak is None else bool(peak < 1.0 and preemptions == 0),
+        "capacity_ok": capacity_ok,
     }
+    if len(decoders) > 1:
+        checks["d_instances"] = decoders
     if (cfg.get("replay") or {}).get("duration_s") is not None:
         instances = cfg["deployments"][cfg["deployment"]]["instances"]
         queues = {name: _poll_series(run_dir, name, "vllm:num_requests_waiting") for name in instances}
@@ -161,8 +170,11 @@ def run_checks(
                 start = first + row["offset_s"]
                 stop = start + row["duration_s"]
                 row["mean_running"] = {name: time_average(samples, start, stop) for name, samples in running.items()}
-                row["d_kv_usage_avg"] = time_average(usage, start, stop)
-                row["d_kv_usage_peak"] = max((value for t, value in usage if start <= t < stop), default=None)
+                per_worker = [avg for series in usage if (avg := time_average(series, start, stop)) is not None]
+                row["d_kv_usage_avg"] = float(np.mean(per_worker)) if per_worker else None
+                row["d_kv_usage_peak"] = max(
+                    (value for series in usage for t, value in series if start <= t < stop), default=None
+                )
                 row["in_scoring_window"] = window is not None and window[0] <= start and stop <= window[1]
             checks["full_replay_load_by_minute"] = minutes
     return checks

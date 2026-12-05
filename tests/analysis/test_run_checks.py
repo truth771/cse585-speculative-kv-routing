@@ -55,6 +55,23 @@ def test_capacity_check_fails_on_full_kv_or_preemption(tmp_path: Path) -> None:
     )
 
 
+def test_multi_decoder_capacity_checks_every_decoder(tmp_path: Path) -> None:
+    cfg = {
+        **D_CFG,
+        "deployments": {"pd": {"instances": {name: {"kv_role": "kv_consumer"} for name in ("D", "D2", "D3")}}},
+    }
+    path = tmp_path / "metrics" / "poll.jsonl"
+    samples = [{"t": 0, "server": name, "vllm:kv_cache_usage_perc": 0.4} for name in ("D", "D2", "D3")]
+    write_jsonl(path, samples[:2])
+    assert run_checks.run_checks(tmp_path, cfg, [], {})["capacity_ok"] is None
+
+    samples[-1]["vllm:kv_cache_usage_perc"] = 1.0
+    write_jsonl(path, samples)
+    checks = run_checks.run_checks(tmp_path, cfg, [], {})
+    assert checks["d_kv_usage_peak"] == 1.0
+    assert checks["capacity_ok"] is False
+
+
 def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) -> None:
     cfg = {**D_CFG, "replay": {"duration_s": 900, "measurement_window_s": [300, 900]}}
     (tmp_path / "replay_summary.json").write_text(
@@ -72,6 +89,7 @@ def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) ->
 
     assert checks["mean_b_window"] == 13
     assert len(checks["load_by_minute"]) == 10
+
     full = checks["full_replay_load_by_minute"]
     assert len(full) == 15
     assert [row["in_scoring_window"] for row in full] == [False] * 5 + [True] * 10

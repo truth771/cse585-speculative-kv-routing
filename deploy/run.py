@@ -1,6 +1,6 @@
 """Deploy workers, replay sessions, and record a verified run.
 
-Proxy runs use a producer/consumer pair and record decisions in
+Proxy runs use one producer and one or more consumers and record decisions in
 ``proxy.jsonl``. Direct runs send replay requests to one worker.
 
 A timed run launches fresh workers and records their effective settings.
@@ -113,7 +113,7 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None)
-    p.add_argument("--env", default=None, help="overlay in deploy/env, such as 4090 or runpod")
+    p.add_argument("--env", default=None, help="overlay in deploy/env, such as 4090, runpod or vastai")
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
     p.add_argument("--target", choices=["proxy", "vllm"], default=None)

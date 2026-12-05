@@ -31,8 +31,8 @@ class _WorkerTransport(httpx.AsyncBaseTransport):
     def __init__(
         self, fabric: MockFabric, identity: str, report_decode_coverage: bool, missing_export_turn: int | None
     ) -> None:
-        def omit_prefill_export(body: dict[str, Any]) -> bool:
-            # Each turn extends the fixture by 80 generated and 20 appended tokens.
+        def omit_kv_export(body: dict[str, Any]) -> bool:
+            # Match the fallback turn at both workers by its prompt length.
             return missing_export_turn is not None and len(body["prompt"]) == 128 + 100 * missing_export_turn
 
         self.transports: dict[str, httpx.ASGITransport] = {}
@@ -44,7 +44,7 @@ class _WorkerTransport(httpx.AsyncBaseTransport):
                 engine_id=f"{identity}-{name}",
                 side_port=5600 + i,
                 report_decode_coverage=report_decode_coverage,
-                omit_prefill_export=omit_prefill_export,
+                omit_kv_export=omit_kv_export,
             )
             self.transports[host] = httpx.ASGITransport(app=mock_worker(state))
 
@@ -193,6 +193,7 @@ def test_upstream_offload_parity(
                 f"deployments.pd.instances.P.host={P_HOST}",
                 f"deployments.pd.instances.D.host={D_HOST}",
                 "proxy.policy=upstream_offload",
+                "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true",
             ]
         )
         proxy_fabric = MockFabric(clock=lambda: 0.0)

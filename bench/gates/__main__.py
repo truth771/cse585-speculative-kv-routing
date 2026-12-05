@@ -16,13 +16,14 @@ import sys
 import time
 from pathlib import Path
 
+from bench.environments import ENVIRONMENTS, RUNPOD
 from bench.gates.bringup import run_bringup, run_nixl_same_gpu
 from bench.gates.deployment import gate_config
 from bench.gates.pd_correctness import CHECKS, run_pd_correctness
 from bench.gates.replays import run_functional_runs, run_output_equivalence
 from bench.gates.scores import score_interference, score_link, score_retention, score_staging_gain
 from bench.gates.verdict import RESULTS_DIR, overall, write_verdict
-from common.config import REPO_ROOT
+from common.config import REPO_ROOT, load_config, resolve_path
 from deploy import launch
 
 # Gates whose verdict is reported but never fails the command or blocks later work.
@@ -62,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--checks", default=",".join(CHECKS), help="comma-separated P/D correctness checks")
     parser.add_argument("--run-root", type=Path, default=None, help="default runs/gates/<gate>-<time>")
-    parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
+    parser.add_argument("--results-dir", type=Path, default=None)
 
     parser.add_argument(
         "--sample", action="append", default=[], metavar="NAME=EVAL.jsonl", help="functional-run trace sample"
@@ -71,8 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--samples-only", action="store_true", help="functional_runs: skip the fixture runs validated on another host"
     )
-    parser.add_argument("--micro-dir", type=Path, default=REPO_ROOT / "runs" / "micro" / "a100")
-    parser.add_argument("--thresholds", type=Path, default=REPO_ROOT / "analysis" / "model" / "thresholds.yaml")
+    parser.add_argument("--micro-dir", type=Path, default=None)
+    parser.add_argument("--thresholds", type=Path, default=None)
 
     parser.add_argument("--target-b", type=int, default=16)
     parser.add_argument("--transfer-checks", action="store_true", help="bringup: also run the P-to-D and D-to-P checks")
@@ -87,9 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     g = args.gate
-    micro = args.micro_dir
+    profile = ENVIRONMENTS.get(args.env)
+    micro = args.micro_dir or REPO_ROOT / (profile or RUNPOD).micro_dir
     if g == "bringup":
-        verdict, payload = run_bringup(args.env, run_root, args.set, args.transfer_checks or args.env == "runpod")
+        transfer_checks = args.transfer_checks or (profile is not None and profile.cross_gpu)
+        verdict, payload = run_bringup(args.env, run_root, args.set, transfer_checks)
     elif g == "nixl_same_gpu":
         verdict, payload = run_nixl_same_gpu(args.env, run_root, args.set)
         payload["env"] = args.env
@@ -116,9 +119,14 @@ def main(argv: list[str] | None = None) -> int:
             micro / "link" / "link_probe.json", micro / "transfer" / "transfer.csv", transfer_env
         )
     else:
-        verdict, payload = score_staging_gain(micro / "resume" / "resume.csv", args.thresholds, args.target_b)
+        thresholds = args.thresholds or resolve_path(load_config(env=args.env)["cost"]["thresholds_file"])
+        if thresholds is None:
+            parser.error("staging_gain requires a thresholds table")
+        verdict, payload = score_staging_gain(micro / "resume" / "resume.csv", thresholds, args.target_b)
 
-    write_verdict(g, verdict, payload, args.results_dir)
+    runs_dir = profile.runs_dir if profile else None
+    default_results = REPO_ROOT / runs_dir / "gates" if runs_dir else RESULTS_DIR
+    write_verdict(g, verdict, payload, args.results_dir or default_results)
     return 0 if verdict in ("pass", "probe", "pending") or g in NONBLOCKING else 1
 
 

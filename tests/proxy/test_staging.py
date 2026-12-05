@@ -492,7 +492,7 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     manager = StagingManager(executor, log, StagingConfig("pull", 1), 1, 64)
 
     turn = Turn(0)
-    session = SessionState("s", "qwen", None, turn, prefix=list(range(128)))
+    session = SessionState("s", "qwen", None, turn, decode_worker="D", prefix=list(range(128)))
     try:
         warmup = manager.start(session, turn, "pull")
         manager.close(warmup, StageState.ABANDONED)

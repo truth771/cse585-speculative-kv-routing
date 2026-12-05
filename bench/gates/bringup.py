@@ -14,11 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from bench.client import PDPair, WorkerError
-from bench.gates.deployment import block_size, clients, close_clients, gate_config, workers
+from bench.gates.deployment import BIDIRECTIONAL_KV_OVERRIDE, block_size, clients, close_clients, gate_config, workers
 from bench.gates.pd_correctness import check_d_to_p, check_p_to_d, guarded, run_pd_correctness
 from bench.gates.sequences import GEN_TOKENS, Sequence, run_references, sequences
 from bench.gates.verdict import Check, overall
-from common.config import read_model_pin
+from common.config import deployment_instances, pd_worker_names, read_model_pin
 from deploy.capture_env import capture, read_lock, torch_cuda_version
 
 REQUIRED_METRICS = (
@@ -59,17 +59,17 @@ def run_transfer_pair(env: str | None, run_dir: Path, overrides: list[str], extr
     with workers(single, run_dir / "single"):
         asyncio.run(on_single())
 
-    pd = gate_config(env, "pd", overrides)
+    pd = gate_config(env, "pd", [BIDIRECTIONAL_KV_OVERRIDE, *overrides])
+    prefill, decoders = pd_worker_names(deployment_instances(pd))
+    primary = "D" if "D" in decoders else decoders[0]
     results: list[Check] = []
 
     async def on_pd() -> None:
         cs = clients(pd)
-        pair = PDPair(cs["P"], cs["D"])
+        pair = PDPair(cs[prefill], cs[primary])
         try:
             b = await guarded("P-to-D", check_p_to_d(pair, seqs["probe_p_to_d"]))
-            b.name = "P-to-D"
             c = await guarded("D-to-P", check_d_to_p(pair, seqs["probe_d_to_p"], block))
-            c.name = "D-to-P"
             results.extend([b, c])
         finally:
             await close_clients(cs)
@@ -158,8 +158,8 @@ async def _metric_presence(pd: dict[str, Any], seq: Sequence) -> dict[str, Any]:
     The reset runs before any transfer leaves D holding handle blocks, which
     would make D decline it (see ``deploy.workers.reset_prefix_caches``).
     """
+    prefill, decoders = pd_worker_names(deployment_instances(pd))
     cs = clients(pd)
-    pair = PDPair(cs["P"], cs["D"])
     reset_error = None
     try:
         try:
@@ -168,7 +168,10 @@ async def _metric_presence(pd: dict[str, Any], seq: Sequence) -> dict[str, Any]:
         except WorkerError as exc:
             reset_error = str(exc)
 
-        await pair.p_to_d(seq.prompt(0), GEN_TOKENS, cache_salt=seq.salt)
+        for name in decoders:
+            pair = PDPair(cs[prefill], cs[name])
+            salt = seq.salt if name == "D" else f"{seq.salt}-{name}"
+            await pair.p_to_d(seq.prompt(0), GEN_TOKENS, cache_salt=salt)
         names: set[str] = set()
         sources: set[str] = set()
         for client in cs.values():

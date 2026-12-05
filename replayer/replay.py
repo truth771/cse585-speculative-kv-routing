@@ -26,7 +26,8 @@ import asyncio
 import json
 import logging
 import sys
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -218,6 +219,7 @@ class Replayer:
         self.req_log = JsonlWriter(run_dir / "requests.jsonl")
         self.sess_log = JsonlWriter(run_dir / "sessions.jsonl")
         self.client = CompletionClient(opts)
+
         self._bg: set[asyncio.Task] = set()
         self.arrival_interval: dict[str, Any] | None = None
         self.started = 0
@@ -386,6 +388,7 @@ class Replayer:
             results = await self._closed_loop(plans)
         else:
             raise ValueError(f"unknown replay.mode {self.opts.mode!r}")
+
         t1 = now()
         arrivals = [r["t_arrival"] for r in results]
         interval = self.arrival_interval or {
@@ -393,6 +396,7 @@ class Replayer:
             "t_first": min(arrivals, default=t0),
             "t_last": max(arrivals, default=t0),
         }
+
         summary = {
             "run_id": self.opts.run_id,
             "mode": self.opts.mode,
@@ -410,9 +414,10 @@ class Replayer:
             summary["n_started"] = self.started
             summary["n_censored"] = self.started - len(results)
             summary["n_not_started"] = len(plans) - self.started
+        checkpoint = None
         if self.opts.load_check_s is not None and self.opts.duration_s is not None:
             summary["load_checks"] = self.load_checks
-            summary["load_checkpoint"] = (
+            checkpoint = (
                 self.load_checks[-1].copy()
                 if self.load_checks
                 else {
@@ -420,19 +425,20 @@ class Replayer:
                     "reasons": ["trial ended before checkpoint"],
                 }
             )
-            if summary["load_checkpoint"]["ok"] and self.opts.measurement_window_s is None:
+            summary["load_checkpoint"] = checkpoint
+            if checkpoint["ok"] and self.opts.measurement_window_s is None:
                 start = interval["t_first"] + self.opts.load_check_s
                 tail = (self.opts.duration_s - self.opts.load_check_s) / 4
                 end = min(interval["t_last"], interval["t_first"] + self.opts.duration_s - tail)
                 if end > start:
                     summary["measurement_window"] = [start, end]
                 else:
-                    summary["load_checkpoint"]["ok"] = False
-                    summary["load_checkpoint"]["reasons"].append("no arrivals after the checkpoint")
+                    checkpoint["ok"] = False
+                    checkpoint["reasons"].append("no arrivals after the checkpoint")
         window = self.opts.measurement_window_s
         if window is not None:
             start = interval["t_first"]
-            complete = t1 >= start + window[1] and summary.get("load_checkpoint", {}).get("ok", True)
+            complete = t1 >= start + window[1] and (checkpoint is None or checkpoint["ok"])
             summary["measurement_window"] = [start + bound for bound in window] if complete else None
         return summary
 
@@ -442,7 +448,13 @@ class Replayer:
         settle = min(120.0, delay * 2 / 3)
         while delay < duration:
             await asyncio.sleep(max(0.0, start + delay - now()))
-            check = assess_load(self.run_dir, start + delay, min(180.0, delay - settle), self.opts.load_target_b)
+            check = assess_load(
+                self.run_dir,
+                start + delay,
+                min(180.0, delay - settle),
+                self.opts.load_target_b,
+                self.opts.decode_workers,
+            )
             check["elapsed_s"] = delay
             self.load_checks.append(check)
             if not check["ok"]:
@@ -454,12 +466,14 @@ class Replayer:
     async def _open_loop(self, plans: list[SessionPlan]) -> list[dict[str, Any]]:
         if self.opts.rate <= 0:
             raise ValueError("open-loop replay needs replay.rate > 0 (sessions per second)")
+
         offsets = arrival_offsets(len(plans), self.opts.rate, self.opts.seed)
         sem = asyncio.Semaphore(self.opts.max_in_flight) if self.opts.max_in_flight else None
         t0 = now()
         last_offset = float(offsets[-1]) if len(plans) else 0.0
         duration = self.opts.duration_s
         scheduled = len(plans) if duration is None else int(np.searchsorted(offsets, duration))
+
         self.arrival_interval = {
             "planned": True,
             "t_first": t0 + float(offsets[0]) if len(plans) else t0,
@@ -576,11 +590,13 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
 
 
 @asynccontextmanager
-async def warm_background(opts: ReplayOptions, plans: list[SessionPlan]):
-    """Pre-roll direct D streams and keep them running until replay ends."""
+async def warm_background(opts: ReplayOptions, plans: list[SessionPlan]) -> AsyncGenerator[list[int]]:
+    """Pre-roll background streams distributed evenly across the decode workers."""
+    decoders = opts.decode_workers
     schedule = list(opts.background_decodes_by_minute)
     if not schedule and opts.background_target_b and opts.duration_s is not None:
-        schedule = background_schedule(plans, opts.rate, opts.seed, opts.duration_s, opts.background_target_b)
+        target = opts.background_target_b * len(decoders)
+        schedule = background_schedule(plans, opts.rate, opts.seed, opts.duration_s, target)
     if not any(schedule):
         yield []
         return
@@ -588,29 +604,39 @@ async def warm_background(opts: ReplayOptions, plans: list[SessionPlan]):
     from bench.client import WorkerClient
     from bench.micro.context import VictimPool
 
-    worker = WorkerClient(opts.metrics_servers["D"], opts.served_model)
-    pool = VictimPool(worker, schedule[0], 4096, opts.seed)
-    taper = None
-    try:
-        await pool.start(min_tokens=32, timeout_s=60)
-        log.info("started %d partial background decodes on D; per-minute counts: %s", schedule[0], schedule)
+    def share(count: int, index: int) -> int:
+        quotient, remainder = divmod(count, len(decoders))
+        return quotient + (index < remainder)
+
+    async with AsyncExitStack() as cleanup:
+        pools = []
+        for index, name in enumerate(decoders):
+            worker = WorkerClient(opts.metrics_servers[name], opts.served_model)
+            pool = VictimPool(worker, share(schedule[0], index), 4096, opts.seed + index)
+            cleanup.push_async_callback(worker.aclose)
+            cleanup.push_async_callback(pool.stop)
+            pools.append(pool)
+
+        async with asyncio.TaskGroup() as startup:
+            for pool in pools:
+                startup.create_task(pool.start(min_tokens=32, timeout_s=60))
+        log.info("started %d background decodes; per-minute totals: %s", schedule[0], schedule)
 
         async def follow_schedule() -> None:
             clock = asyncio.get_running_loop()
             start = clock.time()
             for minute, count in enumerate(schedule[1:], start=1):
                 await asyncio.sleep(max(0.0, start + minute * 60 - clock.time()))
-                await pool.resize(count)
+                for index, pool in enumerate(pools):
+                    await pool.resize(share(count, index))
 
         taper = asyncio.create_task(follow_schedule())
-        yield schedule
-    finally:
-        if taper is not None:
+        try:
+            yield schedule
+        finally:
             taper.cancel()
             with suppress(asyncio.CancelledError):
                 await taper
-        await pool.stop()
-        await worker.aclose()
 
 
 async def replay(

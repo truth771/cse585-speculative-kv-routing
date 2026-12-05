@@ -194,7 +194,7 @@ class MockState:
         running: Requests currently being served.
         fabric: Shared lease state, if testing both workers together.
         report_decode_coverage: Include the optional token count in D's lease.
-        omit_prefill_export: Omit P's KV response field on matching requests.
+        omit_kv_export: Omit the worker's KV response field on matching requests.
         export_decode_handles: Allow D to return a reverse-transfer lease.
     """
 
@@ -218,7 +218,7 @@ class MockState:
 
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
-    omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None
+    omit_kv_export: Callable[[dict[str, Any]], bool] | None = None
     export_decode_handles: bool = True
 
     @property
@@ -346,7 +346,7 @@ def create_app(state: MockState) -> FastAPI:
         block = state.block_size
         kv_out: dict[str, Any] | None = None
         remote_decode = state.role == "producer" and kv_in and kv_in.get("do_remote_decode")
-        omit_export = bool(remote_decode and state.omit_prefill_export and state.omit_prefill_export(body))
+        omit_export = bool(state.omit_kv_export and state.omit_kv_export(body))
         if remote_decode:
             if kv_in.get("remote_block_ids"):
                 if fabric is not None and not fabric.consume_handle(kv_in.get("remote_request_id")):
@@ -387,6 +387,7 @@ def create_app(state: MockState) -> FastAPI:
         exports = (
             state.role == "consumer"
             and state.export_decode_handles
+            and not omit_export
             and (bool(kv_in) or (fabric is not None and fabric.direct_returns_handle))
         )
 
@@ -497,6 +498,7 @@ def main() -> None:
     p.add_argument("--name", default="mock")
     p.add_argument("--token-delay", type=float, default=0.002)
     p.add_argument("--no-decode-handles", action="store_true")
+
     args = p.parse_args()
 
     uvicorn.run(

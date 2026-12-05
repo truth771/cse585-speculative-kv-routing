@@ -19,11 +19,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from bench.environments import ENVIRONMENTS
 from bench.matrix.cells import decide, expand, run_cells
 from bench.matrix.dryplan import dryplan
 from bench.matrix.inputs import EXPERIMENTS, load_experiments
 from bench.matrix.pilot import pilot, write_load_points
-from common.config import REPO_ROOT, resolve_path
+from common.config import REPO_ROOT, load_config, resolve_path
 from common.util import sha256_file
 
 
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m bench.matrix", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--experiments", type=Path, default=EXPERIMENTS)
-    parser.add_argument("--runs-root", type=Path, default=REPO_ROOT / "runs")
+    parser.add_argument("--runs-root", type=Path, default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("bundle", help="verify accepted traces and write a split bundle")
@@ -98,7 +99,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "bundle":
         return bundle(args, spec)
 
-    runs_root = args.runs_root
+    profile = ENVIRONMENTS.get(args.env)
+    profile_runs = profile.runs_dir if profile else None
+    default_runs = REPO_ROOT / (profile_runs or "runs")
+    if profile_runs and args.experiments.resolve() == EXPERIMENTS:
+        spec["thresholds"] = load_config(env=args.env)["cost"]["thresholds_file"]
+        spec["load_points_file"] = str(default_runs / "load_points.yaml")
+
+    runs_root = args.runs_root or default_runs
     inputs_dir = runs_root / args.experiment / "inputs"
     if args.cmd == "pilot":
         result = pilot(spec, args.experiment, args.env, runs_root, inputs_dir, dry_run=args.dry_run)

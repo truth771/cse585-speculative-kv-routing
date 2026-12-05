@@ -290,14 +290,14 @@ class PredictorPreload:
 
 @dataclass(frozen=True)
 class Load:
-    """Sample the two worker load counters.
+    """Sample prefill work and mean load across decode workers.
 
     Attributes:
-        b: D requests past their first token.
+        b: Mean active requests per decode worker.
         p_inflight: Outstanding P prefills and warm-ups.
     """
 
-    b: int
+    b: float
     p_inflight: int
 
 

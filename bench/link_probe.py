@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from bench.environments import ENVIRONMENTS, RUNPOD
 from deploy.capture_env import capture
 
 KB = 1024
@@ -104,26 +105,27 @@ def probe(repeats: int, sizes: list[int]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """Run the probe and write JSON, CSV and provenance."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", type=Path, default=Path("runs/micro/a100/link"))
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--env", default=None, help="environment name recorded in env.json")
     parser.add_argument("--dry-run", action="store_true", help="print the sizes and exit")
     args = parser.parse_args(argv)
+    out = args.out or ENVIRONMENTS.get(args.env, RUNPOD).micro_dir / "link"
 
     if args.dry_run:
-        print(json.dumps({"sizes_bytes": SIZES_BYTES, "repeats": args.repeats, "out": str(args.out)}))
+        print(json.dumps({"sizes_bytes": SIZES_BYTES, "repeats": args.repeats, "out": str(out)}))
         return 0
-    args.out.mkdir(parents=True, exist_ok=True)
-    capture(args.out, args.env)
+    out.mkdir(parents=True, exist_ok=True)
+    capture(out, args.env)
     result = probe(args.repeats, SIZES_BYTES)
 
-    with (args.out / "link_probe.csv").open("w", newline="") as f:
+    with (out / "link_probe.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(result["rows"][0]))
         writer.writeheader()
         writer.writerows(result["rows"])
 
     summary = {k: v for k, v in result.items() if k != "rows"}
-    (args.out / "link_probe.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "link_probe.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(
         json.dumps({k: summary[k] for k in ("peer_access", "data_ok", "latency_s", "peak_gb_per_s", "valid")}, indent=2)
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from common.config import load_config
 from common.util import read_jsonl
 from replayer.load_checkpoint import assess_load
-from replayer.replay import Replayer, ReplayOptions
+from replayer.replay import Replayer, ReplayOptions, warm_background
 from replayer.session import SessionPlan, TurnPlan
 from tests.support.config import ConfigFactory
 from tests.support.runs import write_jsonl
@@ -31,6 +32,33 @@ def test_checkpoint_enforces_target_only_when_configured(tmp_path: Path) -> None
     assert reactive["mean_b"] == oracle["mean_b"] == 12
     assert reactive["reasons"] == ["reactive decode load outside target band"]
     assert oracle["ok"]
+
+
+def test_fixed_background_schedule_distributes_streams_across_decoders(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config(
+        env="vastai",
+        overrides=[
+            "replay.sessions_file=traces/fixtures/sample_sessions.jsonl",
+            "replay.duration_s=60",
+            "replay.background_decodes_by_minute=[5]",
+        ],
+    )
+    options = ReplayOptions.from_config(cfg, "background")
+    workers = [Mock(aclose=AsyncMock()) for _ in range(3)]
+    pools = [Mock(start=AsyncMock(), stop=AsyncMock()) for _ in range(3)]
+    make_pool = Mock(side_effect=pools)
+    monkeypatch.setattr("bench.client.WorkerClient", Mock(side_effect=workers))
+    monkeypatch.setattr("bench.micro.context.VictimPool", make_pool)
+
+    async def run() -> None:
+        async with warm_background(options, []) as schedule:
+            assert schedule == [5]
+            assert [call.args[1] for call in make_pool.call_args_list] == [2, 2, 1]
+            assert all(pool.start.await_count == 1 and pool.stop.await_count == 0 for pool in pools)
+
+    asyncio.run(run())
+    assert all(pool.stop.await_count == 1 for pool in pools)
+    assert all(worker.aclose.await_count == 1 for worker in workers)
 
 
 @pytest.mark.parametrize("failure", [None, "incomplete load telemetry", "load drift"])
@@ -77,6 +105,7 @@ def test_capped_replay_counts_censored_and_unstarted_sessions(
     assert result["n_sessions"] == result["n_failed"] == 0
     interval = result["arrival_interval"]
     assert interval["t_last"] - interval["t_first"] == pytest.approx(duration, abs=0.00001)
+
     if failure:
         assert result["load_checkpoint"]["reasons"] == [failure]
         assert result["duration_s"] < duration

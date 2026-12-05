@@ -87,8 +87,8 @@ replay:
   duration_s: null                      # optional open-loop cutoff; unfinished sessions are censored
   load_check_s: null                    # optional elapsed time for a P/D replay load check
   load_target_b: null                   # require the recent mean D load to be within 10% of this target
-  background_target_b: 0                # use planned direct D streams to supplement foreground decode load
-  background_decodes_by_minute: null     # fixed schedule as integer stream counts, instead of background_target_b
+  background_target_b: 0                # target per-decoder occupancy including planned direct decode streams
+  background_decodes_by_minute: null     # fixed integer stream totals per minute across all decoders
   measurement_window_s: null            # optional [start, end] within duration_s, independent of load checks
   preroll_s: 0                          # exclude sessions arriving before this offset from paired scoring
   concurrency: 4                        # sessions in flight, closed loop

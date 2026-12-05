@@ -43,11 +43,12 @@ class ReplayOptions:
         policy_label: Routing policy label recorded with the replay.
         run_id: Identifier for the replay run.
         metrics_servers: Server base URLs keyed by deployment instance.
+        decode_workers: Instance names for background load and capacity checks.
         duration_s: Optional wall-clock limit for an open-loop replay.
         load_check_s: Optional elapsed time for the early P/D load checkpoint.
         load_target_b: Optional target D load at the checkpoint.
-        background_target_b: Target occupancy for the scheduled background taper.
-        background_decodes_by_minute: Fixed background stream counts for a timed replay.
+        background_target_b: Target occupancy per decoder for the scheduled background taper.
+        background_decodes_by_minute: Fixed background stream totals per minute across all decoders.
         measurement_window_s: Optional scoring bounds relative to the start of replay.
         preroll_s: Initial arrivals that contribute load but are excluded from paired scoring.
     """
@@ -78,7 +79,10 @@ class ReplayOptions:
     request_timeout_s: float
     policy_label: str
     run_id: str
+
     metrics_servers: dict[str, str] = field(default_factory=dict)
+    decode_workers: tuple[str, ...] = ()
+
     duration_s: float | None = None
     load_check_s: float | None = None
     load_target_b: float | None = None
@@ -108,6 +112,7 @@ class ReplayOptions:
             raise ValueError("replay.duration_s must be a positive finite number")
         if duration is not None and mode != "open":
             raise ValueError("replay.duration_s requires open-loop replay")
+
         load_check = r.get("load_check_s")
         target_b = r.get("load_target_b")
         if load_check is not None and (
@@ -126,15 +131,22 @@ class ReplayOptions:
             or load_check is None
         ):
             raise ValueError("replay.load_target_b must be positive and requires load_check_s")
+
         background = r.get("background_target_b", 0)
         schedule = r.get("background_decodes_by_minute")
         window = r.get("measurement_window_s")
         preroll = r.get("preroll_s", 0)
         servers = metrics_servers(cfg)
+        decoders = (
+            tuple(name for name, inst in deployment_instances(cfg).items() if inst.get("kv_role") == "kv_consumer")
+            if servers
+            else ()
+        )
+
         if type(background) is not int or background < 0:
             raise ValueError("replay.background_target_b must be a nonnegative integer")
         if (background or schedule is not None) and (
-            target != "proxy" or "D" not in servers or duration is None or mode != "open"
+            target != "proxy" or not decoders or duration is None or mode != "open"
         ):
             raise ValueError("background decodes require a timed open-loop P/D proxy replay")
         if schedule is not None and (
@@ -145,6 +157,7 @@ class ReplayOptions:
             or any(type(count) is not int or count < 0 for count in schedule)
         ):
             raise ValueError("replay.background_decodes_by_minute must give one nonnegative count per minute")
+
         if window is not None and (
             not isinstance(window, list)
             or len(window) != 2
@@ -187,6 +200,7 @@ class ReplayOptions:
             policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
             run_id=run_id,
             metrics_servers=servers,
+            decode_workers=decoders,
             duration_s=duration,
             load_check_s=load_check,
             load_target_b=target_b,

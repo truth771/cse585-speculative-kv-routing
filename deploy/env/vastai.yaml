@@ -1,0 +1,17 @@
+# Vast.ai allocation with four 40 GB A100 SXM4 GPUs. Use one prefill and three decode GPUs.
+deployments:
+  pd:
+    instances:
+      P: {gpu: 0, serve_args: {gpu-memory-utilization: 0.90}}
+      D: {gpu: 1, serve_args: {gpu-memory-utilization: 0.90}}
+      D2: {gpu: 2, port: 8201, kv_role: kv_consumer, side_channel_port: 5602}
+      D3: {gpu: 3, port: 8202, kv_role: kv_consumer, side_channel_port: 5603}
+  single:
+    instances:
+      S0: {gpu: 0, serve_args: {gpu-memory-utilization: 0.90}}
+
+cost:
+  thresholds_file: runs/vastai/model/thresholds.yaml
+
+paths:
+  hf_home: /workspace/hf

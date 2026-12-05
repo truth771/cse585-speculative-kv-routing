@@ -22,7 +22,7 @@ import yaml
 from bench.matrix.cells import expand, run_cells
 from bench.matrix.dryplan import dryplan, plan_inputs
 from bench.matrix.inputs import experiment, resolve_workload
-from common.config import REPO_ROOT, resolve_path
+from common.config import REPO_ROOT, deployment_instances, load_config, pd_worker_names, resolve_path
 
 
 def run_summary(runs_root: Path, exp: str, run_id: str) -> dict[str, Any]:
@@ -60,6 +60,8 @@ def pilot(
     plan = dryplan(spec, exp_name, inputs_dir, allow_uncalibrated=True)
     sweep_exp = {"policies": ["upstream_offload"], "workloads": exp["workloads"], "seeds": [0], "rates": {}}
     out: dict[str, Any] = {"experiment": exp_name, "workloads": {}, "noise": None}
+    instances = deployment_instances(load_config(env=env, overrides=["deployment=pd"]))
+    _, decoders = pd_worker_names(instances)
 
     def one(workload: str, label: str, rate: float, seed: int) -> tuple[str, dict[str, Any] | None]:
         spec_local = {
@@ -76,7 +78,7 @@ def pilot(
         plans, _ = plan_inputs(
             spec, resolve_workload(spec, workload, inputs_dir), (spec.get("session_counts") or {}).get(workload)
         )
-        rate = littles_law_rate(plans, exp.get("start_b", 4), exp.get("decode_gap_s", 0.025))
+        rate = littles_law_rate(plans, exp.get("start_b", 4) * len(decoders), exp.get("decode_gap_s", 0.025))
         sweep: list[dict[str, Any]] = []
         wanted = [targets[lp] for lp in exp["load_points"]]
         for step in range(exp.get("max_rates", 6)):
@@ -151,5 +153,6 @@ def write_load_points(spec: dict[str, Any], result: dict[str, Any]) -> Path:
     """Write the confirmed rates for the policy matrix to the load points file."""
     path = resolve_path(spec["load_points_file"]) or REPO_ROOT / "bench" / "load_points.yaml"
     data = {"generated_by": f"bench.matrix pilot {result['experiment']}", "time": time.time(), **result}
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     return path

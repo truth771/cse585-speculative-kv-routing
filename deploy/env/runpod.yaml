@@ -1,4 +1,4 @@
-# RunPod pod with two NVIDIA A100 SXM4 80GB GPUs (NVLink). Every timed measurement runs here.
+# RunPod pod with two NVIDIA A100 SXM4 80GB GPUs (NVLink).
 # bootstrap.sh exports HF_HOME, UV_CACHE_DIR and VLLM_CACHE_ROOT under
 # /workspace on the container disk, so these paths only name the cache.
 deployments:

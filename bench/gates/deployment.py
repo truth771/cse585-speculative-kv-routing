@@ -16,6 +16,8 @@ from common.config import deployment_instances, instance_url, load_config
 from deploy import launch
 from deploy.capture_env import capture, record_effective
 
+BIDIRECTIONAL_KV_OVERRIDE = "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true"
+
 
 def gpu_compute_processes() -> list[str] | None:
     """Return running GPU compute processes, or None when ``nvidia-smi`` is unavailable."""
@@ -67,13 +69,9 @@ def workers(cfg: dict[str, Any], run_dir: Path, extra_env: dict[str, str] | None
 
 
 def clients(cfg: dict[str, Any]) -> dict[str, WorkerClient]:
-    """Return a client per instance, keyed by ``P``, ``D`` or the single instance name."""
+    """Open a client for each configured instance, keyed by instance name."""
     model = cfg["model"]["served_name"]
-    out = {}
-    for name, inst in deployment_instances(cfg).items():
-        role = {"kv_producer": "P", "kv_consumer": "D"}.get(inst.get("kv_role") or "", name)
-        out[role] = WorkerClient(instance_url(cfg, inst), model)
-    return out
+    return {name: WorkerClient(instance_url(cfg, inst), model) for name, inst in deployment_instances(cfg).items()}
 
 
 async def close_clients(cs: dict[str, WorkerClient]) -> None:

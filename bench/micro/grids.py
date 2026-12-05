@@ -38,11 +38,6 @@ DECODE_MAX_TOKENS = 256
 SEED_GEN = 64
 
 
-# A100 80GB estimate for dry runs: about 626,000 KV tokens at gpu-memory-utilization 0.90
-# and 114,688 bytes per token.
-DRY_RUN_CAPACITY = 626_000
-
-
 def decode_grid() -> list[dict[str, Any]]:
     """Return decode points: b streams at context c."""
     return [{"b": b, "context_tokens": c} for b in (1, 4, 16, 32, 64) for c in (2 * K, 8 * K, 32 * K)]

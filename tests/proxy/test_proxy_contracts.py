@@ -54,6 +54,52 @@ def _initial(session_id: str = "test") -> dict[str, Any]:
     return {"model": "qwen", "prompt": [1], "return_token_ids": True, "stream": True, "agentic": _meta(session_id)}
 
 
+async def test_one_prefill_and_three_decoders_keep_session_affinity(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
+    instances = cfg["deployments"]["pd"]["instances"]
+    instances["D"]["host"] = "decoder-one"
+    instances["D2"] = {**instances["D"], "port": 8201, "host": "decoder-two"}
+    instances["D3"] = {**instances["D"], "port": 8202, "host": "decoder-three"}
+
+    ports = []
+    pulls = []
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        ports.append(request.url.port)
+        if request.url.port == 8100:
+            params = json.loads(request.content)["kv_transfer_params"]
+            if params["remote_engine_id"]:
+                pulls.append((params["remote_engine_id"], params["remote_host"]))
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+
+        handle = {
+            **P_EXPORT,
+            "do_remote_prefill": False,
+            "do_remote_decode": True,
+            "remote_engine_id": str(request.url.port),
+            "remote_num_tokens": 2,
+        }
+        tail = {"choices": [{"finish_reason": "stop"}], "kv_transfer_params": handle}
+        return httpx.Response(200, content=TOKEN + f"data: {json.dumps(tail)}\n\n".encode() + DONE)
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+            for sid in ("a", "b", "c"):
+                assert (await client.post("/v1/completions", json=_initial(sid))).status_code == 200
+            for sid in ("c", "a", "b"):
+                body = _initial(sid)
+                body["prompt"] = [1, 2, 3]
+                body["agentic"].update(turn_idx=1, prompt_len=3, request_kind="resume")
+                response = await client.post("/v1/completions", json=body)
+                assert response.status_code == 200, response.text
+                assert "[DONE]" in response.text
+
+    assert ports == [8100, 8200, 8100, 8201, 8100, 8202, 8100, 8202, 8100, 8200, 8100, 8201]
+    assert pulls == [("8202", "decoder-three"), ("8200", "decoder-one"), ("8201", "decoder-two")]
+
+
 class _TrackingTransport(httpx.MockTransport):
     closed = False
 
@@ -546,6 +592,7 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
     cfg_factory: ConfigFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool
 ) -> None:
     cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
     clock = 100.0
     monkeypatch.setattr(server, "monotonic", lambda: clock)
     monkeypatch.setattr(executor, "monotonic", lambda: clock)

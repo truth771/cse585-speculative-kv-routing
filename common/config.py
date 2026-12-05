@@ -196,6 +196,15 @@ def deployment_instances(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return deps[name]["instances"]
 
 
+def pd_worker_names(instances: dict[str, dict[str, Any]]) -> tuple[str, list[str]]:
+    """Validate P/D roles and return the prefill name and ordered decode names."""
+    prefill = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_producer"]
+    decode = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
+    if len(prefill) != 1 or not decode or len(instances) != len(decode) + 1:
+        raise ValueError("P/D requires exactly one kv_producer and at least one kv_consumer")
+    return prefill[0], decode
+
+
 def instance_host(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
     """Resolve a worker-specific host, falling back to the deployment host."""
     return inst.get("host") or cfg.get("network", {}).get("host", "127.0.0.1")

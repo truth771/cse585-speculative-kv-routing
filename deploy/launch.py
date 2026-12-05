@@ -39,6 +39,7 @@ from common.config import (
     instance_serve_args,
     instance_url,
     load_config,
+    pd_worker_names,
     proxy_url,
     resolve_runs_dir,
 )
@@ -222,10 +223,14 @@ def up(
     Returns:
         The launched workers in start order.
     """
+    instances = deployment_instances(cfg)
+    if cfg.get("deployment") == "pd":
+        pd_worker_names(instances)
+
     gpus = allocated_gpus()
     logs = run_dir / "logs"
     commands = []
-    for name, inst in deployment_instances(cfg).items():
+    for name, inst in instances.items():
         argv, env = serve_command(cfg, name, inst, gpus)
         env.update(extra_env or {})
         worker = Launched(name, instance_url(cfg, inst), None, logs / f"{name}.log", env["CUDA_VISIBLE_DEVICES"])

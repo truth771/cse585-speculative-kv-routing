@@ -50,6 +50,8 @@ flowchart LR
 
 Both machines run the same `deploy/` code as host processes in the `uv` environment from [05_tools_and_conventions.md](05_tools_and_conventions.md). On `agent-box`, every run holds its single-task lock.
 
+The Vast.ai profile also supports this benchmark workflow on four 40 GB A100 SXM4 GPUs. It uses a separate calibration and pilot. [Vast.ai runbook](../deploy/vastai.md)
+
 ### Environment overlays
 
 `common/config.py` gains `--env NAME`. It merges `deploy/env/NAME.yaml` over `deploy/config.yaml`, before `--set` overrides. Overlays hold machine-specific GPUs, ports, per-instance memory settings and paths. Keep shared serving settings such as block size in the base configuration.
@@ -354,7 +356,7 @@ Every run replays each held-out session exactly once, from its first turn, and n
 
 - **Arrivals.** Sessions arrive as a Poisson process at the load point's rate, in seed order. Later requests follow each session's recorded generation and tool-wait timing.
 - **Measured window.** The window starts once the mean decode batch first reaches the target and ends when arrivals stop and the in-flight population falls below it. Metrics and pairing use turns inside the window; turns outside it are reported separately.
-- **Steadiness checks.** The run fails if, inside the window, the per-minute mean decode batch leaves ±15% of the target or shows a significant trend, a waiting queue on P or D grows, completions fall behind arrivals, D preempts or its peak KV usage reaches 90%, or a request times out.
+- **Steadiness checks.** Within the window, the per-minute mean decode batch must stay within ±15% of the target without a significant trend. The run fails if a queue grows, completions fall behind arrivals, a decoder preempts or reaches 90% KV usage, or a request times out.
 
 Every turn completes under every policy, so pairs are complete and session completion times are not censored.
 

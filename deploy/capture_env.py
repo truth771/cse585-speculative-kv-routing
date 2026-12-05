@@ -132,7 +132,7 @@ def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[st
 
     Returns:
         Package versions and mismatches against the lock, GPU and host facts,
-        and the RunPod identifiers when present.
+        and the cloud instance identifiers when present.
     """
     pins = read_lock()
     packages = {name: installed(name) for name in pins}
@@ -155,6 +155,10 @@ def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[st
         "gpus": _gpus(),
         "host": _host_facts(),
     }
+    if env_name == "vastai":
+        info["vastai_instance_id"] = os.environ.get("CONTAINER_ID") or None
+        info["vastai_offer_id"] = os.environ.get("BENCH_VAST_OFFER_ID") or None
+
     if run_dir is not None:
         run_dir.mkdir(parents=True, exist_ok=True)
         topo = _run(["nvidia-smi", "topo", "-m"])

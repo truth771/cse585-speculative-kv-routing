@@ -15,7 +15,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
@@ -229,48 +229,68 @@ def nonstream_body(
     }
 
 
+@dataclass
+class _Decoder:
+    url: str
+    host: str
+    active: int = 0
+
+
 class Executor:
-    """Own calls to one P and one D, without taking ownership of session handles."""
+    """Own worker calls and counters without taking ownership of session handles."""
 
     def __init__(
         self,
         p_url: str,
-        d_url: str,
+        d_url: str | Mapping[str, str],
         timeout_s: float,
         transport: httpx.AsyncBaseTransport | None = None,
         *,
         p_name: str = "P",
         d_name: str = "D",
     ) -> None:
-        """Configure worker base URLs and initialize the P and D counters."""
+        """Configure one prefill endpoint and one or more named decode endpoints."""
         self._p_url = p_url.rstrip("/")
-        self._d_url = d_url.rstrip("/")
         self.p_host = httpx.URL(p_url).host
-        self.d_host = httpx.URL(d_url).host
         self.p_name = p_name
-        self.d_name = d_name
+        urls = {d_name: d_url} if isinstance(d_url, str) else d_url
+        self._decoders = {name: _Decoder(url.rstrip("/"), httpx.URL(url).host) for name, url in urls.items()}
 
         self.p_inflight = 0
-        self.b = 0
         self._client = httpx.AsyncClient(timeout=timeout_s, transport=transport)
+
+    @property
+    def decode_names(self) -> tuple[str, ...]:
+        """Return decode worker names in routing order."""
+        return tuple(self._decoders)
+
+    @property
+    def b(self) -> int:
+        """Return the total number of active decode streams."""
+        return sum(worker.active for worker in self._decoders.values())
+
+    def decode_active(self, worker: str) -> int:
+        """Return streams past their first token on the selected decode worker."""
+        return self._decoders[worker].active
 
     async def aclose(self) -> None:
         """Close the worker HTTP client after callers finish their requests."""
         await self._client.aclose()
 
-    async def decode_kv_usage(self) -> float | None:
+    async def decode_kv_usage(self, worker: str) -> float | None:
         """Return the decode worker's KV cache usage fraction, or None if it is unavailable."""
-        usage = await self._decode_metric("vllm:kv_cache_usage_perc")
+        usage = await self._decode_metric(worker, "vllm:kv_cache_usage_perc")
         return usage if usage is not None and 0 <= usage <= 1 else None
 
-    async def decode_running(self) -> int | None:
+    async def decode_running(self, worker: str) -> int | None:
         """Return the worker's running request count, including direct traffic."""
-        count = await self._decode_metric("vllm:num_requests_running")
+        count = await self._decode_metric(worker, "vllm:num_requests_running")
         return int(count) if count is not None and count >= 0 and float(count).is_integer() else None
 
-    async def _decode_metric(self, metric: str) -> float | None:
+    async def _decode_metric(self, worker: str, metric: str) -> float | None:
         try:
-            response = await self._client.get(self._d_url + "/metrics", headers=_headers("admission"), timeout=1.0)
+            url = self._decoders[worker].url + "/metrics"
+            response = await self._client.get(url, headers=_headers("admission"), timeout=1.0)
             response.raise_for_status()
         except httpx.HTTPError:
             return None
@@ -361,7 +381,9 @@ class Executor:
         params = _optional_object(body.get("kv_transfer_params"), "kv_transfer_params")
         payload = {**body, "stream": True}
         phase.kv_in = summarize_kv(params)
-        request = self._client.build_request("POST", self._d_url + endpoint, json=payload, headers=_headers(request_id))
+        request = self._client.build_request(
+            "POST", self._decoders[phase.instance].url + endpoint, json=payload, headers=_headers(request_id)
+        )
 
         phase.t_send = now()
         response = None
@@ -408,6 +430,7 @@ class Executor:
         """
         active = False
         data_in_event = False
+        worker = self._decoders[phase.instance]
 
         try:
             lines = _sse_lines(response.aiter_text())
@@ -427,7 +450,7 @@ class Executor:
 
                     phase.t_done = now()
                     if active:
-                        self.b -= 1
+                        worker.active -= 1
                         active = False
                     if on_complete is not None:
                         on_complete()
@@ -439,7 +462,7 @@ class Executor:
                     has_token = self._capture_chunk(line[6:], phase, capture, require_token_ids=require_token_ids)
                     if has_token and not active:
                         phase.t_first_chunk = now()
-                        self.b += 1
+                        worker.active += 1
                         active = True
                 elif line.startswith("data:"):
                     raise ValueError("expected an SSE data line with a space after the colon")
@@ -462,7 +485,7 @@ class Executor:
             if phase.t_done is None:
                 phase.t_done = now()
             if active:
-                self.b -= 1
+                worker.active -= 1
 
             # HTTPX marks the response closed before awaiting the transport.
             # A later close cannot retry a close interrupted by a disconnect.
@@ -519,7 +542,7 @@ class Executor:
                 capture.finish_reason = finish_reason
 
         if params := _export(chunk.get("kv_transfer_params"), from_prefill=False):
-            capture.params = {**params, "remote_host": self.d_host}
+            capture.params = {**params, "remote_host": self._decoders[phase.instance].host}
             capture.t_issued = monotonic()
             phase.kv_out = summarize_kv(capture.params)
 

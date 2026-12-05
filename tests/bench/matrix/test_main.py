@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
+from bench.matrix import __main__ as matrix
 from bench.matrix.__main__ import main
 from common.config import REPO_ROOT
 from tests.support.config import FIXTURES
@@ -49,3 +51,15 @@ def test_mock_smoke_runs_every_cell_then_reuses_them(tmp_path: Path) -> None:
     assert main(argv) == 0
     status = json.loads((tmp_path / "runs" / "tiny" / "matrix_status.json").read_text())
     assert all(s["reuse"] for s in status)
+
+
+def test_vastai_matrix_uses_its_own_thresholds_and_pilot_rates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(matrix, "REPO_ROOT", tmp_path)
+    dryplan = Mock(return_value={})
+    monkeypatch.setattr(matrix, "dryplan", dryplan)
+
+    assert matrix.main(["dryplan", "core", "--env", "vastai"]) == 0
+    spec, experiment, inputs = dryplan.call_args.args
+    assert experiment == "core" and inputs == tmp_path / "runs/vastai/core/inputs"
+    assert spec["thresholds"] == "runs/vastai/model/thresholds.yaml"
+    assert Path(spec["load_points_file"]) == tmp_path / "runs/vastai/load_points.yaml"

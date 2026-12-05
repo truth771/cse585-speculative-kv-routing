@@ -18,7 +18,9 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
+from itertools import cycle
 from pathlib import Path
+from statistics import mean
 from time import monotonic
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -31,7 +33,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from starlette.types import Send
 
-from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, resolve_path
+from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, pd_worker_names, resolve_path
 from common.util import now
 from proxy.admission import Admission, AdmissionSettings, AdmissionUnavailable
 from proxy.category import category_key
@@ -277,8 +279,9 @@ class _Service:
 
         self.policy = make_policy(policy_name, self.cost, self.predictor)
         self.sessions: dict[str, SessionState] = {}
-        self.count_worker_load = bool(cfg.get("replay", {}).get("background_target_b"))
-        self.worker_running: int | None = None
+        replay = cfg.get("replay", {})
+        self.count_worker_load = bool(replay.get("background_target_b") or replay.get("background_decodes_by_minute"))
+        self.worker_running: dict[str, int | None] = {}
         self.log_path = log_path
         self.run_id = run_id
 
@@ -286,8 +289,12 @@ class _Service:
         """Bind worker execution and logging for the application lifespan."""
         self.executor = executor
         self.log = log
-        self.admission = (
-            Admission(self.admission_settings, executor.decode_kv_usage) if self.admission_settings else None
+        self.decode_order = cycle(executor.decode_names)
+        settings = self.admission_settings
+        self.admissions = (
+            {name: Admission(settings, partial(executor.decode_kv_usage, name)) for name in executor.decode_names}
+            if settings is not None
+            else {}
         )
         if self.preload is not None:
             self.log.write(self.preload)
@@ -296,16 +303,19 @@ class _Service:
         if self.stage_config is not None:
             self.staging = StagingManager(executor, self.log, self.stage_config, self.ttl_s, self.threshold_tokens)
 
-    def decode_load(self) -> int:
+    def decode_load(self, worker: str) -> int:
         """Include direct decoder traffic when the benchmark supplies it."""
-        return max(self.executor.b, self.worker_running or 0)
+        return max(self.executor.decode_active(worker), self.worker_running.get(worker) or 0)
 
     async def sample_load(self) -> None:
         """Record worker load until the lifespan cancels this sampler."""
+        names = self.executor.decode_names
         while True:
             if self.count_worker_load:
-                self.worker_running = await self.executor.decode_running()
-            self.log.write(Load(self.decode_load(), self.executor.p_inflight))
+                counts = await asyncio.gather(*(self.executor.decode_running(name) for name in names))
+                self.worker_running = dict(zip(names, counts, strict=True))
+            average = mean(self.decode_load(name) for name in names)
+            self.log.write(Load(average, self.executor.p_inflight))
             await asyncio.sleep(self.load_log_s)
 
     async def stop(self) -> None:
@@ -420,7 +430,7 @@ class _Service:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
         inputs = ToolEvent(
             categories=matched.categories,
-            b=self.decode_load(),
+            b=self.decode_load(session.decode_worker),
             m_h=log.m_h,
             m_r=log.m_r,
             mode=mode,
@@ -513,16 +523,18 @@ class _Service:
             elif current is not None and len(prompt_ids) - len(current.prefix) != n:
                 return _bad_request(ValueError("agentic.new_tokens must match the appended prompt length"))
 
-        resume = kind != "initial" and not mismatch
-        try:
-            reserved_tokens = self._reservation_tokens(meta, body, resume=resume)
-        except ValueError as exc:
-            return _bad_request(exc)
-
         matched_event = previous.tool_event if previous is not None and not mismatch else None
         if matched_event is not None and meta is not None:
             if tuple((obs.kind, obs.name) for obs in meta.observations) != matched_event.observations:
                 return _bad_request(ValueError("observations must match the previous tool_call by position"))
+
+        decoder = current.decode_worker if current is not None else next(self.decode_order)
+        admission = self.admissions.get(decoder)
+        resume = kind != "initial" and not mismatch
+        try:
+            reserved_tokens = self._reservation_tokens(admission, meta, body, resume=resume)
+        except ValueError as exc:
+            return _bad_request(exc)
 
         if mismatch and current is not None:
             current.invalidate_cache()
@@ -540,7 +552,14 @@ class _Service:
         turn = Turn(meta.turn_idx) if meta else None
         if meta is not None and turn is not None:
             if current is None:
-                current = SessionState(meta.session_id, body["model"], body.get("cache_salt"), turn, source=meta.source)
+                current = SessionState(
+                    meta.session_id,
+                    body["model"],
+                    body.get("cache_salt"),
+                    turn,
+                    source=meta.source,
+                    decode_worker=decoder,
+                )
                 self.sessions[meta.session_id] = current
             else:
                 current.turn = turn
@@ -550,11 +569,9 @@ class _Service:
         release = None
         streaming = False
         try:
-            if reserved_tokens is not None and self.admission is not None:
+            if reserved_tokens is not None and admission is not None:
                 queued_at = monotonic()
-                release = await self.admission.acquire(
-                    reserved_tokens, resume=resume, disconnected=request.is_disconnected
-                )
+                release = await admission.acquire(reserved_tokens, resume=resume, disconnected=request.is_disconnected)
                 self.log.write(DecodeAdmission(entry.request_id, kind, reserved_tokens, monotonic() - queued_at), sid)
             if current is not None and current.ended:
                 raise ValueError("session ended before the request was dispatched")
@@ -563,7 +580,7 @@ class _Service:
             state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
             m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
             snapshot = ValidatedRequest(
-                kind, n, m_h, m_r, self.decode_load(), state, warmup.progress if warmup else None, mismatch
+                kind, n, m_h, m_r, self.decode_load(decoder), state, warmup.progress if warmup else None, mismatch
             )
 
             plan = self.policy.route(snapshot)
@@ -582,7 +599,9 @@ class _Service:
             if matched_event is not None and meta is not None and previous is not None:
                 self._update(meta, previous.idx, matched_event, recv_mono)
 
-            response = await self._execute(body, request.url.path, plan, entry, current, turn, prompt_ids, release)
+            response = await self._execute(
+                body, request.url.path, plan, entry, current, turn, prompt_ids, release, decoder
+            )
             streaming = isinstance(response, _DecodeResponse)
             return response
         except AdmissionUnavailable as exc:
@@ -606,8 +625,10 @@ class _Service:
             if release is not None and not streaming:
                 release()
 
-    def _reservation_tokens(self, meta: _Completion | None, body: dict[str, Any], *, resume: bool) -> int | None:
-        if self.admission is None or meta is None:
+    def _reservation_tokens(
+        self, admission: Admission | None, meta: _Completion | None, body: dict[str, Any], *, resume: bool
+    ) -> int | None:
+        if admission is None or meta is None:
             return None
         generation = body.get("max_tokens")
         if type(generation) is not int or generation <= 0:
@@ -615,7 +636,7 @@ class _Service:
 
         block = self.admission_block_size
         tokens = ((meta.prompt_len + generation + block - 1) // block) * block
-        limit = self.admission.capacity_tokens if resume else self.admission.initial_limit_tokens
+        limit = admission.capacity_tokens if resume else admission.initial_limit_tokens
         if tokens > limit:
             raise ValueError(f"request requires {tokens} KV tokens but the admission budget is {limit}")
         return tokens
@@ -758,6 +779,7 @@ class _Service:
         turn: Turn | None,
         prompt_ids: list[int] | None,
         release: Callable[[], None] | None,
+        decoder: str,
     ) -> Response:
         wants_stream = body.get("stream", False)
         agentic = prompt_ids is not None
@@ -769,7 +791,7 @@ class _Service:
         else:
             body.pop("kv_transfer_params", None)
 
-        phase = WorkerPhase(self.executor.d_name, "decode")
+        phase = WorkerPhase(decoder, "decode")
         entry.phases.append(phase)
         upstream = await self.executor.open_decode(body, entry.request_id, phase, endpoint)
         capture = DecodeCapture()
@@ -879,10 +901,10 @@ def create_app(
     run_id: str = "local",
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
-    """Create the proxy with a fixed policy and one P/D worker pair.
+    """Create the proxy with one prefill worker and one or more decode workers.
 
     Args:
-        cfg: Resolved deploy configuration with one producer and one consumer.
+        cfg: Resolved deploy configuration with one producer and at least one consumer.
         log_path: JSONL decision log location, or none to disable disk logging.
         run_id: Correlation ID for all log events in this process.
         transport: Optional HTTP transport for in-process worker tests.
@@ -891,27 +913,24 @@ def create_app(
         An ASGI app whose lifetime owns the worker clients and background tasks.
 
     Raises:
-        ValueError: If the worker pair or policy dependencies are not configured.
+        ValueError: If worker roles or policy dependencies are invalid.
     """
     service = _Service(cfg, log_path, cfg.get("run_id") or run_id)
     instances = deployment_instances(cfg)
-    producer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_producer"]
-    consumer = [(name, inst) for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
-    if len(instances) != 2 or len(producer) != 1 or len(consumer) != 1:
-        raise ValueError("proxy requires exactly one kv_producer and one kv_consumer")
-    (p_name, p), (d_name, d) = producer[0], consumer[0]
+    p_name, decode_names = pd_worker_names(instances)
+    prefill_url = instance_url(cfg, instances[p_name])
+    decoders = {name: instance_url(cfg, instances[name]) for name in decode_names}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
         with ExitStack() as logs:
             async with AsyncExitStack() as cleanup:
                 executor = Executor(
-                    instance_url(cfg, p),
-                    instance_url(cfg, d),
+                    prefill_url,
+                    decoders,
                     service.timeout_s,
                     transport,
                     p_name=p_name,
-                    d_name=d_name,
                 )
                 cleanup.push_async_callback(executor.aclose)
 
