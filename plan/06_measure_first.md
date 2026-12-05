@@ -105,15 +105,15 @@ A direct `D` request can return a handle covering the whole context when it carr
 
 ## Adaptive routing and oracle recompute comparison
 
-The comparison uses matched seeded arrivals from the SWE-bench capture. P-to-D transfer stays enabled, but D does not export handles for reverse transfers.
+The comparison replays Azure GitHub Copilot coding-agent sessions on the Vast.ai profile: four 40 GB A100 SXM4 GPUs with one prefill and three decode workers, serving Qwen3-1.7B. P-to-D transfer stays enabled, but D does not export handles for reverse transfers. The handle-free SWE-bench trials in the [results folder](../results/measure-first-2026-12-05/README.md#handle-free-a100-comparison) found no oracle gain because P's 80 GB cache never evicted the prefix. On 40 GB workers shared by three decoders, P is expected to evict.
 
 - Compare `upstream_offload` with `reactive` to measure adaptive routing against always-offloading prefill in a disaggregated vLLM setup.
 - Compare `reactive` with `oracle` to measure the additional effect of starting prefill during the tool wait. Oracle may recompute tokens missing from P's local cache before the resume.
 
-Each run lasts 15 minutes from the first session arrival. Use one fixed arrival schedule from empty session state. The first five minutes are a warm-up for analysis only; there is no reset, separate cohort, or rate change at minute five. Keep request and worker telemetry for the full replay. The `full_replay_load_by_minute` section of `analysis/summary.json` reports warm-up and scoring minutes separately so queue growth and KV saturation before scoring remain visible.
+Each trial holds a fixed number of sessions in flight. Sessions are scheduled far faster than they finish, and the open-loop in-flight cap starts the next scheduled session when one ends. Replayed Copilot sessions last about seven minutes on average, so a fixed arrival rate would take more than ten minutes to reach steady load. With the cap, decode load is at its target within seconds. The trials therefore compare policies at a fixed occupancy, not a fixed demand. Paired per-turn latencies remain comparable, but session throughput and completion times differ between policies by design.
 
-After selecting the rate, use the same arrival schedule for both policies. A controller that adjusts admissions separately for each policy would measure sustainable throughput at a fixed occupancy. The paired test measures the effect of staging at a fixed demand, so any change in achieved decode load belongs in the result.
+Each run lasts 10 minutes. The first three minutes are a warm-up while P absorbs the initial prompts. Score matched, completed resumes whose tools returned between the 3- and 10-minute marks in both trials, even if their sessions began during warm-up. Keep request and worker telemetry for the full replay. The `full_replay_load_by_minute` section of `analysis/summary.json` reports warm-up and scoring minutes separately.
 
-Score matched, completed resumes whose tools returned between the 5- and 15-minute marks in both trials, even if their sessions began during warm-up. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference P cache state. Live cache residency and admission determine which stages actually occur.
+Check P's eviction directly before reading the latency comparison. In the reactive trial, compare P's cached tokens on offloaded resumes with each resume's prefix. In the oracle trial, verify that staged prefixes were dispatched and used before eviction. If P keeps nearly the whole prefix, the trial cannot show a staging gain.
 
-Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials).
+Count unfinished sessions separately from completed sessions. See [the setup commands](../README.md#adaptive-routing-and-oracle-recompute-trials).

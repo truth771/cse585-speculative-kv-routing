@@ -211,21 +211,25 @@ uv run --frozen python -m bench.matrix pilot pilot --env runpod
 
 #### Adaptive routing and oracle recompute trials
 
-Place the full SWE-bench capture at `data/traces/swebench-verified.jsonl`. All policies use this file directly. Dry-run the launch plans locally before provisioning an A100 pair.
+The trials replay Azure GitHub Copilot coding-agent sessions. Download the dataset's daily release into `data/external/raw/azure-copilot-agent-2026/` and convert it, capping tool and user waits at 60 seconds. Copy the output to the same path on the instance, since `data/` is not in git.
 
 ```bash
-bash bench/reactive_oracle.sh upstream_offload 0.075 0 --set paths.hf_home=null --dry-run
-bash bench/reactive_oracle.sh reactive 0.075 0 --set paths.hf_home=null --dry-run
-bash bench/reactive_oracle.sh oracle 0.075 0 --set paths.hf_home=null --dry-run
-uv run --frozen python -m bench.oracle_coverage 0.075 0
+uv run --frozen python -m traces.convert_copilot data/external/raw/azure-copilot-agent-2026 \
+    --max-wait-s 60 -o data/traces/copilot-2026-06-06.jsonl
 ```
 
-The trial command takes a policy, rate in sessions per second, and arrival seed. The coverage check takes the same rate and seed. It applies the live oracle to a reference recompute scenario and estimates which qualifying turns fall in the measurement window. Rerun it after changing the rate or seed.
-
-On the prepared pod, omit the local override and `--dry-run`. Run the policies at the same rate and seed. All disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up, and scoring windows.
+The trial command takes a policy, the number of sessions in flight, and an arrival seed. It runs on the Vast.ai profile unless `BENCH_ENV` names another. Dry-run the launch plans locally before provisioning.
 
 ```bash
-uv run --frozen python -m analysis.compare runs/reactive-oracle/recompute/rate-0.075
+bash bench/reactive_oracle.sh upstream_offload 36 0 --set paths.hf_home=null --dry-run
+bash bench/reactive_oracle.sh reactive 36 0 --set paths.hf_home=null --dry-run
+bash bench/reactive_oracle.sh oracle 36 0 --set paths.hf_home=null --dry-run
+```
+
+On the prepared instance, omit the local override and `--dry-run`. Run the policies with the same concurrency and seed. All disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up, and scoring windows.
+
+```bash
+uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c36
 ```
 
 The same-GPU probe, reverse-transfer P/D correctness checks, and `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, enable it with `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
