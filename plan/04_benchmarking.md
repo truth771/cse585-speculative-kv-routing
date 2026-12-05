@@ -311,11 +311,13 @@ Each measurement row identifies its grid point and repeat, direction or route, a
 
 After G3 passes, use the [accepted trace handoff](02_agent_traces.md#private-handoff) and [predictor split contract](03_policies.md#traineval-split) for workload runs. Generate `split.json`, `history.jsonl` and the held-out export from each verified accepted file. Keep all three artifacts in the private input bundle and name them in the experiment config.
 
+Each workload uses every verified accepted capture run, main and supplemental. The staging comparison draws its signal from the few source sessions that contain long appends, and the cluster bootstrap counts source sessions, so more sessions give tighter intervals. Combine the exports as the handoff describes: check for duplicate task and session IDs across runs, record each source digest and the combined digest, and split the combined export.
+
 - At matrix preflight, verify the held-out export against `eval_sha256` and any predictor preload against `history_sha256` in the same split manifest. Verify the source digest when preparing the bundle. Record the manifest, applied input files and thresholds table by SHA-256 in the run metadata.
 - Replay uses the tokenizer and template recorded in the trace, the 40,960-token context limit with zero margin, and recorded waits at scale 1. Use those same replay settings for the split, model replay, predictor evaluation, pilot, and E1. The experiment seed varies session selection, arrivals and generation. Waits come from the capture. With a fixed filler seed, the seed change leaves the planned append segments unchanged.
 - The [shared replay planner](../replayer/session.py) uses the recorded turn wait when present. Otherwise every observation needs a recorded latency. The planner takes the maximum for parallel observations and the sum for sequential observations. Synthetic sessions can set an explicit turn wait.
 - Dry-plan the held-out export before the pilot. Require at least one planned session, zero drops, and recorded waits for all kept turns. Report truncation and the held-out counts of kept turns and long outputs using [plan 02's coverage definitions](02_agent_traces.md#coverage-and-expansion). Confirm both halves contain replayable tool turns and the eval half retains long outputs by G3's definition. For E1, report the positive count at the calibrated cutoff and how many source sessions supply them. Flag empty or sparse buckets.
-- When a run needs more sessions than the held-out file supplies, set `replay.allow_repeat` and give each reused copy a distinct `cache_salt`. Record the count of distinct source sessions.
+- Background sessions reuse held-out sessions as copies. Give each copy a distinct `cache_salt` so it never shares cache with a tagged session or another copy. Record the count of distinct source sessions among tagged sessions.
 
 Synthetic adaptive-policy checks can use the checked-in spec table. The `upstream_offload` workload pilot needs no routing table. Before E1, verify the calibrated table against the serving pins and effective settings. Record its digest and use it for all adaptive policies.
 
@@ -331,24 +333,40 @@ Synthetic adaptive-policy checks can use the checked-in spec table. The `upstrea
 The [core experiment](00_master_plan.md#priorities) has 5 policies, 2 workloads, the b = 16 load point and 3 seeds, for 30 runs. The full matrix adds `oracle` and b = 4, for 72 runs total.
 
 - `predictive` preloads plan 03's history file from the training half of the same workload. Other policies run without a history file.
-- Freeze the session count per workload before pilot rate confirmation. Within a workload, load point and seed, use the same session copies and planned arrival offsets for all policies. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same sessions and turns.
+- Each run replays every held-out session once as a tagged session over steady background load. See [Load design](#load-design). Within a workload, load point and seed, all policies get the same tagged sessions, background sessions and arrival offsets. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same tagged sessions and turns.
 - The runner varies the policy order across seeds, so slow drift does not bias one policy.
+
+### Load design
+
+Held-out sessions spend most of their lives in tool waits and short turns, so holding a mean decode batch of 16 takes more concurrent sessions than the held-out set supplies. Every policy run therefore measures tagged sessions over a steady background:
+
+- **Background sessions** keep the load at the target. Each is a copy of a held-out session drawn uniformly with replacement, with its own `cache_salt`. Background sessions arrive as a Poisson process at the load point's rate for the whole run.
+- **Partway starts.** A background session starts at a uniformly drawn turn of its source session. Its first request carries the source prefix up to that turn, so contexts at the start already match a running system and the warm-up lasts minutes.
+- **Warm-up.** Only background sessions run until the warm-up ends. The experiment config sets its length. The pilot confirms that load is steady by then.
+- **Tagged sessions** are the measured sessions: every held-out session once per seed, in seed order, from its first turn. A tagged arrival takes the place of a background arrival, so the total arrival rate stays constant.
+- **Stop.** Background arrivals stop when the last tagged session ends. Open background sessions end with a session-end event, and the run drains as usual.
+- **Measurement scope.** Metrics, pairing and the load window use tagged sessions only. Background requests count toward load and interference but are not reported.
+- **Staging subset.** A staging-focused run may tag only the sessions with at least one long append at the calibrated cutoff. The background still draws from every held-out session. The core matrix tags all sessions.
+
+Every tagged turn completes under every policy, so pairs are complete and session completion times are not censored.
 
 ### Load points
 
 A load point is an arrival rate per workload, shared by every policy. The pilot sets the rates at which `upstream_offload`'s mean D decode batch reaches b = 16 for the core matrix and b = 4 for the full matrix.
 
-The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), over the middle half of the planned arrival interval. Have replay record the planned arrival interval on the run clock so the pilot and E1 can apply the same window rule. Report the full-run mean separately. Points are labeled by rate, and every run reports its measured mean b.
+The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), over the tagged window: from the first tagged arrival to the last tagged session's end. Replay records the tagged window on the run clock, so the pilot and E1 apply the same window rule. Report the full-run mean and the distribution of `b` at tagged resumes separately. Points are labeled by rate, and every run reports its measured mean b.
+
+The arrival rate is fixed per load point for every policy. A policy that slows D raises `b` at the same offered load, so the measured mean b is part of each policy's result.
 
 Every run checks D's capacity: peak `kv_cache_usage_perc` stays below 1.0 and D's log shows no preemptions. Flag failed capacity checks and exclude the affected runs from the primary paired comparison. Report lost pairs.
 
 ### Pilot
 
-The pilot runs on RunPod before E1 and replays the evaluation halves under the baseline to set rates. Plan 01 estimates staging waste from the training halves at those rates.
+The pilot runs on RunPod before E1 with the [load design](#load-design). It sets the rates, checks that each load point is feasible, and estimates the statistical power of the staging comparison. Plan 01 estimates staging waste from the training halves at those rates.
 
 | Step | Runs |
 |---|---|
-| Rate sweep: `upstream_offload`, seed 0, up to 6 rates per workload on a geometric grid, starting at the rate that Little's law estimates for b = 4 from D decode time per session. Stop once b = 16 is bracketed or the capacity check fails. | Up to 12 |
+| Rate sweep: `upstream_offload`, seed 0, up to 6 rates per workload on a geometric grid, starting at the rate that Little's law estimates for b = 4 from D decode time per session. Stop once b = 16 is bracketed or the capacity check fails. Check that `b` is steady by the end of the warm-up. | Up to 12 |
 | Rate confirmation: one `upstream_offload` run at each interpolated rate in scope | 2 core or 4 full |
 | Noise check: `upstream_offload` on `swe` at the b = 16 rate, seeds 1 and 2, with seed 0 from confirmation | 2 |
 
@@ -357,6 +375,8 @@ Exit:
 - `bench/load_points.yaml` holds each confirmed rate per workload, with replay counts, measured mean b, peak D KV usage and preemption counts.
 - Each confirmed target requires mean decode load within 10% and a passing capacity check. If a workload cannot reach the target, record the highest verified rate and its actual load. Agree on any change to E1's target before running the matrix.
 - Report the coefficient of variation of p90 resume TTFT over the three noise-check seeds. Above 5%, check event-loop lag, worker load and topology before E1. Report residual variation across seeds.
+- Feasibility: b = 16 counts as feasible for a workload only with zero D preemptions and peak KV usage below 1.0 at the confirmed rate. Evictions change the missing prefix and confound the policy comparison. Where b = 16 is not feasible, E1 uses the highest verified rate, or b = 4 for that workload, after the project team agrees.
+- Power: from the noise-check runs, estimate the minimum detectable paired change in long-bucket resume TTFT at the planned clusters and seeds. Compare it with plan 01's predicted staging gain at the confirmed load. Where the detectable change exceeds the predicted gain, the staging comparison for that workload is reported as exploratory, and the resume microbenchmark and model comparison carry the mechanism.
 
 ## Metrics
 
@@ -401,6 +421,21 @@ For per-resume and per-session metrics, `compare.py` reports the median, p90 and
 - Pool seeds within each workload and keep copies, turns and seeds of a source session in one cluster. Report per-seed results alongside pooled intervals.
 - Log ratios require positive values. Report the number of eligible pairs for each statistic.
 - Statistics that a reference does not produce, such as wasted staging under `reactive`, are reported as absolute values.
+
+### Endpoints
+
+The policies differ mostly on long appends. Most resumes are short appends after sub-second tool calls, and the threshold-based policies route those the same way. Overall resume-TTFT summaries therefore hide the differences that matter, so each claim has a declared primary endpoint. Long and short buckets use the fixed cutoff from [Metrics](#metrics).
+
+| Claim | Comparison | Primary endpoint | Supporting evidence |
+|---|---|---|---|
+| Offloading short appends wastes time | `upstream_offload` against every other policy | Paired short-bucket resume TTFT | Session completion time |
+| Prefilling long appends on D slows other decodes | `decode_inline` against `reactive` | Victim inter-token gaps during long D prefills, and TPOT | The controlled interference sweep and G2 |
+| Staging hides the prefix refresh | `predictive`, `stage_always` and `oracle` against `reactive` | Paired long-bucket resume TTFT | Completion time of tagged sessions with long appends; the `resume` microbenchmark |
+| Prediction avoids wasted staging | `predictive` against `stage_always` | Wasted staging and skipped warm-ups | Long-bucket resume TTFT, P queueing, live precision and recall |
+
+- Report the long-bucket endpoints with each source session's share of long resumes and a leave-one-session-out interval. In the SWE-bench evaluation half, a few sessions hold most long appends.
+- `stage_always` attempts a warm-up at every tool call, so `staging.p_inflight_cap` shapes its result. Report its skip rate and treat the cap as part of the policy.
+- Other metrics are secondary and reported without a declared hypothesis.
 
 ### SLO attainment extension
 
@@ -464,10 +499,10 @@ After replay, require the current run's `proxy_drained` event and wait for both 
 | `bench/load_points.yaml` | Generated by the pilot | Rates per workload and load point, with measured b and capacity checks |
 | `deploy/env/4090.yaml`, `deploy/env/runpod.yaml` | Create | Environment overlays |
 | `deploy/runpod/bootstrap.sh` | Create | Repeatable pod setup |
-| `analysis/compare.py` | Create | Pairing and cluster-bootstrap intervals |
+| `analysis/compare.py` | Create | Pairing on tagged sessions, cluster-bootstrap intervals and the declared endpoints |
 | `analysis/model_compare.py`, `analysis/report.py` | Create | Model comparison and report figures |
 | `deploy/config.yaml`, `deploy/launch.py`, `deploy/run.py`, `deploy/capture_env.py`, `common/config.py` | Modify | See [Changes to existing `deploy/` code](#changes-to-existing-deploy-code) |
-| `replayer/replay.py` | Modify | Record the planned arrival interval on the run clock for the middle-half load window |
+| `replayer/replay.py` | Modify | Tagged sessions over Poisson background arrivals with partway starts, a warm-up, and the tagged window on the run clock |
 | `analysis/metrics.py` | Modify | Victim gaps, append buckets, bytes, wasted staging, precision and recall, run checks |
 | `analysis/equivalence.py` | Reuse | First-divergence counts for G1e, including the two baseline runs |
 | `tests/bench/test_matrix.py`, `tests/analysis/test_metrics_ext.py` | Create | Matrix expansion, history-file selection, gate-session validity, overlay merging, metrics, pairing and intervals on mock runs |
@@ -480,9 +515,9 @@ After replay, require the current run's `proxy_drained` event and wait for both 
 | 1 | Local | Add environment overlays, worker preparation, gate and microbenchmark drivers, and experiment input validation. | Dry runs show both profiles. Mock tests cover request flows, run isolation and invalid inputs. |
 | 2 | 4090 | Bring up the host. Run the same-GPU probe, G1a through G1d and G1g, then fixture-based G1e and G1f. | Record the applicable verdicts. If the same-GPU probe fails, move P/D correctness checks to RunPod before dependent work. |
 | 3 | A40 | Verify bidirectional transfer and loaded reuse, then run G4, G2 and the microbenchmarks, including raw G5 points. | Record blocking verdicts and save the measured inputs for plan 01. |
-| 4 | Local | Verify G3 and accepted trace bundles, produce the split and dry-plan the evaluation exports. | Input digests match and both workloads meet the replay contract. |
+| 4 | Local | Verify G3, combine every accepted capture run per workload, produce the split and dry-plan the evaluation exports. | Input digests match, no session repeats across runs, and both workloads meet the replay contract. |
 | 5 | 4090 or A40 | Complete the G1f workload sample on the available P/D host. | The sample replays without failure and logs validate. |
-| 6 | A40 | Run the baseline pilot. | Save confirmed rates, session counts, achieved load and capacity checks. |
+| 6 | A40 | Run the baseline pilot as a feasibility and power study. | Save confirmed rates, achieved load, capacity checks and the power estimate. Agree on each workload's load point and on which staging comparisons are primary. |
 | 7 | Local | Calibrate and validate the table using plan 01. Score G5 using its recorded sweep. Verify report generation on mock runs. | Publish the table and calibration report. Record G5 regardless of outcome. |
 | 8 | A40 | Run the core E1 matrix. | All 30 cells have valid results for the planned settings and input digests. Sync before stopping the pod. |
 | 9 | Local | Generate the paired report and model comparison. | The report regenerates from saved inputs and records eligibility and variation. |
@@ -494,3 +529,6 @@ After replay, require the current run's `proxy_drained` event and wait for both 
 | No GPU peer access, so UCX stages through the host | Link probe, `UCX_PROTO_INFO` | Use the measured link, or try another pod before E1. |
 | 2x A40 unavailable | Pod creation fails | Create the network volume early in a data center with A40 stock. |
 | Proxy or replayer CPU saturation distorts timing | Event-loop lag, CPU load in polls | Pin the proxy and replayer to separate cores with `taskset` and record it in `run_meta.json`. |
+| D runs out of KV capacity at b = 16 with long SWE-bench contexts | Pilot preemptions, peak KV usage | Use the highest verified rate or b = 4 for that workload, as the pilot exit describes. |
+| Long appends concentrate in a few source sessions | Per-session shares, leave-one-session-out intervals | Combine every accepted capture run, and report the staging comparison as exploratory when the power estimate requires it. |
+| One pod is one hardware sample | Not measured within a single allocation | State it as a limitation. Repeat the noise check on any second pod. |
