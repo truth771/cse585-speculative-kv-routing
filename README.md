@@ -159,6 +159,8 @@ uv run --frozen python -m bench.micro resume --env runpod --retention
 uv run --frozen python -m bench.micro queue --env runpod
 ```
 
+`resume --smoke` runs 32 of the resume points: 8k and 32k handle-covered prefixes, 1k and 4k appends, and b in {0, 16}, across every route. Run it before the full sweep to check whether staging beats the other routes.
+
 ### 5. Gate scoring
 
 These gates read the microbenchmark output and start no workers:

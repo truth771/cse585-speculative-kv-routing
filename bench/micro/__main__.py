@@ -11,6 +11,7 @@ Example:
     uv run python -m bench.micro interference --env runpod --gate-points
     uv run python -m bench.micro transfer --env runpod --victims
     uv run python -m bench.micro resume --env runpod --retention
+    uv run python -m bench.micro resume --env runpod --smoke
     uv run python -m bench.micro queue --env runpod --dry-run
 """
 
@@ -40,6 +41,7 @@ from bench.micro.grids import (
     prefill_grid,
     queue_grid,
     resume_grid,
+    resume_smoke_grid,
     transfer_grid,
 )
 from bench.micro.resume import run_resume
@@ -72,6 +74,8 @@ def grid_for(name: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         return grid_fn(args.gate_points)
     if name == "transfer":
         return grid_fn(args.victims)
+    if name == "resume" and args.smoke:
+        return resume_smoke_grid()
     if name == "resume":
         return grid_fn(args.retention)
     return grid_fn()
@@ -83,6 +87,8 @@ def output_name(name: str, args: argparse.Namespace) -> str:
         return "transfer_victims"
     if name == "resume" and args.retention:
         return "retention"
+    if name == "resume" and args.smoke:
+        return "resume_smoke"
     if name == "interference" and args.gate_points:
         return "interference"
     return name
@@ -148,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument("--victims", action="store_true", help="transfer: run b = 16 victims on D")
     parser.add_argument("--retention", action="store_true", help="resume: run the retention sweep")
+    parser.add_argument("--smoke", action="store_true", help="resume: run only the staging smoke-test points")
 
     parser.add_argument("--gate-points", action="store_true", help="interference: only the interference-gate points")
     parser.add_argument("--repeats", type=int, default=None)
