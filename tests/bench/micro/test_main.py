@@ -9,7 +9,7 @@ import pytest
 
 from bench.client import WorkerClient
 from bench.micro import context
-from bench.micro.__main__ import main, run_benchmark
+from bench.micro.__main__ import main, run_benchmark, select_points
 from tests.support.mock_vllm import MockState, create_app
 from tests.support.servers import ServerThread, free_port
 
@@ -109,3 +109,14 @@ def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixtur
     text = capsys.readouterr().out
     report = json.loads(text[text.index('{\n  "benchmark"') :])
     assert report["points"] == 15 and report["excluded"] == 4
+
+
+def test_only_filters_combine_and_parse_scalars() -> None:
+    points = [{"b": 16, "mode": None}, {"b": 16, "mode": "pull"}, {"b": 4, "mode": None}]
+
+    assert select_points(points, ["b=16", "mode=null"]) == [{"b": 16, "mode": None}]
+    assert select_points(points, ["b=4,16"]) == points
+    with pytest.raises(ValueError, match="unknown field"):
+        select_points(points, ["route=inline"])
+    with pytest.raises(ValueError, match="KEY=V1,V2"):
+        select_points(points, ["b"])

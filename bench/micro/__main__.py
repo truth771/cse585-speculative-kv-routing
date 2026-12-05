@@ -12,6 +12,7 @@ Example:
     uv run python -m bench.micro transfer --env runpod --victims
     uv run python -m bench.micro resume --env runpod --retention
     uv run python -m bench.micro resume --env runpod --smoke
+    uv run python -m bench.micro interference --env runpod --only b=16 --only append_tokens=4096,8192
     uv run python -m bench.micro queue --env runpod --dry-run
 """
 
@@ -79,6 +80,26 @@ def grid_for(name: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     if name == "resume":
         return grid_fn(args.retention)
     return grid_fn()
+
+
+def select_points(points: list[dict[str, Any]], filters: list[str]) -> list[dict[str, Any]]:
+    """Keep the points whose fields match every ``KEY=V1,V2`` filter.
+
+    Values are parsed as YAML scalars, so ``b=16`` matches the integer 16 and
+    ``stage_mode=null`` matches None.
+
+    Raises:
+        ValueError: If a filter is malformed or names a field no point has.
+    """
+    for spec_text in filters:
+        key, sep, values_text = spec_text.partition("=")
+        if not sep or not key or not values_text:
+            raise ValueError(f"--only expects KEY=V1,V2, got {spec_text!r}")
+        if not any(key in point for point in points):
+            raise ValueError(f"--only names unknown field {key!r}")
+        values = [yaml.safe_load(value) for value in values_text.split(",")]
+        points = [point for point in points if key in point and point[key] in values]
+    return points
 
 
 def output_name(name: str, args: argparse.Namespace) -> str:
@@ -159,6 +180,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gate-points", action="store_true", help="interference: only the interference-gate points")
     parser.add_argument("--repeats", type=int, default=None)
     parser.add_argument("--max-points", type=int, default=None, help="run only the first N points")
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="KEY=V1,V2",
+        help="keep points whose field matches one of the values; repeat to combine",
+    )
     parser.add_argument("--out", type=Path, default=None, help="default runs/micro/<machine>/<name>")
     parser.add_argument("--assume-capacity", type=int, default=None, help="KV tokens when logs do not report it")
     parser.add_argument("--dry-run", action="store_true", help="print the grid and exclusions")
@@ -166,7 +194,10 @@ def main(argv: list[str] | None = None) -> int:
 
     name = args.name
     cfg = load_config(overrides=["deployment=pd", *MICRO_OVERRIDES, *args.set], env=args.env)
-    points = grid_for(name, args)[: args.max_points]
+    try:
+        points = select_points(grid_for(name, args), args.only)[: args.max_points]
+    except ValueError as exc:
+        parser.error(str(exc))
     repeats = args.repeats or BENCHMARKS[name][2]
     stem = output_name(name, args)
     out = args.out or REPO_ROOT / "runs" / "micro" / MACHINE.get(cfg.get("env") or "", "local") / name
