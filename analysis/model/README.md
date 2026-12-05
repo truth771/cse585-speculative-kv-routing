@@ -78,3 +78,20 @@ reactive prefix refreshes.
 
 These reports do not validate hardware gates or measure the serving
 predictor's operating point.
+
+## Project-trace replay
+
+`project_replay` replays held-out project sessions through the cost model in
+two steps. `export` plans the sessions with the trace tokenizer and writes
+token counts per turn, so it must run where the traces live. `run` needs only
+that file:
+
+```
+uv run python -m analysis.model.project_replay export EVAL.jsonl --out turns.json
+uv run python -m analysis.model.project_replay run turns.json --out replay.csv \
+    --params calibration.json --b 4 16 --wait-scale 1 4 --prediction-s 0.05 --link-gbps 25
+```
+
+`run` writes one CSV row per setup, benchmark, wait scale, victim count and
+policy, including `+handles` variants. Without `--params` it replays the spec
+comparison points. The module docstring describes the turn file.
