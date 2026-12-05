@@ -1,0 +1,136 @@
+{
+  "benchmark": "resume",
+  "csv": "resume.csv",
+  "env": "runpod",
+  "repeats": 3,
+  "capacities": {
+    "P": 627312,
+    "D": 627312,
+    "budget": 2048
+  },
+  "points": [
+    {
+      "retention": false,
+      "route": "inline",
+      "stage_mode": null,
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "pull_on_return",
+      "stage_mode": null,
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "staged",
+      "stage_mode": "recompute",
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "inline",
+      "stage_mode": null,
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "pull_on_return",
+      "stage_mode": null,
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "staged",
+      "stage_mode": "recompute",
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 4096
+    },
+    {
+      "retention": false,
+      "route": "inline",
+      "stage_mode": null,
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    },
+    {
+      "retention": false,
+      "route": "pull_on_return",
+      "stage_mode": null,
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    },
+    {
+      "retention": false,
+      "route": "staged",
+      "stage_mode": "recompute",
+      "append_tokens": 1024,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    },
+    {
+      "retention": false,
+      "route": "inline",
+      "stage_mode": null,
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    },
+    {
+      "retention": false,
+      "route": "pull_on_return",
+      "stage_mode": null,
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    },
+    {
+      "retention": false,
+      "route": "staged",
+      "stage_mode": "recompute",
+      "append_tokens": 4096,
+      "b": 16,
+      "wait_s": 10.0,
+      "m_h": 1024,
+      "m_r": 16384
+    }
+  ],
+  "excluded": [],
+  "errors": [],
+  "finished_at": 1796487402.73843
+}

@@ -1,0 +1,94 @@
+{
+ "latest_s": 360,
+ "arrivals": 24,
+ "arrival_lag_max_s": 0.002285101577314208,
+ "sources": 14,
+ "initial_tokens_p50": 15288.5,
+ "initial_tokens_max": 38692,
+ "start_turn_p50": 5.0,
+ "decode_batch_peak": 9,
+ "decode_batch_mean": 1.3905330108271705,
+ "decode_batch_mean_from_phases": 1.3525164445241293,
+ "decode_batch_peak_from_phases": 9,
+ "decode_zero_sample_fraction": 0.49166666666666664,
+ "d_kv_peak_pct": 0.9902987225050427,
+ "p_kv_peak_pct": 0.6224185957160695,
+ "d_preemptions_delta": 0.0,
+ "d_waiting_peak": 7.0,
+ "p_waiting_peak": 6.0,
+ "p_inflight_peak": 10,
+ "request_rows": 335,
+ "resumes": 305,
+ "long_resumes_at_1115": 31,
+ "long_resume_sources": 8,
+ "long_resume_max_source_count": 11,
+ "proxy_errors": {
+  "cancelled": 2
+ },
+ "bins": [
+  {
+   "start_s": 0,
+   "end_s": 60,
+   "arrivals": 5,
+   "mean_b": 0.28953715165456134,
+   "mean_b_from_phases": 0.3515810966491699,
+   "peak_b": 3,
+   "peak_d_kv": 0.26726539237345115
+  },
+  {
+   "start_s": 60,
+   "end_s": 120,
+   "arrivals": 1,
+   "mean_b": 0.8499330838521322,
+   "mean_b_from_phases": 0.6801711797714234,
+   "peak_b": 2,
+   "peak_d_kv": 0.277446931130535
+  },
+  {
+   "start_s": 120,
+   "end_s": 180,
+   "arrivals": 2,
+   "mean_b": 0.788648521900177,
+   "mean_b_from_phases": 0.7972447673479716,
+   "peak_b": 3,
+   "peak_d_kv": 0.2663528959754107
+  },
+  {
+   "start_s": 180,
+   "end_s": 240,
+   "arrivals": 6,
+   "mean_b": 1.0065319617589314,
+   "mean_b_from_phases": 0.9574353933334351,
+   "peak_b": 6,
+   "peak_d_kv": 0.6439343002593411
+  },
+  {
+   "start_s": 240,
+   "end_s": 300,
+   "arrivals": 4,
+   "mean_b": 2.708260405063629,
+   "mean_b_from_phases": 2.639860765139262,
+   "peak_b": 9,
+   "peak_d_kv": 0.9902987225050427
+  },
+  {
+   "start_s": 300,
+   "end_s": 360,
+   "arrivals": 6,
+   "mean_b": 2.7002869407335917,
+   "mean_b_from_phases": 2.688805464903514,
+   "peak_b": 8,
+   "peak_d_kv": 0.9776678513111132
+  }
+ ],
+ "replay": {
+  "t_start": 1796474684.885134,
+  "t_arrivals_stop": 1796475044.885134,
+  "t_drain_end": 1796475069.886552,
+  "planned": 24,
+  "finished_ok": 14,
+  "failed": 0,
+  "censored": 10
+ },
+ "d_preemptions_before_after": 0.0
+}

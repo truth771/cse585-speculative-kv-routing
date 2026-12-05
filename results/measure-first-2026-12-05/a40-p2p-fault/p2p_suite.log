@@ -1,0 +1,42 @@
+== platform
+	[4mGPU0	GPU1	NIC0	CPU Affinity	NUMA Affinity	GPU NUMA ID[0m
+GPU0	 X 	SYS	SYS	0-23,48-71	0		N/A
+GPU1	SYS	 X 	NODE	24-47,72-95	1		N/A
+-- topo -p2p r
+ 	[4mGPU0	GPU1	[0m
+ GPU0	X	OK	
+ GPU1	OK	X	
+
+-- topo -p2p w
+ 	[4mGPU0	GPU1	[0m
+ GPU0	X	OK	
+ GPU1	OK	X	
+
+EnableResizableBar: 0
+DmaRemapPeerMmio: 1
+RegistryDwords: ""
+RegistryDwordsPerDevice: ""
+-- cmdline: BOOT_IMAGE=/vmlinuz-6.8.0-149-generic root=/dev/mapper/ubuntu--vg-ubuntu--lv ro
+iommu_groups=293
+HEALTH ok
+== 14:29:10 write, engine GPU0, 0->1
+RESULT write engine=GPU0 0->1 256 MB: 2.54 GB/s can_access_peer=1 enable_peer_rc=0 data_ok=False lib=libcudart.so.13
+exit=0
+HEALTH ok
+== 14:29:17 write, engine GPU1, 1->0
+RESULT write engine=GPU1 1->0 256 MB: 2.54 GB/s can_access_peer=1 enable_peer_rc=0 data_ok=True lib=libcudart.so.13
+exit=0
+HEALTH ok
+== 14:29:25 nixl WRITE GPU1->GPU0
+RESULT WRITE 256 MB initiator dev0: best 102.5 ms = 2.44 GB/s, all times [0.17, 0.104, 0.172, 0.103], data_ok=None
+RESULT target after WRITE data_ok=False
+exit=0
+HEALTH ok
+== 14:29:35 read, engine GPU1, 0->1, 4 MB
+RESULT read engine=GPU1 0->1 4 MB: 0.00 GB/s can_access_peer=1 enable_peer_rc=0 data_ok=False lib=libcudart.so.13
+exit=0
+HEALTH ok
+== 14:29:59 read, engine GPU1, 0->1, 256 MB
+exit=137
+HEALTH GPU0 FAILED
+SUITE_EXIT=1

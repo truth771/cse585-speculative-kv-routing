@@ -48,6 +48,8 @@ markers = [
 
 [tool.ruff]
 line-length = 120
+# Archived run outputs keep the scripts exactly as they produced the data.
+extend-exclude = ["results"]
 target-version = "py312"
 
 [tool.ruff.lint]

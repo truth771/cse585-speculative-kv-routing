@@ -6,22 +6,22 @@ This plan sets the current order of work for deciding whether staging pays. It n
 
 | Step | Result | Output |
 |---|---|---|
-| Trace characterization | Long appends are 6% of SWE-bench turns and 15% of BrowseComp-Plus turns but 65% and 96% of appended tokens. Median tool wait is 0.15 s overall and 0.5 s to 1.3 s for long turns. | `runs/predictor_eval/` |
-| Predictor accuracy on held-out halves | BrowseComp-Plus in-domain precision and recall 1.0. SWE-bench in-domain precision 0.54 to 0.67 and recall 0.63 at b = 4 to 8, falling to 0.25 and 0.21 at b = 16. | `runs/predictor_eval/part1/report.json` |
-| Spec-model replay of held-out traces | See [Spec-model result](#spec-model-result) | `runs/model_project/gap_summary.csv` |
+| Trace characterization | Long appends are 6% of SWE-bench turns and 15% of BrowseComp-Plus turns but 65% and 96% of appended tokens. Median tool wait is 0.15 s overall and 0.5 s to 1.3 s for long turns. | `results/measure-first-2026-12-05/predictor/` |
+| Predictor accuracy on held-out halves | BrowseComp-Plus in-domain precision and recall 1.0. SWE-bench in-domain precision 0.54 to 0.67 and recall 0.63 at b = 4 to 8, falling to 0.25 and 0.21 at b = 16. | `results/measure-first-2026-12-05/predictor/report_summary.json` |
+| Spec-model replay of held-out traces | See [Spec-model result](#spec-model-result) | `results/measure-first-2026-12-05/model/gap_summary.csv` |
 | Handle-on-every-turn variant in the model | `gap.replay(..., inline_handles=True)` | `analysis/model/gap.py` |
-| Step 1: pre-flight on one A100 SXM pod | `NV12` between the GPUs; NIXL read of 256 MB at 110 GB/s with correct data | `runs/a100-calib-2026-12-05/runs/micro/a100/preflight/` |
-| Step 2: calibration sweeps | See [A100 measurements](#a100-measurements) and [Step 2 as run](#step-2-as-run) | `runs/a100-calib-2026-12-05/runs/micro/a100/` |
-| Step 3: calibrated replay | See [Step 3 result](#step-3-result). The link rate is unresolved. | `analysis/model/calibrate.py`, `runs/model_project/a100_calibration.json`, `runs/model_project/gap_calibrated.csv` |
-| Platform investigation | RunPod A40 pairs cannot run P/D transfers correctly; see [Platform](#platform) | `runs/a40-ipc-gpu-fault-2026-12-05/`, `runs/a40-tcp-fallback-2026-12-05/` |
+| Step 1: pre-flight on one A100 SXM pod | `NV12` between the GPUs; NIXL read of 256 MB at 110 GB/s with correct data | `results/measure-first-2026-12-05/a100/preflight/` |
+| Step 2: calibration sweeps | See [A100 measurements](#a100-measurements) and [Step 2 as run](#step-2-as-run) | `results/measure-first-2026-12-05/a100/` |
+| Step 3: calibrated replay | See [Step 3 result](#step-3-result). The link rate is unresolved. | `analysis/model/calibrate.py`, `results/measure-first-2026-12-05/model/a100_calibration.json`, `results/measure-first-2026-12-05/model/gap_calibrated.csv` |
+| Platform investigation | RunPod A40 pairs cannot run P/D transfers correctly; see [Platform](#platform) | `results/measure-first-2026-12-05/a40-p2p-fault/`, `results/measure-first-2026-12-05/a40-tcp-baseline/` |
 
-The A100 pod ran for 38 minutes. `runs/` is not in git; copy it elsewhere before deleting the checkout.
+The A100 pod ran for 38 minutes. [The results folder](../results/measure-first-2026-12-05/README.md) holds the data behind every number here; full run outputs stay in the ignored `runs/` folder.
 
 ## Next
 
 In order. Each step states what it decides.
 
-1. **Move the replay drivers into the repository.** The trace export (`export_turns.py`), the spec replay across setups (`project_gap.py`) and the calibrated replay (`calibrated_gap.py`) exist only in a session scratch directory. Add them under `analysis/model/` with a test, so every number in this plan can be regenerated from `runs/model_project/eval_turns.json`.
+1. **Promote the replay drivers into `analysis/model/`.** The session versions of the trace export, the spec replay across setups and the calibrated replay are archived in `results/measure-first-2026-12-05/scripts/` exactly as they ran. Rewrite them as a tested module that regenerates every replay number from `model/eval_turns.json`.
 2. **Measure the vLLM KV transfer rate on the A100.** One pod, about 15 minutes, about $1.50. Run `bench.micro transfer` at 4k, 16k and 39k tokens in both directions with 3 repeats, after the same pre-flight. The 12.4 GB/s in use comes from one 8k pull that includes request time. It decides the BrowseComp-Plus result, which swings from 27% to under 1% between 12.4 and 25 GB/s.
 3. **Recalibrate and rerun the replay** with the measured link rate, then apply the [decision gate](#decision-gate-for-step-4). No GPU.
 4. **If the gate passes, run step 4** on one A100 pod: SWE-bench at the b = 16 load point under the plan 04 load design, comparing `decode_inline`, `reactive` and `predictive` on the same tagged sessions. Add `reactive` with handles only after the proxy implements it (step 5). Budget about 2 to 3 hours.
@@ -56,7 +56,7 @@ The model does not charge `D` for holding handle blocks, so this favors the vari
 ## Platform
 
 - **Hardware.** 2x A100 SXM 80GB on RunPod Secure Cloud. NVLink joins every GPU pair on the HGX board, so KV moves without PCIe peer-to-peer.
-- **Excluded.** On three RunPod A40 hosts, the driver reported peer access, but raw CUDA peer writes lost data in one direction and peer reads hung and left a GPU unusable. The hosts run the IOMMU in translated mode with `DmaRemapPeerMmio=1`. vLLM's host-buffer mode cannot serve D-to-P pulls, and the TCP fallback makes offload itself unprofitable. The A40 TCP results stay in `runs/a40-tcp-fallback-2026-12-05/` as a labeled baseline only.
+- **Excluded.** On three RunPod A40 hosts, the driver reported peer access, but raw CUDA peer writes lost data in one direction and peer reads hung and left a GPU unusable. The hosts run the IOMMU in translated mode with `DmaRemapPeerMmio=1`. vLLM's host-buffer mode cannot serve D-to-P pulls, and the TCP fallback makes offload itself unprofitable. The A40 TCP results stay in `results/measure-first-2026-12-05/a40-tcp-baseline/` as a labeled baseline only.
 - **Pre-flight.** Every pod must show `NV#` between its two GPUs and pass the data-checked link probe in both directions before any worker starts.
 
 ## Step 2 points

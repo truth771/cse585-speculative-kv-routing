@@ -16,7 +16,7 @@ from pathlib import Path
 from scripts import check_layout, check_python, check_writing
 
 _ROOT = Path(__file__).resolve().parents[1]
-_EXCLUDED_DIRS = ("proxy/upstream/", "plan/nanoflow/", "plan/tracelab/")
+_EXCLUDED_DIRS = ("proxy/upstream/", "plan/nanoflow/", "plan/tracelab/", "results/")
 _EXCLUDED_FILES = {"uv.lock"}
 _CONFIG_SUFFIXES = {".sh", ".toml", ".yaml", ".yml"}
 _DATA_SUFFIXES = {".json", ".jsonl"}
