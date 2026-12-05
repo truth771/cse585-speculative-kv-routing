@@ -195,6 +195,7 @@ class MockState:
         fabric: Shared lease state, if testing both workers together.
         report_decode_coverage: Include the optional token count in D's lease.
         omit_prefill_export: Omit P's KV response field on matching requests.
+        export_decode_handles: Allow D to return a reverse-transfer lease.
     """
 
     name: str
@@ -218,6 +219,7 @@ class MockState:
     fabric: MockFabric | None = None
     report_decode_coverage: bool = True
     omit_prefill_export: Callable[[dict[str, Any]], bool] | None = None
+    export_decode_handles: bool = True
 
     @property
     def block_size(self) -> int:
@@ -382,7 +384,11 @@ def create_app(state: MockState) -> FastAPI:
         state.sources["local_compute"] += max(0, len(prompt) - local_hit - rec["pulled_tokens"])
 
         out = gen_tokens(prompt, max_tokens)
-        exports = state.role == "consumer" and (bool(kv_in) or (fabric is not None and fabric.direct_returns_handle))
+        exports = (
+            state.role == "consumer"
+            and state.export_decode_handles
+            and (bool(kv_in) or (fabric is not None and fabric.direct_returns_handle))
+        )
 
         def publish_decode_handle() -> dict[str, Any]:
             n_blocks = (len(prompt) + len(out) + block - 1) // block
@@ -490,10 +496,11 @@ def main() -> None:
     p.add_argument("--role", choices=["producer", "consumer", "plain"], default="plain")
     p.add_argument("--name", default="mock")
     p.add_argument("--token-delay", type=float, default=0.002)
+    p.add_argument("--no-decode-handles", action="store_true")
     args = p.parse_args()
 
     uvicorn.run(
-        create_app(MockState(args.name, args.role, args.token_delay)),
+        create_app(MockState(args.name, args.role, args.token_delay, export_decode_handles=not args.no_decode_handles)),
         host=args.host,
         port=args.port,
         log_level="warning",

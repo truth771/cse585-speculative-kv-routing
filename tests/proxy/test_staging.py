@@ -70,6 +70,7 @@ async def _pair(
     ttl: float = 450,
     direct_handle: bool = False,
     request_inline_handle: bool = False,
+    d_handles: bool = True,
     observe_terminal: Callable[[Path], None] | None = None,
     **settings: Any,
 ) -> AsyncGenerator[tuple[httpx.AsyncClient, MockFabric, MockState, MockState, Path], None]:
@@ -78,11 +79,12 @@ async def _pair(
     cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
     cfg["proxy"]["d_handle_ttl_s"] = ttl
     cfg["proxy"]["inline_d_handles"] = request_inline_handle
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = d_handles
     cfg["staging"].update({"mode": mode, **settings})
 
     fabric = MockFabric(direct_returns_handle=direct_handle)
     p = MockState("P", "producer", fabric=fabric)
-    d = MockState("D", "consumer", fabric=fabric)
+    d = MockState("D", "consumer", fabric=fabric, export_decode_handles=d_handles)
 
     p_transport = httpx.ASGITransport(app=mock_app(p))
     d_transport = httpx.ASGITransport(app=mock_app(d))
@@ -422,6 +424,22 @@ async def test_p_cap_counts_existing_prefills(cfg_factory: ConfigFactory, tmp_pa
                 await _event(client, prefix)
                 assert _records(path, "tool_call")[-1]["reason"] == "p_inflight_cap"
         assert len(p.requests) == 2
+
+
+async def test_oracle_stages_without_exporting_d_handles(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    async with _pair(cfg_factory, tmp_path, d_handles=False) as (client, _, p, d, path):
+        prefix = await _initial(client)
+        assert d.requests[0]["pulled_from"] == p.engine_id
+        assert d.requests[0]["kv_out"] is None
+
+        await _event(client, prefix)
+        [decision] = _records(path, "tool_call")
+        assert decision["decision"] and decision["mode"] == "recompute"
+        assert p.requests[-1]["kv_in"] is None
+
+        assert await _resume(client, prefix, 24) == "Pstaged>D"
+        assert all(row["kv_out"] is None for row in d.requests)
+        assert not d.held
 
 
 async def test_competing_tool_calls_cannot_overbook_one_p_slot(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

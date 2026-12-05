@@ -163,7 +163,11 @@ def main(argv: list[str] | None = None) -> int:
     planned = build_plans(opts)
     report = planned[1]
     try:
-        ttl = check_handle_ttl(cfg, planned[0]) if is_proxy else None
+        ttl = (
+            check_handle_ttl(cfg, planned[0])
+            if is_proxy and get_dotted(cfg, "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer", False)
+            else None
+        )
     except ValueError as exc:
         parser.error(str(exc))
     digests = input_digests(cfg, report["sessions_file_sha256"])

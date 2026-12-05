@@ -30,7 +30,7 @@ vllm:
     kv_connector: NixlConnector
     kv_load_failure_policy: fail        # failed/expired pulls error out instead of recomputing silently
     kv_connector_extra_config:
-      bidirectional_kv_xfer: true
+      bidirectional_kv_xfer: false      # Keep P-to-D transfer; opt in for reverse-transfer diagnostics.
       kv_recompute_threshold: 64        # vLLM default: P recomputes instead of pulling < 64 tokens
       decoder_kv_blocks_ttl: 480        # vLLM default; deploy.run checks it covers the longest planned wait + 60 s
       kv_lease_duration: 30             # vLLM default
@@ -74,7 +74,7 @@ predictor:
   history_file: null
 
 staging:
-  mode: pull                            # pull | recompute
+  mode: recompute                       # pull requires bidirectional_kv_xfer
   p_inflight_cap: 1
   response_wait_s: 1.0                   # tool-event wait for commit, for all policies
 

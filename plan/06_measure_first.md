@@ -105,12 +105,12 @@ A direct `D` request can return a handle covering the whole context when it carr
 
 ## Reactive and oracle load comparison
 
-The reactive and oracle comparison uses seeded arrivals from the SWE-bench capture at 0.15 sessions/s. Both policies request fresh D handles on inline foreground turns. Estimate foreground decode occupancy by spreading each generation at the measured reference of 8.7 ms/token, with recorded tool waits between turns. Pre-roll direct D streams to supplement the first minute, then adjust their count each minute using the same planned taper in both trials. The proxy includes the worker's running count when setting the routing load. Paired resume metrics include foreground requests only.
+The reactive and oracle comparison uses matched seeded arrivals from the SWE-bench capture. P-to-D transfer stays enabled, but D does not export handles for reverse transfers. Oracle may prepare the prefix on P by recomputing tokens missing from P's local cache.
 
-Each full trial lasts 15 minutes. Reactive determines the operating point. Check every minute starting at minute 3, averaging up to the last 3 minutes and excluding the first 2 minutes of foreground ramp-up. Stop reactive if the mean is outside 14.4 to 17.6 in-flight D requests. Stop either policy if telemetry is incomplete, D preempts, or D's KV occupancy reaches 90% during the check window.
+Each run begins with four minutes of real-session arrivals, then continues for ten more minutes without resetting the workers or changing the arrival rate. The warm-up cohort contributes to aggregate load but is excluded from paired latency. Evaluate D load, queueing, KV occupancy, and preemptions after the run.
 
 After selecting the rate, use the same arrival schedule for both policies. A controller that adjusts admissions separately for each policy would measure sustainable throughput at a fixed occupancy. The paired test measures the effect of staging at a fixed demand, so any change in achieved decode load belongs in the result.
 
-Score matched, completed resumes whose tools returned from minute 3 through minute 12 in both trials, ending sooner if the planned arrivals end earlier. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference prefix state. Live cache residency and admission determine which stages actually occur.
+Score matched, completed resumes from post-warm-up sessions whose tools returned during minutes 3 through 8 of both trials. Report pair coverage and verify in the oracle logs that staged prefixes were dispatched and reused. The offline coverage check uses true tool lengths and waits with a reference P cache state. Live cache residency and admission determine which stages actually occur.
 
-Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#15-minute-reactive-and-oracle-trials).
+Count unfinished sessions separately from completed sessions. Session completion latencies require a replay that drains or an analysis that accounts for censoring. See [the setup commands](../README.md#reactive-and-oracle-recompute-trials).

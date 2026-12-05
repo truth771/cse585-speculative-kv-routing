@@ -62,6 +62,7 @@ def run_with_proxy(
     ports = {name: free_port() for name in states}
     proxy_port = free_port()
     cfg = cfg_factory("pd", ports, policy=policy, proxy_port=proxy_port, **cfg_kw)
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
     (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg))
     app = create_app(cfg, log_path=run_dir / "proxy.jsonl", run_id="test")
     with (

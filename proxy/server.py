@@ -216,6 +216,7 @@ class _Service:
         settings = cfg.get("proxy", {})
         vllm = cfg.get("vllm", {})
         kv = vllm.get("kv_transfer", {}).get("kv_connector_extra_config", {})
+        self.d_handles_enabled = kv.get("bidirectional_kv_xfer", False) is True
 
         worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
         if type(worker_ttl_s) not in (int, float) or not 0 < worker_ttl_s < float("inf"):
@@ -231,6 +232,8 @@ class _Service:
         self.admission_settings = proxy_settings.admission
         self.admission_block_size = vllm.get("serve_args", {}).get("block-size", 16)
         self.inline_d_handles = proxy_settings.inline_d_handles
+        if self.inline_d_handles and not self.d_handles_enabled:
+            raise ValueError("proxy.inline_d_handles requires bidirectional_kv_xfer")
         if self.admission_settings and (type(self.admission_block_size) is not int or self.admission_block_size <= 0):
             raise ValueError("admission requires a positive worker block-size")
 
@@ -254,7 +257,8 @@ class _Service:
         if policy_name in STAGING_POLICIES:
             validated = _StagingSettings.model_validate(staging_settings)
             self.block_size = _staging_block_size(vllm)
-            self.stage_config = StagingConfig(validated.mode, validated.p_inflight_cap)
+            mode = validated.mode if self.d_handles_enabled else "recompute"
+            self.stage_config = StagingConfig(mode, validated.p_inflight_cap)
 
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
@@ -843,7 +847,12 @@ class _Service:
                 raise ValueError("inline decode did not export usable KV coverage")
             session.prefix = prefix
             turn.succeeded = True
-            if capture.params and capture.t_issued is not None and self.policy.name != "decode_inline":
+            if (
+                self.d_handles_enabled
+                and capture.params
+                and capture.t_issued is not None
+                and self.policy.name != "decode_inline"
+            ):
                 # The upstream lease can still be forwarded without a coverage
                 # count; it contributes no estimated tokens to the cost model.
                 covered = (
