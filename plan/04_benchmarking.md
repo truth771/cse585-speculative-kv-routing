@@ -329,7 +329,7 @@ Each workload uses every verified accepted capture run, main and supplemental. T
 - Replay uses the tokenizer and template recorded in the trace, the 40,960-token context limit with zero margin, and recorded waits at scale 1. Use those same replay settings for the split, model replay, predictor evaluation, pilot, and E1. The experiment seed varies session selection, arrivals and generation. Waits come from the capture. With a fixed filler seed, the seed change leaves the planned append segments unchanged.
 - The [shared replay planner](../replayer/session.py) uses the recorded turn wait when present. Otherwise every observation needs a recorded latency. The planner takes the maximum for parallel observations and the sum for sequential observations. Synthetic sessions can set an explicit turn wait.
 - Dry-plan the held-out export before the pilot. Require at least one planned session, zero drops, and recorded waits for all kept turns. Report truncation and the held-out counts of kept turns and long outputs using [plan 02's coverage definitions](02_agent_traces.md#coverage-and-expansion). Confirm both halves contain replayable tool turns and the eval half retains long outputs by G3's definition. For E1, report the positive count at the calibrated cutoff and how many source sessions supply them. Flag empty or sparse buckets.
-- Background sessions reuse held-out sessions as copies. Give each copy a distinct `cache_salt` so it never shares cache with a tagged session or another copy. Record the count of distinct source sessions among tagged sessions.
+- Replay never repeats a held-out session within a run. Record the number of distinct held-out sessions replayed.
 
 Synthetic adaptive-policy checks can use the checked-in spec table. The `upstream_offload` workload pilot needs no routing table. Before E1, verify the calibrated table against the serving pins and effective settings. Record its digest and use it for all adaptive policies.
 
@@ -345,28 +345,24 @@ Synthetic adaptive-policy checks can use the checked-in spec table. The `upstrea
 The [core experiment](00_master_plan.md#priorities) has 5 policies, 2 workloads, the b = 16 load point and 3 seeds, for 30 runs. The full matrix adds `oracle` and b = 4, for 72 runs total.
 
 - `predictive` preloads plan 03's history file from the training set of the same workload. Other policies run without a history file.
-- Each run replays every held-out session once as a tagged session over steady background load. See [Load design](#load-design). Within a workload, load point and seed, all policies get the same tagged sessions, background sessions and arrival offsets. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same tagged sessions and turns.
+- Each run replays every held-out session once. See [Load design](#load-design). Within a workload, load point and seed, all policies get the same sessions and arrival offsets. Later requests follow each session's actual generation and tool-wait timing. The [paired comparison](#paired-comparison) matches the same sessions and turns.
 - The runner varies the policy order across seeds, so slow drift does not bias one policy.
 
 ### Load design
 
-Held-out sessions spend most of their lives in tool waits and short turns, so holding a mean decode batch of 16 takes more concurrent sessions than the held-out set supplies. Every policy run therefore measures tagged sessions over a steady background:
+Every run replays each held-out session exactly once, from its first turn, and nothing else. No session is copied, so the online predictor in `predictive` never sees an outcome twice and learns only from earlier held-out turns. Plan 03's 25% training split leaves about 75 held-out sessions per workload, enough to hold the target decode load for several minutes without copies.
 
-- **Background sessions** keep the load at the target. Each is a copy of a held-out session drawn uniformly with replacement, with its own `cache_salt`. Background sessions arrive as a Poisson process at the load point's rate for the whole run.
-- **Partway starts.** A background session starts at a uniformly drawn turn of its source session. Its first request carries the source prefix up to that turn, so contexts at the start already match a running system and the warm-up lasts minutes.
-- **Warm-up.** Only background sessions run until the warm-up ends. The experiment config sets its length. The pilot confirms that load is steady by then.
-- **Tagged sessions** are the measured sessions: every held-out session once per seed, in seed order, from its first turn. A tagged arrival takes the place of a background arrival, so the total arrival rate stays constant.
-- **Stop.** Background arrivals stop when the last tagged session ends. Open background sessions end with a session-end event, and the run drains as usual.
-- **Measurement scope.** Metrics, pairing and the load window use tagged sessions only. Background requests count toward load and interference but are not reported.
-- **Staging subset.** A staging-focused run may tag only the sessions with at least one long append at the calibrated cutoff. The background still draws from every held-out session. The core matrix tags all sessions.
+- **Arrivals.** Sessions arrive as a Poisson process at the load point's rate, in seed order. Later requests follow each session's recorded generation and tool-wait timing.
+- **Measured window.** The window starts once the mean decode batch first reaches the target and ends when arrivals stop and the in-flight population falls below it. Metrics and pairing use turns inside the window; turns outside it are reported separately.
+- **Steadiness checks.** The run fails if, inside the window, the per-minute mean decode batch leaves ±15% of the target or shows a significant trend, a waiting queue on P or D grows, completions fall behind arrivals, D preempts or its peak KV usage reaches 90%, or a request times out.
 
-Every tagged turn completes under every policy, so pairs are complete and session completion times are not censored.
+Every turn completes under every policy, so pairs are complete and session completion times are not censored.
 
 ### Load points
 
 A load point is an arrival rate per workload, shared by every policy. The pilot sets the rates at which `upstream_offload`'s mean D decode batch reaches b = 16 for the core matrix and b = 4 for the full matrix.
 
-The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), over the tagged window: from the first tagged arrival to the last tagged session's end. Replay records the tagged window on the run clock, so the pilot and E1 apply the same window rule. Report the full-run mean and the distribution of `b` at tagged resumes separately. Points are labeled by rate, and every run reports its measured mean b.
+The mean decode batch is the time average of the proxy's `b` from its `load` records ([03_policies.md](03_policies.md)), over the measured window. Replay records the window on the run clock, so the pilot and E1 apply the same window rule. Report the full-run mean and the distribution of `b` at resumes separately. Points are labeled by rate, and every run reports its measured mean b.
 
 The arrival rate is fixed per load point for every policy. A policy that slows D raises `b` at the same offered load, so the measured mean b is part of each policy's result.
 
@@ -442,7 +438,7 @@ The policies differ mostly on long appends. Most resumes are short appends after
 |---|---|---|---|
 | Offloading short appends wastes time | `upstream_offload` against every other policy | Paired short-bucket resume TTFT | Session completion time |
 | Prefilling long appends on D slows other decodes | `decode_inline` against `reactive` | Victim inter-token gaps during long D prefills, and TPOT | The controlled interference sweep and G2 |
-| Staging hides the prefix refresh | `predictive`, `stage_always` and `oracle` against `reactive` | Paired long-bucket resume TTFT | Completion time of tagged sessions with long appends; the `resume` microbenchmark |
+| Staging hides the prefix refresh | `predictive`, `stage_always` and `oracle` against `reactive` | Paired long-bucket resume TTFT | Completion time of sessions with long appends; the `resume` microbenchmark |
 | Prediction avoids wasted staging | `predictive` against `stage_always` | Wasted staging and skipped warm-ups | Long-bucket resume TTFT, P queueing, live precision and recall |
 
 - Report the long-bucket endpoints with each source session's share of long resumes and a leave-one-session-out interval. In the SWE-bench evaluation half, a few sessions hold most long appends.
@@ -511,10 +507,10 @@ After replay, require the current run's `proxy_drained` event and wait for both 
 | `bench/load_points.yaml` | Generated by the pilot | Rates per workload and load point, with measured b and capacity checks |
 | `deploy/env/4090.yaml`, `deploy/env/runpod.yaml` | Create | Environment overlays |
 | `deploy/runpod/bootstrap.sh` | Create | Repeatable pod setup |
-| `analysis/compare.py` | Create | Pairing on tagged sessions, cluster-bootstrap intervals and the declared endpoints |
+| `analysis/compare.py` | Create | Pairing on held-out sessions, cluster-bootstrap intervals and the declared endpoints |
 | `analysis/model_compare.py`, `analysis/report.py` | Create | Model comparison and report figures |
 | `deploy/config.yaml`, `deploy/launch.py`, `deploy/run.py`, `deploy/capture_env.py`, `common/config.py` | Modify | See [Changes to existing `deploy/` code](#changes-to-existing-deploy-code) |
-| `replayer/replay.py` | Modify | Tagged sessions over Poisson background arrivals with partway starts, a warm-up, and the tagged window on the run clock |
+| `replayer/replay.py` | Modify | Poisson arrivals of each held-out session once, the measured window and the steadiness checks |
 | `analysis/metrics.py` | Modify | Victim gaps, append buckets, bytes, wasted staging, precision and recall, run checks |
 | `analysis/equivalence.py` | Reuse | First-divergence counts for G1e, including the two baseline runs |
 | `tests/bench/test_matrix.py`, `tests/analysis/test_metrics_ext.py` | Create | Matrix expansion, history-file selection, gate-session validity, overlay merging, metrics, pairing and intervals on mock runs |

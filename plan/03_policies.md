@@ -253,7 +253,7 @@ A turn with several tool observations uses the largest `p_long` and the wait CDF
 
 ### Train/eval split
 
-[`analysis/predictor_split.py`](../analysis/predictor_split.py) partitions sessions by a deterministic hash of their IDs. A session trains when its hash modulo 100 falls below `--train-percent`, which defaults to 50. Lowering it leaves more distinct sessions to replay.
+[`analysis/predictor_split.py`](../analysis/predictor_split.py) partitions sessions by a deterministic hash of their IDs. A session trains when its hash modulo 100 falls below `--train-percent`, which defaults to 25. The small training set leaves enough distinct held-out sessions to sustain load without replaying any session twice.
 It builds history only from replayable training turns, using the [predictor's history format](../proxy/predictor.py).
 The manifest records the training share and binds both sets to the source trace, planner inputs, training history, and any held-out export. The offline evaluation re-derives the split with the recorded share.
 

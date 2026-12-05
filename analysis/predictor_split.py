@@ -21,7 +21,7 @@ from proxy import category, predictor
 from traces import schema
 
 DEFAULT_SPLIT_ROOT = Path("analysis/predictor")
-DEFAULT_TRAIN_PERCENT = 50
+DEFAULT_TRAIN_PERCENT = 25
 HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 100 < train_percent (train, else eval)'
 
 

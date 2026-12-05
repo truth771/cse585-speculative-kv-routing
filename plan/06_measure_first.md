@@ -19,7 +19,8 @@ The [results folder](../results/measure-first-2026-12-05/README.md) holds the da
 Findings:
 
 - Long appends are 6% of SWE-bench turns and 15% of BrowseComp-Plus turns but 65% and 96% of appended tokens. Median tool wait is 0.15 s overall and 0.5 s to 1.3 s for long turns.
-- BrowseComp-Plus in-domain predictor precision and recall are 1.0. SWE-bench in-domain precision is 0.54 to 0.67 and recall 0.63 at b = 4 to 8, falling to 0.25 and 0.21 at b = 16.
+- Every accepted capture run combines into 100 distinct sessions per workload. With 25% training, 75 SWE-bench and 77 BrowseComp-Plus sessions remain for evaluation and replay. Against the 50% split on the same sessions, BrowseComp-Plus precision and recall stay above 0.9, and SWE-bench keeps its precision of about 0.33 while recall at b = 8 falls from 0.53 to 0.32.
+- At b = 16 the SWE-bench predictor stages no turn under either split. Long outputs concentrate in `export`, `pip`, `grep`, `cat` and `ls`, whose long-output shares stay below 30%, while the staging condition requires `p_long` above 0.43. That threshold comes from the uncalibrated staging-waste coefficients.
 - In the spec-model replay of 5,257 held-out turns, routing long appends wins on every setup. Reactive beats `decode_inline` by 21% to 82% and `upstream_offload` by 21% to 51%.
 - Staging adds 4% to 11% over reactive on SWE-bench and under 1% on BrowseComp-Plus at the spec setups. BrowseComp-Plus keeps P nearly current because long `get_document` turns are frequent.
 - On SWE-bench, short turns stay on D, so a long resume finds P missing about 15k tokens with no valid handle. P recomputes them, so staging's gain depends on P's recompute time against the tool wait. Link speed matters little.
@@ -117,11 +118,13 @@ Otherwise report the calibrated model result, the measurements, and the conditio
 In order. Each step states what it decides.
 
 1. **Promote the replay drivers into `analysis/model/` with tests.** The trace export, the spec replay across setups and the calibrated replay are archived in `results/measure-first-2026-12-05/scripts/`. Rewrite them as a tested module that regenerates every replay number from `model/eval_turns.json`.
-2. **Measure the vLLM KV transfer rate on the A100.** Use one short pod with the pre-flight above. Run `bench.micro transfer` at 4k, 16k and 39k tokens in both directions with 3 repeats. The result decides the BrowseComp-Plus outcome, which swings from 27% to under 1% between 12.4 and 25 GB/s.
-3. **Recalibrate and rerun the replay** with the measured link rate, then apply the [decision gate](#decision-gate-for-step-4). No GPU.
-4. **If the gate passes, run the end-to-end replay** on one A100 pod: SWE-bench at the b = 16 load point under the plan 04 load design, comparing `decode_inline`, `reactive` and `predictive` on the same tagged sessions. Add `reactive` with handles after the proxy implements them (step 5).
-5. **If handles stay competitive, implement them in the proxy.** Direct `D` requests carry placeholder transfer parameters so D returns a handle every turn. Measure D's extra KV held by these handles under load, which the model does not charge.
-6. **Write up.** Lead with the routing result, which holds at every setup. Report staging and handles as conditional gains with the measured terms behind them. State the caveats: synthetic token content at real lengths, fast local tools with short waits, the 1.7B model, and NVLink between the GPUs.
+2. **Measure the vLLM KV transfer rate and its effect on D's decodes on the A100.** Use one short pod with the pre-flight above. Run `bench.micro transfer` at 4k, 16k and 39k tokens in both directions, `transfer --victims` at b = 16, and the 16k-recompute, 4k-append staged `resume` cell, each with 3 repeats. The link rate decides the BrowseComp-Plus outcome, which swings from 27% to under 1% between 12.4 and 25 GB/s. The transfer slowdown sets the staging-waste coefficient behind the SWE-bench threshold.
+3. **Fit the transfer slowdown in `calibrate.py`** from the victim gaps during transfers, so the staging condition uses measured waste. Then rerun the predictor evaluation with the calibrated table.
+4. **Evaluate finer SWE-bench command keys offline** if SWE-bench still stages nothing at b = 16. Candidates are `pip install`, `grep -r`, `ls -R` and the command after `export ... &&`. These use command arguments, which [plan 03](03_policies.md#category-key) currently excludes, so adopt them only with the project team's agreement.
+5. **Recalibrate and rerun the replay** on the 25% split's held-out sessions with the measured parameters, then apply the [decision gate](#decision-gate-for-step-4). No GPU.
+6. **If the gate passes, build the load harness and run the end-to-end replay** on one A100 pod. Every held-out session arrives once on a Poisson schedule at a rate confirmed to hold about 16 decodes on D, with no background copies, so the online predictor never sees a session twice. The run fails automatically if decode load drifts, queues grow, or D preempts. Compare `decode_inline`, `reactive` and `predictive` on SWE-bench at least, and add `reactive` with handles after the proxy implements them (step 7).
+7. **If handles stay competitive, implement them in the proxy.** Direct `D` requests carry placeholder transfer parameters so D returns a handle every turn. Measure D's extra KV held by these handles under load, which the model does not charge.
+8. **Write up.** Lead with the routing result, which holds at every setup. Report staging and handles as conditional gains with the measured terms behind them. State the caveats: synthetic token content at real lengths, fast local tools with short waits, the 1.7B model, and NVLink between the GPUs.
 
 Smaller follow-ups:
 
