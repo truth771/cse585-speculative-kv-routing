@@ -90,6 +90,8 @@ The 4090 reports correctness verdicts only. Timing comes from the A40 pod.
 
 ## RunPod runbook
 
+> **Execution policy:** Follow the cost, single-pod-before-matrix, and terminate-when-idle rules in [plan/04_benchmarking.md](plan/04_benchmarking.md#runpod-pod-with-2x-a40).
+
 Run the steps in order. On the pod, every command runs from `/workspace/repo` after `source /workspace/bench.env`.
 
 ### 1. Pod and template
@@ -99,6 +101,13 @@ Run the steps in order. On the pod, every command runs from `/workspace/repo` af
 - A 50 GB container disk.
 - A RunPod PyTorch base image pinned by digest. Serving packages come from `uv.lock`.
 - SSH over TCP. Every service listens on 127.0.0.1.
+
+Use `deploy/runpod/guard.py` to validate and provision pods with a boot-level hard TTL and `/workspace` network volume:
+
+```bash
+uv run python -m deploy.runpod.guard plan \
+    --name bench-a40 --image <image@sha256:...> --network-volume-id <vol-id> --max-hours 4
+```
 
 Set `BENCH_IMAGE` to the image digest so it is recorded with each run.
 
@@ -110,7 +119,7 @@ export BENCH_COMMIT=<commit to benchmark>
 bash deploy/runpod/bootstrap.sh
 ```
 
-The script installs `uv` under `/workspace/bin`, checks out the commit in `/workspace/repo`, installs the serving environment, downloads the pinned model, records the environment and runs the `bringup` gate. Use `--skip-bringup` to stop before the gate. It is safe to rerun.
+The script installs `uv` under `/workspace/bin`, checks out the commit in `/workspace/repo`, installs the serving environment, downloads the pinned model, records the environment, starts `deploy/runpod/watchdog.sh` detached, and runs the `bringup` gate. Use `--skip-bringup` to stop before the gate. It is safe to rerun. For long `tmux` runs, wrap commands with `bash deploy/runpod/run_guarded.sh --stop-on-exit -- <cmd>` so the pod stops automatically when the batch finishes.
 
 ### 3. Link probe and transfer checks
 

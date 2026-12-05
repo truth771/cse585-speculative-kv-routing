@@ -59,6 +59,17 @@ step "checking out $BENCH_COMMIT"
 git -C "$REPO" checkout --quiet --detach "$BENCH_COMMIT"
 cd "$REPO"
 
+# Start the in-pod watchdog detached unless explicitly disabled or already running.
+if [ "${WATCHDOG_DISABLE:-0}" != "1" ] && [ -x "$REPO/deploy/runpod/watchdog.sh" ]; then
+  WATCHDOG_PID_FILE="${WATCHDOG_PID_FILE:-/tmp/runpod-watchdog.pid}"
+  if [ ! -f "$WATCHDOG_PID_FILE" ] || ! kill -0 "$(cat "$WATCHDOG_PID_FILE" 2>/dev/null || echo 0)" 2>/dev/null; then
+    step "starting in-pod watchdog"
+    nohup bash "$REPO/deploy/runpod/watchdog.sh" >/dev/null 2>&1 < /dev/null &
+  fi
+  # Hold a 30-minute lease during bootstrap so model download/uv sync cannot time out as idle.
+  python3 -c "import time; print(int(time.time()) + 1800)" > "${WATCHDOG_LEASE_FILE:-/tmp/pod-lease}" 2>/dev/null || true
+fi
+
 step "installing the serving environment"
 uv sync --group serve --frozen
 

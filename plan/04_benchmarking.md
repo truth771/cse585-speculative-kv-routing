@@ -134,7 +134,13 @@ Persistence:
 - Pull results to team storage with rsync over SSH before terminating the pod. The network volume holds intermediate results during unattended batches.
 - Raw runs are archived to team storage as tarballs. The repo keeps only aggregated tables and figures under `results/`.
 
-Follow the [measurement sequence](#ordered-steps). The pilot can share an allocation with the microbenchmarks when the trace handoff and correctness gates are ready. Dry-plan RunPod settings on a development machine before allocating the pod. Run long batches in `tmux` and verify the result sync before stopping the pod.
+Follow the [measurement sequence](#ordered-steps). Dry-plan RunPod settings on a development machine before allocating the pod.
+
+Cost and concurrency discipline:
+
+- **Incremental validation:** Validate gates (`bringup`, `link_probe`, `pd_correctness`) and short runs (`bench.micro`, `pilot`) to confirm promising results before expanding to `core` or `full` matrix sweeps.
+- **Single-pod concurrency before the matrix:** Run setup, gates, microbenchmarks, and the pilot with at most one active `2x A40` pod (`guard.py` defaults to `--max-pods 1`) so pods never race on `/workspace/repo/.git` or `.venv`. Only fan out (up to 4 concurrent pods with `--max-pods 4`) for independent `bench.matrix` runs after `/workspace` is bootstrapped, and repeat the pilot noise check on any additional pod (each pod is a separate hardware sample).
+- **Terminate when idle:** Terminate (`delete`) A40 pods between sessions (including during the offline calibration handoff) rather than leaving them running or stopped. Run long batches under `deploy/runpod/run_guarded.sh` in `tmux` and verify the result sync before terminating.
 
 ### Changes to existing `deploy/` code
 
