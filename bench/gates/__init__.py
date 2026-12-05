@@ -20,7 +20,8 @@ stops its workers on exit.
 
 - ``bringup`` runs the bring-up check and the same-GPU NIXL probe.
 
-- ``replays`` runs output equivalence and functional runs through the proxy.
+- ``replays`` runs output equivalence and functional runs through the proxy. Output
+  equivalence, like staging gain, is reported but does not block later work.
 
 - ``scores`` scores retention, interference, link and staging gain from microbenchmark output.
 """

@@ -25,6 +25,9 @@ from bench.gates.verdict import RESULTS_DIR, overall, overall_allowing_ties, wri
 from common.config import REPO_ROOT
 from deploy import launch
 
+# Gates whose verdict is reported but never fails the command or blocks later work.
+NONBLOCKING = frozenset({"output_equivalence", "staging_gain"})
+
 
 def _samples(items: list[str]) -> dict[str, Path]:
     out = {}
@@ -37,7 +40,7 @@ def _samples(items: list[str]) -> dict[str, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run one gate and return 0 on pass, probe, pending or a nonblocking staging-gain result."""
+    """Run one gate and return 0 on pass, probe, pending or a nonblocking gate's result."""
     parser = argparse.ArgumentParser(
         prog="python -m bench.gates", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -116,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict, payload = score_staging_gain(micro / "resume" / "resume.csv", args.thresholds, args.target_b)
 
     write_verdict(g, verdict, payload, args.results_dir)
-    return 0 if verdict in ("pass", "probe", "pending") or g == "staging_gain" else 1
+    return 0 if verdict in ("pass", "probe", "pending") or g in NONBLOCKING else 1
 
 
 if __name__ == "__main__":

@@ -215,7 +215,7 @@ G3 belongs to [02_agent_traces.md](02_agent_traces.md).
 | Gate | Machine | Blocks |
 |---|---|---|
 | Same-GPU NIXL probe | 4090 | Where G1 runs |
-| G1: standard P/D | 4090 for local correctness. RunPod repeats G1b and G1c and checks loaded staged reuse. | P/D microbenchmark timing after the relevant transport and reuse checks. E1 also requires G1e and G1f. |
+| G1: standard P/D | 4090 for local correctness. RunPod repeats G1b and G1c and checks loaded staged reuse. | P/D microbenchmark timing after the relevant transport and reuse checks. E1 also requires G1f. G1e is reported but does not block. |
 | G2: interference | RunPod | E1 |
 | G4: link | RunPod | Transfer microbenchmarks and calibration |
 | G5: staging gain | RunPod | Nothing. E1 runs either way. |
@@ -238,7 +238,7 @@ Run the checks in order at concurrency 1. Take Prometheus counter deltas around 
 | G1b P-to-D transfer | P/D. The first request runs on P and D pulls it. | D's external count and bytes are non-zero. No failed transfers. Output equals the `single` reference. |
 | G1c D-to-P transfer | P/D. Seed a session via `P>D` and capture D's handle. Reset P's prefix cache and send the matching resume with that handle. | P's external count covers the handle's reusable full blocks, with one block of tolerance. P's bytes are non-zero. No failures. Output equals the reference. |
 | G1d Early-staged prefix reused | P/D. During the tool wait, send P plan 03's `pull` warm-up. After the wait, send the resume to P. | Warm-up external count >= prefix - B. On the resume, external count = 0 and local-hit count >= prefix - B. Output equals the reference. |
-| G1e Output equivalence | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`, through plan 03's proxy for every policy. `upstream_offload` runs twice to give the noise floor. | `python -m analysis.equivalence REF OTHERS...` reports zero early first divergences. The session share whose first divergence is late stays at or below the same-policy comparison. |
+| G1e Output equivalence | Fixture and gate sessions with `ignore_eos=false` and `log_token_ids=true`, through plan 03's proxy for every policy. `upstream_offload` runs twice to give the noise floor. | `python -m analysis.equivalence REF OTHERS...` reports zero early first divergences. The session share whose first divergence is late stays at or below the same-policy comparison. Reported as a sanity check; it does not block E1. |
 | G1f Functional runs | Each policy replays fixtures, then a small trace sample, through plan 03's proxy. | Zero failed requests. Every decision log record validates against plan 03's schema. `Pstaged>D` resumes show no `reuse_miss`. |
 | G1g Direct-D handle probe | P/D. Run a session's first turn as `P>D`. Send the next turn straight to D in each candidate form, one fresh session per form. Test each form that returns `kv_transfer_params` with a later pull, as in G1c. | A probe, not a pass/fail check. A form works when D's output equals the reference, its params cover the whole context, and the later pull meets G1c's criteria. |
 

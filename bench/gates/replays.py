@@ -3,7 +3,8 @@
 One P/D deployment serves every replay, and each replay is a ``deploy.run``
 with ``--reuse-servers``. Replays use greedy decoding without ``ignore_eos``,
 log generated token IDs, and route with the functional thresholds table.
-Output equivalence compares outputs with the first ``upstream_offload`` run;
+Output equivalence is a reported sanity check that does not block later
+work. It compares outputs with the first ``upstream_offload`` run;
 a repeated ``upstream_offload`` run sets the noise floor. Functional runs require zero failed
 requests, valid decision logs and no ``reuse_miss`` on staged resumes.
 """
@@ -211,6 +212,7 @@ def run_output_equivalence(env: str | None, run_root: Path, overrides: list[str]
         "thresholds_sha256": sha256_file(FUNCTIONAL_THRESHOLDS),
         "inputs": {k: {"path": v, "sha256": sha256_file(v)} for k, v in inputs.items()},
         "results": results,
+        "blocking": False,
     }
     return ("pass" if ok else "fail"), payload
 

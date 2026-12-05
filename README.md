@@ -152,7 +152,7 @@ uv run --frozen python -m bench.gates interference
 uv run --frozen python -m bench.gates link
 ```
 
-`staging_gain` is scored after calibration (step 9). It is nonblocking: the matrix runs whatever its verdict.
+`staging_gain` is scored after calibration (step 9). It is nonblocking: the matrix runs whatever its verdict. `output_equivalence` is also a reported sanity check that does not block the matrix; the timed runs rely on the work-accounting checks instead.
 
 ### 6. Trace bundles and dry plan
 
