@@ -716,3 +716,15 @@ async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
 
     [stage] = _records(path, "staging")
     assert stage["status"] == "cancelled" and stage["final_state"] == "FALLBACK"
+
+
+async def test_preserve_reactive_routing_uses_unstaged_cutoff(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    async with _pair(
+        cfg_factory, tmp_path, mode="recompute", d_handles=False, preserve_reactive_routing=True
+    ) as (client, _, p, _, path):
+        prefix = await _initial(client)
+        # l_star_0=8, l_star_m=9: n=8 would stage/offload under l_star_0, but stays inline on D under l_star_m.
+        await _event(client, prefix, n=8)
+        assert await _resume(client, prefix, 8) == "D"
+        assert _records(path, "tool_call")[-1]["reason"] == Reason.BELOW_THRESHOLD
+        assert len(p.requests) == 1

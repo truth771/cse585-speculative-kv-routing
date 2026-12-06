@@ -82,6 +82,7 @@ staging:
   warmup_priority: 0                    # vLLM priority for warm-ups; > 0 needs scheduling-policy: priority on P
   warmup_overhead_s: 0.0                # fixed warm-up floor subtracted from wait_s before deciding to stage
   preempt_on_p_arrival: false           # cancel any active warm-up on P when a real request arrives at P
+  preserve_reactive_routing: false      # keep unstaged l_star_m cutoff so staging never offloads extra D turns
   response_wait_s: 1.0                   # tool-event wait for commit, for all policies
 
 replay:

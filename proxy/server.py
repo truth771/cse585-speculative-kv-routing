@@ -152,6 +152,7 @@ class _StagingSettings(_Metadata):
     warmup_priority: Annotated[int, Field(ge=0)] = 0
     warmup_overhead_s: Annotated[float, Field(ge=0)] = 0.0
     preempt_on_p_arrival: bool = False
+    preserve_reactive_routing: bool = False
 
 
 class _ProxySettings(_Metadata):
@@ -286,8 +287,10 @@ class _Service:
 
         self.stage_config = None
         self.block_size = None
+        preserve_routing = False
         if policy_name in STAGING_POLICIES:
             validated = _StagingSettings.model_validate(staging_settings)
+            preserve_routing = validated.preserve_reactive_routing
             self.block_size = _staging_block_size(vllm)
             mode = validated.mode if self.d_handles_enabled else "recompute"
             if validated.warmup_priority and _prefill_scheduling_policy(cfg) != "priority":
@@ -325,7 +328,7 @@ class _Service:
                 self.preload = PredictorPreload(**predictor.preload(path, scale))
             self.predictor = predictor
 
-        self.policy = make_policy(policy_name, self.cost, self.predictor)
+        self.policy = make_policy(policy_name, self.cost, self.predictor, preserve_reactive_routing=preserve_routing)
         self.sessions: dict[str, SessionState] = {}
         replay = cfg.get("replay", {})
         self.count_worker_load = bool(replay.get("background_target_b") or replay.get("background_decodes_by_minute"))

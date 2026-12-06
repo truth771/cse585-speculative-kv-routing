@@ -13,16 +13,18 @@ class Predictive(StagingPolicy):
 
     name = "predictive"
 
-    def __init__(self, cost: CostModel, predictor: PredictorProtocol) -> None:
+    def __init__(
+        self, cost: CostModel, predictor: PredictorProtocol, *, preserve_reactive_routing: bool = False
+    ) -> None:
         """Bind the final-route thresholds and the online predictor."""
-        super().__init__(cost)
+        super().__init__(cost, preserve_reactive_routing=preserve_reactive_routing)
         self.predictor: PredictorProtocol = predictor
 
     def decide_staging(self, event: ToolEvent) -> StageDecision:
         """Return the staging decision without learning this turn's outcome."""
         if not any(event.categories):
             return StageDecision.no(Reason.NON_TOOL)
-        threshold, _ = self.cost.final_thresholds(event.b, event.m_h, event.m_r)
+        threshold = self.staging_threshold(event.b, event.m_h, event.m_r)
         turn = TurnContext(
             session_id=event.session_id,
             turn_idx=event.turn_idx,

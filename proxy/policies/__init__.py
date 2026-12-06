@@ -19,13 +19,20 @@ STAGING_POLICIES = frozenset(name for name, cls in POLICIES.items() if issubclas
 COST_POLICIES = STAGING_POLICIES | {Reactive.name}
 
 
-def make_policy(name: str, cost: CostModel | None = None, predictor: PredictorProtocol | None = None) -> Policy:
+def make_policy(
+    name: str,
+    cost: CostModel | None = None,
+    predictor: PredictorProtocol | None = None,
+    *,
+    preserve_reactive_routing: bool = False,
+) -> Policy:
     """Construct a registered policy with its runtime inputs.
 
     Args:
         name: Registered policy name.
         cost: Loaded thresholds, required by threshold-based policies.
         predictor: Initialized history, required by the predictive policy.
+        preserve_reactive_routing: Keep the unstaged ``l_star_m`` offload cutoff when staging.
 
     Returns:
         A pure routing policy.
@@ -45,7 +52,9 @@ def make_policy(name: str, cost: CostModel | None = None, predictor: PredictorPr
     if cls is Predictive:
         if predictor is None:
             raise ValueError("predictive requires a predictor")
-        return cls(cost, predictor)
-    if cls is Reactive or issubclass(cls, StagingPolicy):
+        return cls(cost, predictor, preserve_reactive_routing=preserve_reactive_routing)
+    if issubclass(cls, StagingPolicy):
+        return cls(cost, preserve_reactive_routing=preserve_reactive_routing)
+    if cls is Reactive:
         return cls(cost)
     raise ValueError(f"{name} has no configured policy constructor")

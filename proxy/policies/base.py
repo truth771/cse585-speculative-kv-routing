@@ -174,13 +174,19 @@ class Policy(ABC):
 class StagingPolicy(Policy):
     """Share actual-length resume routing across policies that can stage."""
 
-    def __init__(self, cost: CostModel) -> None:
+    def __init__(self, cost: CostModel, *, preserve_reactive_routing: bool = False) -> None:
         """Bind the final-route thresholds."""
         self.cost = cost
+        self.preserve_reactive_routing = preserve_reactive_routing
+
+    def staging_threshold(self, b: float, m_h: int, m_r: int) -> float:
+        """Return the append cutoff used to decide staging and staged offload."""
+        l_star_0, l_star_m = self.cost.final_thresholds(b, m_h, m_r)
+        return l_star_m if self.preserve_reactive_routing else l_star_0
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the route given the actual append and staging state."""
-        return final_route(self.cost, req)
+        return final_route(self.cost, req, preserve_reactive_routing=self.preserve_reactive_routing)
 
 
 def estimated_decision(
@@ -231,7 +237,9 @@ def offload(req: ValidatedRequest, thresholds: tuple[float, float] | None = None
     return RoutePlan("P>D", Reason.NO_HANDLE, thresholds)
 
 
-def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True) -> RoutePlan:
+def final_route(
+    cost: CostModel, req: ValidatedRequest, *, staging: bool = True, preserve_reactive_routing: bool = False
+) -> RoutePlan:
     """Select a resume route using actual tokens and the staging outcome."""
     if compulsory := initial_route(req):
         return compulsory
@@ -240,7 +248,8 @@ def final_route(cost: CostModel, req: ValidatedRequest, *, staging: bool = True)
     l_star_0, l_star_m = thresholds
 
     if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
-        if req.n < l_star_0:
+        cutoff = l_star_m if preserve_reactive_routing else l_star_0
+        if req.n < cutoff:
             return RoutePlan("D", Reason.SHORT, thresholds)
         if req.staging_state == StageState.FAILED:
             return RoutePlan("P>D", Reason.WARMUP_FAILED, thresholds)
