@@ -8,4 +8,4 @@ torch==2.14.0
 transformers==5.22.2
 flashinfer-python==0.7.3
 # Model repository and revision, read by common.config.read_model_pin().
-model: Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e
+model: Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218
