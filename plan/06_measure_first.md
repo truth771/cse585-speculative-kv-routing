@@ -112,21 +112,37 @@ This test decides, in one short instance rental, whether staging during the tool
 
 | Item | Choice |
 |---|---|
-| Hardware | Vast.ai offer with four 40 GB A100 SXM4 GPUs. P on GPU 0, decoders on GPUs 1 to 3. |
-| Model | Qwen3-1.7B, as pinned. It keeps the existing calibration and fits about 250,000 KV tokens per worker. |
+| Hardware | A Vast.ai offer with four A100 SXM4 GPUs, 40 GB or 80 GB, NVLinked between every pair. P on GPU 0, decoders on GPUs 1 to 3. |
+| Model | Qwen3-1.7B, as pinned, which keeps the existing calibration. A worker holds about 250,000 KV tokens on a 40 GB GPU and 626,624 on an 80 GB GPU, as measured on the 80 GB pod. |
 | Workload | `data/traces/copilot-2026-06-02.jsonl`: 13,978 whole sessions from Tuesday 2026-06-02 at or under 40,960 tokens, waits capped at 60 s. SHA-256 `a49da37c12ec024896be493dd616eb595f48d3c74f40e34fbe85ebc57c5a6bd2`. |
-| Load | 36 sessions in flight, about 12 per decoder |
+| Load | Fill the decoders: 36 sessions in flight on 40 GB GPUs, 90 on 80 GB GPUs. |
 | Routing table | `thresholds_a100.yaml` from the 80 GB pod, if the transfer check below passes |
 | Trials | `reactive`, then `oracle`, each 10 minutes with seed 0. `upstream_offload` is optional. |
 
+**Topology.** Every GPU pair must show an `NV` link in `nvidia-smi topo -m`, as on an HGX board with direct links or NVSwitch. Vast.ai listings do not show the layout; their `nvlink` and `bw_nvlink` fields were identical on a machine whose GPUs formed two NVLink pairs joined only through the CPU sockets. On such a machine, two of the three decoders would pull KV across the sockets. Check the topology as soon as SSH works, and release the instance if any pair shows `SYS` or `NODE`.
+
+**Load scales with capacity.** P becomes short of memory because it holds the prefixes of three decoders' sessions. When the decoders are full, those sessions need about three times P's capacity. Eviction depends on how fast P writes new tokens relative to its capacity, and that write rate grows with the number of sessions in flight. On 80 GB GPUs at 36 sessions, decoders stay under half full and the model predicts that P evicts on only 6% of offloaded resumes. That is close to the null A100 result. Scaling sessions with capacity, to 90, restores the 40 GB eviction rate. If a decoder preempts at 90, use 75.
+
+On 80 GB GPUs the decoders run about 17 sessions in their batch, above the routing table's calibrated range of 16. The routing table's transfer and recompute costs still apply because the GPU, model and NVLink match the 80 GB pod where it was calibrated.
+
 ### Expected result
 
-An offline model predicts the result. It routes the converted sessions as `reactive` does and tracks P's copy of each prefix. It estimates eviction from P's token write rate at 36 sessions and P's 250,000-token capacity. Applied with no eviction to the SWE-bench capture, the same model reproduced the null A100 result: a median missing prefix of 110 tokens, against 96 recovered live.
+An offline model predicts the result. It replays each session with 45 ms per output token plus the capped waits, routes resumes as `reactive` does, and tracks P's copy of each prefix. It estimates eviction from P's token write rate and capacity. Applied with no eviction to the SWE-bench capture, the same model reproduced the null A100 result: a median missing prefix of 110 tokens, against 96 recovered live. The interval assumes each pair is half as informative as an independent sample, because resumes within a session are correlated.
 
-- About 26% of resumes go to P.
-- P has evicted the prefix on about 22% of those.
-- Oracle cuts P's prefill on those offloaded resumes from about 278 ms to 153 ms on average, about 125 ms.
-- About 20 offloaded resumes occur per minute, so the scoring window holds about 140 pairs. About 9 per minute have a tool wait long enough to hide a full-prefix recompute.
+| Quantity | 40 GB, 36 sessions | 80 GB, 90 sessions |
+|---|---:|---:|
+| Mean decoder batch | 7.0 | 17.5 |
+| Decoder KV held by running requests | 64% | 63% |
+| Session prefixes per decoder, as a share of its capacity | 106% | 106% |
+| Resumes routed to P | 26% | 26% |
+| Offloaded resumes per minute | 20 | 50 |
+| Offloaded resumes where P evicted the prefix | 22% | 22% |
+| P prefill on offloaded resumes, reactive to oracle | 278 to 153 ms | 278 to 153 ms |
+| Scored pairs in minutes 3 to 10 | 140 | 350 |
+| 95% interval on the mean saving | ±65 ms | ±41 ms |
+| P busy with prefill | 9% | 23% |
+
+At 20 ms per output token, sessions end sooner, so P writes faster. Eviction rises to 26%, the saving to 158 ms, and P load to 38% on 80 GB. The 80 GB setup gives the same expected saving with about 2.5 times the pairs, so it separates a 125 ms effect from zero more clearly. Both setups also overfill the decoders' prefix caches slightly, so some inline resumes recompute part of their prefix on D in both trials.
 
 The eviction estimate is an approximation that has not been checked live. The live gain in resume TTFT also includes transfer and D queueing, so expect less than 125 ms.
 
@@ -142,9 +158,9 @@ Shards are not selected. Across 606 shards, the standard deviation of stageable 
 
 | Step | Time | Output |
 |---|---|---|
-| 1. Inspect and rent the offer. Copy the converted trace to the same path on the instance and check its SHA-256. | 10 min | Running instance with the trace |
+| 1. Rent the offer and check the topology. Copy the converted trace to the same path on the instance and check its SHA-256. | 10 min | Running instance with NVLink between every GPU pair |
 | 2. Bootstrap, then run the link probe and bring-up gate. | 40 min | `runs/vastai/gates/bringup.json` |
-| 3. Run the `transfer` microbenchmark and the link gate. | 15 min | Transfer fit for this instance |
+| 3. Run the `transfer` microbenchmark and the link gate. Write to a fresh output directory named for the instance. | 15 min | Transfer fit for this instance |
 | 4. Run `reactive`, then check gates A and B. | 13 min | Reactive run and eviction share |
 | 5. Run `oracle`, then check gate C. | 13 min | Oracle run and staging outcomes |
 | 6. Run `analysis.compare`. Copy all run directories off the instance. | 10 min | Paired comparison |
@@ -154,8 +170,8 @@ The whole test takes about 1.5 to 2 hours of rental. Stop at the first failed ga
 ### Gates
 
 - **Transfer.** Fit the per-request overhead and rate from step 3. Reuse the 80 GB routing table only if both are within 25% of its fit: 40.5 ms per request and 59.5 GB/s. Otherwise, calibrate this instance before running trials.
-- **A. Valid load.** During scoring, D reports no preemptions and peak KV usage stays below 0.95, and no request fails. If D saturates, rerun `reactive` at 30 sessions. P's KV usage must be full by minute 3; if it is not, lengthen the warm-up.
-- **B. Eviction.** On resumes routed to P in the `reactive` run, compare P's cached tokens with the resume's prefix. The model expects about 20% to miss at least 1,000 prefix tokens. Below 5%, staging has nothing to recover; skip `oracle` and record the result.
+- **A. Valid load.** During scoring, D reports no preemptions and peak KV usage stays below 0.95, and no request fails. If D saturates, rerun `reactive` at 30 sessions on 40 GB GPUs or 75 on 80 GB GPUs. P's KV usage must be full by minute 3; if it is not, lengthen the warm-up.
+- **B. Eviction.** On resumes routed to P in the `reactive` run, compare P's cached tokens with the resume's prefix. The model expects about 22% to miss at least 1,000 prefix tokens. Below 5%, staging has nothing to recover; skip `oracle` and record the result.
 - **C. Staging works.** In the `oracle` run, at least 80% of dispatched stages finish as used, and few are skipped at the P in-flight cap.
 
 ### Result
@@ -170,7 +186,7 @@ Archive the runs as a new folder under `results/`, with a README in the style of
 
 ## Adaptive routing and oracle recompute comparison
 
-The comparison replays Azure GitHub Copilot coding-agent sessions on the Vast.ai profile: four 40 GB A100 SXM4 GPUs with one prefill and three decode workers, serving Qwen3-1.7B. P-to-D transfer stays enabled, but D does not export handles for reverse transfers. The handle-free SWE-bench trials in the [results folder](../results/measure-first-2026-12-05/README.md#handle-free-a100-comparison) found no oracle gain because P's 80 GB cache never evicted the prefix. On 40 GB workers shared by three decoders, P is expected to evict.
+The comparison replays Azure GitHub Copilot coding-agent sessions on the Vast.ai profile: four A100 SXM4 GPUs with one prefill and three decode workers, serving Qwen3-1.7B. P-to-D transfer stays enabled, but D does not export handles for reverse transfers. The handle-free SWE-bench trials in the [results folder](../results/measure-first-2026-12-05/README.md#handle-free-a100-comparison) found no oracle gain because P's 80 GB cache never evicted the prefix. When P serves three full decoders, it is expected to evict.
 
 - Compare `upstream_offload` with `reactive` to measure adaptive routing against always-offloading prefill in a disaggregated vLLM setup.
 - Compare `reactive` with `oracle` to measure the additional effect of starting prefill during the tool wait. Oracle may recompute tokens missing from P's local cache before the resume.
