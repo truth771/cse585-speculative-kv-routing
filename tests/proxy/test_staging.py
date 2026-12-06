@@ -18,6 +18,9 @@ from proxy import server
 from proxy.executor import Executor
 from proxy.policies.base import StageDecision, ToolEvent
 from proxy.policies.stage_always import StageAlways
+from proxy.predictor import TurnContext
+from proxy.predictors import make_predictor
+from proxy.predictors.base import LabeledTurn
 from proxy.records import DecisionLog, Reason, StageState
 from proxy.session import SessionState, Turn
 from proxy.staging import StagingConfig, StagingManager, Warmup
@@ -81,6 +84,14 @@ async def _pair(
     cfg["proxy"]["inline_d_handles"] = request_inline_handle
     cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = d_handles
     cfg["staging"].update({"mode": mode, **settings})
+    if cfg["staging"]["warmup_priority"]:
+        cfg["deployments"]["pd"]["instances"]["P"]["serve_args"] = {"scheduling-policy": "priority"}
+    if policy == "predictive":
+        predictor = make_predictor("session_markov", min_history=0)
+        predictor.fit_offline([LabeledTurn(TurnContext("training", 0, "browsecomp-plus", ("search",)), 32, 2.0)])
+        checkpoint = tmp_path / "session_markov.npz"
+        predictor.save_checkpoint(checkpoint)
+        cfg["predictor"].update(name="session_markov", min_history=0, checkpoint_file=str(checkpoint))
 
     fabric = MockFabric(direct_returns_handle=direct_handle)
     p = MockState("P", "producer", fabric=fabric)
@@ -610,10 +621,19 @@ async def test_truth_is_logged_but_not_visible_to_other_policies(
 
 
 @pytest.mark.parametrize(("actual", "route", "final"), [(24, "P>D", "FALLBACK"), (8, "D", "UNUSED")])
+@pytest.mark.parametrize("policy", ["oracle", "predictive"])
 async def test_late_warmup_wait_times_out_and_routes_unstaged(
-    cfg_factory: ConfigFactory, tmp_path: Path, actual: int, route: str, final: str
+    cfg_factory: ConfigFactory, tmp_path: Path, actual: int, route: str, final: str, policy: str
 ) -> None:
-    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False) as (client, fabric, p, _, path):
+    async with _pair(
+        cfg_factory,
+        tmp_path,
+        policy=policy,
+        mode="recompute",
+        d_handles=False,
+        warmup_priority=1,
+        warmup_overhead_s=0.05,
+    ) as (client, fabric, p, _, path):
         prefix = await _initial(client)
         with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
             await _event(client, prefix, n=actual)
@@ -627,12 +647,17 @@ async def test_late_warmup_wait_times_out_and_routes_unstaged(
 
     [stage] = _records(path, "staging")
     assert stage["final_state"] == final and stage["status"] == "cancelled"
+    assert p.requests[1]["body"]["priority"] == 1
     assert len(p.requests) == (3 if route == "P>D" else 2)
+    if policy == "predictive":
+        [update] = _records(path, "predictor_update")
+        assert update["append_tokens"] == actual
 
 
-async def test_warmup_overhead_skips_short_tool_waits(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+@pytest.mark.parametrize("policy", ["oracle", "predictive"])
+async def test_warmup_overhead_skips_short_tool_waits(cfg_factory: ConfigFactory, tmp_path: Path, policy: str) -> None:
     async with _pair(
-        cfg_factory, tmp_path, mode="recompute", d_handles=False, warmup_overhead_s=2.0
+        cfg_factory, tmp_path, policy=policy, mode="recompute", d_handles=False, warmup_overhead_s=2.0
     ) as (client, _, p, _, path):
         prefix = await _initial(client)
         await _event(client, prefix, n=24)
@@ -650,33 +675,23 @@ async def test_warmup_priority_requires_priority_scheduling_on_p(cfg_factory: Co
         server.create_app(cfg)
 
 
-async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    p_port, d_port = 8100, 8200
-    cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy="oracle")
-    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
-    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = False
-    cfg["deployments"]["pd"]["instances"]["P"]["serve_args"] = {"scheduling-policy": "priority"}
-    cfg["staging"].update({"mode": "recompute", "warmup_priority": 1})
-
-    fabric = MockFabric()
-    p = MockState("P", "producer", fabric=fabric)
-    d = MockState("D", "consumer", fabric=fabric, export_decode_handles=False)
-    p_transport = httpx.ASGITransport(app=mock_app(p))
-    d_transport = httpx.ASGITransport(app=mock_app(d))
-
-    async def workers(request: httpx.Request) -> httpx.Response:
-        transport = p_transport if request.url.port == p_port else d_transport
-        return await transport.handle_async_request(request)
-
-    app = server.create_app(cfg, tmp_path / "proxy.jsonl", transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+@pytest.mark.parametrize("policy", ["oracle", "predictive"])
+async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, tmp_path: Path, policy: str) -> None:
+    async with _pair(
+        cfg_factory,
+        tmp_path,
+        policy=policy,
+        mode="recompute",
+        d_handles=False,
+        warmup_priority=1,
+        warmup_overhead_s=0.05,
+    ) as (client, _, p, _, path):
         prefix = await _initial(client)
         await _event(client, prefix)
         assert await _resume(client, prefix, 24) == "Pstaged>D"
 
+    [stage] = _records(path, "staging")
+    assert stage["final_state"] == "USED"
     assert len(p.requests) == 3
     assert "priority" not in p.requests[0]["body"]
     assert p.requests[1]["body"]["priority"] == 1

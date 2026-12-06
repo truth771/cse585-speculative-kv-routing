@@ -286,9 +286,12 @@ async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: Con
         assert resumed.headers[ROUTE_HEADER] == "P>D"
 
 
-@pytest.mark.parametrize("pretrained", [False, True])
+@pytest.mark.parametrize(
+    ("predictor_name", "pretrained"),
+    [("session_markov", False), ("session_markov", True), ("baseline_empirical", True)],
+)
 async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
-    cfg_factory: ConfigFactory, tmp_path: Path, pretrained: bool
+    cfg_factory: ConfigFactory, tmp_path: Path, predictor_name: str, pretrained: bool
 ) -> None:
     cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="predictive")
     instances = cfg["deployments"]["pd"]["instances"]
@@ -298,8 +301,9 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
     base = (REPO_ROOT / "tests/fixtures/staging_thresholds.yaml").read_text(encoding="utf-8")
     thresholds.write_text(base + "  - {b: 1, l_star_tokens: [16, 26], c_w_x: 0.2, c_w_rc: 0.3}\n", encoding="utf-8")
     cfg["cost"]["thresholds_file"] = str(thresholds)
+    cfg["predictor"]["name"] = predictor_name
     if pretrained:
-        predictor = make_predictor("baseline_empirical", min_history=0)
+        predictor = make_predictor(predictor_name, min_history=0)
         predictor.fit_offline([LabeledTurn(TurnContext("training", 0, "test", ("search",)), 32, 2.0)])
         checkpoint = tmp_path / "predictor.npz"
         predictor.save_checkpoint(checkpoint)
