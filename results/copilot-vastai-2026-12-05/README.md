@@ -86,3 +86,33 @@ Oracle was slower. Staging did recover the prefix: on the 120 staged pairs, P's 
 - **Contention on P.** Oracle sent more work to P: 549 P-routed requests against 466, plus the warm-ups. P has no priority between resumes and warm-ups, so resumes queued behind warm-ups. On staged pairs, the P phase took 400 ms at the median against 314 ms in `reactive`, although P had fewer tokens to compute.
 
 The first trial pair ran with less P load (42 sessions, an overloaded decoder slowing session turnover), so these costs did not dominate there.
+
+## Trials at 50 sessions with bounded wait and P priority
+
+`trials-c50-bounded-priority/` holds the summaries of the third `reactive` and `oracle` runs: 50 sessions in flight, seed 0, commit `fb13b5f`, `--scheduling-policy priority` on P in both arms, `staging.warmup_priority=1` (resumes run at default priority 0), and bounded resume waits in `_settle_staging`. Full run directories are kept locally under `runs/reactive-oracle/copilot/vastai-c50-bounded-priority/`.
+
+| Gate | `reactive` | `oracle` |
+|---|---|---|
+| A. Valid load | Passed (`capacity_ok: true`). Mean decoder KV 59.3%, peak 99.7%, 0 preemptions. | Failed. Mean decoder KV 57.4%, peak 99.9%, 3 preemptions. |
+| B. Eviction | 52 of 145 (35.9%) scored P-routed resumes lacked at least 1,000 prefix tokens on P. | Not applicable |
+| C. Staging works | Not applicable | 146 used, 135 fallback (timed out), 49 unused, 10 abandoned (340 dispatched). |
+
+Paired results cover 126 resumes from 56 sessions that both runs sent to P (43% on the same decoder in both runs):
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| P prefill time | p50 381 ms, mean 559 ms | p50 412 ms, mean 678 ms | +7 ms [−5, +28] | +119 ms [−5, +238] |
+| Resume TTFT | p50 704 ms, mean 1,013 ms | p50 821 ms, mean 1,194 ms | +34 ms [+2, +112] | +181 ms [−12, +379] |
+
+Breakdown by staging outcome across the 126 pairs:
+
+| Subset | Pairs | `late_wait_s` mean | P prefill diff (p50 / mean) | TTFT diff (p50 / mean) |
+|---|---:|---:|---:|---:|
+| `Pstaged>D` (warm-up settled in time) | 58 | 0.5 ms | −15 ms / +26 ms | −4 ms / −34 ms |
+| `P>D` (`warmup_late`, timed out) | 55 | 33.0 ms | +29 ms / +163 ms | +101 ms / +353 ms |
+| `P>D` (not staged) | 13 | 0.0 ms | +48 ms / +346 ms | +157 ms / +412 ms |
+
+The regression shrank (TTFT diff fell from +62 ms median / +281 ms mean to +34 ms / +181 ms), and settled warm-ups (`Pstaged>D`) were slightly faster than `reactive` (−4 ms median, −34 ms mean). However, `oracle` still lost overall for two reasons:
+
+- **Timed-out warm-ups kept running on P.** Bounded wait cut waiter delay from 419 ms to 33 ms, but abandoned warm-ups were not cancelled on P. 135 timed-out warm-ups kept executing concurrently with their fallback resumes, adding 786k wasted compute tokens and saturating P.
+- **vLLM priority scheduling does not preempt running warm-ups.** Once a warm-up enters P's running batch, a higher-priority resume still shares or waits behind its chunked prefill, slowing even the 13 unstaged `P>D` turns (+346 ms mean P phase).
