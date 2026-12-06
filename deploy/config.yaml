@@ -79,6 +79,7 @@ predictor:
 staging:
   mode: recompute                       # pull requires bidirectional_kv_xfer
   p_inflight_cap: 1
+  warmup_priority: 0                    # vLLM priority for warm-ups; > 0 needs scheduling-policy: priority on P
   response_wait_s: 1.0                   # tool-event wait for commit, for all policies
 
 replay:

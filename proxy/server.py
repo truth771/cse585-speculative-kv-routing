@@ -32,7 +32,15 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from starlette.types import Send
 
-from common.config import ROUTE_HEADER, deployment_instances, instance_url, load_config, pd_worker_names, resolve_path
+from common.config import (
+    ROUTE_HEADER,
+    deployment_instances,
+    instance_serve_args,
+    instance_url,
+    load_config,
+    pd_worker_names,
+    resolve_path,
+)
 from common.util import now
 from proxy.admission import Admission, AdmissionSettings, AdmissionUnavailable
 from proxy.category import category_key
@@ -136,10 +144,12 @@ class _StagingSettings(_Metadata):
     Attributes:
         mode: Requested prefix pull or recompute.
         p_inflight_cap: Maximum outstanding P requests at warm-up admission.
+        warmup_priority: vLLM priority sent with warm-ups; 0 sends none. Positive values need priority scheduling on P.
     """
 
     mode: Literal["pull", "recompute"]
     p_inflight_cap: Annotated[int, Field(gt=0)]
+    warmup_priority: Annotated[int, Field(ge=0)] = 0
 
 
 class _ProxySettings(_Metadata):
@@ -171,6 +181,13 @@ class _PredictorSettings(_Metadata):
     history_file: str | None = None
     checkpoint_file: str | None = None
     online_adapt: bool = True
+
+
+def _prefill_scheduling_policy(cfg: dict[str, Any]) -> str | None:
+    """Return the prefill worker's vLLM scheduling policy, or None when it uses vLLM's default."""
+    instances = deployment_instances(cfg)
+    prefill, _ = pd_worker_names(instances)
+    return instance_serve_args(cfg, instances[prefill]).get("scheduling-policy")
 
 
 def _staging_block_size(vllm: dict[str, Any]) -> int:
@@ -271,7 +288,11 @@ class _Service:
             validated = _StagingSettings.model_validate(staging_settings)
             self.block_size = _staging_block_size(vllm)
             mode = validated.mode if self.d_handles_enabled else "recompute"
-            self.stage_config = StagingConfig(mode, validated.p_inflight_cap)
+            if validated.warmup_priority and _prefill_scheduling_policy(cfg) != "priority":
+                raise ValueError(
+                    "staging.warmup_priority requires the prefill worker's scheduling-policy to be priority"
+                )
+            self.stage_config = StagingConfig(mode, validated.p_inflight_cap, validated.warmup_priority)
 
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
@@ -483,6 +504,7 @@ class _Service:
         )
         decision = self.policy.decide_staging(inputs)
 
+        log.decode_worker = session.decode_worker
         log.b = inputs.b
         log.l_star_0 = decision.l_star_0
 
@@ -590,6 +612,7 @@ class _Service:
             prompt_len=meta.prompt_len if meta else None,
             n=n,
             t_recv=t_recv,
+            decode_worker=decoder,
         )
 
         warmup = previous.staging if previous is not None else None
@@ -694,13 +717,21 @@ class _Service:
         assert self.staging is not None
 
         if plan.label == "Pstaged>D":
+            # Wait no longer than recomputing the missing prefix at resume would take, so an unfinished warm-up
+            # never makes the resume slower than routing without staging.
+            limit_s = None
+            if self.cost is not None:
+                limit_s, _ = self.cost.staging_cost(snapshot.b, snapshot.m_h, snapshot.m_r, warmup.fields.mode)
             session.resuming_warmup = warmup
             try:
-                entry.late_wait_s = await self.staging.wait(warmup)
+                entry.late_wait_s, settled = await self.staging.wait(warmup, limit_s)
             finally:
                 session.resuming_warmup = None
 
-            if warmup.progress == StageState.FAILED:
+            if not settled:
+                unstaged = self.policy.route(replace(snapshot, staging_state=StageState.SKIPPED))
+                plan = RoutePlan(unstaged.label, Reason.WARMUP_LATE, unstaged.thresholds)
+            elif warmup.progress == StageState.FAILED:
                 plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
             elif warmup.progress == StageState.SKIPPED:
                 refreshed = replace(snapshot, staging_state=StageState.SKIPPED)

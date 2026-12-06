@@ -15,6 +15,9 @@ from starlette.types import Message, Scope
 from common.config import REPO_ROOT, ROUTE_HEADER
 from common.util import read_jsonl
 from proxy import executor, server
+from proxy.predictor import TurnContext
+from proxy.predictors import make_predictor
+from proxy.predictors.base import LabeledTurn
 from proxy.records import Load
 from replayer.replay import CompletionClient, ReplayOptions, RequestFailed
 from tests.support.config import ConfigFactory
@@ -283,14 +286,26 @@ async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: Con
         assert resumed.headers[ROUTE_HEADER] == "P>D"
 
 
-async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
-    cfg_factory: ConfigFactory, tmp_path: Path
+@pytest.mark.parametrize("pretrained", [False, True])
+async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
+    cfg_factory: ConfigFactory, tmp_path: Path, pretrained: bool
 ) -> None:
     cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="predictive")
+    instances = cfg["deployments"]["pd"]["instances"]
+    instances["D2"] = {**instances["D"], "port": 8201}
+    instances["D3"] = {**instances["D"], "port": 8202}
     thresholds = tmp_path / "thresholds.yaml"
     base = (REPO_ROOT / "tests/fixtures/staging_thresholds.yaml").read_text(encoding="utf-8")
     thresholds.write_text(base + "  - {b: 1, l_star_tokens: [16, 26], c_w_x: 0.2, c_w_rc: 0.3}\n", encoding="utf-8")
     cfg["cost"]["thresholds_file"] = str(thresholds)
+    if pretrained:
+        predictor = make_predictor("baseline_empirical", min_history=0)
+        predictor.fit_offline([LabeledTurn(TurnContext("training", 0, "test", ("search",)), 32, 2.0)])
+        checkpoint = tmp_path / "predictor.npz"
+        predictor.save_checkpoint(checkpoint)
+        cfg["predictor"]["checkpoint_file"] = str(checkpoint)
+        cfg["predictor"]["min_history"] = 0
+
     decoding = asyncio.Event()
     release = asyncio.Event()
 
@@ -305,6 +320,7 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
         if request.url.port == 8100:
             return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
         if json.loads(request.content)["prompt"] == "holds decode load":
+            assert request.url.port == 8201
             return httpx.Response(200, stream=HeldDecode())
         return httpx.Response(200, content=TOKEN + FINISH + DONE)
 
@@ -317,11 +333,13 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
         asyncio.timeout(2),
         asyncio.TaskGroup() as tasks,
     ):
-        initial = _initial()
-        assert (await client.post("/v1/completions", json=initial)).content == TOKEN + FINISH + DONE
-
+        assert (await client.post("/v1/completions", json=_initial("first"))).content == TOKEN + FINISH + DONE
         other = tasks.create_task(client.post("/v1/completions", json={"prompt": "holds decode load", "stream": True}))
         await decoding.wait()
+
+        initial = _initial()
+        assert (await client.post("/v1/completions", json=initial)).content == TOKEN + FINISH + DONE
+        assert (await client.post("/v1/completions", json=_initial("third"))).content == TOKEN + FINISH + DONE
 
         tool = {"kind": "tool", "name": "search"}
         response = await client.post(
@@ -333,25 +351,37 @@ async def test_tool_decision_logs_predictor_cutoff_at_its_own_decode_load(
         release.set()
         assert (await other).content == TOKEN + FINISH + DONE
 
-        # The appended token is template only, so n differs from the raw output length.
+        # The replay append includes a template token beyond the tool output.
+        append = [42] * (32 if pretrained else 1)
+        prompt = [1, 2] + append
         meta = {
             **initial["agentic"],
             "turn_idx": 1,
             "request_kind": "resume",
-            "prompt_len": 3,
-            "observations": [{**tool, "output_len_tokens": 0}],
+            "prompt_len": len(prompt),
+            "new_tokens": len(append),
+            "observations": [{**tool, "output_len_tokens": len(append) - 1}],
         }
-        response = await client.post("/v1/completions", json={**initial, "prompt": [1, 2, 42], "agentic": meta})
+        response = await client.post("/v1/completions", json={**initial, "prompt": prompt, "agentic": meta})
         assert response.content == TOKEN + FINISH + DONE
+        assert response.headers[ROUTE_HEADER] == ("Pstaged>D" if pretrained else "D")
 
     rows = list(read_jsonl(path))
+    initial_decoders = {
+        row["session_id"]: row["decode_worker"] for row in rows if row["event"] == "request" and row["turn_idx"] == 0
+    }
+    assert initial_decoders == {"first": "D", "test": "D2", "third": "D3"}
     [decision] = [row for row in rows if row["event"] == "tool_call"]
     [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
     [update] = [row for row in rows if row["event"] == "predictor_update"]
-    assert update["append_tokens"] == resume["n"] == 1
+    assert update["append_tokens"] == resume["n"] == len(append)
 
-    assert (decision["b"], decision["l_star_0"], decision["reason"]) == (1, 16, "cold_start")
-    assert (resume["b"], resume["l_star_0"]) == (0, 8)
+    assert (decision["decode_worker"], decision["b"], decision["l_star_0"]) == ("D2", 1, 16)
+    assert decision["reason"] == ("staged" if pretrained else "cold_start")
+    assert (resume["decode_worker"], resume["b"], resume["l_star_0"]) == ("D2", 0, 8)
+    assert resume["phases"][-1]["instance"] == "D2"
+    [staging] = [row for row in rows if row["event"] == "staging"]
+    assert staging["final_state"] == ("USED" if pretrained else "SKIPPED")
 
 
 @pytest.mark.parametrize("truncate_tokens", [1, -1])

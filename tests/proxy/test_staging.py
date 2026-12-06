@@ -178,9 +178,10 @@ async def test_long_resume_waits_and_checks_unaligned_warmup_reuse(
     waiting = asyncio.Event()
     original_wait = StagingManager.wait
 
-    async def observe_wait(manager: StagingManager, warmup: Warmup) -> float:
+    async def observe_wait(manager: StagingManager, warmup: Warmup, limit_s: float | None = None) -> tuple[float, bool]:
+        assert limit_s is not None and limit_s > 0
         waiting.set()
-        return await original_wait(manager, warmup)
+        return await original_wait(manager, warmup, None)
 
     monkeypatch.setattr(StagingManager, "wait", observe_wait)
     async with _pair(cfg_factory, tmp_path, mode=mode) as (client, fabric, p, d, path):
@@ -303,9 +304,10 @@ async def test_session_end_releases_waiting_resume_without_cancelling_p(
     waiting = asyncio.Event()
     original_wait = StagingManager.wait
 
-    async def observe_wait(manager: StagingManager, warmup: Warmup) -> float:
+    async def observe_wait(manager: StagingManager, warmup: Warmup, limit_s: float | None = None) -> tuple[float, bool]:
+        assert limit_s is not None and limit_s > 0
         waiting.set()
-        return await original_wait(manager, warmup)
+        return await original_wait(manager, warmup, None)
 
     monkeypatch.setattr(StagingManager, "wait", observe_wait)
     async with _pair(cfg_factory, tmp_path, mode=mode) as (client, fabric, p, d, path):
@@ -605,3 +607,67 @@ async def test_truth_is_logged_but_not_visible_to_other_policies(
         await _event(client, await _initial(client))
         [event] = _records(path, "tool_call")
         assert event["decision"] and event["truth_new_tokens"] == 24 and event["truth_wait_s"] == 1
+
+
+@pytest.mark.parametrize(("actual", "route", "final"), [(24, "P>D", "FALLBACK"), (8, "D", "UNUSED")])
+async def test_late_warmup_wait_times_out_and_routes_unstaged(
+    cfg_factory: ConfigFactory, tmp_path: Path, actual: int, route: str, final: str
+) -> None:
+    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False) as (client, fabric, p, _, path):
+        prefix = await _initial(client)
+        with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
+            await _event(client, prefix, n=actual)
+            await gate.wait_for_arrival()
+            assert await asyncio.wait_for(_resume(client, prefix, actual), timeout=2) == route
+            request = _records(path, "request")[-1]
+            assert request["route_reason"] == Reason.WARMUP_LATE
+            assert request["late_wait_s"] > 0
+            assert request["staging_state"] == final
+            assert not _records(path, "staging")
+            gate.release.set()
+
+    [stage] = _records(path, "staging")
+    assert stage["final_state"] == final and stage["status"] == "ready"
+    assert len(p.requests) == (3 if route == "P>D" else 2)
+
+
+async def test_warmup_priority_requires_priority_scheduling_on_p(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {}, policy="oracle")
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["staging"]["warmup_priority"] = 1
+
+    with pytest.raises(ValueError, match="scheduling-policy to be priority"):
+        server.create_app(cfg)
+
+
+async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    p_port, d_port = 8100, 8200
+    cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy="oracle")
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = False
+    cfg["deployments"]["pd"]["instances"]["P"]["serve_args"] = {"scheduling-policy": "priority"}
+    cfg["staging"].update({"mode": "recompute", "warmup_priority": 1})
+
+    fabric = MockFabric()
+    p = MockState("P", "producer", fabric=fabric)
+    d = MockState("D", "consumer", fabric=fabric, export_decode_handles=False)
+    p_transport = httpx.ASGITransport(app=mock_app(p))
+    d_transport = httpx.ASGITransport(app=mock_app(d))
+
+    async def workers(request: httpx.Request) -> httpx.Response:
+        transport = p_transport if request.url.port == p_port else d_transport
+        return await transport.handle_async_request(request)
+
+    app = server.create_app(cfg, tmp_path / "proxy.jsonl", transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        prefix = await _initial(client)
+        await _event(client, prefix)
+        assert await _resume(client, prefix, 24) == "Pstaged>D"
+
+    assert len(p.requests) == 3
+    assert "priority" not in p.requests[0]["body"]
+    assert p.requests[1]["body"]["priority"] == 1
+    assert "priority" not in p.requests[2]["body"]

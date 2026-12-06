@@ -86,6 +86,8 @@ flowchart TB
 
 Policies send no HTTP requests and do not mutate session state. The server and staging manager update session state through `proxy/session.py`; the executor has no session state.
 
+All policies assign a new session to the decoder holding the least open-session context. The session keeps that decoder for cache reuse. Staging and resume routing sample the assigned decoder's load independently at their decision times. Both decision records include `decode_worker` and the sampled load `b`.
+
 ## Upstream base and parity
 
 ### Source

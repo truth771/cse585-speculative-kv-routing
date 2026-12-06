@@ -26,10 +26,13 @@ class StagingConfig:
     Attributes:
         mode: Requested pull or recompute mechanism.
         p_inflight_cap: Maximum outstanding P requests at admission.
+        warmup_priority: vLLM request priority for warm-ups, or 0 to send none. Larger values run later, so
+            a positive value lets resumes go first on a P worker that uses priority scheduling.
     """
 
     mode: str
     p_inflight_cap: int
+    warmup_priority: int = 0
 
 
 @dataclass
@@ -117,6 +120,8 @@ class StagingManager:
         warmup.prefix_len_tokens = len(prefix)
 
         payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
+        if self.config.warmup_priority:
+            payload["priority"] = self.config.warmup_priority
         if session.cache_salt is not None:
             payload["cache_salt"] = session.cache_salt
 
@@ -179,23 +184,29 @@ class StagingManager:
             fields.t_done = now()
             self._write_closed(warmup)
 
-    async def wait(self, warmup: Warmup) -> float:
-        """Return elapsed wait in seconds until the worker finishes or the warm-up closes.
+    async def wait(self, warmup: Warmup, limit_s: float | None = None) -> tuple[float, bool]:
+        """Wait until the worker finishes or the warm-up closes, for at most ``limit_s`` seconds.
 
-        Cancelling the caller only stops the wait, not the worker operation.
+        Cancelling the caller or reaching the limit only stops the wait, not the worker operation.
+
+        Returns:
+            The elapsed wait in seconds, and whether the warm-up settled within it.
         """
         task = warmup.task
         if task is None:
-            return 0.0
+            return 0.0, True
 
         start = None
         if not task.done() and not warmup.settled.is_set():
             start = monotonic()
-            await warmup.settled.wait()
+            try:
+                await asyncio.wait_for(warmup.settled.wait(), limit_s)
+            except TimeoutError:
+                return monotonic() - start, False
 
         if task.done() and warmup.fields.final_state != StageState.ABANDONED:
             task.result()
-        return monotonic() - start if start is not None else 0.0
+        return (monotonic() - start if start is not None else 0.0), True
 
     def close(self, warmup: Warmup, disposition: StageState) -> None:
         """Close a warm-up without cancelling sent worker I/O."""

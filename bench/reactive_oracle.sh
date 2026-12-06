@@ -7,8 +7,8 @@
 # Copilot trace and the routing table.
 set -euo pipefail
 
-if [[ $# -lt 3 || ( "$1" != upstream_offload && "$1" != reactive && "$1" != oracle ) ]]; then
-    echo "Usage: bash bench/reactive_oracle.sh {upstream_offload|reactive|oracle} CONCURRENCY SEED [deploy.run options]" >&2
+if [[ $# -lt 3 || ( "$1" != upstream_offload && "$1" != reactive && "$1" != oracle && "$1" != predictive ) ]]; then
+    echo "Usage: bash bench/reactive_oracle.sh {upstream_offload|reactive|oracle|predictive} CONCURRENCY SEED [deploy.run options]" >&2
     exit 2
 fi
 

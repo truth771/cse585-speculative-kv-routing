@@ -40,6 +40,7 @@ class Reason(StrEnum):
     NON_TOOL = "non_tool"
     INLINE = "inline"
     WARMUP_FAILED = "warmup_failed"
+    WARMUP_LATE = "warmup_late"
 
 
 class HandleState(StrEnum):
@@ -112,7 +113,8 @@ class RequestRecord:
         m_r: Remaining missing prefix tokens.
         route: Route label.
         route_reason: Reason for the route.
-        b: Active D requests past their first token.
+        decode_worker: Decoder selected for the completion.
+        b: Load on the selected decoder at the routing decision.
         l_star_0: Staged threshold in tokens.
         l_star_m: Unstaged threshold in tokens.
         handle_state: Handle state at dispatch.
@@ -154,6 +156,7 @@ class RequestRecord:
     t_recv: float = 0.0
     t_done: float | None = None
     error: str | None = None
+    decode_worker: str | None = None
 
 
 @dataclass
@@ -173,7 +176,8 @@ class ToolCallRecord:
         decision: Whether the warm-up was dispatched.
         reason: Decision or rejection code.
         mode: Effective warm-up mode.
-        b: Active D requests past their first token at decision time.
+        decode_worker: Decoder assigned to the session at the staging decision.
+        b: Load on that decoder at the staging decision.
         l_star_0: Staged cutoff used by the policy, in tokens; none if not used.
             An unreachable cutoff is infinity and is written as JSON null.
         m_h: Missing tokens covered by a handle.
@@ -203,6 +207,7 @@ class ToolCallRecord:
     m_r: int = 0
     truth_new_tokens: int | None = None
     truth_wait_s: float | None = None
+    decode_worker: str | None = None
 
 
 @dataclass
