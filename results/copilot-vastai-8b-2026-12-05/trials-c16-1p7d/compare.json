@@ -1,0 +1,130 @@
+{
+  "comparisons": [
+    {
+      "workload": "unknown",
+      "load_point": "unknown",
+      "reference": "reactive",
+      "policy": "oracle",
+      "seeds": [
+        0
+      ],
+      "resume_ttft_s": {
+        "median_diff": 0.0027971267700195312,
+        "p90_diff": 0.02886071205139161,
+        "p99_diff": 0.6573439884185758,
+        "geomean_ratio": 1.0120616491910654,
+        "ci95": {
+          "median_diff": [
+            0.001202702522277832,
+            0.005823370814323409
+          ],
+          "p90_diff": [
+            0.022188072204589817,
+            0.04238352358341215
+          ],
+          "p99_diff": [
+            0.2219781705141056,
+            1.142635599911213
+          ],
+          "geomean_ratio": [
+            0.9999145914848683,
+            1.0241124405219633
+          ]
+        },
+        "n_pairs": 273,
+        "n_log_pairs": 273,
+        "n_clusters": 39
+      },
+      "completion_s": {
+        "n_pairs": 0,
+        "n_log_pairs": 0,
+        "n_clusters": 0
+      },
+      "mean_tpot_s": {
+        "n_pairs": 0,
+        "n_log_pairs": 0,
+        "n_clusters": 0
+      },
+      "per_run": {
+        "victim_gap_ratio": {
+          "diff_by_seed": [
+            -0.006659961295708783
+          ],
+          "min": -0.006659961295708783,
+          "max": -0.006659961295708783,
+          "absolute_by_seed": [
+            1.2512217303475648
+          ]
+        },
+        "nixl_bytes": {
+          "diff_by_seed": [
+            1901592576.0
+          ],
+          "min": 1901592576.0,
+          "max": 1901592576.0,
+          "absolute_by_seed": [
+            155956543488.0
+          ]
+        },
+        "wasted_compute_tokens": {
+          "diff_by_seed": [
+            23044
+          ],
+          "min": 23044,
+          "max": 23044,
+          "absolute_by_seed": [
+            23044
+          ]
+        },
+        "wasted_transfer_tokens": {
+          "diff_by_seed": [
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "absolute_by_seed": [
+            0
+          ]
+        }
+      },
+      "per_seed": [
+        {
+          "seed": 0,
+          "resume_ttft": {
+            "median_diff": 0.0027971267700195312,
+            "p90_diff": 0.02886071205139161,
+            "p99_diff": 0.6573439884185758,
+            "geomean_ratio": 1.0120616491910654
+          },
+          "n_resume_pairs": 273,
+          "n_resume_reference": 275,
+          "n_resume_policy": 273,
+          "per_run": {
+            "victim_gap_ratio": {
+              "reference": 1.2578816916432736,
+              "policy": 1.2512217303475648,
+              "diff": -0.006659961295708783
+            },
+            "nixl_bytes": {
+              "reference": 154054950912.0,
+              "policy": 155956543488.0,
+              "diff": 1901592576.0
+            },
+            "wasted_compute_tokens": {
+              "reference": 0,
+              "policy": 23044,
+              "diff": 23044
+            },
+            "wasted_transfer_tokens": {
+              "reference": 0,
+              "policy": 0,
+              "diff": 0
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "lost_pairs": [],
+  "excluded_runs": []
+}

@@ -108,3 +108,20 @@ With `staging.preserve_reactive_routing=true` (commit `0987d6c`), `oracle` keeps
 | All-resume TTFT (p50 / p90 / mean) | 248 / 2,072 / 780 ms | 244 / 2,033 / 761 ms (vs `reactive` 247 / 1,878 / 695 ms) |
 
 Keeping `l_star_m` flipped `geomean_ratio` from +4.8% slower to −1.4% faster and median diff from +3.5 ms to −0.5 ms (both CIs include 0). Because only 16 of 454 resumes (3.5%) were staged at 16 sessions, overall all-resume TTFT is statistically indistinguishable from `reactive`, while p90/p99 remain dominated by decoder-side queueing variance on `D`.
+
+## P-cache pressure sensitivity (`trials-c16-1p7d/`, P `gpu-memory-utilization=0.65`)
+
+To test a 6:1 D:P KV capacity ratio (67,344 KV tokens on P vs 403,344 across D/D2/D3, keeping decoders at `0.90`), we ran `reactive` and `oracle` at 16 sessions, seed 0, with `preempt_on_p_arrival=true` and `preserve_reactive_routing=true`. Note this models only the KV eviction ratio, not 1P:7D prefill arrival rate.
+
+- **Gates:** Both arms passed Gate A (`capacity_ok: true`, 0 preemptions, 0 errors; decoder KV 36.0% / 36.2%, peak 93.8% in both). Gate B rose to 32.0% missing ≥ 1k tokens (mean 3,027, p90 10,984). Gate C: 16 used, 0 unused, 1 fallback, 1 abandoned, **0 `reuse_miss`**.
+- **Route parity:** 248 of 249 shared resumes (99.6%) took the same offload decision (`396 D / 112 P` vs `393 D / 113 P`).
+
+| Route pair (`R → O`) | Count | `reactive` TTFT (mean / p50) | `oracle` TTFT (mean / p50) | Diff TTFT (mean / p50) | Diff P prefill (mean / p50) |
+|---|---:|---:|---:|---:|---:|
+| `D → D` | 223 | 664 / 235 ms | 685 / 236 ms | +21 / +4 ms | — |
+| **`P>D → Pstaged>D`** | **12** | **1,433 / 1,296 ms** | **1,210 / 1,007 ms** | **−223 / −124 ms (−15.6%)** | **−250 / −125 ms** |
+| `P>D → P>D` (unstaged) | 13 | 1,409 / 1,086 ms | 1,361 / 862 ms | −48 / −29 ms | −59 / −14 ms |
+| `D → P>D` | 1 | 1,888 / 1,888 ms | 2,632 / 2,632 ms | +744 / +744 ms | — |
+
+- **Official `analysis.compare` across all 273 resumes:** `median_diff = +2.8 ms [+1.2, +5.8]`, `geomean_ratio = 1.012 [1.000, 1.024]`, run-level all-resume TTFT `252 / 2,034 / 867 ms` (`reactive`) vs `252 / 2,055 / 872 ms` (`oracle`).
+- **Takeaway:** Under higher P cache pressure, staging cleanly cuts **−250 ms mean / −125 ms median P prefill** and **−223 ms mean (−15.6%) / −124 ms median TTFT** on staged turns with zero regression on unstaged P turns (`−48 ms`) and zero `reuse_miss`. Even with a 15.6% per-turn win, because only ~5% of Copilot resumes offload at c16 (`12 / 249`), the aggregate saving (`~−11 ms`) remains smaller than the `+21 ms` run-to-run noise on the 223 untouched inline `D` turns.
