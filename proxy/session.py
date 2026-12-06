@@ -47,11 +47,20 @@ class MatchedToolEvent:
         received_at_s: Receipt time on the proxy's monotonic clock.
         categories: Predictor categories in observation order.
         observations: Observation kinds and names in the same order.
+        tool_calls: Normalized tool metadata dictionaries in observation order.
+        prefix_len: Accumulated prompt token length at tool-call time.
+        source: Benchmark slug associated with the session.
+        assistant_tokens: Assistant generation length for this turn, if known.
     """
 
     received_at_s: float
     categories: tuple[str | None, ...]
     observations: tuple[tuple[str, str | None], ...]
+
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    prefix_len: int | None = None
+    source: str = ""
+    assistant_tokens: int | None = None
 
 
 @dataclass
@@ -64,6 +73,7 @@ class Turn:
         succeeded: Whether the response produced a reusable prefix.
         tool_event: The event accepted for the committed prefix, if any.
         staging: Warm-up for the following resume, if any.
+        assistant_tokens: Assistant generation length produced by this turn.
     """
 
     idx: int
@@ -71,6 +81,7 @@ class Turn:
     succeeded: bool = False
     tool_event: MatchedToolEvent | None = None
     staging: Warmup | None = None
+    assistant_tokens: int | None = None
 
 
 @dataclass

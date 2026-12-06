@@ -69,9 +69,12 @@ cost:
   thresholds_file: analysis/model/thresholds.yaml
 
 predictor:
+  name: baseline_empirical             # baseline_empirical | session_markov | arg_subcommand_hierarchy | arg_hashed_linear | classic_knn_tfidf | classic_gbdt | nn_feature_mlp | hybrid_arg_session_linear | hybrid_gbdt_with_text_oof | hybrid_online_hedge_ensemble
   min_history: 20
   default_p_long: 0.0
   history_file: null
+  checkpoint_file: null
+  online_adapt: true
 
 staging:
   mode: recompute                       # pull requires bidirectional_kv_xfer
