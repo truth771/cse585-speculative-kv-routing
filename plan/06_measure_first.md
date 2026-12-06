@@ -114,7 +114,7 @@ This test decides, in one short instance rental, whether staging during the tool
 |---|---|
 | Hardware | Vast.ai offer with four 40 GB A100 SXM4 GPUs. P on GPU 0, decoders on GPUs 1 to 3. |
 | Model | Qwen3-1.7B, as pinned. It keeps the existing calibration and fits about 250,000 KV tokens per worker. |
-| Workload | `data/traces/copilot-2026-06-06.jsonl`: 2,429 whole sessions from 2026-06-06 at or under 40,960 tokens, waits capped at 60 s. SHA-256 `24d45a58ec69d334393a1a78dd7917860577b400ac2c6336039f1017f2eb98f8`. |
+| Workload | `data/traces/copilot-2026-06-02.jsonl`: 13,978 whole sessions from Tuesday 2026-06-02 at or under 40,960 tokens, waits capped at 60 s. SHA-256 `a49da37c12ec024896be493dd616eb595f48d3c74f40e34fbe85ebc57c5a6bd2`. |
 | Load | 36 sessions in flight, about 12 per decoder |
 | Routing table | `thresholds_a100.yaml` from the 80 GB pod, if the transfer check below passes |
 | Trials | `reactive`, then `oracle`, each 10 minutes with seed 0. `upstream_offload` is optional. |
@@ -123,12 +123,20 @@ This test decides, in one short instance rental, whether staging during the tool
 
 An offline model predicts the result. It routes the converted sessions as `reactive` does and tracks P's copy of each prefix. It estimates eviction from P's token write rate at 36 sessions and P's 250,000-token capacity. Applied with no eviction to the SWE-bench capture, the same model reproduced the null A100 result: a median missing prefix of 110 tokens, against 96 recovered live.
 
-- About 28% of resumes go to P.
-- P has evicted the prefix on about 20% of those.
-- Oracle cuts P's prefill on those offloaded resumes from about 222 ms to 133 ms on average, about 89 ms.
-- About 19 offloaded resumes occur per minute, so the scoring window holds about 130 pairs.
+- About 26% of resumes go to P.
+- P has evicted the prefix on about 22% of those.
+- Oracle cuts P's prefill on those offloaded resumes from about 278 ms to 153 ms on average, about 125 ms.
+- About 20 offloaded resumes occur per minute, so the scoring window holds about 140 pairs. About 9 per minute have a tool wait long enough to hide a full-prefix recompute.
 
-The eviction estimate is an approximation that has not been checked live. The live gain in resume TTFT also includes transfer and D queueing, so expect less than 89 ms.
+The eviction estimate is an approximation that has not been checked live. The live gain in resume TTFT also includes transfer and D queueing, so expect less than 125 ms.
+
+### Workload choice
+
+Appends are the tool results and user messages that each call adds to the prompt. The converter reads them from the dataset's prompt segments. The response re-sent by the client is not an append, because replay keeps the generated response in context. Under this rule, 25.5% of tool resumes append at least 1,024 tokens. `run_build` and `run_command_in_terminal` produce about 60% of the long appends whose tool wait covers a full-prefix recompute. `get_file` produces many long appends, but it returns in about 50 ms, too soon for staging.
+
+The five weekdays are nearly identical. Each has 25% to 27% long resumes and about 19 to 20 offloaded resumes per minute at 36 sessions. The weekend days are weaker, with about 14 to 15 offloaded resumes per minute. 2026-06-02 has the most whole sessions under 40,960 tokens, so it is the workload.
+
+Shards are not selected. Across 606 shards, the standard deviation of stageable resumes per minute is 1.3, close to the 1.1 resampling noise within one shard. Shard differences are mostly sampling noise. A 10-minute trial also uses about as many sessions as one shard holds, so choosing a high-scoring shard would replay the sessions that produced its score.
 
 ### Steps
 

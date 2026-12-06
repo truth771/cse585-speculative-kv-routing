@@ -13,9 +13,16 @@ Mapping:
 - Across user turns, the first call of the next turn resumes after a user observation, preceded by the results of
   any tool batch that ended the previous turn. Call timestamps are rounded to the minute, so that wait is estimated
   from the timestamps, is at least the batch duration, and is marked ``modeled``.
-- A resume appends the tokens the provider did not serve from its prefix cache. When the cache hit covers at least
-  half of the previous prompt, the reused prefix is ``tokens.cached``. Otherwise it is the shorter of the previous
-  and current prompts.
+- A resume appends the tool results and user messages the client added to the prompt. Each call's
+  ``message_metadata`` lists its prompt segments in order, so the segments past the previous call's last one are
+  new. New ``tool`` segments are tool results, in call order, and new ``user`` segments form the user's reply. The
+  new ``assistant`` segment is the previous response as the client re-sent it. Replay keeps the generated response
+  in context instead, so that segment is not appended. The recorded completion stays the generation length because
+  it is the decode work, although the client may drop part of it, such as reasoning, from the next prompt.
+- When segments are missing, or the prompt was rewritten so that it has no new segments, the append is estimated
+  from token counts: the current prompt minus the prefix reused from the previous call, minus the previous
+  completion. The reused prefix is ``tokens.cached`` when that covers at least half of the previous prompt, and
+  otherwise the shorter of the two prompts. ``meta.estimated_appends`` counts these resumes.
 
 Token counts come from the source models' tokenizers and are replayed as counts of the serving tokenizer.
 
@@ -100,32 +107,56 @@ def _tokens(call: dict[str, Any]) -> tuple[int, int, int]:
     return prompt, completion, cached
 
 
-def _appended_tokens(previous: dict[str, Any], current: dict[str, Any]) -> int:
-    """Return the tokens of ``current`` that follow the prefix reused from ``previous``."""
-    prev_prompt, _, _ = _tokens(previous)
+def _estimated_append(previous: dict[str, Any], current: dict[str, Any]) -> int:
+    """Estimate a resume's appended tokens from token counts alone."""
+    prev_prompt, prev_completion, _ = _tokens(previous)
     prompt, _, cached = _tokens(current)
     reused = cached if cached >= WARM_CACHE_SHARE * prev_prompt else min(prev_prompt, prompt)
-    return max(0, prompt - reused)
+    return max(0, prompt - reused - prev_completion)
 
 
-def _observations(batch: dict[str, Any] | None, user_reply: bool, appended: int) -> list[Observation]:
+def _new_segments(previous: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Return the prompt segments ``current`` adds after ``previous``'s, or None when they cannot be identified."""
+    prev_segments, segments = previous.get("message_metadata"), current.get("message_metadata")
+    if not prev_segments or not segments or len(segments) <= len(prev_segments):
+        return None
+    return segments[len(prev_segments) :]
+
+
+def _split(total: int, n_items: int) -> list[int]:
+    share, extra = divmod(total, n_items)
+    return [share + (1 if i < extra else 0) for i in range(n_items)]
+
+
+def _observations(
+    batch: dict[str, Any] | None, user_reply: bool, segments: list[dict[str, Any]] | None, estimate: int
+) -> list[Observation]:
     """Build the batch's tool results, then the user's reply when a new user turn starts.
 
-    The dataset has no per-item result size, so the appended tokens are split evenly over the items.
+    With segments, each tool result takes its own segment's length when the counts match, and otherwise the tool
+    segments' total is split evenly. Without segments, ``estimate`` is split evenly over all items.
     """
     tool_names = []
     if batch is not None:
         tool_names = [call.get("name") or "unnamed" for call in batch.get("function_calls") or []] or ["unnamed"]
-    n_items = len(tool_names) + int(user_reply)
-    share, extra = divmod(appended, n_items)
-    sizes = [share + (1 if i < extra else 0) for i in range(n_items)]
+
+    if segments is None:
+        sizes = _split(estimate, len(tool_names) + int(user_reply))
+        tool_sizes, user_size = sizes[: len(tool_names)], sizes[-1]
+    else:
+        tool_lens = [seg["token_len"] for seg in segments if seg["role"] == "tool"]
+        if len(tool_lens) == len(tool_names):
+            tool_sizes = tool_lens
+        else:
+            tool_sizes = _split(sum(tool_lens), len(tool_names)) if tool_names else []
+        user_size = sum(seg["token_len"] for seg in segments if seg["role"] == "user")
 
     observations = [
         Observation(kind="tool", name=name, output_len_tokens=size)
-        for name, size in zip(tool_names, sizes[: len(tool_names)], strict=True)
+        for name, size in zip(tool_names, tool_sizes, strict=True)
     ]
     if user_reply:
-        observations.append(Observation(kind="user", output_len_tokens=sizes[-1]))
+        observations.append(Observation(kind="user", output_len_tokens=user_size))
     return observations
 
 
@@ -162,14 +193,16 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
 
     turns: list[Turn] = []
     capped: list[list[float]] = []
+    estimated = 0
     for (prev_turn, previous), (cur_turn, current) in pairwise(calls):
-        appended = _appended_tokens(previous, current)
         batch = batches.get(previous["message_id"])
-
         user_reply = cur_turn != prev_turn
         if not user_reply and batch is None:
             raise SkipSession("resume_without_tool_batch")
-        observations = _observations(batch, user_reply, appended)
+
+        segments = _new_segments(previous, current)
+        estimated += segments is None
+        observations = _observations(batch, user_reply, segments, _estimated_append(previous, current))
         batch_wait_s = batch["duration_ms"] / 1e3 if batch is not None else 0.0
         # The user's gap spans any tool batch that ended the previous user turn.
         wait_s = max(batch_wait_s, _user_wait_s(previous, current)) if user_reply else batch_wait_s
@@ -208,6 +241,7 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
             "models": sorted({call.get("model") or "unknown" for _, call in calls}),
             "n_user_turns": len(user_turns),
             "capped_waits": capped,
+            "estimated_appends": estimated,
         },
     )
 

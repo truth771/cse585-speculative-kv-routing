@@ -214,8 +214,8 @@ uv run --frozen python -m bench.matrix pilot pilot --env runpod
 The trials replay Azure GitHub Copilot coding-agent sessions. Download the dataset's daily release into `data/external/raw/azure-copilot-agent-2026/` and convert it, capping tool and user waits at 60 seconds. Copy the output to the same path on the instance, since `data/` is not in git.
 
 ```bash
-uv run --frozen python -m traces.convert_copilot data/external/raw/azure-copilot-agent-2026 \
-    --max-wait-s 60 -o data/traces/copilot-2026-06-06.jsonl
+uv run --frozen python -m traces.convert_copilot "data/external/raw/azure-copilot-agent-2026/date=2026-06-02" \
+    --max-wait-s 60 -o data/traces/copilot-2026-06-02.jsonl
 ```
 
 The trial command takes a policy, the number of sessions in flight, and an arrival seed. It runs on the Vast.ai profile unless `BENCH_ENV` names another. Dry-run the launch plans locally before provisioning.

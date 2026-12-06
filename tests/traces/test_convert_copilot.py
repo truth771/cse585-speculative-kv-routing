@@ -22,7 +22,13 @@ def _call(
     timestamp: str = "2026-06-06T11:02:00.000000000Z",
     duration_ms: float = 2000.0,
     initiator: str = "agent",
+    segments: list[tuple[str, int]] | None = None,
 ) -> dict[str, Any]:
+    metadata = None
+    if segments is not None:
+        metadata = [
+            {"type": "History", "role": role, "sequenceId": i, "token_len": n} for i, (role, n) in enumerate(segments)
+        ]
     return {
         "message_id": message_id,
         "timestamp": timestamp,
@@ -30,6 +36,7 @@ def _call(
         "initiator_type": initiator,
         "model": "Model A",
         "tokens": {"prompt": prompt, "completion": completion, "cached": cached},
+        "message_metadata": metadata,
     }
 
 
@@ -75,7 +82,26 @@ def _session(**overrides: Any) -> dict[str, Any]:
     return session
 
 
-def test_tool_resume_uses_cached_prefix_and_batch_wait() -> None:
+def test_tool_results_come_from_new_prompt_segments() -> None:
+    raw = _session()
+    calls = raw["turns"][0]["llm_calls"]
+    calls[0]["message_metadata"] = _call("x", 0, 1, 0, segments=[("system", 9_000), ("user", 1_000)])[
+        "message_metadata"
+    ]
+    # m1 adds the re-sent response (60 tokens) and one result per tool call.
+    calls[1]["message_metadata"] = _call(
+        "x", 0, 1, 0, segments=[("system", 9_000), ("user", 1_000), ("assistant", 60), ("tool", 1_500), ("tool", 40)]
+    )["message_metadata"]
+
+    session = convert_session(raw, OPTIONS)
+
+    first = session.turns[0]
+    assert [(o.name, o.output_len_tokens) for o in first.observations] == [("read_file", 1_500), ("grep", 40)]
+    assert first.assistant_len_tokens == 100
+    assert session.meta["estimated_appends"] == 2
+
+
+def test_tool_resume_without_segments_estimates_from_counts() -> None:
     session = convert_session(_session(), OPTIONS)
 
     assert session.initial_len_tokens == 10_000
@@ -86,14 +112,16 @@ def test_tool_resume_uses_cached_prefix_and_batch_wait() -> None:
     assert first.wait_s == pytest.approx(3.5)
     assert first.parallel
     assert [o.name for o in first.observations] == ["read_file", "grep"]
-    assert sum(o.output_len_tokens for o in first.observations) == 2_100
+    # The cache covers m0's prompt; m0's 100 completion tokens are already in context.
+    assert sum(o.output_len_tokens for o in first.observations) == 12_100 - 10_000 - 100
+    assert session.meta["estimated_appends"] == 3
 
 
 def test_cold_provider_cache_falls_back_to_previous_prompt() -> None:
     session = convert_session(_session(), OPTIONS)
 
     # m2 hit only 500 of m1's 12,100 prompt tokens, so the reused prefix is the previous prompt.
-    assert session.turns[1].observations[0].output_len_tokens == 12_400 - 12_100
+    assert session.turns[1].observations[0].output_len_tokens == 12_400 - 12_100 - 50
 
 
 def test_user_turn_wait_is_modeled_from_timestamps() -> None:
@@ -105,7 +133,7 @@ def test_user_turn_wait_is_modeled_from_timestamps() -> None:
     assert user.observations[0].latency_source == "modeled"
     # m2 starts at 11:02:00 and lasts 2 s; m3 starts at 11:05:00.
     assert user.wait_s == pytest.approx(178.0)
-    assert user.observations[0].output_len_tokens == 12_900 - 12_400
+    assert user.observations[0].output_len_tokens == 12_900 - 12_400 - 80
 
 
 def test_tool_batch_ending_a_user_turn_precedes_the_user_reply() -> None:
@@ -115,7 +143,7 @@ def test_tool_batch_ending_a_user_turn_precedes_the_user_reply() -> None:
     turn = convert_session(raw, OPTIONS).turns[2]
 
     assert [o.kind for o in turn.observations] == ["tool", "user"]
-    assert sum(o.output_len_tokens for o in turn.observations) == 12_900 - 12_400
+    assert sum(o.output_len_tokens for o in turn.observations) == 12_900 - 12_400 - 80
     # The batch outlasts the timestamp gap, so the wait is the batch duration.
     assert turn.wait_s == pytest.approx(200.0)
     assert turn.observations[1].latency_s == pytest.approx(200.0)
