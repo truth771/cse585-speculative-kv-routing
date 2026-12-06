@@ -226,10 +226,10 @@ bash bench/reactive_oracle.sh reactive 36 0 --set paths.hf_home=null --dry-run
 bash bench/reactive_oracle.sh oracle 36 0 --set paths.hf_home=null --dry-run
 ```
 
-On the prepared instance, omit the local override and `--dry-run`. Run the policies with the same concurrency and seed. All disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up, and scoring windows.
+On the prepared instance, omit the local override and `--dry-run`. Run the policies with the same concurrency and seed. Use 36 sessions in flight on 40 GB GPUs and 90 on 80 GB GPUs, so that the decoders are full. The [Vast.ai runbook](deploy/vastai.md#quick-copilot-test) covers renting, the topology check, and copying code and the trace to the instance. All disable D-to-P handle export and reuse; P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up, and scoring windows.
 
 ```bash
-uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c36
+uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c36  # vastai-c90 on 80 GB GPUs
 ```
 
 The same-GPU probe, reverse-transfer P/D correctness checks, and `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, enable it with `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
