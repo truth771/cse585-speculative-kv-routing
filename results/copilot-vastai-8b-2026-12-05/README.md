@@ -84,12 +84,13 @@ Breakdown by staging outcome:
 
 All three gates pass in both arms, and every overall metric moves in `oracle`'s favor: P prefill drops by **9.5% mean (−95 ms)** and **5% median (−35 ms, 95% CI excludes zero)**, and resume TTFT drops by **7.0% mean (−93 ms)** and **−29 ms median** (unpaired p50 drops 13% from 1,034 ms to 897 ms). Settled staged turns save **174 ms mean on P prefill** and **164 ms mean (~12–15%) on TTFT** with zero P-contention regression on unstaged turns.
 
-### Three-policy comparison at 16 sessions (`upstream_offload` vs `reactive` vs `oracle`)
+### Four-policy comparison at 16 sessions (`upstream_offload`, `reactive`, `predictive`, `oracle`)
 
 | Policy | `capacity_ok` | All-resume TTFT (p50 / p90 / mean) | TPOT (p50 / p90) | Output throughput | Scored resumes |
 |---|---|---:|---:|---:|---:|
 | `upstream_offload` | True (0 pre) | 21,231 / 28,979 / 20,694 ms | 16.4 / 19.1 ms | 150 tok/s | 235 |
 | `reactive` | True (0 pre) | 247 / 1,878 / 695 ms | 20.2 / 26.1 ms | 292 tok/s | 455 |
+| `predictive` (`classic_gbdt`) | True (0 pre) | 245 / 2,048 / 775 ms | 20.1 / 25.4 ms | 291 tok/s | 453 |
 | `oracle` | True (0 pre) | 248 / 2,072 / 780 ms | 20.0 / 25.7 ms | 292 tok/s | 453 |
 
-Without selective routing, `upstream_offload` sends every resume to P and saturates P's recompute (~21 s TTFT, half the throughput). Selective routing (`reactive` and `oracle`) cuts all-resume TTFT by ~30× and doubles output throughput to 292 tok/s while keeping `capacity_ok: true` across all three policies.
+Without selective routing, `upstream_offload` sends every resume to P and saturates P's recompute (~21 s TTFT, half the throughput). Selective routing (`reactive`, `predictive`, `oracle`) cuts all-resume TTFT by ~30× and doubles output throughput to ~292 tok/s while keeping `capacity_ok: true` across all four policies. `classic_gbdt` (pretrained on June 1) achieved 40.9% precision and 16.8% recall (7 used, 32 unused, 5 fallback; 105k wasted compute tokens) — too low recall to stage many paired resumes on this 10-minute seed (only 1 of 17 paired resumes was `Pstaged>D`), though the preemption and idle-only guards prevented any P-contention regression.

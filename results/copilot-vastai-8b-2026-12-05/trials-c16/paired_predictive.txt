@@ -1,0 +1,5 @@
+P-routed resumes scored: reactive 24, oracle 37, paired 17, sessions 10; oracle routes among pairs: {'P>D': 16, 'Pstaged>D': 1}
+same decoder in both runs: 82%
+p_s  : reactive mean     921 ms p50    667 | oracle mean     840 ms p50    680 | paired diff mean    -81 ms [-325, +75], median   -18 ms [-48, +11]
+ttft : reactive mean    1245 ms p50    962 | oracle mean    1142 ms p50   1079 | paired diff mean   -103 ms [-364, +79], median   -22 ms [-58, -2]
+staged pairs: 1, reactive missing prefix p50 53 mean 53 tokens, P prefill diff mean +22 ms median +22 ms
