@@ -1,0 +1,38 @@
+# Copilot Qwen3-8B trial on Vast.ai, 2026-12-05
+
+Quick `reactive` vs `oracle` test with **Qwen3-8B** (`Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218`) on the same 4× A100-SXM4-40GB instance (`64320760`, machine `154942`, `NV4` NVLink).
+
+## Setup
+
+- **KV capacity per worker:** 134,448 tokens (`gpu-memory-utilization: 0.90`).
+- **Load:** 22 sessions in flight, seed 0 (scaled from 50 on 1.7B for 8B's smaller KV cache).
+- **Routing table:** `model/thresholds.yaml`, derived from this machine's measured NV4 transfer fit (`62.1 ms + 42.3 GB/s`) with Qwen3-8B's architecture (`36` layers, `8` KV heads, `147.5 kB/tok` KV).
+- **P-contention settings:** `--scheduling-policy priority` on P in both arms, `staging.warmup_priority=1`, `staging.p_inflight_cap=1`, `staging.warmup_overhead_s=0.15`, cancel-on-timeout (`commit 04d636c`).
+
+## Gates
+
+| Gate | `reactive` | `oracle` |
+|---|---|---|
+| A. Valid load | Mean decoder KV 56.6%, peak 99.8%, 1 preemption, 0 errors. | Mean decoder KV 53.9%, peak 99.8%, 1 preemption, 0 errors. |
+| B. Eviction | 22 / 59 (37.3%) scored offloaded resumes missed ≥ 1,000 prefix tokens on P (median 511, mean 5,834, p90 19,448). | Not applicable |
+| C. Staging works | Not applicable | 45 dispatched: 33 used, 10 unused, 1 fallback, 1 abandoned (198k wasted tokens). |
+
+## Paired results (46 P-routed resumes across 23 sessions)
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| P prefill time | p50 926 ms, mean 1,289 ms | p50 1,037 ms, mean 1,690 ms | +19 ms [−31, +148] | +402 ms [+90, +730] |
+| Resume TTFT | p50 1,327 ms, mean 1,864 ms | p50 1,363 ms, mean 2,447 ms | +29 ms [−46, +190] | +583 ms [+105, +1,077] |
+
+Breakdown by staging outcome:
+
+| Subset | Pairs | `late_wait_s` mean | P prefill diff (p50 / mean) | TTFT diff (p50 / mean) |
+|---|---:|---:|---:|---:|
+| `Pstaged>D` (settled in time) | 16 | 6.2 ms | −37 ms / +312 ms | −78 ms / +399 ms |
+| `P>D` (`warmup_late`) | 1 | 1,057 ms | +151 ms / +151 ms | +1,218 ms / +1,218 ms |
+| `P>D` (not staged) | 29 | 0.0 ms | +32 ms / +460 ms | +42 ms / +663 ms |
+
+## Takeaway
+
+- **Per-turn median saving scaled up as expected:** on settled staged resumes (`Pstaged>D`), median TTFT dropped by **78 ms** (and P prefill by **37 ms**) even on turns with a median of only 212 missing tokens.
+- **Non-preemptible long warm-ups dominate the mean on 8B:** a single 25k–35k-token warm-up on Qwen3-8B occupies P for 3–5 seconds. Because vLLM's `--scheduling-policy priority` does not preempt an already-running warm-up, any resume arriving during those seconds queues behind it, adding +460 ms mean P delay even to unstaged `P>D` resumes. Each long warm-up also consumes ~22% of P's 134k-token 40 GB KV cache, increasing eviction for other sessions.
