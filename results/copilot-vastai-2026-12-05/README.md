@@ -1,0 +1,45 @@
+# Copilot quick test on Vast.ai, 2026-12-05
+
+These files back the setup of the [quick Copilot test](../../plan/06_measure_first.md#quick-copilot-test) on one Vast.ai instance. They hold the topology, link, bring-up and transfer measurements, and the routing table refit for this machine. Directory names follow the `runs/` layout that the gates and calibration read. Worker logs stay on the instance.
+
+## Instance
+
+| Item | Value |
+|---|---|
+| Offer, instance | 62376178, 64320760 |
+| Machine, host | 154942, 554156 (Massachusetts) |
+| Server | Gigabyte G262 (motherboard MZ62-HD5-00), HGX A100 4-GPU board, two AMD EPYC 7532 sockets |
+| GPUs | 4x A100-SXM4-40GB, driver 580.178.04 |
+| NVLink | `NV4` between every GPU pair. All 12 links per GPU active at 25 GB/s, no link errors on GPU 0. GPUs 0 and 1 attach to NUMA node 0, GPUs 2 and 3 to node 1. |
+| Image | `vastai/base-image@sha256:16467fe13178efe3f17b0925a1e0f31afdfda572da8d6ce5d9d7f4602b27578e` |
+| Code | Commit `c6b454a`, shipped as a git bundle |
+| KV capacity per worker | 292,304 tokens (Qwen3-1.7B, `gpu-memory-utilization` 0.90) |
+
+`env-vastai-64320760/` records packages, GPUs and topology from bootstrap.
+
+## Contents
+
+| Path | What it holds | Produced by |
+|---|---|---|
+| `micro/vastai-a100-40gb/link/` | Data-checked CUDA peer copy between GPUs 0 and 1 in both directions | `bench.link_probe --env vastai` |
+| `vastai/gates/bringup.json` | Bring-up verdict: NIXL KV transfers in both directions between P and each decoder, and P/D output matching the single-server reference | `bench.gates bringup --env vastai` |
+| `gates/bringup-20261206-004424/` | Bring-up environment record and correctness references | `bench.gates bringup` |
+| `micro/vastai-a100-40gb/transfer/` | Unloaded P-D transfers at 64, 4,096 and 16,384 tokens, 3 repeats each, both directions | `bench.micro transfer --env vastai --only n_tokens=64,4096,16384 --repeats 3` |
+| `vastai/gates/link.json` | Link gate verdict | `bench.gates link --env vastai` |
+| `vastai/model/calibration.json` | A100 calibration with the transfer terms and P capacity refit for this machine | [`scripts/refit_link.py`](scripts/refit_link.py) |
+| `vastai/model/thresholds.yaml` | Routing table used by the trials on this machine | `analysis.model.thresholds --calibration vastai/model/calibration.json` |
+
+## Results
+
+- **Bring-up passed.** NIXL moved KV between P and all three decoders in both directions, and P/D output matched the single-server reference.
+- **Peer copy.** The probe verified data in both directions between GPUs 0 and 1 and peaked at 93.9 GB/s, consistent with four NVLink links per pair.
+- **Transfer cost.** The NIXL copy for 16,384 tokens (1.88 GB) took 21 ms in each direction, about 90 GB/s. Whole transfer requests, which add the connector handshake, fit 62.1 ms plus 42.3 GB/s. The 80 GB pod fit 40.5 ms plus 59.5 GB/s, so overhead is 1.53 times and rate 0.71 times the pod's values. Both fall outside plan 06's 25% tolerance.
+- **Link gate failed.** The 64-token points vary by more than the gate's 10% limit. With 3 repeats, the first repeat of each direction includes a one-time handshake of about 0.19 s, against about 0.025 s afterwards. The full sweep uses 10 repeats at 64 tokens for this reason. The gate lists `tcp` as the UCX transport for both workers. The measured copy rate of about 90 GB/s rules out TCP for the KV data, so the label likely reflects UCX's connection setup.
+
+## Routing table refit
+
+The routing table weighs the cost of moving KV from P to D, so it must match the machine. The GPU model, serving model and vLLM version match the 80 GB pod, so the prefill, decode and round-trip terms of `results/measure-first-2026-12-05/model/a100_calibration_v2.json` carry over. `scripts/refit_link.py` refits only the transfer overhead and link rate with `analysis.model.calibrate.fit_link` on this transfer sweep, and sets P's capacity to the measured 292,304 tokens. Run it from the repository root on the instance, with the repository on `PYTHONPATH`, and pass the capacity as its argument.
+
+## Load
+
+Workers hold 292,304 tokens instead of the 250,000 assumed in plan 06, so the trials run 42 sessions in flight instead of 36. That keeps decoder occupancy and P's write rate relative to its capacity at the planned levels.
