@@ -43,3 +43,22 @@ The routing table weighs the cost of moving KV from P to D, so it must match the
 ## Load
 
 Workers hold 292,304 tokens instead of the 250,000 assumed in plan 06, so the trials run 42 sessions in flight instead of 36. That keeps decoder occupancy and P's write rate relative to its capacity at the planned levels.
+
+## Trials at 42 sessions with round-robin decoders
+
+`trials-c42-round-robin/` holds the summaries of the first `reactive` and `oracle` runs: 42 sessions in flight, seed 0, the refit routing table, and commit `c6b454a`, which assigned new sessions to decoders in a fixed rotation. Full run directories are kept locally under `runs/reactive-oracle/copilot/vastai-c42/`. [`scripts/paired.py`](scripts/paired.py) produced `paired.txt` from them.
+
+| Gate | Result |
+|---|---|
+| A. Valid load | Failed. D reached 99.8% KV with 2 preemptions in `reactive` and 99.98% with 4 in `oracle`, while D3 averaged 17% KV. Sessions on D lasted twice as long as on D3, and the rotation kept sending D a third of new sessions, so D held about twice as many open sessions. |
+| B. Eviction | Passed. On P-routed resumes scored in minutes 3 to 10, 26% lacked at least 1,000 prefix tokens on P, by the proxy's record of P's cached tokens. |
+| C. Staging works | Passed. 196 of 207 dispatched stages were used. |
+
+Paired results cover 70 resumes from 38 sessions that both runs sent to P, with tool returns in minutes 3 to 10. Intervals are 95% and resample sessions.
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| P prefill time | p50 387 ms, mean 541 ms | p50 340 ms, mean 481 ms | −34 ms [−48, −22] | −60 ms [−145, +12] |
+| Resume TTFT | p50 1,729 ms, mean 3,476 ms | p50 1,500 ms, mean 3,385 ms | −43 ms [−344, +52] | −91 ms [−749, +489] |
+
+Staging shortened P's prefill on staged resumes, whose missing prefix had a median of 482 tokens. The TTFT difference is not resolved because queueing on the overloaded decoder dominated offloaded resume TTFT. `analysis.compare` excludes runs that fail the capacity check, so it reported no comparison for this pair. `oracle` also sent more scored resumes to P, 109 against 81, because a staged prefix lets the routing table use its lower offload cutoff.
