@@ -696,3 +696,23 @@ async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, 
     assert "priority" not in p.requests[0]["body"]
     assert p.requests[1]["body"]["priority"] == 1
     assert "priority" not in p.requests[2]["body"]
+
+
+async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
+    cfg_factory: ConfigFactory, tmp_path: Path
+) -> None:
+    async with _pair(
+        cfg_factory, tmp_path, mode="recompute", d_handles=False, preempt_on_p_arrival=True
+    ) as (client, fabric, _, _, path):
+        prefix = await _initial(client, sid="s1")
+        with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
+            await _event(client, prefix, sid="s1", n=24)
+            await gate.wait_for_arrival()
+            await _initial(client, sid="s2")
+            gate.release.set()
+
+        response = await client.post("/v1/completions", json=_body(prefix + [6000] * 24, 1, 24, sid="s1"))
+        assert response.status_code == 200 and response.headers["x-agentic-route"] == "P>D"
+
+    [stage] = _records(path, "staging")
+    assert stage["status"] == "cancelled" and stage["final_state"] == "FALLBACK"

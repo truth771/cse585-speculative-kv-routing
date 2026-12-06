@@ -34,6 +34,7 @@ class StagingConfig:
     p_inflight_cap: int
     warmup_priority: int = 0
     warmup_overhead_s: float = 0.0
+    preempt_on_p_arrival: bool = False
 
 
 @dataclass
@@ -85,6 +86,7 @@ class StagingManager:
         self.ttl_s = ttl_s
         self.recompute_threshold_tokens = recompute_threshold_tokens
         self._tasks: set[asyncio.Task[None]] = set()
+        self._active: dict[str, Warmup] = {}
         self._reserved = 0
 
     def mode(self, m_h: int) -> str:
@@ -165,6 +167,7 @@ class StagingManager:
 
         fields.t_send = now()
         warmup.dispatched.set()
+        self._active[fields.staging_id] = warmup
 
         try:
             response, phase = await self.executor.prefill(payload, params, fields.staging_id)
@@ -185,8 +188,20 @@ class StagingManager:
             if fields.final_state != StageState.ABANDONED:
                 session.record_warmed_prefix(payload["prompt"], cache_epoch)
         finally:
+            self._active.pop(fields.staging_id, None)
             fields.t_done = now()
             self._write_closed(warmup)
+
+    def preempt_active(self) -> int:
+        """Cancel all in-flight warm-ups on P so an incoming real request is not blocked."""
+        count = 0
+        for warmup in list(self._active.values()):
+            if warmup.task is not None and not warmup.task.done():
+                warmup.fields.status = "cancelled"
+                warmup.settled.set()
+                warmup.task.cancel()
+                count += 1
+        return count
 
     async def wait(self, warmup: Warmup, limit_s: float | None = None) -> tuple[float, bool]:
         """Wait until the worker finishes or the warm-up closes, for at most ``limit_s`` seconds.

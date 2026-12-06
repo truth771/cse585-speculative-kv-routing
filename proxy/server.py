@@ -151,6 +151,7 @@ class _StagingSettings(_Metadata):
     p_inflight_cap: Annotated[int, Field(gt=0)]
     warmup_priority: Annotated[int, Field(ge=0)] = 0
     warmup_overhead_s: Annotated[float, Field(ge=0)] = 0.0
+    preempt_on_p_arrival: bool = False
 
 
 class _ProxySettings(_Metadata):
@@ -294,7 +295,11 @@ class _Service:
                     "staging.warmup_priority requires the prefill worker's scheduling-policy to be priority"
                 )
             self.stage_config = StagingConfig(
-                mode, validated.p_inflight_cap, validated.warmup_priority, validated.warmup_overhead_s
+                mode,
+                validated.p_inflight_cap,
+                validated.warmup_priority,
+                validated.warmup_overhead_s,
+                validated.preempt_on_p_arrival,
             )
 
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
@@ -827,6 +832,9 @@ class _Service:
             else:
                 params = pull_from_d_params(handle.params)
                 entry.handle_state = HandleState.TAKEN
+
+        if self.staging is not None and self.staging.config.preempt_on_p_arrival:
+            self.staging.preempt_active()
 
         prefill_request = partial(
             self.executor.prefill, body, endpoint=endpoint, require_export=self.policy.name != "upstream_offload"
