@@ -116,3 +116,34 @@ The regression shrank (TTFT diff fell from +62 ms median / +281 ms mean to +34 m
 
 - **Timed-out warm-ups kept running on P.** Bounded wait cut waiter delay from 419 ms to 33 ms, but abandoned warm-ups were not cancelled on P. 135 timed-out warm-ups kept executing concurrently with their fallback resumes, adding 786k wasted compute tokens and saturating P.
 - **vLLM priority scheduling does not preempt running warm-ups.** Once a warm-up enters P's running batch, a higher-priority resume still shares or waits behind its chunked prefill, slowing even the 13 unstaged `P>D` turns (+346 ms mean P phase).
+
+## Trials at 50 sessions with idle-only warm-ups, overhead floor, and cancel-on-timeout
+
+`trials-c50-idle-cancel/` holds the summary of the fourth `oracle` run (commit `5971a61`, 50 sessions in flight, seed 0), paired against the clean `reactive` run from `trials-c50-bounded-priority/` (`20261206-020630-pd-reactive-ls1-s0`, `capacity_ok: true`, 0 preemptions, identical `--scheduling-policy priority` on P). Three settings eliminated P contention:
+
+- `staging.warmup_overhead_s=0.15` (skips short tool waits below P's fixed warm-up floor).
+- `staging.p_inflight_cap=1` (admits warm-ups only when P has 0 in-flight requests).
+- Cancel timed-out warm-ups (`WARMUP_LATE`) on P so they do not run alongside their fallback resumes.
+
+| Gate | `reactive` (reused) | `oracle` |
+|---|---|---|
+| A. Valid load | Passed (`capacity_ok: true`). Mean decoder KV 59.3%, peak 99.7%, 0 preemptions. | Failed. Mean decoder KV 58.5%, peak 100.0%, 3 preemptions. |
+| B. Eviction | 52 of 145 (35.9%) scored P-routed resumes lacked at least 1,000 prefix tokens on P. | Not applicable |
+| C. Staging works | Not applicable | 106 used, 2 fallback, 8 unused, 6 abandoned (122 dispatched; wasted compute fell 77% from 786k to 179k tokens). |
+
+Paired results cover 137 resumes from 64 sessions that both runs sent to P (50% on the same decoder in both runs):
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| P prefill time | p50 372 ms, mean 559 ms | p50 362 ms, mean 534 ms | −2 ms [−23, +16] | −25 ms [−104, +57] |
+| Resume TTFT | p50 708 ms, mean 1,025 ms | p50 701 ms, mean 1,024 ms | −1 ms [−17, +28] | −1 ms [−163, +181] |
+
+Breakdown by staging outcome across the 137 pairs:
+
+| Subset | Pairs | `late_wait_s` mean | P prefill diff (p50 / mean) | TTFT diff (p50 / mean) |
+|---|---:|---:|---:|---:|
+| `Pstaged>D` (warm-up settled in time) | 45 | 0.0 ms | −25 ms / −84 ms | −7 ms / −119 ms |
+| `P>D` (`warmup_late`, timed out) | 1 | 56.4 ms | −382 ms / −382 ms | +1,290 ms / +1,290 ms |
+| `P>D` (not staged) | 91 | 0.0 ms | +3 ms / +9 ms | −1 ms / +43 ms |
+
+All P-contention regression is gone: unstaged `P>D` turns match `reactive` (+3 ms median / +9 ms mean P phase, down from +48 ms / +346 ms), timed-out fallbacks dropped from 135 to 2, and settled staged turns (`Pstaged>D`, 45 pairs) are faster on both P prefill (−25 ms median / −84 ms mean) and TTFT (−7 ms median / −119 ms mean). Across all 137 pairs, the overall TTFT difference is essentially flat because only a third of pairs were staged and 1.7B's median missing prefix (~300 tokens) is small relative to decoder queueing noise (3 preemptions in `oracle`).
