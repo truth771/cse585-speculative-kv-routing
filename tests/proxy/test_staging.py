@@ -623,12 +623,22 @@ async def test_late_warmup_wait_times_out_and_routes_unstaged(
             assert request["route_reason"] == Reason.WARMUP_LATE
             assert request["late_wait_s"] > 0
             assert request["staging_state"] == final
-            assert not _records(path, "staging")
             gate.release.set()
 
     [stage] = _records(path, "staging")
-    assert stage["final_state"] == final and stage["status"] == "ready"
+    assert stage["final_state"] == final and stage["status"] == "cancelled"
     assert len(p.requests) == (3 if route == "P>D" else 2)
+
+
+async def test_warmup_overhead_skips_short_tool_waits(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    async with _pair(
+        cfg_factory, tmp_path, mode="recompute", d_handles=False, warmup_overhead_s=2.0
+    ) as (client, _, p, _, path):
+        prefix = await _initial(client)
+        await _event(client, prefix, n=24)
+        [event] = _records(path, "tool_call")
+        assert not event["decision"] and event["reason"] == Reason.WAIT_TOO_SHORT
+        assert len(p.requests) == 1
 
 
 async def test_warmup_priority_requires_priority_scheduling_on_p(cfg_factory: ConfigFactory) -> None:

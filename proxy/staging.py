@@ -33,6 +33,7 @@ class StagingConfig:
     mode: str
     p_inflight_cap: int
     warmup_priority: int = 0
+    warmup_overhead_s: float = 0.0
 
 
 @dataclass
@@ -171,6 +172,9 @@ class StagingManager:
             fields.http_status = exc.phase.status
             fields.error = str(exc)
             fields.status = "failed"
+        except asyncio.CancelledError:
+            fields.status = "cancelled"
+            raise
         else:
             fields.http_status = phase.status
             fields.prompt_tokens = phase.prompt_tokens
@@ -208,8 +212,8 @@ class StagingManager:
             task.result()
         return (monotonic() - start if start is not None else 0.0), True
 
-    def close(self, warmup: Warmup, disposition: StageState) -> None:
-        """Close a warm-up without cancelling sent worker I/O."""
+    def close(self, warmup: Warmup, disposition: StageState, *, cancel: bool = False) -> None:
+        """Close a warm-up, optionally cancelling its in-flight worker I/O."""
         if warmup.fields.final_state is not None:
             return
 
@@ -217,6 +221,8 @@ class StagingManager:
             warmup.fields.status = "not_dispatched"
         warmup.fields.final_state = disposition
         warmup.settled.set()
+        if cancel and warmup.task is not None and not warmup.task.done():
+            warmup.task.cancel()
         self._write_closed(warmup)
 
     def _write_closed(self, warmup: Warmup) -> None:
@@ -240,5 +246,5 @@ class StagingManager:
         if self._tasks:
             results = await asyncio.gather(*self._tasks, return_exceptions=True)
             for result in results:
-                if isinstance(result, BaseException):
+                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                     raise result

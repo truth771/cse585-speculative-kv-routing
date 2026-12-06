@@ -150,6 +150,7 @@ class _StagingSettings(_Metadata):
     mode: Literal["pull", "recompute"]
     p_inflight_cap: Annotated[int, Field(gt=0)]
     warmup_priority: Annotated[int, Field(ge=0)] = 0
+    warmup_overhead_s: Annotated[float, Field(ge=0)] = 0.0
 
 
 class _ProxySettings(_Metadata):
@@ -292,7 +293,9 @@ class _Service:
                 raise ValueError(
                     "staging.warmup_priority requires the prefill worker's scheduling-policy to be priority"
                 )
-            self.stage_config = StagingConfig(mode, validated.p_inflight_cap, validated.warmup_priority)
+            self.stage_config = StagingConfig(
+                mode, validated.p_inflight_cap, validated.warmup_priority, validated.warmup_overhead_s
+            )
 
         self.threshold_tokens = kv.get("kv_recompute_threshold", 64)
         if self.cost is not None and (type(self.threshold_tokens) is not int or self.threshold_tokens < 0):
@@ -494,7 +497,7 @@ class _Service:
             m_r=log.m_r,
             mode=mode,
             oracle=truth,
-            t_pred_s=monotonic() - matched.received_at_s,
+            t_pred_s=(monotonic() - matched.received_at_s) + stage.config.warmup_overhead_s,
             session_id=session.session_id,
             turn_idx=turn.idx,
             source=matched.source,
@@ -746,7 +749,7 @@ class _Service:
                 disposition = StageState.UNUSED
             else:
                 disposition = StageState.FALLBACK
-            self.staging.close(warmup, disposition)
+            self.staging.close(warmup, disposition, cancel=plan.reason == Reason.WARMUP_LATE)
 
         entry.staging_state = warmup.fields.final_state
         return plan
