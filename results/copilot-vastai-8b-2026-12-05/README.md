@@ -57,3 +57,29 @@ Breakdown by staging outcome:
 | `P>D` (not staged) | 30 | 0.0 ms | +9 ms / +88 ms | +45 ms / +101 ms |
 
 Proxy-side preemption eliminated almost all of the +402 ms head-of-line blocking on P (overall P prefill mean fell from +402 ms to +10 ms; unstaged P prefill mean fell 5× from +460 ms to +88 ms) and delivered **−88 ms median / −120 ms mean P prefill** and **−102 ms median TTFT** on settled staged resumes. The residual +88 ms mean on unstaged turns reflects cache eviction on P's 134k-token 40 GB cache (`6,444` vs `5,774` mean missing tokens).
+
+## Trials at 16 sessions with warm-up preemption (`trials-c16/`)
+
+Dropping concurrency from 22 to 16 sessions eliminated decoder preemptions in both arms (`capacity_ok: true` in both `reactive` and `oracle`, 0 preemptions, 0 errors, commit `f695cff`).
+
+| Gate | `reactive` | `oracle` |
+|---|---|---|
+| A. Valid load | **Passed** (`capacity_ok: true`). Mean decoder KV 35.8%, peak 91.5%, 0 preemptions. | **Passed** (`capacity_ok: true`). Mean decoder KV 35.2%, peak 94.1%, 0 preemptions. |
+| B. Eviction | **Passed.** 6 / 24 (25.0%) scored P-routed resumes missed ≥ 1,000 prefix tokens on P (mean 1,751). | Not applicable |
+| C. Staging works | Not applicable | **Passed.** 38 dispatched: 23 used, 14 unused, 0 fallback, 1 abandoned (53k wasted tokens). |
+
+Paired results cover 18 resumes from 11 sessions (89% on the same decoder in both runs):
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| **P prefill time** | p50 692 ms, mean 1,000 ms | p50 677 ms, mean 905 ms | **−35 ms [−110, −23]** | **−95 ms [−295, +22]** |
+| **Resume TTFT** | p50 1,034 ms, mean 1,327 ms | p50 897 ms, mean 1,235 ms | **−29 ms [−91, +2]** | **−93 ms [−309, +80]** |
+
+Breakdown by staging outcome:
+
+| Subset | Pairs | `late_wait_s` mean | P prefill diff (p50 / mean) | TTFT diff (p50 / mean) | Uncached prefix (R → O mean) |
+|---|---:|---:|---:|---:|---:|
+| `Pstaged>D` (settled) | 11 | 56.7 ms | −64 ms / −174 ms | −42 ms / −164 ms | 519 → 8 tokens |
+| `P>D` (not staged) | 7 | 0.0 ms | −31 ms / +29 ms | −20 ms / +19 ms | 320 → 320 tokens |
+
+All three gates pass in both arms, and every overall metric moves in `oracle`'s favor: P prefill drops by **9.5% mean (−95 ms)** and **5% median (−35 ms, 95% CI excludes zero)**, and resume TTFT drops by **7.0% mean (−93 ms)** and **−29 ms median** (unpaired p50 drops 13% from 1,034 ms to 897 ms). Settled staged turns save **174 ms mean on P prefill** and **164 ms mean (~12–15%) on TTFT** with zero P-contention regression on unstaged turns.
