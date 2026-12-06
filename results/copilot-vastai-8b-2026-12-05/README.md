@@ -94,3 +94,17 @@ All three gates pass in both arms, and every overall metric moves in `oracle`'s 
 | `oracle` | True (0 pre) | 248 / 2,072 / 780 ms | 20.0 / 25.7 ms | 292 tok/s | 453 |
 
 Without selective routing, `upstream_offload` sends every resume to P and saturates P's recompute (~21 s TTFT, half the throughput). Selective routing (`reactive`, `predictive`, `oracle`) cuts all-resume TTFT by ~30× and doubles output throughput to ~292 tok/s while keeping `capacity_ok: true` across all four policies. `classic_gbdt` (pretrained on June 1) achieved 40.9% precision and 16.8% recall (7 used, 32 unused, 5 fallback; 105k wasted compute tokens) — too low recall to stage many paired resumes on this 10-minute seed (only 1 of 17 paired resumes was `Pstaged>D`), though the preemption and idle-only guards prevented any P-contention regression.
+
+### Official `analysis.compare` across ALL resumes (with `preserve_reactive_routing=true`, `trials-c16-same-route/`)
+
+With `staging.preserve_reactive_routing=true` (commit `0987d6c`), `oracle` keeps the unstaged `l_star_m` cutoff and matches `reactive`'s route mix (`400 D / 112 P` vs `397 D / 116 P`; 16 used, 2 unused, 1 fallback, 114 wasted tokens; `capacity_ok: true`, 0 preemptions). Official `analysis.compare` across all **275** paired resumes:
+
+| Metric (`oracle` vs `reactive`, all resumes) | Before (`l_star_0` routing) | After (`preserve_reactive_routing=true`) |
+|---|---:|---:|
+| `median_diff` | +3.5 ms [+0.9, +7.1] | **−0.5 ms [−6.0, +5.0]** |
+| `geomean_ratio` | 1.048 [0.968, 1.132] | **0.986 [0.916, 1.061]** |
+| `p90_diff` | +167.4 ms [+109, +626] | +117.8 ms [+39, +309] |
+| `p99_diff` | +2,744 ms [+1,618, +3,802] | +2,834 ms [+1,359, +4,847] |
+| All-resume TTFT (p50 / p90 / mean) | 248 / 2,072 / 780 ms | 244 / 2,033 / 761 ms (vs `reactive` 247 / 1,878 / 695 ms) |
+
+Keeping `l_star_m` flipped `geomean_ratio` from +4.8% slower to −1.4% faster and median diff from +3.5 ms to −0.5 ms (both CIs include 0). Because only 16 of 454 resumes (3.5%) were staged at 16 sessions, overall all-resume TTFT is statistically indistinguishable from `reactive`, while p90/p99 remain dominated by decoder-side queueing variance on `D`.
