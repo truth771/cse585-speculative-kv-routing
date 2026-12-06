@@ -1,6 +1,6 @@
 # Vast.ai runbook
 
-The profiles were written for 40 GB A100 SXM4 GPUs. The overlays also run on 80 GB A100 SXM4 GPUs, because vLLM sizes each worker's KV cache from the GPU it gets. P/D runs start exactly one prefill server on GPU 0 and one decode server on each remaining GPU. The proxy assigns new sessions round-robin and keeps each session's turns on the assigned decoder. The combined single-server reference uses GPU 0.
+The profiles were written for 40 GB A100 SXM4 GPUs. The overlays also run on 80 GB A100 SXM4 GPUs, because vLLM sizes each worker's KV cache from the GPU it gets. P/D runs start exactly one prefill server on GPU 0 and one decode server on each remaining GPU. The proxy assigns each new session to the decoder whose open sessions hold the fewest context tokens, and keeps the session's turns on that decoder. The combined single-server reference uses GPU 0.
 
 | Profile | Offer ID | Machine ID | Host ID | Workers | Listed USD/hour |
 |---|---:|---:|---:|---|---:|

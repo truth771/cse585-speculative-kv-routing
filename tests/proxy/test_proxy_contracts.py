@@ -100,6 +100,41 @@ async def test_one_prefill_and_three_decoders_keep_session_affinity(cfg_factory:
     assert pulls == [("8202", "decoder-three"), ("8200", "decoder-one"), ("8201", "decoder-two")]
 
 
+async def test_new_sessions_go_to_the_decoder_holding_the_least_context(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    instances = cfg["deployments"]["pd"]["instances"]
+    instances["D2"] = {**instances["D"], "port": 8201}
+    instances["D3"] = {**instances["D"], "port": 8202}
+
+    decode_ports = []
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        decode_ports.append(request.url.port)
+        return httpx.Response(200, content=TOKEN + FINISH + DONE)
+
+    def initial(sid: str, tokens: int) -> dict[str, Any]:
+        body = _initial(sid)
+        body["prompt"] = [1] * tokens
+        body["agentic"].update(prompt_len=tokens, new_tokens=tokens)
+        return body
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+            # A long session fills D; short sessions spread over D2 and D3 until they outweigh it.
+            for sid, tokens in (("long", 100), ("s1", 40), ("s2", 40), ("s3", 40), ("s4", 40)):
+                assert (await client.post("/v1/completions", json=initial(sid, tokens))).status_code == 200
+            # An ended session stops counting toward its decoder.
+            assert (
+                await client.post("/agentic/session_end", json={"session_id": "long", "status": "ok"})
+            ).status_code == 200
+            assert (await client.post("/v1/completions", json=initial("after", 10))).status_code == 200
+
+    assert decode_ports == [8200, 8201, 8202, 8201, 8202, 8200]
+
+
 class _TrackingTransport(httpx.MockTransport):
     closed = False
 

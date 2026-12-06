@@ -95,6 +95,7 @@ class SessionState:
         turn: Most recent started request.
         source: Benchmark used to categorize observations.
         decode_worker: Decode endpoint that owns this session's cache.
+        context_tokens: Prompt length of the most recent request, counted before its prefix commits.
         prefix: Most recent committed prompt plus generated tokens.
         p_len: Prefix length most recently materialized on P.
         cache_epoch: Generation of the current prefix and cache namespace.
@@ -109,6 +110,7 @@ class SessionState:
     turn: Turn
     source: str = ""
     decode_worker: str = field(kw_only=True)
+    context_tokens: int = field(default=0, kw_only=True)
 
     prefix: list[int] = field(default_factory=list)
     p_len: int = 0

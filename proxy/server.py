@@ -18,7 +18,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
-from itertools import cycle
 from pathlib import Path
 from statistics import mean
 from time import monotonic
@@ -309,7 +308,6 @@ class _Service:
         """Bind worker execution and logging for the application lifespan."""
         self.executor = executor
         self.log = log
-        self.decode_order = cycle(executor.decode_names)
         settings = self.admission_settings
         self.admissions = (
             {name: Admission(settings, partial(executor.decode_kv_usage, name)) for name in executor.decode_names}
@@ -322,6 +320,19 @@ class _Service:
         self.staging = None
         if self.stage_config is not None:
             self.staging = StagingManager(executor, self.log, self.stage_config, self.ttl_s, self.threshold_tokens)
+
+    def least_loaded_decoder(self) -> str:
+        """Choose the decoder for a new session by the context its open sessions hold.
+
+        Sessions stay on one decoder for their cache, and agent sessions differ widely in length, so a fixed
+        rotation can overfill one decoder while another idles. Each open session counts its committed prefix or,
+        before that commits, its latest prompt. Ties go to the earlier decoder in the deployment.
+        """
+        tokens = dict.fromkeys(self.executor.decode_names, 0)
+        for session in self.sessions.values():
+            if not session.ended:
+                tokens[session.decode_worker] += max(len(session.prefix), session.context_tokens)
+        return min(tokens, key=tokens.__getitem__)
 
     def decode_load(self, worker: str) -> int:
         """Include direct decoder traffic when the benchmark supplies it."""
@@ -561,7 +572,7 @@ class _Service:
             if tuple((obs.kind, obs.name) for obs in meta.observations) != matched_event.observations:
                 return _bad_request(ValueError("observations must match the previous tool_call by position"))
 
-        decoder = current.decode_worker if current is not None else next(self.decode_order)
+        decoder = current.decode_worker if current is not None else self.least_loaded_decoder()
         admission = self.admissions.get(decoder)
         resume = kind != "initial" and not mismatch
         try:
@@ -592,12 +603,14 @@ class _Service:
                     turn,
                     source=meta.source,
                     decode_worker=decoder,
+                    context_tokens=meta.prompt_len,
                 )
                 self.sessions[meta.session_id] = current
             else:
                 current.turn = turn
                 current.model = body["model"]
                 current.cache_salt = body.get("cache_salt")
+                current.context_tokens = meta.prompt_len
 
         release = None
         streaming = False

@@ -115,7 +115,7 @@ This test decides, in one short instance rental, whether staging during the tool
 | Hardware | A Vast.ai offer with four A100 SXM4 GPUs, 40 GB or 80 GB, NVLinked between every pair. P on GPU 0, decoders on GPUs 1 to 3. |
 | Model | Qwen3-1.7B, as pinned, which keeps the existing calibration. A worker holds about 250,000 KV tokens on a 40 GB GPU and 626,624 on an 80 GB GPU, as measured on the 80 GB pod. |
 | Workload | `data/traces/copilot-2026-06-02.jsonl`: 13,978 whole sessions from Tuesday 2026-06-02 at or under 40,960 tokens, waits capped at 60 s. SHA-256 `a49da37c12ec024896be493dd616eb595f48d3c74f40e34fbe85ebc57c5a6bd2`. |
-| Load | Fill the decoders: 36 sessions in flight on 40 GB GPUs, 90 on 80 GB GPUs. |
+| Load | Fill the decoders: 36 sessions in flight on 40 GB GPUs, 90 on 80 GB GPUs. The proxy assigns each new session to the decoder holding the least context, because a fixed rotation overloaded one decoder in the first trial. |
 | Routing table | `thresholds_a100.yaml` from the 80 GB pod, if the transfer check below passes |
 | Trials | `reactive`, then `oracle`, each 10 minutes with seed 0. `upstream_offload` is optional. |
 
@@ -170,7 +170,7 @@ The whole test takes about 1.5 to 2 hours of rental. Stop at the first failed ga
 ### Gates
 
 - **Transfer.** Fit the per-request overhead and rate from step 3. Reuse the 80 GB routing table only if both are within 25% of its fit: 40.5 ms per request and 59.5 GB/s. Otherwise, calibrate this instance before running trials.
-- **A. Valid load.** During scoring, D reports no preemptions and peak KV usage stays below 0.95, and no request fails. If D saturates, rerun `reactive` at 30 sessions on 40 GB GPUs or 75 on 80 GB GPUs. P's KV usage must be full by minute 3; if it is not, lengthen the warm-up.
+- **A. Valid load.** During scoring, D reports no preemptions and peak KV usage stays below 0.95, and no request fails. If D saturates, rerun `reactive` at 30 sessions on 40 GB GPUs or 75 on 80 GB GPUs. vLLM's KV usage gauge counts only blocks held by running requests, not cached prefixes, so it cannot show whether P's cache is full. Gate B measures P's cache state directly.
 - **B. Eviction.** On resumes routed to P in the `reactive` run, compare P's cached tokens with the resume's prefix. The model expects about 22% to miss at least 1,000 prefix tokens. Below 5%, staging has nothing to recover; skip `oracle` and record the result.
 - **C. Staging works.** In the `oracle` run, at least 80% of dispatched stages finish as used, and few are skipped at the P in-flight cap.
 
