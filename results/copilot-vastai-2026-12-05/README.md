@@ -62,3 +62,27 @@ Paired results cover 70 resumes from 38 sessions that both runs sent to P, with 
 | Resume TTFT | p50 1,729 ms, mean 3,476 ms | p50 1,500 ms, mean 3,385 ms | −43 ms [−344, +52] | −91 ms [−749, +489] |
 
 Staging shortened P's prefill on staged resumes, whose missing prefix had a median of 482 tokens. The TTFT difference is not resolved because queueing on the overloaded decoder dominated offloaded resume TTFT. `analysis.compare` excludes runs that fail the capacity check, so it reported no comparison for this pair. `oracle` also sent more scored resumes to P, 109 against 81, because a staged prefix lets the routing table use its lower offload cutoff.
+
+## Trials at 50 sessions with least-context decoders
+
+`trials-c50-balanced/` holds the summaries of the second `reactive` and `oracle` runs: 50 sessions in flight, seed 0, the refit routing table, and commit `eafe7ae`, which assigns each new session to the decoder holding the least context. Full run directories are kept locally under `runs/reactive-oracle/copilot/vastai-c50/`.
+
+| Gate | `reactive` | `oracle` |
+|---|---|---|
+| A. Valid load | Decoders averaged 72%, 60% and 57% KV. D peaked at 100% with 2 preemptions. | Decoders averaged 62%, 68% and 61% KV, peaks below 1.0, no preemptions. |
+| B. Eviction | 24% of scored P-routed resumes lacked at least 1,000 prefix tokens on P. | Not applicable |
+| C. Staging works | Not applicable | 341 of 358 dispatched stages were used. |
+
+Paired results cover 134 resumes from 66 sessions that both runs sent to P. Only 34% of the pairs ran on the same decoder in both runs, because assignment now depends on timing.
+
+| Metric | `reactive` | `oracle` | Paired difference, median | Paired difference, mean |
+|---|---:|---:|---:|---:|
+| P prefill time | p50 335 ms, mean 589 ms | p50 448 ms, mean 721 ms | −3 ms [−16, +11] | +133 ms [+4, +259] |
+| Resume TTFT | p50 740 ms, mean 1,216 ms | p50 1,050 ms, mean 1,497 ms | +62 ms [+14, +216] | +281 ms [−29, +574] |
+
+Oracle was slower. Staging did recover the prefix: on the 120 staged pairs, P's uncached prefix at resume fell from a median of 571 tokens to 9, and from a mean of 5,145 to 2,863. Two costs outweighed that:
+
+- **Waiting for staging.** A staged resume waits until its warm-up finishes. 58 of the 120 staged resumes waited, adding 203 ms on average across all of them. The proxy waits unconditionally in `_settle_staging`, even when recomputing the prefix at resume would finish sooner.
+- **Contention on P.** Oracle sent more work to P: 549 P-routed requests against 466, plus the warm-ups. P has no priority between resumes and warm-ups, so resumes queued behind warm-ups. On staged pairs, the P phase took 400 ms at the median against 314 ms in `reactive`, although P had fewer tokens to compute.
+
+The first trial pair ran with less P load (42 sessions, an overloaded decoder slowing session turnover), so these costs did not dominate there.
