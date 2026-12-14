@@ -1,0 +1,33 @@
+\section{Problem and Motivation}
+\label{sec:motivation}
+\budget{1.0}
+
+\subsection{Tool Returns in Disaggregated Serving}
+\begin{outline}
+  \item Define prefill, decode, KV cache, time to first token (TTFT) and token gap in one short paragraph.
+  \item Prefill-decode disaggregation runs prompts on a prefill GPU and generation on decode GPUs, and moves the KV cache between them.
+  \item After a turn, the decode GPU holds the session's full context. The prefill GPU has only what it last processed, less anything it evicted. The difference is the \textit{missing context}.
+  \item A tool result can stay on decode, or the router can \textit{offload} it to prefill. Each result that stays on decode adds to the missing context, so routing choices affect later turns.
+\end{outline}
+
+\subsection{A Long Tool Result Has No Good Place to Run}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/motivation}
+  \caption{Costs of a long tool result. Left: other sessions' mean token gap while the decode GPU reads a result. Right: time to first token for a 4k-token result with 16k context tokens missing on prefill. Bars are medians over at least three repeats. Qwen3-1.7B, two 80\,GB A100s, 16 concurrent decodes.}
+  \label{fig:motivation}
+\end{figure}
+
+\begin{outline}
+  \item Return to the example from the introduction and generalize it with \cref{fig:motivation}.
+  \item Keeping the result on decode: the gap grows with length, from 8.7\,ms with no result to 20.6, 28.3 and 41.9\,ms at 4k, 8k and 16k tokens. \src{results/measure-first-2026-12-05/a100/interference}
+  \item Offloading it: 969\,ms, because prefill must first reread 16k tokens. \src{results/measure-first-2026-12-05/a100/resume_recompute}
+\end{outline}
+
+\subsection{The Tool Wait as an Opportunity}
+\begin{outline}
+  \item The prefill GPU can rebuild missing context while the tool runs. In the same sweep, staging cuts the first token from 969 to 462\,ms. A later sweep of three runs measured 378\,ms. \src{results/measure-first-2026-12-05/a100/resume_recompute} \src{results/measure-first-2026-12-05/a100/resume_16k_4k}
+  \item State the limit here: 462\,ms is still slower than 299\,ms on decode. Staging makes offloading cheaper. Offloading pays only if it also spares other users enough delay.
+  \item Staging can therefore help only under four conditions: the result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it. \Cref{sec:rare} measures how often they held.
+\end{outline}

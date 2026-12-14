@@ -1,0 +1,53 @@
+\section{Design}
+\label{sec:design}
+\budget{1.5}
+
+\subsection{Overview}
+
+\begin{figure}[t]
+  \centering
+  \figbox{1.5in}{Redraw the poster's router diagram.\\[4pt]
+    Tool is running $\rightarrow$ expect a result length $\rightarrow$ if long, rebuild context on idle prefill\\[4pt]
+    Result arrives $\rightarrow$ count the new tokens $\rightarrow$ short: decode, long: prefill}
+  \caption{How the router chooses a GPU.}
+  \label{fig:router}
+\end{figure}
+
+\begin{outline}
+  \item Walk the 4,000-token example through \cref{fig:router} before giving any rule.
+  \item The router decides twice. During the wait, it decides whether to stage. On return, it decides where the result runs.
+  \item The second decision always uses the actual length, so a wrong prediction wastes work on prefill but does not force a bad route. Missing context is an estimate: the router remembers what it last sent to prefill and does not see evictions.
+\end{outline}
+
+\subsection{Routing on Return}
+\begin{outline}
+  \item Intuition first: offload when the delay spared to other users exceeds the extra delay to this one.
+  \item In symbols, minimize $J = T_{\mathrm{resume}} + V$, where $V$ is the delay added to other sessions' decodes. \src{plan/01_math_model.md}
+  \item The solution is a cutoff $L^*(b, T_{\mathrm{miss}})$ on result length. It falls steeply as the decode batch $b$ grows from 1 to about 10, then levels off. It rises with the time $T_{\mathrm{miss}}$ to rebuild missing context.
+  \item Once staging has finished, $T_{\mathrm{miss}}$ is near zero and the cutoff falls. For Qwen3-8B at $b=2$, it falls from 12,983 tokens with 1.44\,s of context missing to 1,151. \src{results/copilot-vastai-8b-2026-12-05/model/thresholds.yaml}
+  \item Cutoffs come from a cost model in the style of NanoFlow~\cite{zhu2025nanoflow}. We fitted its compute terms to Qwen3-1.7B microbenchmarks on two 80\,GB A100s and its transfer terms on the trial machine. The Qwen3-8B cutoffs change the model's dimensions and the prefill KV capacity, and were not checked against 8B microbenchmarks. Put the equations in \cref{app:cost}. \src{results/copilot-vastai-8b-2026-12-05/model/calibration.json}
+\end{outline}
+
+\subsection{Staging during the Tool Wait}
+\begin{outline}
+  \item Staging sends prefill a \textit{warm-up} request with the session's current context. Prefill computes only what its cache lacks.
+  \item Stage when the result is expected to be long and the expected time saved exceeds the expected waste.
+  \item The main trial uses a conservative rule: stage a result only if it would be offloaded even without staging. Staging can then speed up offloads but is not meant to add new ones. Say that this was our choice, made after a trial without it (\cref{sec:aggregate}).
+  \item Warm-ups must not delay real requests. They start only when prefill is idle and the expected wait exceeds about 0.15\,s. They run at low priority and are cancelled when another request is sent to prefill. A result that returns before its own warm-up finishes waits no longer than the estimated time to rebuild the context. Trials without some of these rules were slower (\cref{sec:others}).
+  \item Prefill recomputes missing context. Decode-to-prefill transfer was off in every trial that we report. In an earlier trial with it on, both runs filled the decoder's KV memory and preempted requests, so they were not usable. \src{results/measure-first-2026-12-05/reactive-oracle-d-handles-r0075.json}
+  \item \todo{Confirm with Hang that this is why transfer was turned off. Do not repeat the poster's wording that prefill ``can transfer missing context.''}
+\end{outline}
+
+\subsection{Policies}
+\begin{outline}
+  \item \textit{Route on return}: routes by actual length and never stages. This is the baseline.
+  \item \textit{Oracle staging}: the same router, given the recorded length and wait at the tool call. It removes predictor error. It still uses our cost model and rules, so it is not an upper bound on every staging design.
+  \item \textit{Predictive staging}: replaces the oracle with a learned length predictor.
+\end{outline}
+
+\subsection{Implementation}
+\begin{outline}
+  \item A proxy in front of unmodified vLLM 0.34~\cite{kwon2023vllm} workers. NIXL moves KV from prefill to decode over NVLink.
+  \item New sessions go to the decoder holding the least context and stay there. A session's first request always uses prefill.
+  \item A replayer reproduces recorded token counts and tool waits with synthetic text.
+\end{outline}

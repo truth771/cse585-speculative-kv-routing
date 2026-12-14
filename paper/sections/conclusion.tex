@@ -1,0 +1,12 @@
+\section{Conclusion and Next Steps}
+\label{sec:conclusion}
+\budget{0.5}
+
+\begin{outline}
+  \item Repeat the main idea. Knowing a tool result's length in advance is not enough. Staging pays only when the result should leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU time to rebuild it.
+  \item In our main run, 19 of 470 tool calls got a warm-up. Busier decoders alone did not help: with Qwen3-1.7B at 50 sessions, up to 22\% of returns used staging and the oracle was still no faster.
+  \item What a reader can reuse: measure how often these conditions hold together in a workload before building a length predictor.
+  \item Limits: one run per policy and one seed, one trace day, sessions of at most 40,960 tokens, models up to 8B, 16 sessions, one prefill GPU for three decode GPUs, Qwen3-8B cutoffs extrapolated from Qwen3-1.7B measurements, and synthetic text of recorded length.
+  \item Next steps from the poster: repeat the replay across seeds and trace days, test larger models, and add baselines (all results on decode, other prefill-to-decode splits, and keeping KV caches in host memory).
+  \item \todo{Support or soften the poster's claim that larger KV caches raise the speedup. Two effects could point that way: slower recomputation, and more eviction because prefill holds fewer tokens. Halving prefill's KV capacity raised the share of offloads missing 1,000 or more tokens from 25\% to 32\%. No large-model projection is archived, so state this as a hypothesis.}
+\end{outline}

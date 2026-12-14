@@ -1,0 +1,27 @@
+% The appendix may not be graded. Nothing here may be needed to follow the main body.
+
+\section{Cost Model}
+\label{app:cost}
+\begin{outline}
+  \item Notation, iteration time, resume cost on decode and on prefill, and the derivation of $L^*$. \src{plan/01_math_model.md}
+  \item Parameters fitted on Qwen3-1.7B, and the cutoff table derived from them for Qwen3-8B. \src{results/copilot-vastai-8b-2026-12-05/model}
+\end{outline}
+
+\section{Full Trial Results}
+\label{app:trials}
+\begin{outline}
+  \item Every Qwen3-1.7B and Qwen3-8B trial, with its configuration, load check, staging outcomes and paired intervals. Include the trials where the oracle was slower. \src{results/}
+\end{outline}
+
+\section{Predictors}
+\label{app:predictors}
+\begin{outline}
+  \item Features, training split, offline scores and live warm-up outcomes for each model family.
+\end{outline}
+
+\section{Reproducibility}
+\label{app:repro}
+\begin{outline}
+  \item Software versions, model revisions, trace checksum, hardware topology and commands. \src{README.md}
+  \item Machines tried: an M5 Max MacBook, a 4090 (functional checks only), RunPod A40s and A100s, and several Vast.ai hosts. CloudLab lacked capacity. \todo{Say what the MacBook was used for. Only the poster mentions it.}
+\end{outline}

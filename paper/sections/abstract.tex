@@ -1,0 +1,8 @@
+\begin{abstract}
+Outline, one sentence each:
+(1) When a tool returns a long result, the decode GPU can read it and slow other users, or the prefill GPU can read it but may first have to reread the conversation.
+(2) We route each result by its length and use the tool wait to rebuild missing context on the prefill GPU, which we call staging.
+(3) We test staging with an oracle that knows every result length, replaying GitHub Copilot traces on Qwen3-8B and four A100s.
+(4) Only 3.5\% of tool returns used staging, and the median paired change in time to first token was $-0.5$\,ms.
+(5) Knowing the length is not enough: staging pays only when the result should leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU time to rebuild it.
+\end{abstract}

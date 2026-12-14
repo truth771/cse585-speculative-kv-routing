@@ -1,0 +1,97 @@
+\section{Evaluation}
+\label{sec:evaluation}
+\budget{2.25}
+
+\begin{outline}
+  \item Open with three questions. Does oracle staging lower latency across all tool returns? How often does it apply, and why? Can it help the returns that it applies to?
+\end{outline}
+
+\subsection{Setup}
+\begin{outline}
+  \item Qwen3-8B~\cite{yang2025qwen3} on four 40\,GB A100s with NVLink: one prefill, three decode.
+  \item GitHub Copilot coding-agent sessions from 2 June 2026, at most 40,960 tokens each, with waits capped at 60\,s. The traces carry lengths and timings, not text.
+  \item We tried 16 and 22 sessions. At 22, peak decoder KV use passed 99\% and each run had one preemption. At 16 no run preempted, so we report 16. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+  \item Each run lasts 10 minutes. Latency compares the same tool return in both runs, for returns in minutes 3 to 10 (275 pairs, 38 sessions). Counts of routes and warm-ups cover the full run.
+  \item The 95\% intervals cover variation between sessions, not between runs. We have one run per policy and one seed.
+\end{outline}
+
+\subsection{Aggregate Latency Did Not Improve}
+\label{sec:aggregate}
+
+\begin{table}[t]
+  \caption{Latency on 275 matched tool returns. Qwen3-8B, 16 concurrent sessions, one seed.}
+  \label{tab:latency}
+  \centering
+  \small
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    Measure & Route on return & Oracle staging \\
+    \midrule
+    First token, median & 253\,ms & 245\,ms \\
+    First token, mean & 658\,ms & 703\,ms \\
+    First token, p90 & 1.70\,s & 1.77\,s \\
+    Last token, median & 4.43\,s & 4.38\,s \\
+    Last token, p90 & 17.27\,s & 17.31\,s \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{outline}
+  \item Median paired change: $-0.5$\,ms to the first token (95\% interval $-6.0$ to $+5.0$) and $+4.5$\,ms to the last. Geometric mean ratio 0.986 (0.916 to 1.061), so a change of several percent either way is still possible. \src{results/copilot-vastai-8b-2026-12-05/trials-c16-same-route/compare.json}
+  \item The averages disagree in direction, so report both. The geometric mean ratio is slightly below 1, but the mean rose from 658 to 703\,ms and p90 from 1.70 to 1.77\,s (\cref{tab:latency}). We have no interval for these two differences. Do not quote \texttt{p90\_diff} or \texttt{p99\_diff} from \texttt{compare.json} as tail changes: they are percentiles of the paired differences and are positive even for two identical noisy runs.
+  \item This is the second oracle configuration at this load, and the paper must say so. The first used the lower cutoff for staged results, staged 23 of 453 returns (5.1\%), and was slightly slower: median $+3.5$\,ms ($+0.9$ to $+7.1$), ratio 1.048 (0.968 to 1.132). We then restricted staging to results that would be offloaded anyway and reran only the oracle, against the same route-on-return run. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+  \item Read the tail with caution. Over whole runs, p99 was 6.9\,s in both oracle runs and the predictive run, against 6.1\,s for route on return, but all three share that one baseline. They used 16, 23 and 7 warm-ups, so the tail does not track how often staging was used. \todo{Repeat the route-on-return run to separate a tail cost of staging from variation between runs.}
+  \item \todo{Archive the source of \cref{tab:latency} and of the $+4.5$\,ms figure. They match the poster, but no file in the repository contains them. Ask Hang for the per-request logs of both runs.}
+\end{outline}
+
+\subsection{Staging Rarely Applied}
+\label{sec:rare}
+
+\begin{figure}[t]
+  \centering
+  \figbox{1.2in}{Funnel of tool calls in the 10-minute oracle run:\\[4pt]
+    470 tool calls $\rightarrow$ 53 above the cutoff $\rightarrow$ 19 warm-ups sent $\rightarrow$ 16 used\\
+    (3.5\% of 454 completed returns)}
+  \caption{Few results exceeded the cutoff when the tool was called, and most of those got no warm-up.}
+  \label{fig:funnel}
+\end{figure}
+
+\begin{outline}
+  \item Organize by the four conditions from \cref{sec:motivation}, and do not rank them. Of 470 tool calls, 53 had a result above the cutoff, 19 of those got a warm-up, and 16 warm-ups were used (\cref{fig:funnel}). \src{results/copilot-vastai-8b-2026-12-05/trials-c16-same-route}
+  \item \textit{Result length and decode load.} The median result had 411 tokens, and each decoder averaged about two active requests. At $b=2$ the cutoff is at least 1,151 tokens, and at $b=0$ the router never offloads. \src{results/copilot-vastai-8b-2026-12-05/model/thresholds.yaml}
+  \item \textit{Missing context works both ways.} Staging needs it, but it also raises the cutoff that the main run used. With the lower cutoff of the first oracle run, 104 results qualified instead of 53. Among the scored returns that route on return did offload, only 6 of 24 lacked 1,000 or more context tokens. That sample leaves out returns that missing context kept on decode. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+  \item \textit{Wait and idle prefill.} The other 34 of the 53 got no warm-up, because the wait was about 0.15\,s or less or prefill was busy. The archive does not separate the two.
+  \item KV memory set our load limit. Decoders averaged 36\% KV use at 16 sessions but peaked at 94\%. We did not test for a compute limit.
+  \item Compare with the running example, which used a 4,096-token result and 16 concurrent decodes. In the replay, 90\% of results had fewer than 3,800 tokens and each decoder averaged about two active requests. The costs in \cref{sec:motivation} are real but rare in this workload.
+  \item \todo{Split the 34 skipped long results into short wait and prefill busy. The proxy log records the reason but is not archived. This is the most useful missing number in the paper.}
+\end{outline}
+
+\subsection{Staging Helped Some Long Results}
+
+\begin{figure}[t]
+  \centering
+  \figbox{1.3in}{Redraw the poster's timeline for the 5,906-token result.\\[4pt]
+    Route on return: 1,106\,ms. Oracle staging: 1,025\,ms.\\
+    Bars: tool runs, context rebuild, prefill, decode}
+  \caption{One Copilot turn that added 5,906 tokens. Staging rebuilt context during the tool wait, and the turn finished 81\,ms sooner.}
+  \label{fig:timeline}
+\end{figure}
+
+\begin{outline}
+  \item Walk through \cref{fig:timeline} as an example, not as an estimate of the average.
+  \item \todo{Archive the timings behind \cref{fig:timeline} and name the run. State what interval 1,106 and 1,025\,ms cover: on the poster they scale with the full bar, which includes part of the tool run, so do not call them TTFT. The poster also says that staging spent 90\,ms ``transferring context.'' In the archived 8B trials it was a recompute.}
+  \item Subset from a second setup that halves prefill's KV cache (67,344 tokens, from 134,448) to force more evictions. On the 12 returns that the oracle staged and both runs offloaded, TTFT fell by 124\,ms at the median and 223\,ms (15.6\%) on average. The 13 unstaged offloads also fell, by 29 and 48\,ms. Say that the subset was defined after the run, by the oracle's own choices, and has no interval.
+  \item All 273 matched returns in that setup showed no gain. The oracle was slightly slower at the median: $+2.8$\,ms ($+1.2$ to $+5.8$). A shift this small may be variation between runs, which the interval does not cover. \src{results/copilot-vastai-8b-2026-12-05/trials-c16-1p7d/compare.json}
+  \item Report the other Qwen3-8B staged subsets too. The median change was $-42$\,ms in the first oracle run at 16 sessions (11 pairs), and $-78$ and $-102$\,ms at 22 sessions (16 and 18 pairs). At 22 sessions the mean rose in both runs, by 399 and 159\,ms. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+\end{outline}
+
+\subsection{Other Loads and Policies}
+\label{sec:others}
+\begin{outline}
+  \item \textit{Busier decoders alone did not help.} With Qwen3-1.7B at 50 sessions, each decoder averaged about 7.7 active requests, against 1.9 for Qwen3-8B. Without rules to protect prefill, 22\% of returns used staging and the oracle was slower: median $+62$\,ms ($+14$ to $+216$) over 134 returns that both runs offloaded. With the rules of \cref{sec:design} except cancellation by other requests, 7\% used staging and the change was $-1$\,ms ($-17$ to $+28$, 137 pairs). Each comparison includes a run with decoder preemptions, so each failed our load check. \src{results/copilot-vastai-2026-12-05/README.md}
+  \item \textit{Staging must not delay real requests.} On Qwen3-8B at 22 sessions, warm-ups already started only on an idle prefill GPU, but one long warm-up could hold it for 3 to 5\,s. On the 46 returns that both runs offloaded, mean TTFT rose by 583\,ms ($+105$ to $+1{,}077$). After we cancelled warm-ups whenever a real request reached prefill, the change was $+123$\,ms ($-201$ to $+537$, 48 pairs). Each run had one preemption. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+  \item \textit{Always offloading}, the only other placement that we ran, did much worse here: median TTFT 21.2\,s against 0.25\,s, and 150 against 292 output tokens/s. Decode-to-prefill transfer was off, so prefill recomputed nearly every context. State this, because it handicaps the baseline. \src{results/copilot-vastai-8b-2026-12-05/README.md}
+  \item On SWE-bench with Qwen3-1.7B and two A100s, the same comparison was mixed. Route on return started matched returns 82\,ms sooner than always offloading at the median, but finished them 730\,ms later. The two runs used different machines. \src{results/measure-first-2026-12-05/README.md}
+  \item We did not run all results on decode, so do not claim that length-based routing beats every simple placement.
+  \item Predictive staging is left out of the main comparison, because the oracle that it approximates showed no aggregate gain.
+\end{outline}

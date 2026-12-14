@@ -1,0 +1,63 @@
+\documentclass{article}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+% The preprint option prints author names without claiming ICML publication.
+\usepackage[preprint]{icml2026}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[capitalize,noabbrev]{cleveref}
+
+\input{macros}
+
+\icmltitlerunning{Speculative Routing for Disaggregated Agentic LLM Serving}
+
+\begin{document}
+
+\twocolumn[
+  \icmltitle{Speculative Routing for Disaggregated Agentic LLM Serving}
+
+  \begin{icmlauthorlist}
+    \icmlauthor{Hang Yeung}{umich}
+    \icmlauthor{Ruthesh Thavamani}{umich}
+    \icmlauthor{Eric Zhao}{umich}
+  \end{icmlauthorlist}
+
+  \icmlaffiliation{umich}{University of Michigan, Ann Arbor, Michigan, USA}
+  \icmlcorrespondingauthor{Hang Yeung}{yeungh@umich.edu}
+  \icmlcorrespondingauthor{Ruthesh Thavamani}{truthesh@umich.edu}
+  \icmlcorrespondingauthor{Eric Zhao}{erzhao@umich.edu}
+
+  \icmlkeywords{LLM serving, prefill-decode disaggregation, agents, KV cache}
+
+  \vskip 0.3in
+]
+
+\printAffiliationsAndNotice{}
+
+\input{sections/abstract}
+\input{sections/introduction}
+\input{sections/motivation}
+\input{sections/design}
+\input{sections/evaluation}
+\input{sections/lessons}
+\input{sections/related}
+\input{sections/conclusion}
+
+% make pages reads this label to enforce the 8-page limit.
+\label{endofbody}
+
+\bibliography{references}
+\bibliographystyle{icml2026}
+
+\newpage
+\appendix
+\onecolumn
+\input{sections/appendix}
+
+\end{document}
