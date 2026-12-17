@@ -129,14 +129,21 @@ def wait_idle(http: httpx.Client, urls: dict[str, str], timeout_s: float, poll_s
 
 
 def reset_succeeded(response: httpx.Response) -> bool:
-    """Read vLLM's ``{"success": bool}`` reset reply; an empty 200 body counts as success."""
+    """Return whether a 200 reset body reports success.
+
+    An empty body counts as success. A JSON object counts as success unless
+    ``success`` is false. Invalid JSON and any other body do not, so the caller
+    keeps retrying until the reset succeeds or its deadline expires.
+    """
     if not response.content:
         return True
     try:
         body = response.json()
     except ValueError:
-        return True
-    return not isinstance(body, dict) or bool(body.get("success", True))
+        return False
+    if not isinstance(body, dict):
+        return False
+    return bool(body.get("success", True))
 
 
 def reset_prefix_caches(http: httpx.Client, urls: dict[str, str], timeout_s: float = 90.0) -> None:

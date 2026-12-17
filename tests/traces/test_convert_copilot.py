@@ -190,3 +190,30 @@ def test_convert_reads_shards_and_counts_outcomes(tmp_path: Path) -> None:
     assert report.n_written == 1
     assert report.skip_reasons == {"missing_tokens": 1}
     assert report.n_capped_waits == 2
+    assert report.invalid == {}
+
+
+def test_malformed_lines_are_recorded_and_conversion_continues(tmp_path: Path) -> None:
+    shard = tmp_path / "shard-0000.jsonl.gz"
+    missing_id = _session()
+    del missing_id["session_id"]
+    bad_tokens = _session(session_id="counts")
+    bad_tokens["turns"][0]["llm_calls"][0]["tokens"]["prompt"] = "many"
+    with gzip.open(shard, "wt") as handle:
+        handle.write(json.dumps(_session()) + "\n")
+        handle.write("{not json}\n")
+        handle.write(json.dumps(missing_id) + "\n")
+        handle.write(json.dumps(bad_tokens) + "\n")
+        handle.write("\n")
+
+    sessions, report = convert([shard], OPTIONS)
+
+    assert [session.session_id for session in sessions] == ["azure-ghcp-coding-agent-2026:abc"]
+    assert report.n_raw == 4
+    assert report.n_written == 1
+    assert report.skip_reasons == {}
+
+    by_line = {key.rsplit(":", 1)[-1]: message for key, message in report.invalid.items()}
+    assert "bad JSON" in by_line["2"]
+    assert "session_id" in by_line["3"]
+    assert "nonnegative integers" in by_line["4"]

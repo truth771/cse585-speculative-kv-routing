@@ -379,3 +379,16 @@ def test_fit_offline_decreases_loss_and_separates_short_vs_long(factory: Callabl
     assert short_est.p_long < 0.25
     assert long_est.p_long > 0.75
     assert long_est.p_long > short_est.p_long
+
+
+def test_load_state_dict_rejects_an_incompatible_parameter() -> None:
+    model = FeatureMlpPredictor()
+    original = model.params["W1"].copy()
+    state = model.state_dict()
+    state["W1"] = np.zeros((1, 1))
+
+    with pytest.raises(ValueError, match="incompatible parameter W1"):
+        model.load_state_dict(state)
+
+    assert model.params["W1"].shape == original.shape
+    assert np.array_equal(model.params["W1"], original)

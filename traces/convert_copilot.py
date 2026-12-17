@@ -59,16 +59,18 @@ class ConversionReport:
     """Count conversion outcomes.
 
     Attributes:
-        n_raw: Sessions scanned.
+        n_raw: Nonempty shard lines scanned.
         n_written: Sessions written.
         skip_reasons: Counts of excluded sessions by reason.
         n_capped_waits: Turn waits shortened by the wait cap.
+        invalid: Malformed-line diagnostics keyed by ``path:line``.
     """
 
     n_raw: int = 0
     n_written: int = 0
     skip_reasons: dict[str, int] = field(default_factory=dict)
     n_capped_waits: int = 0
+    invalid: dict[str, str] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         """Count an excluded session by reason."""
@@ -104,6 +106,9 @@ def _tokens(call: dict[str, Any]) -> tuple[int, int, int]:
     prompt, completion, cached = tokens.get("prompt"), tokens.get("completion"), tokens.get("cached")
     if prompt is None or completion is None or cached is None:
         raise SkipSession("missing_tokens")
+    counts = (prompt, completion, cached)
+    if any(isinstance(count, bool) or not isinstance(count, int) or count < 0 for count in counts):
+        raise ValueError("token counts must be nonnegative integers")
     return prompt, completion, cached
 
 
@@ -179,7 +184,13 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
     Raises:
         SkipSession: If the session has fewer than two calls, lacks token counts, exceeds the context limit,
             or has a resume within a user turn without the tool batch that preceded it.
+        ValueError: If ``session_id`` is not a nonempty string, or a recorded token count is not a
+            nonnegative integer.
     """
+    session_id = raw.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id must be a nonempty string")
+
     user_turns = raw.get("turns") or []
     calls = [(turn_idx, call) for turn_idx, turn in enumerate(user_turns) for call in turn.get("llm_calls") or []]
     if len(calls) < 2:
@@ -228,7 +239,7 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
     first_prompt, _, _ = _tokens(calls[0][1])
     _, last_completion, _ = _tokens(calls[-1][1])
     return Session(
-        session_id=f"{SOURCE}:{raw['session_id']}",
+        session_id=f"{SOURCE}:{session_id}",
         source=f"{SOURCE}/{raw.get('date', 'unknown')}",
         tokenizer=options.tokenizer,
         initial_len_tokens=max(1, first_prompt),
@@ -246,31 +257,59 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
     )
 
 
-def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[dict[str, Any]]:
-    """Yield sessions from shard files, and from ``shard-*.jsonl.gz`` files under directories, in sorted order."""
+def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[tuple[Path, int, str]]:
+    """Yield nonempty shard lines as ``(path, line_number, text)`` in sorted shard order.
+
+    Directories contribute ``shard-*.jsonl.gz`` files. Opening a shard that cannot be read raises. Parsing is left to
+    the caller so one bad line can be recorded without stopping the scan.
+    """
     for path in paths:
         shards = sorted(path.rglob("shard-*.jsonl.gz")) if path.is_dir() else [path]
         for shard in shards:
-            with gzip.open(shard, "rt") as f:
-                for line in f:
+            with gzip.open(shard, "rt") as handle:
+                for line_no, line in enumerate(handle, 1):
                     if line.strip():
-                        yield json.loads(line)
+                        yield shard, line_no, line
+
+
+def _parse_session(line: str) -> dict[str, Any]:
+    """Parse one shard line into a JSON object."""
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"bad JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("expected a JSON object")
+    return raw
+
+
+def _convert_line(line: str, options: ConversionOptions, report: ConversionReport, identity: str) -> Session | None:
+    """Convert one shard line, recording a skip or a malformed record."""
+    try:
+        return convert_session(_parse_session(line), options)
+    except SkipSession as skip:
+        report.skip(str(skip))
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        report.invalid[identity] = f"{identity}: {type(exc).__name__}: {exc}"
+    return None
 
 
 def convert(
     paths: Iterable[Path], options: ConversionOptions, limit: int | None = None
 ) -> tuple[list[Session], ConversionReport]:
-    """Convert every representable session, stopping after ``limit`` written sessions when set."""
+    """Convert every representable session, stopping after ``limit`` written sessions when set.
+
+    Malformed lines are recorded on the report and do not stop conversion. ``n_raw`` counts every nonempty line.
+    """
     report = ConversionReport()
     sessions: list[Session] = []
-    for raw in iter_raw_sessions(paths):
+    for shard, line_no, line in iter_raw_sessions(paths):
         if limit is not None and len(sessions) >= limit:
             break
+
         report.n_raw += 1
-        try:
-            session = convert_session(raw, options)
-        except SkipSession as skip:
-            report.skip(str(skip))
+        session = _convert_line(line, options, report, f"{shard}:{line_no}")
+        if session is None:
             continue
         report.n_capped_waits += len(session.meta["capped_waits"])
         sessions.append(session)

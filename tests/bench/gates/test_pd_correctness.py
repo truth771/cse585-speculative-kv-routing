@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import Mock
@@ -55,3 +56,24 @@ def test_vastai_bringup_checks_transfers_and_writes_a_campaign_verdict(
     assert gates.main(["bringup", "--env", env, "--run-root", str(tmp_path)]) == 0
     bringup.assert_called_once_with(env, tmp_path, [], True)
     assert json.loads((tmp_path / "runs" / env / "gates" / "bringup.json").read_text())["verdict"] == "pass"
+
+
+def test_a_failed_probe_is_recorded_instead_of_raised() -> None:
+    async def boom() -> verdict.Check:
+        raise RuntimeError("probe failed")
+
+    check = asyncio.run(pd_correctness.guarded("prefix_cache", boom()))
+
+    assert check.name == "prefix_cache"
+    assert check.ok is False
+    assert check.error == "RuntimeError: probe failed"
+    assert verdict.overall([check]) == "fail"
+
+
+def test_a_failed_blocking_gate_exits_nonzero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gates, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(gates, "run_bringup", Mock(return_value=("fail", {})))
+
+    assert gates.main(["bringup", "--env", "vastai", "--run-root", str(tmp_path)]) == 1
+    written = json.loads((tmp_path / "runs" / "vastai" / "gates" / "bringup.json").read_text())
+    assert written["verdict"] == "fail"

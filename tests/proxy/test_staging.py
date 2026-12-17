@@ -53,6 +53,44 @@ async def test_staging_requires_explicit_worker_block_size(cfg_factory: ConfigFa
         server.create_app(cfg)
 
 
+@pytest.mark.parametrize("ttl", [0, float("inf")])
+async def test_worker_ttl_must_be_finite_and_positive(cfg_factory: ConfigFactory, ttl: float) -> None:
+    cfg = cfg_factory("pd", {}, policy="upstream_offload")
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["decoder_kv_blocks_ttl"] = ttl
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        server.create_app(cfg)
+
+
+async def test_inline_handles_require_bidirectional_transfer(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {}, policy="upstream_offload")
+    cfg["proxy"]["inline_d_handles"] = True
+
+    with pytest.raises(ValueError, match="bidirectional_kv_xfer"):
+        server.create_app(cfg)
+
+
+async def test_admission_requires_a_positive_block_size(cfg_factory: ConfigFactory) -> None:
+    cfg = cfg_factory("pd", {}, policy="upstream_offload")
+    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
+    cfg["vllm"]["serve_args"]["block-size"] = 0
+
+    with pytest.raises(ValueError, match="positive worker block-size"):
+        server.create_app(cfg)
+
+
+@pytest.mark.parametrize(("threshold", "message"), [(-1, "nonnegative integer"), (32, "theta_r_tokens must match")])
+async def test_recompute_threshold_must_match_the_cost_table(
+    cfg_factory: ConfigFactory, threshold: int, message: str
+) -> None:
+    cfg = cfg_factory("pd", {}, policy="reactive")
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["kv_recompute_threshold"] = threshold
+
+    with pytest.raises(ValueError, match=message):
+        server.create_app(cfg)
+
+
 @pytest.mark.parametrize("extra_args", [["--block-size", "32"], ["--block_size=32"]])
 async def test_staging_rejects_worker_block_size_overrides(cfg_factory: ConfigFactory, extra_args: list[str]) -> None:
     cfg = cfg_factory("pd", {}, policy="stage_always")
@@ -701,9 +739,13 @@ async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, 
 async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
     cfg_factory: ConfigFactory, tmp_path: Path
 ) -> None:
-    async with _pair(
-        cfg_factory, tmp_path, mode="recompute", d_handles=False, preempt_on_p_arrival=True
-    ) as (client, fabric, _, _, path):
+    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preempt_on_p_arrival=True) as (
+        client,
+        fabric,
+        _,
+        _,
+        path,
+    ):
         prefix = await _initial(client, sid="s1")
         with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
             await _event(client, prefix, sid="s1", n=24)
@@ -719,9 +761,13 @@ async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
 
 
 async def test_preserve_reactive_routing_uses_unstaged_cutoff(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(
-        cfg_factory, tmp_path, mode="recompute", d_handles=False, preserve_reactive_routing=True
-    ) as (client, _, p, _, path):
+    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preserve_reactive_routing=True) as (
+        client,
+        _,
+        p,
+        _,
+        path,
+    ):
         prefix = await _initial(client)
         # l_star_0=8, l_star_m=9: n=8 would stage/offload under l_star_0, but stays inline on D under l_star_m.
         await _event(client, prefix, n=8)

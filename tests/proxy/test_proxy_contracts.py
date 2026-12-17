@@ -777,3 +777,58 @@ async def test_admission_holds_reservation_until_decode_stream_finishes(
 
     rows = [row for row in read_jsonl(path) if row["event"] == "decode_admission"]
     assert [row["reserved_tokens"] for row in rows] == [16, 16]
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "message"),
+    [(None, "positive integer max_tokens"), (0, "positive integer max_tokens"), (32, "admission budget")],
+)
+async def test_admission_rejects_a_request_that_does_not_fit(
+    cfg_factory: ConfigFactory, max_tokens: int | None, message: str
+) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
+    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"rejected requests must not reach a worker: {request.url}")
+
+    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+    body = _initial()
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        response = await client.post("/v1/completions", json=body)
+
+    assert response.status_code == 400
+    assert message in response.json()["error"]
+
+
+async def test_inline_decode_without_kv_coverage_is_rejected(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="decode_inline")
+    cfg["proxy"]["inline_d_handles"] = True
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
+    stream = TOKEN + FINISH + USAGE + DONE
+
+    def workers(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8100:
+            return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+        return httpx.Response(200, content=stream)
+
+    path = tmp_path / "proxy.jsonl"
+    app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        initial = await client.post("/v1/completions", json=_initial())
+        assert initial.status_code == 200
+        body = _initial()
+        meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": 3, "new_tokens": 1}
+        resumed = await client.post("/v1/completions", json={**body, "prompt": [1, 2, 42], "agentic": meta})
+
+    assert b"inline decode did not export usable KV coverage" in resumed.content
+    [row] = [row for row in read_jsonl(path) if row["event"] == "request" and row["route"] == "D"]
+    assert "usable KV coverage" in row["error"]

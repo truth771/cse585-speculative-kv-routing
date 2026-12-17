@@ -17,6 +17,11 @@ async def _connected() -> bool:
     return False
 
 
+def test_resume_reserve_must_be_smaller_than_capacity() -> None:
+    with pytest.raises(ValueError, match="smaller than decode_capacity_tokens"):
+        AdmissionSettings(decode_capacity_tokens=100, resume_reserve_tokens=100)
+
+
 @pytest.mark.anyio
 async def test_waiting_resume_has_priority_and_uses_reserved_headroom() -> None:
     usage = 0.0

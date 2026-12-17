@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Generator, Iterable
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from common.config import REPO_ROOT
@@ -105,3 +106,16 @@ class JsonlWriter:
             with self._lock:
                 self._f.close()
                 self._f = None
+
+    def __enter__(self) -> JsonlWriter:
+        """Return the open writer."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the log when the caller leaves the block, including on failure."""
+        self.close()

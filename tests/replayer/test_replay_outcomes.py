@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -11,9 +12,10 @@ import httpx
 import pytest
 
 from common.config import load_config
-from common.util import read_jsonl
+from common.util import JsonlWriter, read_jsonl
+from replayer import replay as replay_module
 from replayer.load_checkpoint import assess_load
-from replayer.replay import Replayer, ReplayOptions, warm_background
+from replayer.replay import Replayer, ReplayOptions, poll_metrics, warm_background
 from replayer.session import SessionPlan, TurnPlan
 from tests.support.config import ConfigFactory
 from tests.support.runs import write_jsonl
@@ -190,3 +192,48 @@ def test_short_output_fails_only_fixed_length_replay(
         assert prompts == [[1], [1, 2, 3]]
         assert all(row["error"] is None for row in requests)
         assert events["/agentic/session_end"]["status"] == "ok"
+
+
+def test_metrics_poll_logs_a_failed_scrape_and_closes_the_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    closed: list[Path | None] = []
+    real_close = JsonlWriter.close
+
+    def spy(self: JsonlWriter) -> None:
+        closed.append(self.path)
+        real_close(self)
+
+    monkeypatch.setattr(JsonlWriter, "close", spy)
+
+    async def drive() -> None:
+        stop = asyncio.Event()
+        scraped = asyncio.Event()
+
+        class Down:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            async def __aenter__(self) -> Down:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def get(self, url: str) -> httpx.Response:
+                scraped.set()
+                return httpx.Response(500, text="down", request=httpx.Request("GET", url))
+
+        monkeypatch.setattr(replay_module.httpx, "AsyncClient", Down)
+        task = asyncio.create_task(poll_metrics({"D": "http://worker"}, tmp_path / "poll.jsonl", 30, stop))
+        await asyncio.wait_for(scraped.wait(), timeout=1)
+
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+
+    with caplog.at_level(logging.WARNING, logger="replayer"):
+        asyncio.run(drive())
+
+    assert any("metrics poll D" in record.message and "500" in record.message for record in caplog.records)
+    assert closed == [tmp_path / "poll.jsonl"]
+    assert (tmp_path / "poll.jsonl").read_text() == ""

@@ -97,7 +97,7 @@ class InstrumentedTextModel(LitellmTextbasedModel):
         self.events = events
         self._stopped = stopped
         self.request_attempt = 0
-        self.client = httpx.Client(timeout=None, trust_env=False)
+        self.client = httpx.Client(timeout=httpx.Timeout(900.0, connect=30.0), trust_env=False)
 
     def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
         """Run the stock query and record any delivered format-error message."""

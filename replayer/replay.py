@@ -572,21 +572,21 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
         "vllm:num_preemptions_total",
         "vllm:num_preemptions",
     )
-    writer = JsonlWriter(out_path)
-    async with httpx.AsyncClient(timeout=5.0) as http:
-        while not stop.is_set():
-            for name, url in servers.items():
+    with JsonlWriter(out_path) as writer:
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            while not stop.is_set():
+                for name, url in servers.items():
+                    try:
+                        r = await http.get(f"{url}/metrics")
+                        r.raise_for_status()
+                        vals = prom_parse(r.text)
+                        writer.write({"t": now(), "server": name, **{k: vals[k] for k in keep if k in vals}})
+                    except httpx.HTTPError as exc:
+                        log.warning("metrics poll %s (%s) failed: %s", name, url, exc)
                 try:
-                    r = await http.get(f"{url}/metrics")
-                    vals = prom_parse(r.text)
-                    writer.write({"t": now(), "server": name, **{k: vals[k] for k in keep if k in vals}})
-                except httpx.HTTPError:
+                    await asyncio.wait_for(stop.wait(), timeout=interval_s)
+                except TimeoutError:
                     pass
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=interval_s)
-            except TimeoutError:
-                pass
-    writer.close()
 
 
 @asynccontextmanager

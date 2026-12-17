@@ -167,7 +167,9 @@ def log_uniform_lengths(n: int, seed: int, lo: int = K, hi: int = 16 * K) -> lis
     return [int(x) for x in np.exp(rng.uniform(math.log(lo), math.log(hi), size=n))]
 
 
-async def run_queue(ctx: Context, point: dict[str, Any], index: int, repeat: int, n_requests: int = 60) -> list[dict]:
+async def run_queue(
+    ctx: Context, point: dict[str, Any], index: int, repeat: int, n_requests: int = 60
+) -> list[dict[str, Any]]:
     """Send Poisson prefill-only arrivals to P at a target utilization."""
     seed = 70_000 * index + repeat
     probe = log_uniform_lengths(8, seed)

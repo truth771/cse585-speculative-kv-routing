@@ -18,6 +18,9 @@ def test_stream_records_partial_evidence_and_first_content(tmp_path: Path, conte
     path = tmp_path / "events.jsonl"
     events = AttemptEvents(path)
     model = InstrumentedTextModel(api_base="http://capture.example", events=events, model_name="hosted_vllm/test")
+    assert model.client.timeout is not None
+    assert model.client.timeout.connect == 30
+    assert model.client.timeout.read == 900
     model.client.close()
 
     sse = (

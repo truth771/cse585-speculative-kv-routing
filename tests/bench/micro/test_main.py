@@ -4,12 +4,14 @@ import asyncio
 import csv
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from bench.client import WorkerClient
+from bench.client import WorkerClient, WorkerError
 from bench.micro import context
 from bench.micro.__main__ import main, run_benchmark, select_points
+from bench.micro.context import Context
 from tests.support.mock_vllm import MockState, create_app
 from tests.support.servers import ServerThread, free_port
 
@@ -116,6 +118,27 @@ def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixtur
     text = capsys.readouterr().out
     report = json.loads(text[text.index('{\n  "benchmark"') :])
     assert report["points"] == 15 and report["excluded"] == 2
+
+
+def test_a_failed_repeat_is_recorded_and_later_repeats_still_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from bench.micro.__main__ import BENCHMARKS
+
+    async def run(_ctx: object, point: dict, index: int, repeat: int) -> list[dict]:
+        if repeat == 0:
+            raise WorkerError("reset failed")
+        return [{"b": point["b"], "repeat": repeat, "index": index}]
+
+    grid, _run, repeats = BENCHMARKS["decode"]
+    monkeypatch.setitem(BENCHMARKS, "decode", (grid, run, repeats))
+
+    result = asyncio.run(run_benchmark("decode", cast(Context, None), [{"b": 1}], 2, tmp_path / "rows.csv"))
+
+    assert result["errors"] == [{"point": {"b": 1}, "repeat": 0, "error": "WorkerError: reset failed"}]
+    with (tmp_path / "rows.csv").open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows == [{"b": "1", "repeat": "1", "index": "0", "point": "0"}]
 
 
 def test_only_filters_combine_and_parse_scalars() -> None:
