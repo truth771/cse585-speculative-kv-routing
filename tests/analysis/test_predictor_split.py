@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -45,15 +44,6 @@ def test_train_percent_sets_the_training_share() -> None:
     assert all(predictor_split.is_training_session(s, 25) <= predictor_split.is_training_session(s, 50) for s in ids)
     with pytest.raises(ValueError, match="train_percent"):
         predictor_split.is_training_session("alpha", 0)
-
-
-def test_split_rejects_a_mislabeled_workload(tmp_path: Path) -> None:
-    session = helpers.synthetic_session("browsecomp-plus", True, []).model_copy(update={"meta": {}})
-    traces = tmp_path / "traces.jsonl"
-    schema.write_sessions(traces, [session])
-
-    with pytest.raises(ValueError, match="does not belong to swebench-verified"):
-        predictor_split.partition_sessions(traces, "swebench-verified")
 
 
 @pytest.mark.parametrize(("parallel", "first_wait_s"), [(False, 4), (True, 2)])
@@ -179,11 +169,6 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
     split = json.loads((output / "split.json").read_text(encoding="utf-8"))
     assert split["eval_sha256"] == util.sha256_file(filtered)
 
-    with pytest.raises(SystemExit) as exc:
-        predictor_split.main([*args, str(traces)])
-    assert exc.value.code == 2
-    assert schema.load_sessions(traces) == [first, train, second]
-
 
 def test_replay_forwards_trace_tokenizer_options(monkeypatch: pytest.MonkeyPatch) -> None:
     class RecordingTokenizer(helpers.SyntheticTokenizer):
@@ -206,114 +191,3 @@ def test_replay_forwards_trace_tokenizer_options(monkeypatch: pytest.MonkeyPatch
         "chat_template_kwargs": {"enable_thinking": False},
     }
     assert received == [("pinned", {"enable_thinking": False})]
-
-
-@pytest.mark.parametrize(
-    ("source", "expected"), [("swebench-verified/mini-swe-agent/linux-4090", "cat"), ("custom/swe-agent", "shell")]
-)
-def test_training_categories_follow_trace_source(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, expected: str
-) -> None:
-    benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch)
-    tool = schema.Observation(name="shell", args={"command": "/bin/cat a"}, output_len_tokens=6)
-    train = helpers.synthetic_session(
-        benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=1)]
-    ).model_copy(update={"source": source})
-    traces, output = tmp_path / "source.jsonl", tmp_path / "split"
-
-    schema.write_sessions(traces, [train])
-
-    predictor_split.write_split(traces, benchmark, output, settings)
-
-    _, row = util.read_jsonl(output / "history.jsonl")
-    assert row["categories"] == [expected]
-
-
-@pytest.mark.parametrize("wait_s", [None, float("inf")])
-def test_invalid_recorded_wait_prevents_split_artifacts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wait_s: float | None
-) -> None:
-    benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch)
-    tool = schema.Observation(name="shell", output_len_tokens=4)
-    train = helpers.synthetic_session(
-        benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=wait_s)]
-    )
-    traces, output, evaluation = (tmp_path / name for name in ("source.jsonl", "split", "eval.jsonl"))
-    schema.write_sessions(traces, [train])
-
-    with pytest.raises(ValueError, match=r"turn 0: (missing recorded wait|wait_s must be finite and nonnegative)"):
-        predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=evaluation)
-
-    assert not output.exists()
-    assert not evaluation.exists()
-
-
-@pytest.mark.parametrize("filename", ["history.jsonl"])
-@pytest.mark.parametrize("target_name", ["source", "corpus"])
-@pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
-def test_rejects_output_aliases_of_inputs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str, target_name: str, link_method: str
-) -> None:
-    benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch)
-    traces, corpus, output = tmp_path / "source.jsonl", tmp_path / "corpus.txt", tmp_path / "split"
-    schema.write_sessions(traces, [helpers.synthetic_session(benchmark, True, [])])
-    corpus.write_text("filler", encoding="utf-8")
-    settings = replace(settings, filler_corpus=corpus)
-
-    protected = {"source": traces, "corpus": corpus}
-    original = {path: path.read_bytes() for path in protected.values()}
-    output.mkdir()
-
-    alias = output / filename
-    getattr(alias, link_method)(protected[target_name])
-
-    with pytest.raises(ValueError, match="output path .* conflicts"):
-        predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=output / "eval.jsonl")
-
-    assert {path: path.read_bytes() for path in original} == original
-    assert list(output.iterdir()) == [alias]
-
-
-@pytest.mark.parametrize("link_method", ["symlink_to"])
-def test_rejects_aliased_split_artifacts(tmp_path: Path, link_method: str) -> None:
-    traces, history, manifest = (tmp_path / name for name in ("source.jsonl", "history.jsonl", "split.json"))
-    history.write_text("previous history", encoding="utf-8")
-    getattr(manifest, link_method)(history)
-
-    with pytest.raises(ValueError, match=r"split\.json conflicts with .*history\.jsonl"):
-        predictor_split.write_split(traces, "swebench-verified", tmp_path)
-
-    assert history.read_text(encoding="utf-8") == "previous history"
-
-
-@pytest.mark.parametrize("export", ["dangling_alias", "nested_file"])
-def test_rejects_export_conflicts_with_missing_artifacts(tmp_path: Path, export: str) -> None:
-    output = tmp_path / "split"
-    history = output / "history.jsonl"
-    evaluation = history / "eval.jsonl" if export == "nested_file" else tmp_path / "eval.jsonl"
-    if export == "dangling_alias":
-        evaluation.symlink_to(history)
-
-    with pytest.raises(ValueError, match=r"eval\.jsonl conflicts with .*history\.jsonl"):
-        predictor_split.write_split(tmp_path / "source.jsonl", "swebench-verified", output, eval_jsonl=evaluation)
-
-    assert not output.exists()
-
-
-def test_export_failure_does_not_publish_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch)
-    traces, output = tmp_path / "source.jsonl", tmp_path / "split"
-    schema.write_sessions(traces, [helpers.synthetic_session(benchmark, False, [])])
-
-    def fail_export(*_args: object) -> None:
-        raise OSError("export failed")
-
-    monkeypatch.setattr(schema, "write_sessions", fail_export)
-    with pytest.raises(OSError, match="export failed"):
-        predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=tmp_path / "eval.jsonl")
-
-    assert not (output / "split.json").exists()

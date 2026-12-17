@@ -3,24 +3,20 @@
 #
 # BENCH_REPO_URL must name the repository and BENCH_COMMIT the pinned commit.
 # BENCH_IMAGE, when set, names the base image digest recorded in env.json.
-# Pass --skip-bringup to stop before the bring-up gate.
 set -euo pipefail
 
 BENCH_ENV="${1:-}"
 case "$BENCH_ENV" in
   runpod) PROVIDER=runpod ;;
-  vastai|vastai-2gpu) PROVIDER=vastai ;;
-  *) echo "usage: bash deploy/bootstrap.sh {runpod|vastai|vastai-2gpu} [--skip-bringup]" >&2; exit 2 ;;
+  vastai) PROVIDER=vastai ;;
+  *) echo "usage: bash deploy/bootstrap.sh {runpod|vastai}" >&2; exit 2 ;;
 esac
 shift
 
-SKIP_BRINGUP=0
-for arg in "$@"; do
-  case "$arg" in
-    --skip-bringup) SKIP_BRINGUP=1 ;;
-    *) echo "unknown argument: $arg" >&2; exit 2 ;;
-  esac
-done
+if [ "$#" -gt 0 ]; then
+  echo "unknown argument: $1" >&2
+  exit 2
+fi
 
 : "${BENCH_REPO_URL:?set BENCH_REPO_URL to the repository URL}"
 : "${BENCH_COMMIT:?set BENCH_COMMIT to the pinned commit}"
@@ -94,12 +90,4 @@ else
 fi
 uv run --frozen python -m deploy.capture_env "$ENV_RUN" --env "$BENCH_ENV" > /dev/null
 
-if [ "$SKIP_BRINGUP" -eq 1 ]; then
-  step "skipping the bring-up gate"
-  exit 0
-fi
-
-# Workers listen on 127.0.0.1 only; reach them through SSH.
-step "running the bring-up gate"
-uv run --frozen python -m bench.gates bringup --env "$BENCH_ENV"
 step "done"

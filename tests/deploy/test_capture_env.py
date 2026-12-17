@@ -11,12 +11,15 @@ from common.config import load_config
 from deploy import capture_env
 from deploy.capture_env import check_effective, parse_worker_log
 
-LOG = """\
-(APIServer pid=1) INFO 12-03 17:40:33 [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3-1.7B', 'gpu_memory_utilization': 0.45, 'enable_extensible_kv_cache': False, 'enable_prefix_caching': True, 'block_size': 16, 'max_num_batched_tokens': 2048, 'kv_transfer_config': KVTransferConfig(kv_role='kv_producer')}
-"""
+LOG = (
+    "(APIServer pid=1) INFO [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3-1.7B', "
+    "'gpu_memory_utilization': 0.9, 'enable_extensible_kv_cache': False, 'enable_prefix_caching': True, "
+    "'block_size': 16, 'max_num_batched_tokens': 2048}\n"
+)
 
 LOG += """\
-(EngineCore pid=2) INFO 12-03 17:40:43 [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: model='Qwen/Qwen3-1.7B', dtype=torch.bfloat16, max_seq_len=40960, enable_prefix_caching=True
+(EngineCore pid=2) INFO [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: \
+model='Qwen/Qwen3-1.7B', dtype=torch.bfloat16, max_seq_len=40960, enable_prefix_caching=True
 (EngineCore pid=2) INFO 12-03 17:41:26 [kv_cache_utils.py:1168] GPU KV cache size: 57,792 tokens, Maximum concurrency
 """
 
@@ -39,7 +42,7 @@ def test_worker_log_gives_effective_settings_and_transports() -> None:
 
 
 def test_effective_check_flags_mismatched_and_missing_settings() -> None:
-    cfg = load_config(env="4090")
+    cfg = load_config(env="mock")
     good = parse_worker_log(LOG)
 
     assert check_effective(cfg, {"P": good, "D": good}) == []

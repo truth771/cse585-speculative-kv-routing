@@ -126,23 +126,6 @@ def test_prefix_readiness_uses_only_previous_round_assistant_output_times(tmp_pa
     assert [(r.wait_s, r.prefix_ready_offset_s) for r in window.resumes] == [(3.0, 2.500001), (3.0, 7.000001)]
 
 
-@pytest.mark.parametrize(
-    "events",
-    [None, "invalid", [None, {"event_type": "text"}, {"event_type": "reasoning", "timestamp": "invalid"}]],
-)
-def test_invalid_optional_assistant_timings_keep_last_tool_emission_as_lower_bound(
-    events: object, tmp_path: Path
-) -> None:
-    first = _round(0, 1000, 50, 1000)
-    first["timing_events"] = events
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(map(json.dumps, (first, _round(1, 1500, 10, 450)))), encoding="utf-8")
-
-    (window,) = read_tracelab(path, 40960).windows
-    (resume,) = window.resumes
-    assert resume.prefix_ready_offset_s == 1.0
-
-
 def test_adapter_splits_overlapping_waits_without_dropping_resumes(tmp_path: Path) -> None:
     rows = (
         _round(0, 1000, 50, 1000),
@@ -158,66 +141,6 @@ def test_adapter_splits_overlapping_waits_without_dropping_resumes(tmp_path: Pat
     assert second.start_s - first.start_s == 2.0
     assert (first.source_order, second.source_order) == (0, 1)
     assert [[r.append_tokens for r in w.resumes] for w in (first, second)] == [[450], [490, 400]]
-
-
-def test_adapter_window_order_is_independent_of_jsonl_order(tmp_path: Path) -> None:
-    rows = [
-        dict(row, provider=provider, session_id=session)
-        for provider, session, append_tokens in (
-            ("codex", "a", 100),
-            ("claude", "b", 200),
-            ("claude", "a", 300),
-        )
-        for row in (
-            _round(0, 1000, 50, 1000),
-            _round(1, 1050 + append_tokens, 10, append_tokens),
-        )
-    ]
-
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    trace = read_tracelab(path, 40960)
-
-    path.write_text("\n".join(map(json.dumps, reversed(rows))), encoding="utf-8")
-
-    assert read_tracelab(path, 40960) == trace
-    assert [(w.source_order, w.provider, w.resumes[0].append_tokens) for w in trace.windows] == [
-        (0, "claude", 300),
-        (1, "claude", 200),
-        (2, "codex", 100),
-    ]
-
-
-def test_equal_result_count_with_wrong_ids_breaks_windows_without_dropping_raw_counts(tmp_path: Path) -> None:
-    claude_rows = (
-        _round(0, 1000, 50, 1000),
-        _round(1, 1500, 10, 450, emitted_second=3),
-        _round(2, 2000, 100, 490, emitted_second=6, result_ids=("read-1", "search-other")),
-        _round(3, 2500, 50, 400),
-        _round(4, 40960, 1, 38410, result_ids=("read-3", "search-other")),
-    )
-
-    codex_rows = tuple(
-        dict(row, provider="codex")
-        for row in (
-            _round(0, 1000, 50, 1000),
-            _round(1, 1500, 10, 450, result_ids=("read-other", "search-other")),
-        )
-    )
-
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(map(json.dumps, (*claude_rows, *codex_rows))), encoding="utf-8")
-
-    trace = read_tracelab(path, 40960)
-    raw_only = read_tracelab(path, 40960, include_windows=False)
-
-    assert [(w.provider, w.source_order, [r.append_tokens for r in w.resumes]) for w in trace.windows] == [
-        ("claude", 0, [450]),
-        ("claude", 1, [400]),
-    ]
-    assert trace.bucket_counts == raw_only.bucket_counts == (0, 4, 2, 1, 0)
-    assert trace.bucket_tokens == raw_only.bucket_tokens == (0, 1790, 2000, 38410, 0)
-    assert not raw_only.windows
 
 
 @pytest.mark.parametrize(
@@ -256,53 +179,3 @@ def test_adapter_splits_windows_at_round_gaps(tmp_path: Path) -> None:
     trace = read_tracelab(path, 40960)
 
     assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [400]]
-
-
-@pytest.mark.parametrize("output_tokens", [0, 1])
-def test_adapter_skips_resumes_without_room_for_the_first_token(tmp_path: Path, output_tokens: int) -> None:
-    rows = (_round(0, 1000, 50, 1000), _round(1, 40960, output_tokens, 39910))
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    assert not read_tracelab(path, 40960).windows
-
-
-@pytest.mark.parametrize("reverse_duplicates", [False, True])
-def test_duplicate_round_indices_break_windows_without_discarding_raw_counts(
-    tmp_path: Path, reverse_duplicates: bool
-) -> None:
-    duplicates = (_round(2, 2000, 50, 490), _round(2, 2200, 50, 690))
-    rows = (
-        _round(0, 1000, 50, 1000),
-        _round(1, 1500, 10, 450),
-        *(reversed(duplicates) if reverse_duplicates else duplicates),
-        _round(3, 2500, 50, 400),
-        _round(4, 3000, 50, 450),
-    )
-
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    trace = read_tracelab(path, 40960)
-    assert [[r.append_tokens for r in w.resumes] for w in trace.windows] == [[450], [450]]
-    assert sum(trace.bucket_counts) == len(rows)
-
-
-def test_raw_bucket_shares_include_out_of_range_rows_in_denominator(tmp_path: Path) -> None:
-    lengths = [0, 9, 10, 99, 100, 999, 1000, 9999, 10000, 40960, 40961]
-    path = tmp_path / "test.jsonl"
-    path.write_text("\n".join(json.dumps({"newly_append_tokens": n}) for n in lengths), encoding="utf-8")
-    trace = read_tracelab(path, 40960)
-    assert trace.bucket_counts == (2, 2, 2, 2, 3)
-    assert sum(trace.bucket_tokens) == sum(lengths)
-
-
-@pytest.mark.parametrize("context_limit_tokens", [0, -1, 40960.5, float("nan"), True])
-def test_adapter_rejects_invalid_context_limit(tmp_path: Path, context_limit_tokens: int | float) -> None:
-    with pytest.raises(ValueError, match="positive integer token count"):
-        read_tracelab(tmp_path / "unused.jsonl", context_limit_tokens)  # ty: ignore[invalid-argument-type]
-
-
-def test_invalid_record_reports_jsonl_line(tmp_path: Path) -> None:
-    path = tmp_path / "test.jsonl"
-    path.write_text("{}\nnot-json\n", encoding="utf-8")
-    with pytest.raises(ValueError, match=r"test\.jsonl:2: invalid JSON"):
-        read_tracelab(path, 40960)

@@ -23,7 +23,6 @@ from common.util import read_jsonl
 from deploy import launch, run
 from deploy.capture_env import read_model_pin
 from deploy.run import main
-from proxy.server import create_app
 from replayer.replay import Replayer
 from tests.support.config import FIXTURE_TOKENIZER, FIXTURES, ConfigFactory
 from tests.support.mock_vllm import MockFabric, MockState
@@ -176,16 +175,6 @@ def test_proxy_is_stopped_if_pid_registration_fails(tmp_path: Path, monkeypatch:
     assert json.loads(registry.read_text()) == {"P": 100}
 
 
-def test_invalid_pid_registry_prevents_proxy_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump(load_config()))
-    (tmp_path / "pids.json").write_text("[]")
-    monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("proxy must not start"))
-
-    with pytest.raises(ValueError, match="mapping of instance names to positive process IDs"):
-        launch.start_proxy(config_path, tmp_path, "test")
-
-
 @pytest.mark.parametrize(
     ("returncode", "marker_run_id", "error"),
     [
@@ -243,30 +232,8 @@ _EMPTY_PLAN_REPORT = {
 }
 
 
-def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
-    cfg_factory: ConfigFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    p_port, d_port = free_port(), free_port()
-    cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, "stage_always", metrics_poll_s=None)
-    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
-    cfg["staging"]["mode"] = "recompute"
-
-    cfg["vllm"]["launcher"] = "mock"
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump(cfg))
-    run_dir = Path(cfg["paths"]["runs_dir"]) / "drain"
-
-    arrived, release, proxy_stopping = Event(), Event(), Event()
-    fabric = MockFabric()
-    p_app = mock_worker(MockState("P", "producer", fabric=fabric))
-    d_app = mock_worker(MockState("D", "consumer", fabric=fabric))
-
-    @p_app.middleware("http")
-    async def gate_warmup(request, call_next):
-        if request.headers.get("x-request-id", "").startswith("stage-"):
-            arrived.set()
-            assert await asyncio.to_thread(release.wait, 20)
-        return await call_next(request)
+def _warmup_sender(arrived: Event):
+    """Return a replacement for ``Replayer.run`` that sends one session whose warm-up is gated on P."""
 
     async def send_warmup(rep, plans):
         prompt = list(range(32))
@@ -295,6 +262,34 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
         (await http.post("/agentic/session_end", json={"session_id": "s", "status": "ok"})).raise_for_status()
         return {"n_failed": 0}
 
+    return send_warmup
+
+
+def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
+    cfg_factory: ConfigFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    p_port, d_port = free_port(), free_port()
+    cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, "stage_always", metrics_poll_s=None)
+    cfg["cost"]["thresholds_file"] = str(REPO_ROOT / "tests/fixtures/staging_thresholds.yaml")
+    cfg["staging"]["mode"] = "recompute"
+
+    cfg["vllm"]["launcher"] = "mock"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(cfg))
+    run_dir = Path(cfg["paths"]["runs_dir"]) / "drain"
+
+    arrived, release, proxy_stopping = Event(), Event(), Event()
+    fabric = MockFabric()
+    p_app = mock_worker(MockState("P", "producer", fabric=fabric))
+    d_app = mock_worker(MockState("D", "consumer", fabric=fabric))
+
+    @p_app.middleware("http")
+    async def gate_warmup(request, call_next):
+        if request.headers.get("x-request-id", "").startswith("stage-"):
+            arrived.set()
+            assert await asyncio.to_thread(release.wait, 20)
+        return await call_next(request)
+
     p_server, d_server = ServerThread(p_app, p_port), ServerThread(d_app, d_port)
     workers = [
         launch.Launched(server, thread.url, None, run_dir / "logs" / f"{server}.log")
@@ -314,7 +309,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
 
     monkeypatch.setattr(run, "build_plans", lambda opts: ([], _EMPTY_PLAN_REPORT))
     monkeypatch.setattr(run, "capture", lambda run_dir, env=None: {"version_mismatches": {}})
-    monkeypatch.setattr(Replayer, "run", send_warmup)
+    monkeypatch.setattr(Replayer, "run", _warmup_sender(arrived))
     monkeypatch.setattr(launch, "up", lambda *args: workers)
     monkeypatch.setattr(launch, "stop", stop_after_snapshot)
 
@@ -388,6 +383,10 @@ def test_run_dry_run_rejects_a_missing_recorded_wait(tmp_path: Path) -> None:
         (["--deployment", "single"], "requires exactly one kv_producer and at least one kv_consumer"),
         (["--policy", "invalid"], "unknown policy"),
         (["--set", "proxy.policy=[]"], "Input should be a valid string"),
+        (
+            ["--policy", "reactive", "--set", "cost.thresholds_file=/nonexistent.yaml"],
+            "reactive requires a thresholds file",
+        ),
     ],
 )
 def test_dry_run_reports_proxy_config_errors(args: list[str], message: str, capsys: pytest.CaptureFixture[str]) -> None:
@@ -398,47 +397,17 @@ def test_dry_run_reports_proxy_config_errors(args: list[str], message: str, caps
     assert message in capsys.readouterr().err
 
 
-def test_dry_run_checks_policy_resources_before_planning(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    missing = tmp_path / "missing.yaml"
-    with pytest.raises(SystemExit) as exc:
-        main(["--dry-run", "--policy", "reactive", "--set", f"cost.thresholds_file={missing}"])
-    assert exc.value.code == 2
-    assert "reactive requires a thresholds file" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    "policy", ["upstream_offload", "decode_inline", "reactive", "predictive", "stage_always", "oracle"]
-)
-def test_proxy_policies_use_pd(policy: str) -> None:
-    thresholds = REPO_ROOT / "tests" / "fixtures" / "staging_thresholds.yaml"
-    cfg = load_config(overrides=["deployment=pd", f"proxy.policy={policy}", f"cost.thresholds_file={thresholds}"])
-
-    create_app(cfg)
-
-
-def test_model_override_survives_saving_resolved_config(tmp_path: Path) -> None:
-    cfg = load_config(overrides=["model.max_model_len=4096"])
-    assert cfg["model"]["max_model_len"] == 4096 and cfg["model"]["name"] == read_model_pin()[0]
-    # A run's saved config keeps the override when reloaded by the proxy.
-    saved = tmp_path / "config.yaml"
-    saved.write_text(yaml.safe_dump(cfg))
-    assert load_config(saved)["model"]["max_model_len"] == 4096
-
-
 @pytest.mark.parametrize("key", ["name", "revision"])
 def test_model_identity_must_match_lock(key: str) -> None:
     with pytest.raises(ValueError, match=rf"model\.{key} must match"):
         load_config(overrides=[f"model.{key}=different"])
 
 
-def test_model_pin_is_read_with_trailing_comment(tmp_path: Path) -> None:
+def test_model_pin_is_read_with_trailing_comment_and_requires_a_revision(tmp_path: Path) -> None:
     lock = tmp_path / "versions.lock"
     lock.write_text("vllm==0.34.0\nmodel: Qwen/Qwen3-1.7B@abc123  # pinned\n")
     assert read_model_pin(lock) == ("Qwen/Qwen3-1.7B", "abc123")
 
-
-def test_model_pin_without_revision_is_an_error(tmp_path: Path) -> None:
-    lock = tmp_path / "versions.lock"
     lock.write_text("model: Qwen/Qwen3-1.7B\n")
     with pytest.raises(ValueError):
         read_model_pin(lock)

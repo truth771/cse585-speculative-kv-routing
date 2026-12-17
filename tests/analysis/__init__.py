@@ -1,3 +1,3 @@
-"""Check offline metrics, equivalence, and predictor evaluation."""
+"""Check offline metrics, paired comparison and predictor evaluation."""
 
 from __future__ import annotations

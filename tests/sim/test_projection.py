@@ -35,7 +35,6 @@ def write_study(tmp_path: Path, **changes) -> Path:
 def test_checked_in_study_loads_with_the_reference_layout():
     study = load_study()
     assert REFERENCE_LABEL in study.layouts
-    assert study.layouts[REFERENCE_LABEL].is_reference
     assert all(label in study.layouts for label, _ in study.sensitivity_points)
 
 

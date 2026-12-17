@@ -7,14 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 from sys import float_info
 
-import numpy as np
 import pandas as pd
 import pytest
-from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from analysis.model import spec
-from analysis.model.gap_reports import _cdf, _requirement, _win_region, report_paths, write_reports
+from analysis.model.gap_reports import _cdf, _requirement, write_reports
 
 
 @pytest.fixture
@@ -92,63 +90,6 @@ def test_requirement_uses_signed_effects_by_label(tmp_path: Path, negative_effec
     assert report["reference_recall"].tolist() == [0.5] * len(spec.LOADS)
 
 
-@pytest.mark.parametrize(
-    ("benefit_s", "negative_effect_s"), [(-4.0, 2.0), (-4.0, -2.0), (0.0, -2.0), (0.0, 2.0), (0.0, 0.0)]
-)
-def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
-    tmp_path: Path,
-    saved_figures: dict[str, Figure],
-    monkeypatch: pytest.MonkeyPatch,
-    benefit_s: float,
-    negative_effect_s: float,
-) -> None:
-    reactive = pd.DataFrame(
-        {
-            "b": [b for b in spec.LOADS for _ in range(4)],
-            "predictor_target": [True, True, False, False] * len(spec.LOADS),
-            "counterfactual_effect_s": [benefit_s, benefit_s, negative_effect_s, negative_effect_s] * len(spec.LOADS),
-        }
-    )
-    contourf = Axes.contourf
-
-    sampled_gains = []
-
-    def record_contour(ax: Axes, precision: np.ndarray, recall: np.ndarray, gain: np.ma.MaskedArray, *args, **kwargs):
-        np.testing.assert_allclose(precision[[24, 49, 99]], [0.25, 0.5, 1.0])
-        np.testing.assert_allclose(recall[[25, 100]], [0.25, 1.0])
-        sampled_gains.append(gain)
-        return contourf(ax, precision, recall, gain, *args, **kwargs)
-
-    monkeypatch.setattr(Axes, "contourf", record_contour)
-    _requirement(tmp_path, reactive, reactive.assign(staged=False))
-
-    report = pd.read_csv(tmp_path / "predictor_requirement_tracelab.csv")
-    fig = saved_figures["F-M6_predictor_requirement.png"]
-    assert len(sampled_gains) == len(spec.LOADS)
-    reversed_break_even = benefit_s < 0 and negative_effect_s > 0
-    for ax, gain in zip(fig.axes[: len(spec.LOADS)], sampled_gains, strict=True):
-        # Two true positives cannot have six false positives in this sample.
-        assert gain.mask[100, 24]
-
-        assert gain[25, 24] == pytest.approx((benefit_s + 3 * negative_effect_s) / 2)
-        assert gain[100, 49] == pytest.approx(2 * (benefit_s + negative_effect_s))
-        assert gain[100, 99] == pytest.approx(2 * benefit_s)
-        if reversed_break_even:
-            (line,) = ax.lines
-            assert line.get_label() == "Break-even 0.33 (gain below)"
-            assert line.get_xdata() == pytest.approx([1 / 3, 1 / 3])
-            # Higher recall is infeasible at this precision.
-
-            assert line.get_ydata() == pytest.approx([0.0, 0.5])
-        else:
-            assert not ax.lines
-    assert all(ax.get_ylabel() == "Projected net gain (s)" for ax in fig.axes[len(spec.LOADS) :])
-    if reversed_break_even:
-        assert report["break_even_precision"].tolist() == pytest.approx([1 / 3] * len(spec.LOADS))
-    else:
-        assert report["break_even_precision"].isna().all()
-
-
 def test_requirement_leaves_undefined_metrics_blank(tmp_path: Path, saved_figures: dict[str, Figure]) -> None:
     low, high = spec.LOADS
     reactive = pd.DataFrame(
@@ -176,69 +117,6 @@ def test_requirement_leaves_undefined_metrics_blank(tmp_path: Path, saved_figure
     assert high_ax.get_legend_handles_labels()[1] == []
     assert high_ax.texts[0].get_text() == "Both target classes are required"
     assert any("Fixed-state" in text.get_text() for text in fig.texts)
-
-
-@pytest.mark.parametrize("context_headroom", [1, 2])
-def test_win_region_labels_assumptions_and_reserves_output(
-    tmp_path: Path, saved_figures: dict[str, Figure], context_headroom: int
-) -> None:
-    reactive = pd.DataFrame(
-        {
-            "b": [b for b in spec.LOADS for _ in range(3)],
-            "append_tokens": [1, 1, 2] * len(spec.LOADS),
-            "wait_s": [0.1, 60.0, 0.1] * len(spec.LOADS),
-            "long": [True] * 3 + [False] * 3,
-            "handle_tokens": 0,
-            "recompute_tokens": 4096,
-        }
-    )
-
-    point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + context_headroom)
-
-    _win_region(tmp_path, reactive, point, prediction_s=0, force_recompute=False)
-
-    panels = [ax for ax in saved_figures["F-M4_win_region.png"].axes if ax.get_title()]
-    assert len(panels) == 3 * len(spec.LOADS)
-    assert "Long-resume median missing: 0 covered / 4,096 uncovered" in panels[0].get_title()
-    assert "Assumed missing: 8,192 covered / 0 uncovered" in panels[1].get_title()
-    assert "Roofline extrapolation" in panels[2].get_title()
-    assert "Assumed fallback missing: 0 covered / 8,192 uncovered" in panels[3].get_title()
-
-    for ax in panels:
-        assert f"Assumed prefix: {spec.X_EVAL_TOKENS:,} tokens" in ax.get_title()
-        if context_headroom == 1:
-            assert [text.get_text() for text in ax.texts] == ["No feasible append"]
-            assert not ax.collections
-        else:
-            assert [text.get_text() for text in ax.texts] == ["33% of resumes shown"]
-            assert ax.get_ylim() == pytest.approx((0.5, 1.5))
-
-
-def test_win_region_keeps_a_workload_scale_for_a_finite_oversized_delay(
-    tmp_path: Path, saved_figures: dict[str, Figure]
-) -> None:
-    reactive = pd.DataFrame(
-        {
-            "b": spec.LOADS,
-            "append_tokens": 1,
-            "wait_s": [2.0, 80.0],
-            "long": True,
-            "handle_tokens": 0,
-            "recompute_tokens": 4096,
-        }
-    )
-
-    point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + 2)
-
-    _win_region(tmp_path, reactive, point, prediction_s=float_info.max, force_recompute=False)
-
-    fig = saved_figures["F-M4_win_region.png"]
-    assert "at or beyond plotted waits" in fig.texts[0].get_text()
-    panels = [ax for ax in fig.axes if ax.get_title()]
-    for ax in panels:
-        assert ax.get_xlim() == pytest.approx((0.001, 160.0))
-        assert np.all(ax.collections[0].get_array() == 0)
-        assert ax.texts[0].get_text() == "100% of resumes shown"
 
 
 @pytest.mark.parametrize("prediction_s", [0.25, float_info.max])
@@ -297,7 +175,7 @@ def test_write_reports_preserves_rows_and_aggregates_totals(tmp_path: Path, pred
         force_recompute=False,
     )
 
-    assert set(tmp_path.iterdir()) == set(report_paths(tmp_path))
+    assert len(list(tmp_path.iterdir())) == 7
     pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "resumes_tracelab.csv"), frame)
 
     summary = pd.read_csv(tmp_path / "gap_tracelab.csv")

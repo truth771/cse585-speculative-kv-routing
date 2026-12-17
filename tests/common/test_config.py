@@ -25,12 +25,12 @@ def test_resolve_runs_dir_rejects_explicit_null() -> None:
 
 
 def test_env_overlay_merges_before_overrides() -> None:
-    cfg = load_config(overrides=["deployments.pd.instances.D.port=9200"], env="4090")
+    cfg = load_config(overrides=["deployments.pd.instances.D.port=9200"], env="vastai")
 
     insts = cfg["deployments"]["pd"]["instances"]
-    assert cfg["env"] == "4090"
-    assert (insts["P"]["gpu"], insts["D"]["gpu"]) == (0, 0)
-    assert insts["P"]["serve_args"]["gpu-memory-utilization"] == 0.45
+    assert cfg["env"] == "vastai"
+    assert [insts[name]["gpu"] for name in ("P", "D", "D2", "D3")] == [0, 1, 2, 3]
+    assert insts["P"]["serve_args"]["gpu-memory-utilization"] == 0.90
     assert insts["D"]["port"] == 9200 and insts["D"]["kv_role"] == "kv_consumer"
     assert cfg["vllm"]["serve_args"]["block-size"] == 16
 
@@ -56,6 +56,6 @@ def test_instance_serve_args_cannot_change_shared_settings() -> None:
 
 def test_saved_config_reloads_without_the_overlay(tmp_path: Path) -> None:
     saved = tmp_path / "config.yaml"
-    saved.write_text(yaml.safe_dump(load_config(env="4090")))
+    saved.write_text(yaml.safe_dump(load_config(env="vastai")))
 
-    assert load_config(saved)["deployments"]["pd"]["instances"]["D"]["gpu"] == 0
+    assert load_config(saved)["deployments"]["pd"]["instances"]["D3"]["gpu"] == 3

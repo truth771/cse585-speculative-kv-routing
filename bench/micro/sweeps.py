@@ -1,4 +1,4 @@
-"""Measure decode, interference, prefill, transfer and queueing on the workers.
+"""Measure interference, prefill and transfer on the workers.
 
 Each function runs one repeat of one grid point and returns CSV rows. Inputs
 are random ordinary token IDs with a distinct cache salt per repeat. Times are
@@ -13,57 +13,12 @@ import math
 import time
 from typing import Any
 
-import numpy as np
-
 from bench.client import CounterDelta, random_prompt
 from bench.micro.context import Context, VictimPool, mean_or_none, point_salt, with_victims
-from bench.micro.grids import DECODE_MAX_TOKENS, K
+from bench.micro.grids import K
 
 XFER_TIME = "vllm:nixl_xfer_time_seconds_sum"
 BYTES = "vllm:nixl_bytes_transferred_sum"
-
-
-async def run_decode(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
-    """Measure the median decode gap of b fixed-length streams.
-
-    Args:
-        ctx: Ctx.
-        point: Point.
-        index: Index.
-        repeat: Repeat.
-
-    Returns:
-        The computed result.
-    """
-    b, c = point["b"], point["context_tokens"]
-    seed = 10_000 * index + repeat
-
-    results = await asyncio.gather(
-        *(
-            ctx.d.complete(
-                random_prompt(c, seed * 1000 + i),
-                DECODE_MAX_TOKENS,
-                cache_salt=f"{point_salt('decode', index, repeat)}-{i}",
-            )
-            for i in range(b)
-        )
-    )
-
-    gaps = []
-    for result in results:
-        times = result.token_times
-        gaps += [t1 - t0 for t0, t1 in zip(times[32:224], times[33:225], strict=False)]
-
-    return [
-        {
-            **point,
-            "repeat": repeat,
-            "median_gap_s": float(np.median(gaps)) if gaps else None,
-            "mean_gap_s": mean_or_none(gaps),
-            "n_gaps": len(gaps),
-            "achieved_b": sum(len(r.token_ids) == DECODE_MAX_TOKENS for r in results),
-        }
-    ]
 
 
 async def run_interference(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
@@ -237,80 +192,3 @@ async def run_transfer(ctx: Context, point: dict[str, Any], index: int, repeat: 
         rows = await _transfer_pair(ctx, point["n_tokens"], salt, seed, None)
 
     return [{**point, "repeat": repeat, **row} for row in rows]
-
-
-def log_uniform_lengths(n: int, seed: int, lo: int = K, hi: int = 16 * K) -> list[int]:
-    """Return n prefill lengths log-uniform between lo and hi tokens.
-
-    Args:
-        n: N.
-        seed: Seed.
-        lo: Lo.
-        hi: Hi.
-
-    Returns:
-        The computed result.
-    """
-    rng = np.random.default_rng(seed)
-    return [int(x) for x in np.exp(rng.uniform(math.log(lo), math.log(hi), size=n))]
-
-
-async def run_queue(
-    ctx: Context, point: dict[str, Any], index: int, repeat: int, n_requests: int = 60
-) -> list[dict[str, Any]]:
-    """Send Poisson prefill-only arrivals to P at a target utilization.
-
-    Args:
-        ctx: Ctx.
-        point: Point.
-        index: Index.
-        repeat: Repeat.
-        n_requests: N requests.
-
-    Returns:
-        The computed result.
-    """
-    seed = 70_000 * index + repeat
-    probe = log_uniform_lengths(8, seed)
-    service = []
-    for i, length in enumerate(probe):
-        result = await ctx.p.complete(
-            random_prompt(length, seed + i), 1, stream=False, cache_salt=f"q-probe-{seed}-{i}"
-        )
-        service.append(result.t_done - result.t_send)
-
-    mean_service = float(np.mean(service))
-    rate = point["utilization"] / mean_service
-    lengths = log_uniform_lengths(n_requests, seed + 1)
-    gaps = np.random.default_rng(seed + 2).exponential(1 / rate, size=n_requests)
-    t0 = time.time()
-
-    async def one(i: int, offset: float) -> dict[str, Any]:
-        """One.
-
-        Args:
-            i: I.
-            offset: Offset.
-
-        Returns:
-            The computed result.
-        """
-        await asyncio.sleep(max(0.0, t0 + offset - time.time()))
-        result = await ctx.p.complete(random_prompt(lengths[i], seed * 7 + i), 1, cache_salt=f"q-{seed}-{i}")
-        metrics = result.server_metrics or {}
-        queue = next((v for k, v in metrics.items() if "queue" in k.lower() and isinstance(v, int | float)), None)
-
-        return {
-            **point,
-            "repeat": repeat,
-            "request": i,
-            "rate_per_s": rate,
-            "mean_service_s": mean_service,
-            "append_tokens": lengths[i],
-            "queue_s": queue,
-            "client_ttft_s": result.ttft_s,
-            "server_metrics": json.dumps(metrics),
-        }
-
-    offsets = np.cumsum(gaps) - gaps[0]
-    return list(await asyncio.gather(*(one(i, float(o)) for i, o in enumerate(offsets))))

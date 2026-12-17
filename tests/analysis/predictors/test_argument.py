@@ -9,13 +9,9 @@ import pytest
 
 from analysis.predictors.argument import (
     ArgumentCapPredictor,
-    AssistantTextLinearPredictor,
-    CompoundKeyPredictor,
     HashedLinearArgPredictor,
     SubcommandHierarchyPredictor,
-    classify_output_cap,
     improved_category_key,
-    subcommand_hierarchy,
 )
 from analysis.predictors.base import TurnFeatures
 from proxy.predictor import Estimate
@@ -83,55 +79,6 @@ def test_improved_category_key_normalizes_wrappers_exes_and_modifiers(command: s
     assert improved_category_key(_bash_turn(command, name="execute_bash")) == expected
 
 
-def test_improved_category_key_fallbacks_for_non_shell_and_empty_calls() -> None:
-    assert improved_category_key(_tool_turn("str_replace_editor", {"command": "view"})) == "str_replace_editor"
-
-    no_calls = TurnFeatures("s", 0, "swebench-verified", ("cat",), ())
-    assert improved_category_key(no_calls) == "cat"
-
-    empty = TurnFeatures("s", 0, "swebench-verified", (None,), ())
-    assert improved_category_key(empty) is None
-
-
-def test_compound_key_predictor_separates_normalized_modifiers() -> None:
-    predictor = CompoundKeyPredictor(prior_strength=2.0)
-    capped = _bash_turn("cd /repo && pytest | head -n 5", category="cd")
-    unbounded = _bash_turn("cd /repo && pytest tests/", category="cd")
-
-    for _ in range(5):
-        predictor.update(capped, append_tokens=30, wait_s=0.2)
-        predictor.update(unbounded, append_tokens=2000, wait_s=1.0)
-
-    assert predictor.predict(unbounded, 500.0).p_long > predictor.predict(capped, 500.0).p_long
-
-
-@pytest.mark.parametrize(
-    ("turn", "expected"),
-    [
-        (_bash_turn("git diff HEAD~1"), ("git", "git:diff")),
-        (_bash_turn("git status -s"), ("git", "git:status")),
-        (_bash_turn("cd /repo && git log -n 5"), ("git", "git:log")),
-        (_bash_turn("git branch -a"), ("git", "git:other")),
-        (_bash_turn("grep -r pattern src/"), ("grep", "grep:recursive")),
-        (_bash_turn("rg -rn pattern src/"), ("grep", "grep:recursive")),
-        (_bash_turn("grep pattern file.py"), ("grep", "grep:local")),
-        (_bash_turn("python3 -m pytest tests/"), ("python", "python:test")),
-        (_bash_turn("python3 -c 'print(1)'"), ("python", "python:inline")),
-        (_bash_turn("python3 run.py"), ("python", "python:script")),
-        (
-            _tool_turn("str_replace_editor", {"command": "view", "path": "a.py"}),
-            ("str_replace_editor", "str_replace_editor:view"),
-        ),
-        (
-            _tool_turn("str_replace_editor", {"command": "str_replace", "path": "a.py"}),
-            ("str_replace_editor", "str_replace_editor:str_replace"),
-        ),
-    ],
-)
-def test_subcommand_hierarchy_extracts_coarse_and_fine_keys(turn: TurnFeatures, expected: tuple[str, str]) -> None:
-    assert subcommand_hierarchy(turn) == expected
-
-
 def test_subcommand_hierarchy_predictor_three_level_backoff() -> None:
     predictor = SubcommandHierarchyPredictor(m_coarse=4.0, m_fine=4.0)
     assert predictor.predict(_bash_turn("git diff"), 500.0) == Estimate(0.0, (), "default", 0)
@@ -176,31 +123,6 @@ def test_subcommand_hierarchy_predictor_three_level_backoff() -> None:
         predictor.update(edit_turn, append_tokens=30, wait_s=0.2)
 
     assert predictor.predict(view_turn, 500.0).p_long > predictor.predict(edit_turn, 500.0).p_long
-
-
-@pytest.mark.parametrize(
-    ("turn", "expected"),
-    [
-        (_bash_turn("head -n 5 big.log"), "cap_tiny"),
-        (_bash_turn("tail -10 big.log"), "cap_tiny"),
-        (_bash_turn("sed -n '1,20p' big.log"), "cap_tiny"),
-        (_bash_turn("cat big.log | head"), "cap_tiny"),
-        (_bash_turn("cat big.log | wc -l"), "cap_tiny"),
-        (_bash_turn("head -n 50 big.log"), "cap_medium"),
-        (_bash_turn("sed -n '1,100p' big.log"), "cap_medium"),
-        (_bash_turn("head -n 200 big.log"), "cap_large"),
-        (_tool_turn("str_replace_editor", {"command": "view", "view_range": [1, 15]}), "cap_tiny"),
-        (_tool_turn("str_replace_editor", {"command": "view", "view_range": [1, 100]}), "cap_medium"),
-        (_tool_turn("str_replace_editor", {"command": "view", "view_range": [1, 300]}), "cap_large"),
-        (_tool_turn("str_replace_editor", {"command": "str_replace", "path": "a.py"}), "suppressed"),
-        (_bash_turn("pytest > /dev/null"), "suppressed"),
-        (_bash_turn("cat << EOF\nhi\nEOF"), "suppressed"),
-        (_bash_turn("cat big.log"), "unbounded"),
-        (_tool_turn("str_replace_editor", {"command": "view", "path": "a.py"}), "unbounded"),
-    ],
-)
-def test_classify_output_cap_identifies_bounds_and_suppressions(turn: TurnFeatures, expected: str) -> None:
-    assert classify_output_cap(turn) == expected
 
 
 def test_argument_cap_predictor_separates_capped_vs_unbounded_calls() -> None:
@@ -281,52 +203,3 @@ def test_hashed_linear_arg_predictor_converges_without_mutating_weights_on_predi
     assert short_est.p_long < 0.2
     assert long_est.p_long > 0.8
     assert long_est.p_long - short_est.p_long > 0.6
-
-
-def test_assistant_text_linear_predictor_converges_and_handles_none() -> None:
-    predictor = AssistantTextLinearPredictor(dim=1024, lr=0.25, l2=1e-4)
-
-    short_turn = _bash_turn(
-        "run",
-        category="bash",
-        assistant_text="Quickly verify exit status with a tiny check.",
-    )
-
-    long_turn = _bash_turn(
-        "run",
-        category="bash",
-        assistant_text="Inspect the full verbose stack trace and dump all failing test logs.",
-    )
-
-    none_turn = _bash_turn("run", category="bash", assistant_text=None)
-
-    assert predictor.predict(none_turn, 500.0) == Estimate(0.0, (), "default", 0)
-    assert predictor.predict(long_turn, 500.0) == Estimate(0.0, (), "default", 0)
-
-    for _ in range(50):
-        predictor.update(short_turn, append_tokens=20, wait_s=0.1)
-        predictor.update(long_turn, append_tokens=3000, wait_s=1.0)
-
-    weights_before = predictor._model.weights.copy()
-    bias_before = predictor._model.bias.copy()
-
-    short_est = predictor.predict(short_turn, 500.0)
-    long_est = predictor.predict(long_turn, 500.0)
-    none_est = predictor.predict(none_turn, 500.0)
-
-    assert np.array_equal(predictor._model.weights, weights_before)
-    assert np.array_equal(predictor._model.bias, bias_before)
-
-    assert short_est.source == "category"
-    assert long_est.source == "category"
-    assert short_est.p_long < 0.2
-    assert long_est.p_long > 0.8
-
-    assert none_est.source == "global"
-    assert none_est.history_n == 100
-    assert 0.0 <= none_est.p_long <= 1.0
-
-    # Updating with assistant_text=None succeeds using bias only without touching feature weights.
-    predictor.update(none_turn, append_tokens=20, wait_s=None)
-    assert predictor._model.n_seen == 101
-    assert np.array_equal(predictor._model.weights, weights_before)

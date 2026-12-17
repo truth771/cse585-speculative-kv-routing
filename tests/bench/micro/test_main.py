@@ -31,7 +31,6 @@ def _context(p_port: int, d_port: int) -> context.Context:
     [
         ("transfer", {"n_tokens": 256, "b": 0, "victims": False}),
         ("transfer", {"n_tokens": 256, "b": 2, "victims": True}),
-        ("decode", {"b": 2, "context_tokens": 64}),
         (
             "interference",
             {
@@ -39,7 +38,6 @@ def _context(p_port: int, d_port: int) -> context.Context:
                 "prefix_tokens": 64,
                 "victim_context_tokens": 64,
                 "append_tokens": 128,
-                "gate_point": True,
                 "fit": False,
             },
         ),
@@ -108,9 +106,9 @@ def test_benchmark_rows_carry_identifiers_and_measurements(name: str, point: dic
         assert all(float(r["p_local_hit_tokens"]) > 0 and int(r["competing_requests"]) >= 0 for r in rows)
 
 
-@pytest.mark.parametrize("env", ["4090", None])
-def test_microbenchmarks_refuse_hosts_without_timing(env: str | None) -> None:
-    args = ["decode", "--dry-run"] + (["--env", env] if env else [])
+@pytest.mark.parametrize("env", ["unknown", None])
+def test_microbenchmarks_refuse_unsupported_overlays(env: str | None) -> None:
+    args = ["prefill", "--dry-run"] + (["--env", env] if env else [])
     with pytest.raises(SystemExit):
         main(args)
 
@@ -119,11 +117,11 @@ def test_dry_run_reports_exclusions_without_workers(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("deploy.launch.allocated_gpus", lambda: [])
-    assert main(["decode", "--env", "runpod", "--dry-run"]) == 0
+    assert main(["interference", "--env", "runpod", "--assume-capacity", "100000", "--dry-run"]) == 0
 
     text = capsys.readouterr().out
     report = json.loads(text[text.index('{\n  "benchmark"') :])
-    assert report["points"] == 15 and report["excluded"] == 2
+    assert report["points"] == 47 and report["excluded"] == 16
 
 
 def test_a_failed_repeat_is_recorded_and_later_repeats_still_run(
@@ -136,10 +134,10 @@ def test_a_failed_repeat_is_recorded_and_later_repeats_still_run(
             raise WorkerError("reset failed")
         return [{"b": point["b"], "repeat": repeat, "index": index}]
 
-    grid, _run, repeats = BENCHMARKS["decode"]
-    monkeypatch.setitem(BENCHMARKS, "decode", (grid, run, repeats))
+    grid, _run, repeats = BENCHMARKS["prefill"]
+    monkeypatch.setitem(BENCHMARKS, "prefill", (grid, run, repeats))
 
-    result = asyncio.run(run_benchmark("decode", cast(Context, None), [{"b": 1}], 2, tmp_path / "rows.csv"))
+    result = asyncio.run(run_benchmark("prefill", cast(Context, None), [{"b": 1}], 2, tmp_path / "rows.csv"))
 
     assert result["errors"] == [{"point": {"b": 1}, "repeat": 0, "error": "WorkerError: reset failed"}]
     with (tmp_path / "rows.csv").open(newline="") as handle:

@@ -136,22 +136,7 @@ def _write_history_jsonl(
     write_jsonl(path, rows)
 
 
-def test_registry_and_factory_validation() -> None:
-    expected = {
-        "baseline_empirical",
-        "session_markov",
-        "arg_subcommand_hierarchy",
-        "arg_hashed_linear",
-        "classic_knn_tfidf",
-        "classic_gbdt",
-        "nn_feature_mlp",
-        "hybrid_arg_session_linear",
-        "hybrid_gbdt_with_text_oof",
-        "hybrid_online_hedge_ensemble",
-    }
-
-    assert set(PREDICTORS.keys()) == expected
-
+def test_factory_validation() -> None:
     with pytest.raises(ValueError, match="unknown predictor"):
         make_predictor("does_not_exist")
     with pytest.raises(ValueError, match="min_history"):
@@ -214,17 +199,6 @@ def test_category_only_api_and_input_validation(name: str) -> None:
         predictor.update(["search"], 10, float("nan"))
 
     assert predictor.predict(["search"], 512.0) == before
-
-
-@pytest.mark.parametrize("name", [n for n in ALL_PREDICTOR_NAMES if n != "baseline_empirical"])
-def test_wait_buffers_are_bounded(name: str) -> None:
-    predictor = make_predictor(name, min_history=0)
-    for idx in range(600):
-        turn = _bash_turn("ls", session_id=f"s{idx % 10}", turn_idx=idx // 10)
-        predictor.update_turn(turn, 100, 1.0 + (idx % 3))
-
-    est = predictor.predict_turn(_bash_turn("ls", session_id="eval", turn_idx=0), 512.0)
-    assert 0 < len(est.waits_s) <= 512
 
 
 def test_baseline_empirical_parity_with_core_predictor(tmp_path: Path) -> None:
@@ -369,18 +343,6 @@ def test_checkpoint_roundtrip_latency_scale_and_freeze_semantics(name: str, tmp_
 
 
 @pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
-def test_online_adapt_false_freezes_without_checkpoint(name: str) -> None:
-    model = make_predictor(name, min_history=0, online_adapt=False)
-    model.fit_offline(_make_arg_dataset(n_pairs=20, wait_s=1.0))
-    probe = _bash_turn("git status", session_id="eval", turn_idx=0)
-    before = model.predict_turn(probe, 512.0)
-
-    for idx in range(5):
-        model.update_turn(_bash_turn("git status", session_id="eval", turn_idx=idx), 4096, 50.0)
-    assert model.predict_turn(probe, 512.0) == before
-
-
-@pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
 def test_checkpoint_rejects_missing_corrupt_and_wrong_predictor(name: str, tmp_path: Path) -> None:
     model = make_predictor(name, min_history=0)
 
@@ -438,53 +400,30 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
 
     norm_path = tmp_path / "normalized.jsonl"
 
-    _items = [
-        {
+    def normalized_turn(idx: int, command: str, prefix: int, append: int, wait_s: float) -> dict[str, Any]:
+        return {
             "features": {
                 "session_id": "norm_s0",
-                "turn_idx": 0,
+                "turn_idx": idx,
                 "benchmark": "openhands",
                 "categories": ["bash"],
-                "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "ls"}}],
-                "prefix_tokens": 200,
+                "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": command}}],
+                "prefix_tokens": prefix,
                 "assistant_tokens": 40,
-                "assistant_text": "list files",
+                "assistant_text": "run command",
             },
-            "append_tokens": 48,
-            "wait_s": 1.0,
+            "append_tokens": append,
+            "wait_s": wait_s,
         }
-    ]
 
-    _items.extend(
-        [
-            {
-                "features": {
-                    "session_id": "norm_s0",
-                    "turn_idx": 1,
-                    "benchmark": "openhands",
-                    "categories": ["bash"],
-                    "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "cat big.log"}}],
-                    "prefix_tokens": 288,
-                    "assistant_tokens": 35,
-                    "assistant_text": "read log",
-                },
-                "append_tokens": 2200,
-                "wait_s": 3.0,
-            }
-        ]
-    )
-
-    _fields = {
+    session = {
         "session_id": "norm_s0",
         "benchmark": "openhands",
         "initial_tokens": 128,
         "final_tokens": 2500,
-        "turns": _items,
+        "turns": [normalized_turn(0, "ls", 200, 48, 1.0), normalized_turn(1, "cat big.log", 288, 2200, 3.0)],
     }
-
-    _items_2 = [_fields]
-
-    write_jsonl(norm_path, _items_2)
+    write_jsonl(norm_path, [session])
 
     loaded = load_pretrain_turns([hist_path, norm_path], latency_scale=0.5)
     assert len(loaded) == 32

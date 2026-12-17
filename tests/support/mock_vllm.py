@@ -290,7 +290,8 @@ def create_app(state: MockState) -> FastAPI:
                 f'vllm:num_requests_running{{engine="0"}} {state.running}',
                 'vllm:num_requests_waiting{engine="0"} 0',
                 'vllm:num_preemptions_total{engine="0"} 0',
-                f'vllm:nixl_bytes_transferred_sum{{engine="0"}} {state.sources["external_kv_transfer"] * MOCK_KV_BYTES}',
+                'vllm:nixl_bytes_transferred_sum{engine="0"} '
+                f"{state.sources['external_kv_transfer'] * MOCK_KV_BYTES}",
                 f'vllm:nixl_xfer_time_seconds_sum{{engine="0"}} {state.sources["external_kv_transfer"] * 1e-6}',
             ]
         )

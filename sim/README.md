@@ -41,7 +41,7 @@ A layout is the set of workers under `deployments.pd.instances`: `kv_role: kv_pr
 --set deployments.pd.instances.D3.serve_args.scheduling-policy=priority
 ```
 
-The simulator rejects configurations that use features it does not model, such as decode-to-prefill KV handles, admission control or background decodes.
+The simulator rejects configurations that use features it does not model, such as decode-to-prefill KV handles.
 
 Like the live proxy, the simulator puts each new session on the decoder and prefill worker holding the least open context. That depends on when sessions grow, so two policies on the same sessions place some of them differently, which adds noise to their paired comparison. To pair a run with an earlier one on the same placement, set `sim.placement_from` to the earlier run's directory:
 

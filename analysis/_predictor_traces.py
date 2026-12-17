@@ -37,68 +37,8 @@ class ReplaySettings:
     filler_corpus: Path | None = config.resolve_path(_REPLAY_CONFIG["filler_corpus"])
     filler_seed: int = _REPLAY_CONFIG["filler_seed"]
 
-    def resource_paths(self) -> tuple[Path, ...]:
-        """Return the input files used by the replay planner.
-
-        Returns:
-            The filler corpus.
-        """
-        if self.filler_corpus is None:
-            return ()
-        return (self.filler_corpus,)
-
 
 DEFAULT_REPLAY_SETTINGS = ReplaySettings()
-
-
-def validate_output_paths(outputs: list[Path], inputs: list[Path]) -> None:
-    """Reject file outputs that would overwrite inputs or interfere with one another.
-
-    Check resolved paths even if their targets do not exist. Check file identity
-    for existing paths as well, since resolution does not detect hard links.
-    Recheck pending outputs when a peer is created: some aliases, such as case
-    variants on a case-insensitive filesystem, only become detectable then.
-
-    Args:
-        outputs: Files the command will write.
-        inputs: Files the command must preserve.
-
-    Raises:
-        ValueError: If an output is a directory or conflicts with another path.
-    """
-    protected = [(path, path.resolve(), _file_identity(path)) for path in inputs]
-    for output in outputs:
-        resolved = output.resolve()
-        identity = _file_identity(output)
-        if output.is_dir():
-            raise ValueError(f"output path {output} is a directory")
-
-        for path, target, file_identity in protected:
-            if (
-                resolved == target
-                or resolved in target.parents
-                or target in resolved.parents
-                or (identity is not None and identity == file_identity)
-            ):
-                raise ValueError(f"output path {output} conflicts with {path}")
-
-        protected.append((output, resolved, identity))
-
-
-def _file_identity(path: Path) -> tuple[int, int] | None:
-    """Compute the file identity.
-
-    Args:
-        path: Path whose stat is read.
-
-    Returns:
-        The stat st dev and the stat st ino, or nothing when it is absent.
-    """
-    try:
-        stat = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    return stat.st_dev, stat.st_ino
 
 
 class TokenizerIdentity(TypedDict):

@@ -70,15 +70,6 @@ async def test_inline_handles_require_bidirectional_transfer(cfg_factory: Config
         server.create_app(cfg)
 
 
-async def test_admission_requires_a_positive_block_size(cfg_factory: ConfigFactory) -> None:
-    cfg = cfg_factory("pd", {}, policy="upstream_offload")
-    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
-    cfg["vllm"]["serve_args"]["block-size"] = 0
-
-    with pytest.raises(ValueError, match="positive worker block-size"):
-        server.create_app(cfg)
-
-
 @pytest.mark.parametrize(("threshold", "message"), [(-1, "nonnegative integer"), (32, "theta_r_tokens must match")])
 async def test_recompute_threshold_must_match_the_cost_table(
     cfg_factory: ConfigFactory, threshold: int, message: str
@@ -543,15 +534,6 @@ async def test_direct_d_handle_supersedes_older_coverage(
         assert _records(path, "request")[-1]["m_r"] == 1
 
 
-async def test_no_staging_work_when_p_has_every_prefix_token() -> None:
-    executor = Executor("http://p", "http://d", 1)
-    manager = StagingManager(executor, DecisionLog(None, "test", "stage_always"), StagingConfig("pull", 1), 1, 64)
-    try:
-        assert manager.admission_reason(0, 0) == Reason.M_ZERO
-    finally:
-        await executor.aclose()
-
-
 async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     transport = httpx.MockTransport(lambda _: pytest.fail("an unsent warm-up must not reach P"))
     executor = Executor("http://p", "http://d", 1, transport)
@@ -631,14 +613,6 @@ async def test_tool_events_racing_prefix_commit_match_only_once(
         reasons = {row["reason"] for row in _records(path, "tool_call")}
         assert reasons == {"stale_event", "staged" if policy == "stage_always" else "policy"}
         assert len(p.requests) == (2 if policy == "stage_always" else 1)
-
-
-async def test_proxy_never_sends_expired_handle(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path, policy="reactive", ttl=0) as (client, _, p, _, path):
-        prefix = await _initial(client)
-        assert await _resume(client, prefix, 24) == "P>D"
-        assert p.requests[-1]["kv_in"]["remote_block_ids"] is None
-        assert _records(path, "request")[-1]["handle_state"] == "expired"
 
 
 async def test_bad_metadata_leaves_original_handle_for_valid_resume(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

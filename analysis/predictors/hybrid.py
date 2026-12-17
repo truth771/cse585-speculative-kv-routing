@@ -43,7 +43,6 @@ from proxy.predictor import Estimate, Source
 _WAIT_WINDOW = 512
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 _WORD_RE = re.compile(r"[a-z0-9_]+")
-_REF_THRESHOLDS: tuple[float, float, float] = (512.0, 1024.0, 2048.0)
 
 __all__ = [
     "ArgSessionLinearPredictor",

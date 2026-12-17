@@ -28,19 +28,6 @@ _REQUIREMENT = "predictor_requirement_tracelab.csv"
 _REQUIREMENT_FIGURE = "F-M6_predictor_requirement.png"
 
 
-def report_paths(out: Path) -> tuple[Path, ...]:
-    """Return all file paths the report writer will replace.
-
-    Args:
-        out: Report directory.
-
-    Returns:
-        File destinations, without creating them.
-    """
-    names = (_RESUMES, _SUMMARY, _WORKLOAD, _WIN_REGION, _POLICY_GAPS, _REQUIREMENT, _REQUIREMENT_FIGURE)
-    return tuple(out / name for name in names)
-
-
 def _wait_plot_end_s(reactive: pd.DataFrame, prediction_s: float) -> float:
     # Keep far-future predictions from stretching the figures beyond the workload.
     # TraceLab waits come from datetime differences and bound the display only.

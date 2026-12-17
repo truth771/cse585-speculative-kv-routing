@@ -1,13 +1,9 @@
-"""Per-run and cross-run plots (PNG).
+"""Per-run plots (PNG).
 
     new_tokens_vs_trace.png   CDF of replayed new_tokens on resume requests vs
                               the trace's tool-output lengths
     resume_ttft_cdf.png       CDF of resume TTFT
     tpot_cdf.png              CDF of per-request TPOT
-
-Usage:
-    python -m analysis.plots RUN_DIR                      # writes RUN_DIR/analysis/*.png
-    python -m analysis.plots RUN_A RUN_B --compare -o DIR  # one CDF per metric, one line per run
 
 Style follows the dataviz reference palette: categorical blue then orange
 (validated), thin 2px lines, hairline grid, legend only for two or more
@@ -16,8 +12,6 @@ series plus a direct label at each line's median.
 
 from __future__ import annotations
 
-import argparse
-import sys
 from pathlib import Path
 
 import matplotlib
@@ -27,7 +21,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from analysis.metrics import RESUME_KINDS, load_requests, run_config, run_policy  # noqa: E402
+from analysis.metrics import RESUME_KINDS, load_requests  # noqa: E402
 
 # Fixed categorical order, never cycled. Slots 5 and 6 extend the validated
 # set for the six routing policies; three slots sit below 3:1 contrast on the
@@ -201,74 +195,3 @@ def plot_run(run_dir: Path) -> list[Path]:
     )
     made += [p] if p else []
     return made
-
-
-def plot_compare(run_dirs: list[Path], out_dir: Path) -> list[Path]:
-    """Write latency CDFs that compare successful requests across runs.
-
-    Args:
-        run_dirs: Run dirs walked one rd at a time.
-        out_dir: Filesystem path of the out directory.
-
-    Returns:
-        The made.
-    """
-    runs = []
-    for rd in run_dirs:
-        label = run_policy(run_config(rd)) or Path(rd).name
-        runs.append((label, load_requests(rd)))
-    made: list[Path] = []
-
-    resume = [
-        (lbl, df[df["ok"] & df["request_kind"].isin(RESUME_KINDS)]["resume_ttft_s"].to_numpy())
-        for lbl, df in runs
-        if not df.empty
-    ]
-
-    tpot = [(lbl, df[df["ok"]]["tpot_s"].to_numpy() * 1000) for lbl, df in runs if not df.empty]
-
-    _group = (
-        (resume, "Resume TTFT by run", "Seconds (log scale)", "compare_resume_ttft.png", True),
-        (tpot, "TPOT by run", "Milliseconds", "compare_tpot.png", False),
-    )
-
-    for series, title, xlabel, name, logx in _group:
-        p = plot_cdfs(series, title, xlabel, out_dir / name, logx=logx)
-        made += [p] if p else []
-    return made
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Run the requested plot mode and print the generated paths.
-
-    Args:
-        argv: Command-line arguments passed to parse arguments.
-
-    Returns:
-        Zero.
-    """
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-
-    ap.add_argument("run_dirs", nargs="+")
-
-    ap.add_argument("--compare", action="store_true")
-
-    ap.add_argument("-o", "--out-dir", default=None)
-
-    args = ap.parse_args(argv)
-
-    if args.compare:
-        out = Path(args.out_dir or "runs/compare")
-
-        for p in plot_compare([Path(r) for r in args.run_dirs], out):
-            print(p)
-    else:
-        for rd in args.run_dirs:
-            for p in plot_run(Path(rd)):
-                print(p)
-
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -9,7 +9,7 @@ This plan defines the Vidur-based simulator. It replays the same sessions as a l
 - **Same outputs.** A simulated run writes `requests.jsonl`, `sessions.jsonl`, `proxy.jsonl`, `metrics/`, `replay_summary.json`, `run_meta.json` and `run_status.json`. `analysis.metrics` and `analysis.compare` read them unchanged.
 - **Engine behavior that decides staging.** Prefix caching with LRU eviction on every worker, chunked prefill under a token budget, priority scheduling, recompute preemption, warm-up cancellation, NIXL-style KV export and import, and per-link transfer queues.
 - **Cached-token reporting.** Every request reports its local prefix-cache hit as cached tokens. For requests that import KV, live vLLM reports a much smaller per-request value, although its prefix-cache counters and transfer bytes show the same local reuse. The resume prefix hit ratio is therefore comparable with live runs only for routes without a transfer.
-- **Not modeled.** Decode-to-prefill handles (`bidirectional_kv_xfer`), pipeline parallelism, expert parallelism, admission control, decode slowdown during transfers, background decodes, and load checkpoints. The simulator rejects configurations that enable the first three.
+- **Not modeled.** Decode-to-prefill handles (`bidirectional_kv_xfer`), pipeline parallelism, expert parallelism and decode slowdown during transfers. The simulator rejects configurations that enable the first three.
 
 ## Components
 
@@ -26,7 +26,7 @@ flowchart LR
         CFG[config.py] --> RUN[run.py]
         RS[replay.py] -->|completions and tool events| SP[proxy.py]
         SP -->|token times| RS
-        RS --> LOG[runlog.py]
+        RS --> LOG[RunLog in run.py]
         SP --> LOG
         RUN --> RS
         RUN --> SP
@@ -58,8 +58,7 @@ flowchart LR
 | `sim/config.py` | Translates the project configuration and calibration into engine settings, and rejects unsupported options | Read by `run.py` |
 | `sim/proxy.py` | Session state, route execution, staging admission and settlement, decode load, decision log records | Calls the cluster and the project's policies |
 | `sim/replay.py` | Session arrivals, the in-flight cap, request sequencing, tool waits and request and session rows | Sends completions and tool events to the proxy |
-| `sim/runlog.py` | Run directory files and worker gauge samples | Written by the proxy, replayer and runner |
-| `sim/run.py` | The command line, run identity, and the summary step | Builds and runs everything |
+| `sim/run.py` | The command line, run identity, run directory files and worker gauge samples (`RunLog`), and the summary step | Builds and runs everything |
 
 ## Engine model
 

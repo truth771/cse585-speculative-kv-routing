@@ -73,17 +73,6 @@ def test_prefix_hit_leaves_the_last_prompt_token_to_compute():
     assert kv.prefix_hit_tokens("other", 100) == 0
 
 
-def test_release_caches_only_full_computed_blocks_and_usage_counts_held_blocks():
-    kv = KvCacheManager(10, 16)
-    assert kv.allocate(1, 40)
-    assert kv.usage == pytest.approx(0.3)
-
-    kv.release(1, "s", 40)
-    assert kv.num_cached_blocks == 2
-    assert kv.num_empty_blocks == 8
-    assert kv.usage == 0
-
-
 def test_allocation_evicts_the_least_recently_released_prefix_first():
     kv = KvCacheManager(6, 16)
     for request_id, key in ((1, "old"), (2, "new")):
@@ -177,15 +166,6 @@ def test_memory_pressure_preempts_the_last_admitted_request_which_resumes_from_i
     assert sim.cluster.replicas["W"].kv.num_held_blocks == 0
 
 
-def test_priority_policy_preempts_the_lowest_priority_request():
-    config = ClusterConfig(MODEL, (replica(blocks=6, budget=512, policy=SchedulingPolicy.PRIORITY),))
-    low = Request(cache_key="l", prompt_tokens=47, max_tokens=20, priority=1)
-    high = Request(cache_key="h", prompt_tokens=47, max_tokens=20, priority=0)
-    simulate(config, (0.0, "W", low), (0.0, "W", high))
-
-    assert low.num_preemptions >= 1 and high.num_preemptions == 0
-
-
 def test_abort_mid_iteration_keeps_the_computed_prefix_cached():
     config = ClusterConfig(MODEL, (replica(budget=64),))
     request = Request(cache_key="s", prompt_tokens=200, max_tokens=1)
@@ -204,21 +184,6 @@ def test_abort_mid_iteration_keeps_the_computed_prefix_cached():
     assert scheduler.kv.cached_tokens("s") == 128
     assert not scheduler.kv.holds(request.id)
     assert request.token_times == []
-
-
-def test_abort_before_arrival_drops_the_request():
-    config = ClusterConfig(MODEL, (replica(budget=64),))
-    request = Request(cache_key="s", prompt_tokens=200, max_tokens=1)
-    sim = Simulator(Cluster(config), Recorder(), time_limit=math.inf)
-    sim.add_events([RequestArrivalEvent(1.0, "W", request)])
-
-    scheduler = sim.cluster.replicas["W"]
-    scheduler.abort(request, 0.5)
-    sim.run()
-
-    assert request.state == RequestState.ABORTED
-    assert request.num_computed_tokens == 0
-    assert scheduler.kv.cached_tokens("s") == 0
 
 
 # Disaggregated prefill
@@ -341,38 +306,6 @@ def test_tensor_parallel_group_splits_work_and_adds_two_allreduces_per_layer():
     )
 
 
-def test_experts_count_active_flops_and_touched_weights():
-    moe = ModelConfig(
-        parameters=30_000,
-        layers=2,
-        query_heads=4,
-        kv_heads=2,
-        head_dim=8,
-        expert_parameters=24_000,
-        experts=8,
-        active_experts=2,
-    )
-
-    assert moe.active_parameters == 6_000 + 24_000 * 2 / 8
-    assert moe.weight_bytes_read(1) == pytest.approx(2 * (6_000 + 24_000 * 2 / 8))
-    assert moe.weight_bytes_read(1000) == pytest.approx(2 * 30_000)
-
-
-def test_attention_runs_at_its_own_peak():
-    model = ModelConfig(parameters=1_000_000, layers=2, query_heads=4, kv_heads=2, head_dim=8)
-    timing = RooflineConfig(2e12, 1e30, 1.0, 0.0, attention_flops_per_s=1e12)
-    request = Request(cache_key="s", prompt_tokens=200, max_tokens=1)
-    batch = Batch("W", [BatchItem(request, 100, 50)], 0.0)
-    expected = 2 * 1_000_000 * 100 / 2e12 + model.attention_flops_per_pair * 100 * (50 + 50) / 1e12
-
-    assert RooflineExecutionTimePredictor(model, timing).batch_time_s(batch) == pytest.approx(expected)
-
-
 def test_tensor_parallelism_requires_an_allreduce_rate():
     with pytest.raises(ValueError, match="allreduce_bytes_per_s"):
         RooflineConfig(312e12, 2e12, 0.6, 0.002, tensor_parallel=2)
-
-
-def test_config_rejects_links_to_unknown_workers():
-    with pytest.raises(ValueError, match="unknown workers"):
-        ClusterConfig(MODEL, (replica("P"),), (LinkConfig("P", "D", 0.0, 1.0),))

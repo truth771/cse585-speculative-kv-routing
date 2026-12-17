@@ -26,8 +26,7 @@ from analysis.metrics import summarize_run
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from sim.config import build_settings, load_run_config
-from sim.run import simulate
-from sim.runlog import write_json
+from sim.run import simulate, write_json
 
 TARGETS = (("resume_ttft_s", "p50"), ("resume_ttft_s", "mean"), ("tpot_s", "p50"), ("tpot_s", "mean"))
 

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -11,9 +9,7 @@ from analysis.predictors.base import LabeledTurn, TurnFeatures
 from analysis.predictors.hybrid import (
     ArgSessionLinearPredictor,
     GbdtTextStackPredictor,
-    LinearSessionBayesPredictor,
     OnlineHedgeEnsemblePredictor,
-    PretrainedHashedLinearPredictor,
 )
 
 
@@ -137,39 +133,6 @@ def test_arg_session_linear_learns_args_assistant_text_and_session_causality() -
     assert ambiguous.session_id not in sess_pred._sessions
 
 
-def test_linear_session_bayes_consistency_gating_and_non_mutation() -> None:
-    consistent = LinearSessionBayesPredictor(dim=1024, lr=0.2, max_sessions=3)
-    oscillating = LinearSessionBayesPredictor(dim=1024, lr=0.2, max_sessions=3)
-
-    # Feed 10 sessions with identical commands: consistent stays constant, oscillating flips.
-    for s_idx in range(10):
-        c_sid = f"c-{s_idx}"
-        o_sid = f"o-{s_idx}"
-        is_long = s_idx % 2 == 0
-        for t_idx in range(4):
-            c_len = 2500 if is_long else 30
-            o_len = 2500 if (t_idx % 2 == 0) else 30
-
-            consistent.update(_bash_turn("cat file.txt", session_id=c_sid, turn_idx=t_idx), c_len, 0.5)
-            oscillating.update(_bash_turn("cat file.txt", session_id=o_sid, turn_idx=t_idx), o_len, 0.5)
-
-    # Seed one long turn in a fresh eval session for both predictors.
-    eval_turn_0 = _bash_turn("cat file.txt", session_id="eval-s", turn_idx=0)
-    consistent.update(eval_turn_0, 3000, 1.0)
-    oscillating.update(eval_turn_0, 3000, 1.0)
-
-    eval_turn_1 = _bash_turn("cat file.txt", session_id="eval-s", turn_idx=1)
-    w_before = consistent._linear._model.weights.copy()
-    sess_order_before = list(consistent._sessions.keys())
-
-    p_cons = consistent.predict(eval_turn_1, 1024.0).p_long
-    p_osc = oscillating.predict(eval_turn_1, 1024.0).p_long
-
-    assert np.array_equal(consistent._linear._model.weights, w_before)
-    assert list(consistent._sessions.keys()) == sess_order_before
-    assert p_cons > p_osc
-
-
 def test_gbdt_text_stack_cold_start_refit_and_offline_oof() -> None:
     stack = GbdtTextStackPredictor(n_trees=15, max_depth=3, lr=0.15, seed=17)
     short_probe = _bash_turn("ls -la src/ | head -n 5", session_id="eval", turn_idx=0)
@@ -211,80 +174,6 @@ def test_gbdt_text_stack_cold_start_refit_and_offline_oof() -> None:
     assert offline_stack.predict(long_probe, 512.0).p_long > 0.75
 
 
-def test_pretrained_hashed_linear_save_load_zeroshot_and_adapt(tmp_path: Path) -> None:
-    pre = PretrainedHashedLinearPredictor(dim=1024, lr=0.25, online_adapt=True)
-    assert pre.family == "pretrain"
-    assert pre.name == "hybrid_pretrained_hashed_linear"
-
-    pretrain_turns = _arg_signal_corpus(n_rounds=30, seed=3)
-    pre.fit_pretrain(pretrain_turns, epochs=2)
-
-    ckpt = tmp_path / "hashed_pretrain.npz"
-    pre.save(ckpt)
-    assert ckpt.exists()
-
-    with np.load(ckpt, allow_pickle=False) as archive:
-        for key in ("weights", "bias", "dim", "lr", "l2"):
-            assert key in archive.files
-
-    loaded = PretrainedHashedLinearPredictor(checkpoint_path=ckpt, online_adapt=True)
-    probe_ls = _bash_turn(
-        "ls -la src/ | head -n 5",
-        session_id="eval",
-        turn_idx=0,
-        assistant_text="Run a brief directory check.",
-    )
-
-    probe_pytest = _bash_turn(
-        "pytest tests/ -vv --full-trace",
-        session_id="eval",
-        turn_idx=1,
-        assistant_text="Inspect the full verbose test suite trace and logs.",
-    )
-
-    for probe in (probe_ls, probe_pytest):
-        for thr in (128.0, 512.0, 2048.0):
-            assert loaded.predict(probe, thr).p_long == pytest.approx(pre.predict(probe, thr).p_long)
-    assert loaded.predict(probe_ls, 512.0).p_long < 0.25
-    assert loaded.predict(probe_pytest, 512.0).p_long > 0.75
-
-    # Zero-shot clone freezes weights and ignores label flip during fit_offline and update.
-    frozen = loaded.clone_fresh(online_adapt=False)
-    frozen_w = frozen._model.weights.copy()
-    frozen_b = frozen._model.bias.copy()
-    p_before = frozen.predict(probe_ls, 512.0).p_long
-
-    flipped_target = [LabeledTurn(probe_ls, 4096, 1.5) for _ in range(25)]
-    frozen.fit_offline(flipped_target[:5])
-    for labeled in flipped_target:
-        frozen.update(labeled.features, labeled.append_tokens, labeled.wait_s)
-
-    assert np.array_equal(frozen._model.weights, frozen_w)
-    assert np.array_equal(frozen._model.bias, frozen_b)
-    assert frozen.predict(probe_ls, 512.0).p_long == p_before
-    assert len(frozen.predict(probe_ls, 512.0).waits_s) == 25
-
-    # Online-adapt clone recalibrates rapidly on flipped target distribution.
-    adaptive = loaded.clone_fresh(online_adapt=True)
-    assert float(adaptive._model.acc_w[0, 0]) == pytest.approx(0.25)
-    assert float(adaptive._model.acc_b[0]) == pytest.approx(0.05)
-
-    for labeled in flipped_target:
-        adaptive.update(labeled.features, labeled.append_tokens, labeled.wait_s)
-    assert adaptive.predict(probe_ls, 512.0).p_long > p_before + 0.4
-
-    # Reset restores exact pretrained predictions and clears target waits.
-    adaptive.reset_to_pretrained()
-    reset_est = adaptive.predict(probe_ls, 512.0)
-    assert reset_est.p_long == pytest.approx(p_before)
-    assert reset_est.waits_s == ()
-
-    # Without pretrained weights, fit_offline trains from scratch.
-    scratch = PretrainedHashedLinearPredictor(dim=1024, lr=0.25)
-    scratch.fit_offline(pretrain_turns)
-    assert scratch.predict(probe_ls, 512.0).p_long < scratch.predict(probe_pytest, 512.0).p_long
-
-
 def test_online_hedge_ensemble_shifts_weight_toward_dominant_expert() -> None:
     # Build a synthetic stream where tool args are identical and session persistence dominates.
     hedge = OnlineHedgeEnsemblePredictor(eta=0.25, min_weight=0.02, ref_threshold=1024.0)
@@ -324,18 +213,3 @@ def test_online_hedge_ensemble_shifts_weight_toward_dominant_expert() -> None:
     assert sum(arg_weights.values()) == pytest.approx(1.0)
     assert arg_experts_sum > 0.5
     assert arg_weights["session_markov"] < 0.15
-
-
-def test_online_hedge_ensemble_fit_offline_calibrates_weights() -> None:
-    corpus = _arg_signal_corpus(n_rounds=75, seed=21)
-    hedge = OnlineHedgeEnsemblePredictor(eta=0.2, min_weight=0.02, ref_threshold=1024.0)
-    hedge.fit_offline(corpus)
-
-    weights = hedge.expert_weights
-    assert sum(weights.values()) == pytest.approx(1.0)
-    assert weights["session_markov"] < 0.25
-
-    short_probe = _bash_turn("ls -la src/ | head -n 5", session_id="eval", turn_idx=0)
-    long_probe = _bash_turn("pytest tests/ -vv --full-trace", session_id="eval", turn_idx=1)
-    assert hedge.predict(short_probe, 1024.0).p_long < 0.25
-    assert hedge.predict(long_probe, 1024.0).p_long > 0.75

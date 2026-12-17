@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from deploy.workers import reset_succeeded
 
 
-def test_empty_and_successful_reset_bodies_count_as_success() -> None:
-    assert reset_succeeded(httpx.Response(200, content=b"")) is True
-    assert reset_succeeded(httpx.Response(200, json={"success": True})) is True
-    assert reset_succeeded(httpx.Response(200, json={})) is True
-
-
-def test_invalid_or_unsuccessful_reset_bodies_do_not_count_as_success() -> None:
-    assert reset_succeeded(httpx.Response(200, json={"success": False})) is False
-    assert reset_succeeded(httpx.Response(200, text="not-json")) is False
-    assert reset_succeeded(httpx.Response(200, json=["ok"])) is False
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (httpx.Response(200, content=b""), True),
+        (httpx.Response(200, json={"success": True}), True),
+        (httpx.Response(200, json={}), True),
+        (httpx.Response(200, json={"success": False}), False),
+        (httpx.Response(200, text="not-json"), False),
+        (httpx.Response(200, json=["ok"]), False),
+    ],
+)
+def test_only_empty_or_successful_reset_bodies_count_as_success(response: httpx.Response, expected: bool) -> None:
+    assert reset_succeeded(response) is expected

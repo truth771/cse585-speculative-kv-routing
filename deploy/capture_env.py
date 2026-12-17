@@ -202,7 +202,7 @@ def capture(run_dir: Path | None = None, env_name: str | None = None) -> dict[st
     info["cuda_driver_version"] = _cuda_driver_version()
     info["gpus"] = _gpus()
     info["host"] = _host_facts()
-    if env_name in {"vastai", "vastai-2gpu"}:
+    if env_name == "vastai":
         info["vastai_instance_id"] = os.environ.get("CONTAINER_ID") or None
         info["vastai_offer_id"] = os.environ.get("BENCH_VAST_OFFER_ID") or None
     if run_dir is not None:

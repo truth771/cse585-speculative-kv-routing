@@ -1,3 +1,3 @@
-"""Verify statistical and argument-aware predictor designs."""
+"""Check the offline predictor lab: predictor families and the benchmark harness."""
 
 from __future__ import annotations

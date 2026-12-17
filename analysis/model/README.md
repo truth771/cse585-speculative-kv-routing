@@ -57,10 +57,8 @@ uv run python -m analysis.model.gap --tracelab runs/model/syfi_coding_trace.json
 Both commands accept `--output-dir PATH` for reports, which default to
 `runs/model/`. `thresholds --tracelab` also writes the routing YAML.
 
-Each command finishes rendering before it replaces any output. Use separate
-output directories to keep multiple runs. Replacement is atomic per file, not
-across the whole report set. `thresholds_run.json` and `gap_run.json` record
-the input digest, model and code revisions, settings, and report hashes.
+Reports overwrite files of the same name, so use separate output directories to
+keep multiple runs. The routing YAML is replaced in one step.
 
 Use `gap --prediction-s SECONDS` to set the nonnegative launch delay
 (default `0`). `--stage-mode {pull,recompute}` changes warm-ups, not

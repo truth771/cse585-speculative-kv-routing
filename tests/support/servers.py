@@ -17,6 +17,8 @@ def free_port() -> int:
 
 
 class ServerThread:
+    """Run an ASGI app with uvicorn on a background thread for the duration of a ``with`` block."""
+
     def __init__(self, app: Any, port: int):
         self.port = port
         self.url = f"http://127.0.0.1:{port}"

@@ -85,11 +85,6 @@ class Layout:
         """GPUs the layout occupies."""
         return self.n_p * self.tp_p + self.n_d * self.tp_d
 
-    @property
-    def is_reference(self) -> bool:
-        """Whether this is the validated live layout."""
-        return self.model is None
-
 
 @dataclass(frozen=True)
 class Variant:
@@ -119,7 +114,6 @@ class Study:
 
     reference_config: Path
     reference_calibration: Path
-    reference_capacity: int
     gpus: dict[str, Gpu]
     layouts: dict[str, Layout]
     seeds: tuple[int, ...]
@@ -330,7 +324,6 @@ def load_study(path: Path = STUDY_FILE) -> Study:
     _fields = {
         "reference_config": REPO_ROOT / ref["config"],
         "reference_calibration": REPO_ROOT / ref["calibration"],
-        "reference_capacity": cap,
         "gpus": gpus,
         "layouts": layouts,
         "seeds": tuple(sweep["seeds"]),

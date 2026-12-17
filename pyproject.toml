@@ -49,8 +49,8 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-# Archived outputs and the vendored proxy are not maintained here.
-extend-exclude = ["results", "proxy/upstream"]
+# Archived outputs are not maintained here.
+extend-exclude = ["results"]
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -63,11 +63,8 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 # Test names state what they check; fixtures are not documented per argument.
-"tests/**" = ["D103"]
+# Scenario tests and the mock vLLM worker read top to bottom, so length and branch limits do not apply.
+"tests/**" = ["D103", "C901", "PLR0915"]
 
 [tool.ty.environment]
 python = ".venv"
-
-[tool.ty.src]
-# Parity tests verify this upstream reference byte-for-byte; it is not maintained here.
-exclude = ["proxy/upstream/disagg_proxy_multiturn.py"]

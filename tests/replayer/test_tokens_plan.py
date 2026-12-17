@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,9 +14,6 @@ from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
 from tests.support.config import FIXTURES, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import Observation, Session, load_sessions, write_sessions
-
-# SHA-256 of the pinned Qwen3 chat template that the replayed traces were rendered with.
-QWEN3_CHAT_TEMPLATE_SHA256 = "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
 
 
 @pytest.fixture(scope="module")
@@ -98,24 +94,17 @@ def test_textless_session_uses_recorded_lengths_and_no_special_tokens(
     initial = tok.initial_prompt_ids(s)
     assert len(initial) == s.initial_len_tokens
 
-    specials = tok.special_ids()
+    specials = set(tok.hf.all_special_ids)
     seg = tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1))
     pieces = tok.segment_pieces(s.turns[1].observations)
     wrapper = sum(len(tok.encode(p)) for p in pieces)
     assert len(seg) == 2000 + wrapper
 
-    filler = [t for t in seg if t not in specials]
-    assert len(filler) == len(seg) - sum(1 for t in seg if t in specials)
     # Filler itself never contains special tokens: only the wrapper's do.
     n_special_in_wrapper = sum(1 for p in pieces for t in tok.encode(p) if t in specials)
     assert sum(1 for t in seg if t in specials) == n_special_in_wrapper
     # Deterministic per key.
     assert tok.observation_segment_ids(s.turns[1].observations, (s.session_id, 1)) == seg
-
-
-def test_count_assistant_tokens_excludes_end_of_turn(tok: ChatTokenizer) -> None:
-    body = tok.count_assistant_tokens("Hello there.")
-    assert body == len(tok.encode("Hello there."))
 
 
 def test_plan_truncates_to_budget_and_drops_impossible(tok: ChatTokenizer, sessions: dict[str, Session]) -> None:
@@ -158,13 +147,6 @@ def _qwen3_render(tok: ChatTokenizer, messages: list[dict[str, str]]) -> list[in
     )
     assert isinstance(rendered, str)
     return tok.encode(rendered)
-
-
-@pytest.mark.tokenizer
-def test_qwen3_template_hash_pinned(qwen3_tokenizer: ChatTokenizer) -> None:
-    template = qwen3_tokenizer.hf.chat_template
-    assert isinstance(template, str)
-    assert sha256(template.encode()).hexdigest() == QWEN3_CHAT_TEMPLATE_SHA256
 
 
 @pytest.mark.tokenizer
@@ -217,12 +199,6 @@ def test_qwen3_format_error_drift(qwen3_tokenizer: ChatTokenizer, qwen3_session:
 
     assert len(replayed_ids) - len(live) == len(wrapper)
     assert live[-len(segment) :] == segment
-
-
-@pytest.mark.tokenizer
-def test_qwen3_count_assistant_tokens_excludes_end_of_turn(qwen3_tokenizer: ChatTokenizer) -> None:
-    tok = qwen3_tokenizer
-    assert tok.count_assistant_tokens("Hello there.") == len(tok.encode("Hello there."))
 
 
 @pytest.mark.parametrize(

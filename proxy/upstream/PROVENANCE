@@ -1,6 +1,0 @@
-Source: https://raw.githubusercontent.com/vllm-project/vllm/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py
-Tag: v0.34.0
-Commit: 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
-Retrieved (UTC): 2026-12-04
-SHA-256: d6c1459bd706e9d68c7bd36e53e3b5b11345413db31c8b4d2d5c27532d469c34
-License: Apache-2.0 (LICENSE from the same commit)

@@ -12,8 +12,6 @@ import itertools
 import math
 from typing import Any
 
-import numpy as np
-
 K = 1024
 CONTEXT_LIMIT = 40960
 MAX_PROMPT = 39 * K
@@ -21,39 +19,23 @@ MAX_PROMPT = 39 * K
 DEFAULT_REPEATS = 5
 TRANSFER_REPEATS = 10
 VICTIM_MAX_TOKENS = (768, 1536)
-DECODE_MAX_TOKENS = 256
 SEED_GEN = 64
 
 
-def decode_grid() -> list[dict[str, Any]]:
-    """Return decode points: b streams at context c.
-
-    Returns:
-        The computed result.
-    """
-    return [{"b": b, "context_tokens": c} for b in (1, 4, 16, 32, 64) for c in (2 * K, 8 * K, 32 * K)]
-
-
-def interference_grid(gate_points_only: bool = False) -> list[dict[str, Any]]:
-    """Return the long-append sweep (with the interference-gate points flagged) and the mixed-fit points.
-
-    Args:
-        gate_points_only: Gate points only.
+def interference_grid() -> list[dict[str, Any]]:
+    """Return the long-append sweep and the mixed-fit points.
 
     Returns:
         The computed result.
     """
     points = []
     for b, a in itertools.product((0, 4, 16, 32, 64), (64, 256, K, 4 * K, 8 * K, 16 * K, 32 * K)):
-        gate_point = b == 16 and a in (8 * K, 16 * K)
-
         points.append(
             {
                 "b": b,
                 "prefix_tokens": K,
                 "victim_context_tokens": 4 * K,
                 "append_tokens": a,
-                "gate_point": gate_point,
                 "fit": False,
             }
         )
@@ -61,10 +43,9 @@ def interference_grid(gate_points_only: bool = False) -> list[dict[str, Any]]:
     for x in (2 * K, 8 * K, 32 * K):
         for a in (64, 256, K, 2048 - 1):
             point = {"b": 1, "prefix_tokens": x, "victim_context_tokens": x, "append_tokens": a}
-            point["gate_point"] = False
             point["fit"] = True
             points.append(point)
-    return [p for p in points if p["gate_point"]] if gate_points_only else points
+    return points
 
 
 def prefill_grid() -> list[dict[str, Any]]:
@@ -132,15 +113,6 @@ def resume_grid(retention: bool = False) -> list[dict[str, Any]]:
     return [p for p in points if resume_context(p) + int(p["append_tokens"]) <= MAX_PROMPT]
 
 
-def queue_grid() -> list[dict[str, Any]]:
-    """Return target P utilizations from 0.2 to 0.9.
-
-    Returns:
-        The computed result.
-    """
-    return [{"utilization": round(u, 1)} for u in np.arange(0.2, 0.95, 0.1)]
-
-
 def resume_context(point: dict[str, Any]) -> int:
     """Return the session context before the append for a resume point.
 
@@ -185,10 +157,7 @@ def exclusion(name: str, point: dict[str, Any], caps: dict[str, int]) -> str | N
         The computed result.
     """
     d_need = p_need = 0
-    if name == "decode":
-        d_need = point["b"] * (point["context_tokens"] + DECODE_MAX_TOKENS)
-        prompt = point["context_tokens"] + DECODE_MAX_TOKENS
-    elif name == "interference":
+    if name == "interference":
         prompt = point["prefix_tokens"] + point["append_tokens"] + 1
         d_need = victim_tokens(point["b"], point["victim_context_tokens"]) + prompt
 
@@ -216,9 +185,7 @@ def exclusion(name: str, point: dict[str, Any], caps: dict[str, int]) -> str | N
         p_need = 2 * prompt + (8 * K if point.get("loaded") else 0)
 
     else:
-        prompt = 16 * K
-
-        p_need = prompt
+        raise ValueError(f"unknown benchmark {name!r}")
 
     if prompt > CONTEXT_LIMIT:
         return f"prompt plus generation {prompt} exceeds {CONTEXT_LIMIT}"

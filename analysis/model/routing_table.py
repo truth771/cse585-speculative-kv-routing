@@ -13,7 +13,6 @@ from typing import TypedDict
 import yaml
 
 from analysis.model import cost, spec
-from analysis.model.paths import publish_output, stage_outputs
 from analysis.model.solver import exact_thresholds
 
 WORKED_PREFIX_CASES = ((0, 0), (8192, 0), (0, 8192))
@@ -184,27 +183,25 @@ def build_routing_table(
     }
 
 
-def _space_grid_values(text: str, item_prefix: str) -> str:
-    # Group the exposure and threshold grids at the same offsets.
-    """Compute the space grid values.
+class _TableDumper(yaml.SafeDumper):
+    """Dump lists of numbers on flow-style lines and everything else in block style."""
+
+
+def _represent_list(dumper: yaml.SafeDumper, data: list) -> yaml.Node:
+    """Represent a list of numbers in flow style and any other list in block style.
 
     Args:
-        text: Text whose splitlines is read.
-        item_prefix: Item prefix passed to startswith.
+        dumper: Dumper that builds the node.
+        data: List to represent.
 
     Returns:
-        The space grid values.
+        The YAML sequence node.
     """
-    lines = []
-    values = 0
-    for line in text.splitlines(keepends=True):
-        if line.startswith(item_prefix):
-            if values and values % 24 == 0:
-                lines.append("\n")
-            values += 1
-        lines.append(line)
+    numeric = all(isinstance(item, int | float) and not isinstance(item, bool) for item in data)
+    return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=numeric)
 
-    return "".join(lines)
+
+_TableDumper.add_representer(list, _represent_list)
 
 
 def table_yaml(table: RoutingTable) -> str:
@@ -219,33 +216,20 @@ def table_yaml(table: RoutingTable) -> str:
     sections = []
 
     for key, value in table.items():
-        if key == "by_b" and table["by_b"]:
-            rows = (yaml.safe_dump([row], sort_keys=False) for row in table["by_b"])
-
-            text = "by_b:\n" + "\n".join(_space_grid_values(row, "  - ") for row in rows)
-        else:
-            text = yaml.safe_dump({key: value}, sort_keys=False)
-
-            if key == "t_miss_grid_s":
-                text = _space_grid_values(text, "- ")
-
         if key in {"transfer", "recompute", "t_miss_grid_s", "by_b"}:
             sections.append("\n")
-        sections.append(text)
+        sections.append(yaml.dump({key: value}, Dumper=_TableDumper, sort_keys=False, width=120))
     return "".join(sections)
 
 
 def publish_table(destination: Path, table: RoutingTable) -> None:
-    """Atomically publish a routing table, preserving existing permissions.
+    """Replace a routing table file in one step so readers never see a partial table.
 
     Args:
-        destination: YAML output path, distinct from any input or other output.
-        table: Routing table to serialize and publish.
-
+        destination: YAML output path.
+        table: Routing table to serialize and write.
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
-
-    with stage_outputs(destination.parent) as directory:
-        staged = directory / destination.name
-        staged.write_text(table_yaml(table), encoding="utf-8", newline="\n")
-        publish_output(staged, destination)
+    staged = destination.with_name(f".{destination.name}.tmp")
+    staged.write_text(table_yaml(table), encoding="utf-8", newline="\n")
+    staged.replace(destination)

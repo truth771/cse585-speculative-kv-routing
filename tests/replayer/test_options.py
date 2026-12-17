@@ -18,18 +18,6 @@ SESSIONS = f"replay.sessions_file={FIXTURES}"
         ([SESSIONS, "replay.duration_s=0"], "positive finite"),
         ([SESSIONS, "replay.duration_s=true"], "positive finite"),
         ([SESSIONS, "replay.mode=closed", "replay.duration_s=10"], "open-loop"),
-        ([SESSIONS, "replay.duration_s=10", "replay.load_check_s=10"], "between zero and duration"),
-        (
-            [SESSIONS, "replay.duration_s=10", "replay.load_check_s=1", "deployment=single", "replay.target=vllm"],
-            "proxy replay",
-        ),
-        ([SESSIONS, "replay.load_target_b=1"], "requires load_check_s"),
-        ([SESSIONS, "replay.load_target_b=-1", "replay.duration_s=10", "replay.load_check_s=1"], "must be positive"),
-        ([SESSIONS, "replay.background_target_b=-1"], "nonnegative integer"),
-        (
-            [SESSIONS, "replay.duration_s=60", "replay.background_decodes_by_minute=[1, 0]"],
-            "one nonnegative count per minute",
-        ),
         (
             [SESSIONS, "replay.duration_s=60", "replay.measurement_window_s=[10, 10]"],
             "increasing bounds",
@@ -47,3 +35,10 @@ def test_replay_options_reject_invalid_settings(overrides: list[str], message: s
 
     with pytest.raises(ValueError, match=message):
         ReplayOptions.from_config(cfg, "test")
+
+
+def test_replay_options_ignore_keys_of_removed_features() -> None:
+    cfg = load_config(None, [SESSIONS])
+    cfg["replay"].update({"load_check_s": None, "background_target_b": 0, "background_decodes_by_minute": None})
+
+    assert ReplayOptions.from_config(cfg, "test").mode == "open"

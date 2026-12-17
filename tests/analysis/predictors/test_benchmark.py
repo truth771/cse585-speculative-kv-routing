@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import csv
 import math
-from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 
 from analysis.model import gap
@@ -16,12 +13,11 @@ from analysis.predictor_split import is_training_session
 from analysis.predictors import (
     BaselineEmpiricalPredictor,
     BetaShrinkagePredictor,
-    datasets,
 )
 from analysis.predictors import (
     benchmark as benchmark_mod,
 )
-from analysis.predictors.base import BasePredictor, LabeledTurn, SessionRecord, TurnFeatures, save_sessions_jsonl
+from analysis.predictors.base import BasePredictor, LabeledTurn, SessionRecord, TurnFeatures
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
 from proxy.predictor import Estimate
 
@@ -168,40 +164,6 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
     eval_sess = SessionRecord(eval_id, benchmark, 2000, 40, has_real_waits, (e0, e1, e2))
 
     return [train_sess, eval_sess]
-
-
-def test_average_precision_rankings_and_edge_cases() -> None:
-    y_true = np.array([1, 1, 0, 0], dtype=np.int64)
-    assert benchmark_mod.average_precision(y_true, np.array([0.9, 0.8, 0.2, 0.1])) == pytest.approx(1.0)
-
-    rev = benchmark_mod.average_precision(y_true, np.array([0.1, 0.2, 0.8, 0.9]))
-    assert rev < 0.5
-    assert rev == pytest.approx(5.0 / 12.0)
-
-    interleaved = benchmark_mod.average_precision(
-        np.array([1, 0, 1, 0], dtype=np.int64),
-        np.array([0.9, 0.7, 0.5, 0.1]),
-    )
-    assert interleaved == pytest.approx(5.0 / 6.0)
-
-    assert benchmark_mod.average_precision(np.array([0, 0, 0], dtype=np.int64), np.array([0.9, 0.5, 0.1])) == 0.0
-    assert benchmark_mod.average_precision(np.array([], dtype=np.int64), np.array([], dtype=np.float64)) == 0.0
-
-
-def test_roc_auc_score_binary_separation_and_ties() -> None:
-    y_true = np.array([1, 1, 0, 0], dtype=np.int64)
-    assert benchmark_mod.roc_auc_score_binary(y_true, np.array([0.9, 0.7, 0.3, 0.1])) == pytest.approx(1.0)
-    assert benchmark_mod.roc_auc_score_binary(y_true, np.array([0.1, 0.3, 0.7, 0.9])) == pytest.approx(0.0)
-    assert benchmark_mod.roc_auc_score_binary(y_true, np.array([0.5, 0.5, 0.5, 0.5])) == pytest.approx(0.5)
-
-    partial_tie = benchmark_mod.roc_auc_score_binary(
-        np.array([1, 0, 1, 0], dtype=np.int64),
-        np.array([0.8, 0.5, 0.5, 0.2]),
-    )
-    assert partial_tie == pytest.approx(0.875)
-
-    assert benchmark_mod.roc_auc_score_binary(np.array([0, 0], dtype=np.int64), np.array([0.8, 0.2])) == 0.5
-    assert benchmark_mod.roc_auc_score_binary(np.array([1, 1], dtype=np.int64), np.array([0.8, 0.2])) == 0.5
 
 
 def test_compute_binary_metrics_exact_values_and_waits() -> None:
@@ -500,70 +462,3 @@ def test_cost_replay_reactive_matches_gap_replay(b: int, inline_handles: bool) -
     assert math.isclose(cost_res["bound_s"], float(gap_df["bound_s"].sum()), rel_tol=1e-6)
 
     assert math.isclose(cost_res["offload_frac"], float(gap_df["offload"].mean()), rel_tol=1e-6)
-
-
-def test_run_benchmark_parallel_matches_sequential(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(datasets, "load_repo_eval_turns", _empty_benchmarks)
-    monkeypatch.setattr(datasets, "load_local_captured_traces", _empty_benchmarks)
-
-    norm_dir = tmp_path / "normalized"
-
-    specs = (
-        ("swesmith_mini.jsonl", "swesmith-mini", "swem", False),
-        ("swesmith_pretrain.jsonl", "swesmith-pretrain", "swep", False),
-        ("tracelab_eval_pool.jsonl", "tracelab-claude", "tle", True),
-        ("tracelab_pretrain.jsonl", "tracelab-claude", "tlp", True),
-        ("openhands.jsonl", "openhands", "oh", False),
-        ("taubench.jsonl", "taubench", "tau", False),
-    )
-
-    for filename, bm, prefix_id, has_waits in specs:
-        save_sessions_jsonl(norm_dir / filename, _build_synthetic_sessions(bm, prefix_id, has_real_waits=has_waits))
-
-    seq_dir = tmp_path / "seq_out"
-    par_dir = tmp_path / "par_out"
-    seq_summary = benchmark_mod.run_benchmark(seq_dir, normalized_dir=norm_dir, sequential=True)
-    par_summary = benchmark_mod.run_benchmark(par_dir, normalized_dir=norm_dir, max_workers=2, sequential=False)
-
-    assert seq_summary["n_metric_rows"] == par_summary["n_metric_rows"] > 0
-    assert seq_summary["n_cost_rows"] == par_summary["n_cost_rows"] > 0
-
-    _context = (seq_dir / "metrics.csv").open(newline="", encoding="utf-8")
-
-    _context_2 = (par_dir / "metrics.csv").open(newline="", encoding="utf-8")
-
-    with _context as f_seq, _context_2 as f_par:
-        r_seq = csv.DictReader(f_seq)
-        r_par = csv.DictReader(f_par)
-        assert r_seq.fieldnames == r_par.fieldnames
-        seq_metrics = list(r_seq)
-
-        par_metrics = list(r_par)
-
-    assert len(seq_metrics) == len(par_metrics) == seq_summary["n_metric_rows"]
-    timing_cols = {"infer_p50_us", "infer_p99_us"}
-    for m_seq, m_par in zip(seq_metrics, par_metrics, strict=True):
-        assert {k: v for k, v in m_seq.items() if k not in timing_cols} == {
-            k: v for k, v in m_par.items() if k not in timing_cols
-        }
-        assert float(m_seq["infer_p99_us"]) >= float(m_seq["infer_p50_us"]) >= 0.0
-
-        assert float(m_par["infer_p99_us"]) >= float(m_par["infer_p50_us"]) >= 0.0
-
-    _context_3 = (seq_dir / "cost_replay.csv").open(newline="", encoding="utf-8")
-
-    _context_4 = (par_dir / "cost_replay.csv").open(newline="", encoding="utf-8")
-
-    with _context_3 as f_seq, _context_4 as f_par:
-        c_seq = csv.DictReader(f_seq)
-        c_par = csv.DictReader(f_par)
-        assert c_seq.fieldnames == c_par.fieldnames
-        seq_cost = list(c_seq)
-
-        par_cost = list(c_par)
-
-    assert len(seq_cost) == len(par_cost) == seq_summary["n_cost_rows"]
-    keyed_seq = {(r["benchmark"], r["b"], r["inline_handles"], r["predictor"], r["regime"]): r for r in seq_cost}
-    keyed_par = {(r["benchmark"], r["b"], r["inline_handles"], r["predictor"], r["regime"]): r for r in par_cost}
-    assert len(keyed_seq) == len(seq_cost)
-    assert keyed_seq == keyed_par

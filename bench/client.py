@@ -1,6 +1,6 @@
-"""Send requests directly to vLLM workers and read their counters for gates and microbenchmarks.
+"""Send requests directly to vLLM workers and read their counters for microbenchmarks.
 
-Gates and microbenchmarks bypass the proxy. This client builds the same
+Microbenchmarks bypass the proxy. This client builds the same
 transfer parameters as the proxy executor. A P prefill uses fresh
 remote-decode params, a D decode uses P's export, and a P pull uses D's
 handle. ``remote_host`` comes from the worker URL, as in the proxy.
@@ -17,14 +17,12 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any
 
 import httpx
 import numpy as np
 
 from analysis.metrics import PromSamples, prom_samples, prom_value
-from common.config import REPO_ROOT, read_model_pin
 from deploy.workers import reset_succeeded
 from proxy.executor import fresh_remote_decode_params, pull_from_d_params
 
@@ -48,48 +46,6 @@ def random_prompt(n_tokens: int, seed: int) -> list[int]:
     return rng.integers(*TOKEN_ID_RANGE, size=n_tokens).tolist()
 
 
-@cache
-def _text_corpus() -> tuple[int, ...]:
-    """Text corpus.
-
-    Returns:
-        The computed result.
-
-    Raises:
-        RuntimeError: Raised when this operation fails.
-    """
-    from transformers import AutoTokenizer
-
-    model, revision = read_model_pin()
-    tokenizer = AutoTokenizer.from_pretrained(model, revision=revision)
-    if tokenizer is None:
-        raise RuntimeError(f"tokenizer {model}@{revision} did not load")
-    text = "\n\n".join(p.read_text() for p in sorted((REPO_ROOT / "plan").rglob("*.md")))
-    return tuple(tokenizer.encode(text, add_special_tokens=False))
-
-
-def text_prompt(n_tokens: int, seed: int) -> list[int]:
-    """Return ``n_tokens`` of the repository's plan text, starting at a seed-chosen offset.
-
-    Natural text gives the model confident next-token choices, so greedy
-    outputs compared across deployments are not decided by near-tied logits,
-    as they often are for uniformly random token IDs.
-
-    Args:
-        n_tokens: N tokens.
-        seed: Seed.
-
-    Returns:
-        The computed result.
-    """
-    corpus = _text_corpus()
-    start = int(np.random.default_rng(seed).integers(0, max(1, len(corpus) - n_tokens)))
-    window = list(corpus[start : start + n_tokens])
-    while len(window) < n_tokens:
-        window += list(corpus[: n_tokens - len(window)])
-    return window
-
-
 @dataclass
 class Completion:
     """Hold one worker response and its client-side timing.
@@ -104,8 +60,6 @@ class Completion:
         t_done: Client clock when the response finished.
         token_times: Client clock per streamed chunk carrying tokens.
         server_metrics: Per-request server timings, if reported.
-        top2_margins: Per generated token, the logprob gap between the two most
-            likely tokens, when ``logprobs`` was requested. Zero marks an exact tie.
     """
 
     token_ids: list[int]
@@ -118,8 +72,6 @@ class Completion:
     t_done: float
     token_times: list[float] = field(default_factory=list)
     server_metrics: dict[str, Any] | None = None
-
-    top2_margins: list[float] = field(default_factory=list)
 
     @property
     def ttft_s(self) -> float | None:
@@ -232,7 +184,6 @@ class WorkerClient:
         ignore_eos: bool = True,
         request_id: str | None = None,
         on_chunk: Callable[[float, int], None] | None = None,
-        logprobs: int | None = None,
     ) -> Completion:
         """Send one greedy token-ID completion and record its timing.
 
@@ -246,7 +197,6 @@ class WorkerClient:
             request_id: ``X-Request-Id`` header, if set.
             on_chunk: Called with the client time and token count of each streamed chunk that carries tokens,
                 as it arrives.
-            logprobs: Number of top logprobs to request, to record ``top2_margins``.
 
         Returns:
             The generated tokens, returned transfer params, usage and timings.
@@ -270,8 +220,6 @@ class WorkerClient:
             body["kv_transfer_params"] = kv_params
         if cache_salt is not None:
             body["cache_salt"] = cache_salt
-        if logprobs is not None:
-            body["logprobs"] = logprobs
 
         headers = {"X-Request-Id": request_id} if request_id else {}
         t_send = time.time()
@@ -291,7 +239,6 @@ class WorkerClient:
                 t_first_token=None,
                 t_done=time.time(),
                 server_metrics=data.get("metrics"),
-                top2_margins=_margins(choice.get("logprobs")),
             )
 
         return await self._stream(body, headers, t_send, on_chunk)
@@ -321,8 +268,6 @@ class WorkerClient:
 
         token_times: list[float] = []
 
-        margins: list[float] = []
-
         params = usage = metrics = None
 
         async with self.http.stream("POST", f"{self.url}/v1/completions", json=body, headers=headers) as response:
@@ -337,7 +282,6 @@ class WorkerClient:
                 if "error" in chunk and "choices" not in chunk:
                     raise WorkerError(f"{self.url}: stream error {chunk['error']}")
                 for choice in chunk.get("choices") or []:
-                    margins += _margins(choice.get("logprobs"))
                     if ids := choice.get("token_ids"):
                         token_ids.extend(ids)
                         token_times.append(t)
@@ -361,24 +305,7 @@ class WorkerClient:
             t_done=time.time(),
             token_times=token_times,
             server_metrics=metrics,
-            top2_margins=margins,
         )
-
-
-def _margins(logprobs: dict[str, Any] | None) -> list[float]:
-    """Return the top-2 logprob gap per token from a completion's ``logprobs`` object.
-
-    Args:
-        logprobs: Logprobs.
-
-    Returns:
-        The computed result.
-    """
-    out = []
-    for top in (logprobs or {}).get("top_logprobs") or []:
-        values = sorted((v for v in (top or {}).values() if v is not None), reverse=True)
-        out.append(values[0] - values[1] if len(values) > 1 else float("inf"))
-    return out
 
 
 @dataclass

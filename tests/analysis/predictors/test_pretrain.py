@@ -85,54 +85,6 @@ def test_tracelab_prior_save_load_roundtrip(tmp_path: Path) -> None:
     assert loaded.predict(probes[3], 512.0).source == "global"
 
 
-def test_tracelab_prior_online_adapt_and_zero_shot() -> None:
-    corpus = _pretrain_corpus()
-    probe_ls = _make_turn("eval", 0, "bash", "bash", "ls -la src/", 100, 15)
-    shift_turns = _target_shift_turns(18)
-
-    frozen = PretrainedTraceLabPriorPredictor(online_adapt=False)
-    frozen.fit_pretrain(corpus)
-    frozen_before = frozen.predict(probe_ls, 512.0)
-
-    frozen.fit_offline(shift_turns[:4])
-    for turn in shift_turns:
-        frozen.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    frozen_after = frozen.predict(probe_ls, 512.0)
-    assert frozen_after.p_long == frozen_before.p_long
-    assert frozen_after.history_n == frozen_before.history_n
-    assert frozen_after.source == frozen_before.source
-
-    adaptive = frozen.clone_fresh(online_adapt=True)
-    p_start = adaptive.predict(probe_ls, 512.0).p_long
-    for turn in shift_turns:
-        adaptive.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    after_adapt = adaptive.predict(probe_ls, 512.0)
-    assert after_adapt.p_long > p_start
-    assert after_adapt.history_n == len(corpus) + len(shift_turns)
-
-
-def test_tracelab_prior_clone_fresh_isolates_target_state() -> None:
-    base = PretrainedTraceLabPriorPredictor(online_adapt=True)
-    base.fit_pretrain(_pretrain_corpus())
-    probe_ls = _make_turn("eval", 0, "bash", "bash", "ls -la src/", 100, 15)
-    base_est = base.predict(probe_ls, 512.0)
-
-    clone_a = base.clone_fresh(online_adapt=True)
-    clone_b = base.clone_fresh(online_adapt=False)
-
-    for turn in _target_shift_turns(12):
-        clone_a.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    assert base.predict(probe_ls, 512.0) == base_est
-    assert clone_b.predict(probe_ls, 512.0) == base_est
-    assert clone_a.predict(probe_ls, 512.0).p_long > base_est.p_long
-
-    reset_clone = clone_a.clone_fresh()
-    assert reset_clone.predict(probe_ls, 512.0) == base_est
-
-
 def test_pretrained_text_nn_save_load_reset_roundtrip(tmp_path: Path) -> None:
     model = PretrainedTextNnPredictor(seed=17, epochs=30, online_adapt=True, online_lr=5e-3)
     model.fit_pretrain(_pretrain_corpus())
@@ -167,39 +119,6 @@ def test_pretrained_text_nn_save_load_reset_roundtrip(tmp_path: Path) -> None:
         assert np.array_equal(loaded.net.params[key], arr)
 
     assert loaded.clone_fresh().predict(probe_ls, 512.0) == pre_est
-
-
-def test_pretrained_text_nn_online_adapt_modes_and_clone(tmp_path: Path) -> None:
-    model = PretrainedTextNnPredictor(seed=17, epochs=30, online_adapt=True, online_lr=5e-3)
-    model.fit_pretrain(_pretrain_corpus())
-    ckpt = tmp_path / "text_nn_modes.npz"
-    model.save(ckpt)
-
-    frozen = PretrainedTextNnPredictor(seed=17, epochs=30, online_adapt=False, online_lr=5e-3)
-    frozen.load(ckpt)
-    probe_ls = _make_turn("eval", 0, "bash", "bash", "ls -la src/", 100, 15)
-    p_frozen = frozen.predict(probe_ls, 512.0).p_long
-    weights_frozen = frozen.net.state_dict()
-
-    shift_turns = _target_shift_turns(20)
-    frozen.fit_offline(shift_turns[:4])
-    for turn in shift_turns:
-        frozen.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    assert frozen.predict(probe_ls, 512.0).p_long == p_frozen
-    for key, arr in weights_frozen.items():
-        assert np.array_equal(frozen.net.params[key], arr)
-
-    adaptive = frozen.clone_fresh(online_adapt=True)
-    for turn in shift_turns:
-        adaptive.update(turn.features, turn.append_tokens, turn.wait_s)
-    assert adaptive.predict(probe_ls, 512.0).p_long > p_frozen
-    assert frozen.predict(probe_ls, 512.0).p_long == p_frozen
-
-    adaptive.reset_to_pretrained(online_adapt=False)
-    assert adaptive.online_adapt is False
-    assert adaptive.net.online_lr == 0.0
-    assert adaptive.predict(probe_ls, 512.0).p_long == p_frozen
 
 
 def test_pretrained_multicorpus_mlp_roundtrip_and_online_adapt(tmp_path: Path) -> None:

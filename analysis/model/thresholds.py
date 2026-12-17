@@ -20,11 +20,9 @@ import pandas as pd
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from analysis.model import calibrate, cost, provenance, routing_table, spec
-from analysis.model.paths import publish_output, stage_outputs, validate_output_paths
+from analysis.model import calibrate, cost, routing_table, spec
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import APPEND_EDGES_TOKENS, TraceLab, read_tracelab
-from common.util import sha256_file
 
 _EXPOSURE_POINTS = (
     (1024, 8192, 0),
@@ -370,15 +368,13 @@ def _publish_calibrated_table(parser: argparse.ArgumentParser, args: argparse.Na
     """Publish the routing table stored in a calibration result.
 
     Args:
-        parser: Parser that reports an unreadable or conflicting calibration path.
+        parser: Parser that reports an unreadable calibration file.
         args: Parsed options naming the calibration file, table path, and max load.
     """
     if args.tracelab is not None:
         parser.error("--calibration publishes the routing table only; omit --tracelab")
 
     try:
-        validate_output_paths([spec.MODEL_SNAPSHOT, args.calibration], (args.thresholds,))
-
         result = json.loads(args.calibration.read_text(encoding="utf-8"))
         _, revision = spec.load_spec()
 
@@ -400,10 +396,8 @@ def _publish_trace_reports(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
     out: Path,
-    manifest: Path,
     reports: dict[str, Path],
     parameters: spec.Parameters,
-    revision: str,
     table: routing_table.RoutingTable,
 ) -> None:
     """Render TraceLab reports into the output directory and publish them.
@@ -412,14 +406,11 @@ def _publish_trace_reports(
         parser: Parser that reports an unreadable or empty trace.
         args: Parsed options naming the TraceLab input.
         out: Directory that receives the published reports.
-        manifest: Destination of the provenance manifest.
         reports: Report names and their published destinations.
         parameters: Serving parameters used for the projections.
-        revision: Model snapshot revision recorded in the manifest.
         table: Routing table published alongside the reports.
     """
     try:
-        trace_sha256 = sha256_file(args.tracelab)
         trace = read_tracelab(args.tracelab, parameters.context_limit_tokens, include_windows=False)
     except (OSError, EOFError, ValueError, zlib.error) as exc:
         parser.error(f"could not read TraceLab input {args.tracelab}: {exc}")
@@ -428,26 +419,10 @@ def _publish_trace_reports(
         parser.error("TraceLab input contains no positive raw append counts")
 
     points = spec.comparison_points(parameters)
-    with stage_outputs(out) as directory:
-        staged = {name: directory / destination.name for name, destination in reports.items()}
-        _render_heatmaps(staged, parameters, points, trace)
-        _write_projections(staged, parameters, points, table)
-        staged_manifest = directory / manifest.name
-
-        provenance.write_manifest(
-            staged_manifest,
-            trace=args.tracelab,
-            trace_sha256=trace_sha256,
-            model_revision=revision,
-            settings={"command": "thresholds", "params": table["params"]},
-            reports=staged.values(),
-        )
-
-        out.mkdir(parents=True, exist_ok=True)
-        routing_table.publish_table(args.thresholds, table)
-        for name, destination in reports.items():
-            publish_output(staged[name], destination)
-        publish_output(staged_manifest, manifest)
+    out.mkdir(parents=True, exist_ok=True)
+    _render_heatmaps(reports, parameters, points, trace)
+    _write_projections(reports, parameters, points, table)
+    routing_table.publish_table(args.thresholds, table)
 
 
 def main() -> None:
@@ -480,12 +455,8 @@ def main() -> None:
         return
 
     out = args.output_dir
-    manifest = out / "thresholds_run.json"
-    sources = [spec.MODEL_SNAPSHOT]
     reports: dict[str, Path] = {}
     if args.tracelab is not None:
-        sources.append(args.tracelab)
-
         reports = {
             "phi": out / "F-M2_phi.png",
             "exposure": out / "F-M3_exposure.png",
@@ -497,19 +468,13 @@ def main() -> None:
             "grid": out / "T-M4_grid.yaml",
         }
 
-    outputs = (*reports.values(), manifest) if reports else ()
-    try:
-        validate_output_paths(sources, (args.thresholds, *outputs))
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
-
     p, revision = spec.load_spec()
     table = routing_table.build_routing_table(p, revision)
     if args.tracelab is None:
         routing_table.publish_table(args.thresholds, table)
         return
 
-    _publish_trace_reports(parser, args, out, manifest, reports, p, revision, table)
+    _publish_trace_reports(parser, args, out, reports, p, table)
 
 
 if __name__ == "__main__":

@@ -155,10 +155,6 @@ def write_split(
     """
     history_file = output_dir / "history.jsonl"
     split_file = output_dir / "split.json"
-    outputs = [history_file, split_file]
-    if eval_jsonl is not None:
-        outputs.append(eval_jsonl)
-    _predictor_traces.validate_output_paths(outputs, [trace_path, *settings.resource_paths()])
 
     partition, sessions = partition_sessions(trace_path, benchmark, train_percent)
     planner = _predictor_traces.planner_provenance(sessions, settings)
@@ -175,11 +171,8 @@ def write_split(
     if eval_jsonl is not None:
         eval_ids = set(partition["eval"])
         schema.write_sessions(eval_jsonl, (session for session in sessions if session.session_id in eval_ids))
-        # A newly created file can reveal aliases on a case-insensitive filesystem.
-        _predictor_traces.validate_output_paths([history_file, split_file], [eval_jsonl])
 
     util.write_jsonl(history_file, [dict(header), *(dict(row) for row in rows)])
-    _predictor_traces.validate_output_paths([split_file], [history_file])
     split: Split = {**partition, "planner": planner, "history_sha256": util.sha256_file(history_file)}
     if eval_jsonl is not None:
         split["eval_sha256"] = util.sha256_file(eval_jsonl)

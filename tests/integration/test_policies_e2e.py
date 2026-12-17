@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 
-from analysis.equivalence import compare
 from common.config import REPO_ROOT, instance_host
 from common.util import read_jsonl
 from proxy.server import create_app
@@ -27,10 +26,12 @@ class FixtureTokenizer:
     """Provide deterministic prompt segments without downloading a tokenizer."""
 
     def initial_prompt_ids(self, session: Session) -> list[int]:
+        """Return one token ID per initial prompt token."""
         assert session.initial_len_tokens is not None
         return list(range(session.initial_len_tokens))
 
     def observation_segment_ids(self, observations: list[Observation], seed: tuple[str, int]) -> list[int]:
+        """Return one seed-derived token ID per observation token."""
         lengths = [observation.output_len_tokens for observation in observations]
         return [6000 + seed[1]] * sum(lengths)
 
@@ -116,7 +117,7 @@ def _assert_worker_traffic(
     assert not prefill_by_id
 
 
-def test_real_replayer_routes_and_equivalent_outputs(
+def test_real_replayer_routes_each_policy_with_exact_worker_traffic(
     cfg_factory: Callable[..., dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def tokenizer(
@@ -143,9 +144,9 @@ def test_real_replayer_routes_and_equivalent_outputs(
     }
 
     thresholds = REPO_ROOT / "tests/fixtures/staging_thresholds.yaml"
+    baseline: dict[tuple[str, int], list[int]] | None = None
     history = tmp_path / "history.jsonl"
     _preload(history)
-    baseline = tmp_path / "upstream_offload"
 
     for policy, routes in expectations.items():
         run_dir = tmp_path / policy
@@ -205,6 +206,13 @@ def test_real_replayer_routes_and_equivalent_outputs(
             d_host=instance_host(cfg, instances["D"]),
         )
 
+        outputs = {
+            (row["session_id"], row["turn_idx"]): row["output_token_ids"]
+            for row in read_jsonl(run_dir / "requests.jsonl")
+        }
+        baseline = baseline or outputs
+        assert outputs == baseline, policy
+
         if policy == "reactive":
             assert requests[2]["m_h"] == 95 and requests[2]["m_r"] == 98
             assert p.requests[1]["pulled_tokens"] == 95
@@ -224,6 +232,3 @@ def test_real_replayer_routes_and_equivalent_outputs(
             assert [row["decision"] for row in tool] == [True, False, True]
             stages = [row for row in records if row["event"] == "staging"]
             assert [row["final_state"] for row in stages] == ["UNUSED", "SKIPPED", "USED"]
-
-        if policy != "upstream_offload":
-            assert compare(baseline, run_dir)["verdict"] == "ok"

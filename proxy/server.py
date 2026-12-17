@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Own routing proxy HTTP boundaries, turn sequencing, and service lifetime.
 
-The worker sequence follows vLLM's ``disagg_proxy_multiturn.py`` at commit
-``62d4bc3c7e33b1b6c906e233e6af2d3506c482ca``. Agentic metadata describes one
+The worker sequence follows vLLM's ``disagg_proxy_multiturn`` example. Agentic metadata describes one
 sequential completion per session and is never forwarded to workers.
 
 ``uv run python -m proxy.server --policy reactive``
@@ -42,7 +41,6 @@ from common.config import (
     resolve_path,
 )
 from common.util import now
-from proxy.admission import Admission, AdmissionSettings, AdmissionUnavailable
 from proxy.category import category_key
 from proxy.cost import CostModel
 from proxy.executor import (
@@ -62,7 +60,6 @@ from proxy.predictor import PredictorProtocol, TurnContext
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.records import (
     DecisionLog,
-    DecodeAdmission,
     HandleState,
     Load,
     PredictorPreload,
@@ -183,7 +180,6 @@ class _ProxySettings(_Metadata):
         upstream_timeout_s: Positive worker HTTP timeout in seconds.
         d_handle_ttl_s: Nonnegative proxy lifetime for a D handle in seconds.
         load_log_s: Positive interval between worker load samples in seconds.
-        admission: Optional decode capacity and resume headroom for agentic completions.
         inline_d_handles: Request a fresh D handle on agentic inline turns.
     """
 
@@ -191,7 +187,6 @@ class _ProxySettings(_Metadata):
     upstream_timeout_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 900
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
-    admission: AdmissionSettings | None = None
     inline_d_handles: bool = False
 
 
@@ -360,16 +355,13 @@ class _Service:
         self.policy = make_policy(policy_name, self.cost, self.predictor, preserve_reactive_routing=preserve_routing)
 
         self.sessions: dict[str, SessionState] = {}
-        replay = cfg.get("replay", {})
-        self.count_worker_load = bool(replay.get("background_target_b") or replay.get("background_decodes_by_minute"))
-        self.worker_running: dict[str, int | None] = {}
         self.log_path = log_path
         self.run_id = run_id
 
     def _apply_worker_limits(
         self, settings: dict[str, Any], vllm: dict[str, Any], kv: dict[str, Any]
     ) -> _ProxySettings:
-        """Store worker TTLs and admission limits from the deployment config.
+        """Store worker TTLs and handle limits from the deployment config.
 
         Args:
             settings: Proxy section of the config.
@@ -380,7 +372,7 @@ class _Service:
             Validated proxy settings.
 
         Raises:
-            ValueError: If a TTL, handle flag, or admission block size is invalid.
+            ValueError: If a TTL or handle flag is invalid.
         """
         self.d_handles_enabled = kv.get("bidirectional_kv_xfer", False) is True
         worker_ttl_s = kv.get("decoder_kv_blocks_ttl", 480)
@@ -393,14 +385,10 @@ class _Service:
 
         self.ttl_s = proxy_settings.d_handle_ttl_s
         self.worker_ttl_s = worker_ttl_s
-        self.admission_settings = proxy_settings.admission
-        self.admission_block_size = vllm.get("serve_args", {}).get("block-size", 16)
+        self.handle_block_size = vllm.get("serve_args", {}).get("block-size", 16)
         self.inline_d_handles = proxy_settings.inline_d_handles
         if self.inline_d_handles and not self.d_handles_enabled:
             raise ValueError("proxy.inline_d_handles requires bidirectional_kv_xfer")
-
-        if self.admission_settings and (type(self.admission_block_size) is not int or self.admission_block_size <= 0):
-            raise ValueError("admission requires a positive worker block-size")
 
         self.timeout_s = proxy_settings.upstream_timeout_s
         self.load_log_s = proxy_settings.load_log_s
@@ -513,13 +501,6 @@ class _Service:
         """
         self.executor = executor
         self.log = log
-        settings = self.admission_settings
-        self.admissions = (
-            {name: Admission(settings, partial(executor.decode_kv_usage, name)) for name in executor.decode_names}
-            if settings is not None
-            else {}
-        )
-
         if self.preload is not None:
             self.log.write(self.preload)
 
@@ -543,25 +524,11 @@ class _Service:
                 tokens[session.decode_worker] += max(len(session.prefix), session.context_tokens)
         return min(tokens, key=tokens.__getitem__)
 
-    def decode_load(self, worker: str) -> int:
-        """Include direct decoder traffic when the benchmark supplies it.
-
-        Args:
-            worker: Worker name.
-
-        Returns:
-            Result of decode load.
-        """
-        return max(self.executor.decode_active(worker), self.worker_running.get(worker) or 0)
-
     async def sample_load(self) -> None:
         """Record worker load until the lifespan cancels this sampler."""
         names = self.executor.decode_names
         while True:
-            if self.count_worker_load:
-                counts = await asyncio.gather(*(self.executor.decode_running(name) for name in names))
-                self.worker_running = dict(zip(names, counts, strict=True))
-            average = mean(self.decode_load(name) for name in names)
+            average = mean(self.executor.decode_active(name) for name in names)
             self.log.write(Load(average, self.executor.p_inflight))
             await asyncio.sleep(self.load_log_s)
 
@@ -730,7 +697,7 @@ class _Service:
 
         _fields = {
             "categories": matched.categories,
-            "b": self.decode_load(session.decode_worker),
+            "b": self.executor.decode_active(session.decode_worker),
             "m_h": log.m_h,
             "m_r": log.m_r,
             "mode": mode,
@@ -808,29 +775,18 @@ class _Service:
             body,
             meta,
             prompt_ids,
-            sid,
             current,
-            kind,
             mismatch,
             matched_event,
             decoder,
-            admission,
-            resume,
-            reserved_tokens,
             entry,
             warmup,
             turn,
             previous,
         ) = prepared
 
-        release = None
-
-        streaming = False
-
         try:
-            release = await self._acquire_decode(admission, reserved_tokens, resume, request, entry, kind, sid)
-
-            response = await self._route_completion(
+            return await self._route_completion(
                 body,
                 request.url.path,
                 prompt_ids,
@@ -844,12 +800,7 @@ class _Service:
                 warmup,
                 decoder,
                 mismatch,
-                release,
             )
-
-            streaming = isinstance(response, _DecodeResponse)
-
-            return response
 
         except asyncio.CancelledError:
             entry.error = "request cancelled"
@@ -858,14 +809,11 @@ class _Service:
 
             raise
 
-        except (AdmissionUnavailable, WorkerError, httpx.HTTPError, ValueError) as exc:
+        except (WorkerError, httpx.HTTPError, ValueError) as exc:
             return self._completion_failure(exc, entry, current, turn)
 
         finally:
             self._abandon_open_warmup(warmup)
-
-            if release is not None and not streaming:
-                release()
 
     async def _prepare_request(
         self, request: Request, t_recv: float
@@ -875,15 +823,10 @@ class _Service:
             dict[str, Any],
             _Completion | None,
             list[int] | None,
-            str | None,
             SessionState | None,
-            str,
             bool,
             Any,
             str,
-            Admission | None,
-            bool,
-            int | None,
             RequestRecord,
             Warmup | None,
             Turn | None,
@@ -919,13 +862,6 @@ class _Service:
             return rejected
 
         decoder = current.decode_worker if current is not None else self.least_loaded_decoder()
-        admission = self.admissions.get(decoder)
-        resume = kind != "initial" and not mismatch
-        try:
-            reserved_tokens = self._reservation_tokens(admission, meta, body, resume=resume)
-        except ValueError as exc:
-            return _bad_request(exc)
-
         entry, warmup, turn, current = self._open_entry(
             meta, body, current, previous, kind, n, t_recv, decoder, mismatch
         )
@@ -934,15 +870,10 @@ class _Service:
             body,
             meta,
             prompt_ids,
-            sid,
             current,
-            kind,
             mismatch,
             matched_event,
             decoder,
-            admission,
-            resume,
-            reserved_tokens,
             entry,
             warmup,
             turn,
@@ -1188,37 +1119,6 @@ class _Service:
 
         return current, turn
 
-    async def _acquire_decode(
-        self,
-        admission: Admission | None,
-        reserved: int | None,
-        resume: bool,
-        request: Request,
-        entry: RequestRecord,
-        kind: str,
-        sid: str | None,
-    ) -> Callable[[], None] | None:
-        """Acquire decode admission when this request has a token budget.
-
-        Args:
-            admission: Admission controller for the selected decoder.
-            reserved: Token budget, or none when admission is skipped.
-            resume: Whether this request resumes an existing session.
-            request: Incoming completion request.
-            entry: Request record being logged.
-            kind: Request kind.
-            sid: Session id, if any.
-
-        Returns:
-            A release callback, or none when admission is skipped.
-        """
-        if reserved is None or admission is None:
-            return None
-        queued_at = monotonic()
-        release = await admission.acquire(reserved, resume=resume, disconnected=request.is_disconnected)
-        self.log.write(DecodeAdmission(entry.request_id, kind, reserved, monotonic() - queued_at), sid)
-        return release
-
     async def _route_completion(
         self,
         body: dict[str, Any],
@@ -1234,7 +1134,6 @@ class _Service:
         warmup: Warmup | None,
         decoder: str,
         mismatch: bool,
-        release: Callable[[], None] | None,
     ) -> Response:
         """Build a route snapshot and execute the selected plan.
 
@@ -1252,7 +1151,6 @@ class _Service:
             warmup: Previous turn's warm-up, if any.
             decoder: Decode worker selected for this request.
             mismatch: Whether the stored prefix was rejected.
-            release: Admission release callback, if one was acquired.
 
         Returns:
             The worker response.
@@ -1275,7 +1173,7 @@ class _Service:
         if matched_event is not None and meta is not None and previous is not None:
             self._update(meta, previous.idx, matched_event, recv_mono)
 
-        return await self._execute(body, endpoint, plan, entry, current, turn, prompt_ids, release, decoder)
+        return await self._execute(body, endpoint, plan, entry, current, turn, prompt_ids, decoder)
 
     def _reject_ended(self, current: SessionState | None) -> None:
         """Reject a request whose session ended before dispatch.
@@ -1322,7 +1220,7 @@ class _Service:
             entry.n,
             m_h,
             m_r,
-            self.decode_load(decoder),
+            self.executor.decode_active(decoder),
             state,
             warmup.progress if warmup else None,
             mismatch,
@@ -1377,7 +1275,7 @@ class _Service:
 
     def _completion_failure(
         self,
-        exc: AdmissionUnavailable | WorkerError | httpx.HTTPError | ValueError,
+        exc: WorkerError | httpx.HTTPError | ValueError,
         entry: RequestRecord,
         current: SessionState | None,
         turn: Turn | None,
@@ -1385,19 +1283,15 @@ class _Service:
         """Record a failed completion and return its HTTP error response.
 
         Args:
-            exc: Admission, worker, HTTP, or validation error.
+            exc: Worker, HTTP, or validation error.
             entry: Request record being finished.
             current: Session for the request, if any.
             turn: Turn being finished, if any.
 
         Returns:
-            A 503 response for admission failure, otherwise 502.
+            A 502 response.
         """
         entry.error = str(exc)
-        if isinstance(exc, AdmissionUnavailable):
-            self._finish(entry, current, turn)
-            return JSONResponse({"error": entry.error}, status_code=503)
-
         phase = getattr(exc, "phase", None)
         if phase is not None and phase not in entry.phases:
             entry.phases.append(phase)
@@ -1412,36 +1306,6 @@ class _Service:
         """
         if warmup is not None and self.staging is not None and warmup.fields.final_state is None:
             self.staging.close(warmup, StageState.ABANDONED)
-
-    def _reservation_tokens(
-        self, admission: Admission | None, meta: _Completion | None, body: dict[str, Any], *, resume: bool
-    ) -> int | None:
-        """Reservation tokens.
-
-        Args:
-            admission: Admission controller for the selected decoder.
-            meta: Agentic metadata, if present.
-            body: Parsed request body.
-            resume: Whether this request resumes an existing session.
-
-        Returns:
-            Result of reservation tokens.
-
-        Raises:
-            ValueError: If the operation fails.
-        """
-        if admission is None or meta is None:
-            return None
-        generation = body.get("max_tokens")
-        if type(generation) is not int or generation <= 0:
-            raise ValueError("admission requires a positive integer max_tokens")
-
-        block = self.admission_block_size
-        tokens = ((meta.prompt_len + generation + block - 1) // block) * block
-        limit = admission.capacity_tokens if resume else admission.initial_limit_tokens
-        if tokens > limit:
-            raise ValueError(f"request requires {tokens} KV tokens but the admission budget is {limit}")
-        return tokens
 
     async def _settle_staging(
         self, session: SessionState, warmup: Warmup, snapshot: ValidatedRequest, plan: RoutePlan, entry: RequestRecord
@@ -1806,7 +1670,6 @@ class _Service:
         session: SessionState | None,
         turn: Turn | None,
         prompt_ids: list[int] | None,
-        release: Callable[[], None] | None,
         decoder: str,
     ) -> Response:
         """Run the planned prefill and decode and return the client response.
@@ -1819,7 +1682,6 @@ class _Service:
             session: Session for this request, if one exists.
             turn: Turn being executed, if any.
             prompt_ids: Token IDs, or none for a non-agentic request.
-            release: Admission release callback, if one was acquired.
             decoder: Decode worker selected for this request.
 
         Returns:
@@ -1842,7 +1704,7 @@ class _Service:
         chunks = self._decode_chunks(upstream, phase, capture, agentic, prompt_ids, entry, session, turn, wants_stream)
 
         if wants_stream:
-            cleanup = partial(self._close_decode_stream, upstream, release, entry, phase, session, turn)
+            cleanup = partial(self._close_decode_stream, upstream, entry, phase, session, turn)
 
             return _DecodeResponse(chunks, cleanup, self._headers(entry))
 
@@ -1977,17 +1839,15 @@ class _Service:
     async def _close_decode_stream(
         self,
         upstream: httpx.Response,
-        release: Callable[[], None] | None,
         entry: RequestRecord,
         phase: WorkerPhase,
         session: SessionState | None,
         turn: Turn | None,
     ) -> None:
-        """Close the decode response and release admission.
+        """Close the decode response.
 
         Args:
             upstream: Open decode response.
-            release: Admission release callback, if one was acquired.
             entry: Request record being updated.
             phase: Decode worker phase.
             session: Session for this request, if one exists.
@@ -1997,9 +1857,6 @@ class _Service:
             await upstream.aclose()
 
         finally:
-            if release is not None:
-                release()
-
             if entry.t_done is None:
                 phase.t_done = now()
 
@@ -2032,7 +1889,7 @@ class _Service:
             if (
                 self.inline_d_handles
                 and entry.route == "D"
-                and (not capture.params or not handle_tokens(capture.params, self.admission_block_size))
+                and (not capture.params or not handle_tokens(capture.params, self.handle_block_size))
             ):
                 raise ValueError("inline decode did not export usable KV coverage")
 
@@ -2050,7 +1907,7 @@ class _Service:
                 # count; it contributes no estimated tokens to the cost model.
 
                 covered = (
-                    min(len(prefix), handle_tokens(capture.params, self.admission_block_size))
+                    min(len(prefix), handle_tokens(capture.params, self.handle_block_size))
                     if self.inline_d_handles
                     else capture.params.get("remote_num_tokens") or 0
                 )

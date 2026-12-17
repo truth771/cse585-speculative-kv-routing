@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -14,78 +13,25 @@ import pytest
 from common.config import load_config
 from common.util import JsonlWriter, read_jsonl
 from replayer import replay as replay_module
-from replayer.load_checkpoint import assess_load
-from replayer.replay import Replayer, ReplayOptions, poll_metrics, warm_background
+from replayer.replay import Replayer, ReplayOptions, poll_metrics
 from replayer.session import SessionPlan, TurnPlan
 from tests.support.config import ConfigFactory
-from tests.support.runs import write_jsonl
 
 
-def test_checkpoint_enforces_target_only_when_configured(tmp_path: Path) -> None:
-    write_jsonl(tmp_path / "proxy.jsonl", [{"event": "load", "t": t, "b": 12} for t in range(10, 21)])
-    write_jsonl(
-        tmp_path / "metrics" / "poll.jsonl",
-        [{"server": "D", "t": 15, "vllm:kv_cache_usage_perc": 0.6, "vllm:num_preemptions_total": 0}],
-    )
-
-    reactive = assess_load(tmp_path, end=20, window_s=10, target_b=16)
-    oracle = assess_load(tmp_path, end=20, window_s=10, target_b=None)
-
-    assert reactive["mean_b"] == oracle["mean_b"] == 12
-    assert reactive["reasons"] == ["reactive decode load outside target band"]
-    assert oracle["ok"]
-
-
-def test_fixed_background_schedule_distributes_streams_across_decoders(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = load_config(
-        env="vastai",
-        overrides=[
-            "replay.sessions_file=traces/fixtures/sample_sessions.jsonl",
-            "replay.duration_s=60",
-            "replay.background_decodes_by_minute=[5]",
-        ],
-    )
-
-    options = ReplayOptions.from_config(cfg, "background")
-    workers = [Mock(aclose=AsyncMock()) for _ in range(3)]
-    pools = [Mock(start=AsyncMock(), stop=AsyncMock()) for _ in range(3)]
-    make_pool = Mock(side_effect=pools)
-    monkeypatch.setattr("bench.client.WorkerClient", Mock(side_effect=workers))
-    monkeypatch.setattr("bench.micro.context.VictimPool", make_pool)
-
-    async def run() -> None:
-        async with warm_background(options, []) as schedule:
-            assert schedule == [5]
-            assert [call.args[1] for call in make_pool.call_args_list] == [2, 2, 1]
-            assert all(pool.start.await_count == 1 and pool.stop.await_count == 0 for pool in pools)
-
-    asyncio.run(run())
-    assert all(pool.stop.await_count == 1 for pool in pools)
-    assert all(worker.aclose.await_count == 1 for worker in workers)
-
-
-@pytest.mark.parametrize("failure", [None, "incomplete load telemetry", "load drift"])
-def test_capped_replay_counts_censored_and_unstarted_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
-) -> None:
-    duration = 1.0 if failure else 0.02
+def test_capped_replay_counts_censored_and_unstarted_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    duration = 0.02
 
     cfg = load_config(
         overrides=[
             "replay.sessions_file=traces/fixtures/sample_sessions.jsonl",
             "replay.rate=0.001",
             f"replay.duration_s={duration}",
-            f"replay.load_check_s={0.02 if failure else 'null'}",
         ]
     )
 
     opts = ReplayOptions.from_config(cfg, "capped")
     plans = [SessionPlan(str(i), str(i), "fixture", [1], [], 1, 1, False, 2) for i in range(2)]
     cancelled = asyncio.Event()
-    if failure == "load drift":
-        assessments = iter([{"ok": True}, {"ok": False, "reasons": [failure]}])
-        monkeypatch.setattr("replayer.replay.LOAD_CHECK_INTERVAL_S", 0.02)
-        monkeypatch.setattr("replayer.load_checkpoint.assess_load", lambda *args: next(assessments))
 
     async def wait_for_cutoff(*args: object) -> dict:
         try:
@@ -110,12 +56,6 @@ def test_capped_replay_counts_censored_and_unstarted_sessions(
     assert result["n_sessions"] == result["n_failed"] == 0
     interval = result["arrival_interval"]
     assert interval["t_last"] - interval["t_first"] == pytest.approx(duration, abs=0.00001)
-
-    if failure:
-        assert result["load_checkpoint"]["reasons"] == [failure]
-        assert result["duration_s"] < duration
-    if failure == "load drift":
-        assert [check["ok"] for check in result["load_checks"]] == [True, False]
 
 
 def test_fixed_scoring_window_retains_tail_after_sessions_finish(

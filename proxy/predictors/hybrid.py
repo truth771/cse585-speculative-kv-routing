@@ -1576,7 +1576,7 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
         """Return normalized Hedge weights keyed by expert predictor name.
 
         Returns:
-            Result of expert weights.
+            Weight of each expert.
         """
         return {expert.name: float(w) for expert, w in zip(self._experts, self._weights, strict=True)}
 

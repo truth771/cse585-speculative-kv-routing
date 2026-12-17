@@ -7,7 +7,7 @@ contacting a server.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import ceil, isfinite
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +43,7 @@ class ReplayOptions:
         policy_label: Routing policy label recorded with the replay.
         run_id: Identifier for the replay run.
         metrics_servers: Server base URLs keyed by deployment instance.
-        decode_workers: Instance names for background load and capacity checks.
         duration_s: Optional wall-clock limit for an open-loop replay.
-        load_check_s: Optional elapsed time for the early P/D load checkpoint.
-        load_target_b: Optional target D load at the checkpoint.
-        background_target_b: Target occupancy per decoder for the scheduled background taper.
-        background_decodes_by_minute: Fixed background stream totals per minute across all decoders.
         measurement_window_s: Optional scoring bounds relative to the start of replay.
         preroll_s: Initial arrivals that contribute load but are excluded from paired scoring.
     """
@@ -81,13 +76,8 @@ class ReplayOptions:
     run_id: str
 
     metrics_servers: dict[str, str] = field(default_factory=dict)
-    decode_workers: tuple[str, ...] = ()
 
     duration_s: float | None = None
-    load_check_s: float | None = None
-    load_target_b: float | None = None
-    background_target_b: int = 0
-    background_decodes_by_minute: tuple[int, ...] = ()
     measurement_window_s: tuple[float, float] | None = None
     preroll_s: float = 0
 
@@ -103,30 +93,21 @@ class ReplayOptions:
             The class.
 
         Raises:
-            ValueError: Replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...).
+            ValueError: Replay.sessions_file is not set.
         """
         r = cfg["replay"]
         target = r.get("target", "proxy")
         target_url = r.get("target_url") or default_target_url(cfg, target)
         sessions_file = resolve_path(r.get("sessions_file"))
         if sessions_file is None:
-            raise ValueError("replay.sessions_file is not set (use --sessions or --set replay.sessions_file=...)")
+            raise ValueError("replay.sessions_file is not set")
 
         mode = r.get("mode", "open")
-        duration, load_check, target_b = _open_loop_limits(r, mode, target)
-        background = r.get("background_target_b", 0)
-        schedule = r.get("background_decodes_by_minute")
+        duration = _duration_limit(r, mode)
         window = r.get("measurement_window_s")
         preroll = r.get("preroll_s", 0)
         servers = metrics_servers(cfg)
-
-        decoders = (
-            tuple(name for name, inst in deployment_instances(cfg).items() if inst.get("kv_role") == "kv_consumer")
-            if servers
-            else ()
-        )
-
-        _check_background_window(background, schedule, window, preroll, target, mode, decoders, duration)
+        _check_scoring_window(window, preroll, duration)
 
         _fields = {
             "sessions_file": sessions_file,
@@ -167,12 +148,7 @@ class ReplayOptions:
 
         _fields.update(
             {
-                "decode_workers": decoders,
                 "duration_s": duration,
-                "load_check_s": load_check,
-                "load_target_b": target_b,
-                "background_target_b": background,
-                "background_decodes_by_minute": tuple(schedule or ()),
                 "measurement_window_s": (window[0], window[1]) if window is not None else None,
                 "preroll_s": preroll,
             }
@@ -181,21 +157,18 @@ class ReplayOptions:
         return cls(**_fields)
 
 
-def _open_loop_limits(
-    replay: dict[str, Any], mode: str, target: str
-) -> tuple[int | float | None, int | float | None, int | float | None]:
-    """Validate duration and load-check fields.
+def _duration_limit(replay: dict[str, Any], mode: str) -> int | float | None:
+    """Validate the optional open-loop duration.
 
     Args:
         replay: Replay section of the merged configuration.
         mode: Open or closed loop mode.
-        target: Replay target, such as proxy or a direct worker.
 
     Returns:
-        Duration, load-check time, and target batch, using None when unset.
+        The duration in seconds, or None when unset.
 
     Raises:
-        ValueError: If a duration or load field is present but not usable.
+        ValueError: If the duration is present but not usable.
     """
     duration = replay.get("duration_s")
     if duration is not None and (
@@ -206,71 +179,20 @@ def _open_loop_limits(
     if duration is not None and mode != "open":
         raise ValueError("replay.duration_s requires open-loop replay")
 
-    load_check = replay.get("load_check_s")
-    target_b = replay.get("load_target_b")
-
-    if load_check is not None and (
-        isinstance(load_check, bool)
-        or not isinstance(load_check, (int, float))
-        or duration is None
-        or not 0 < load_check < duration
-        or target != "proxy"
-    ):
-        raise ValueError("replay.load_check_s requires a proxy replay and must be between zero and duration_s")
-
-    if target_b is not None and (
-        isinstance(target_b, bool)
-        or not isinstance(target_b, (int, float))
-        or not isfinite(target_b)
-        or target_b <= 0
-        or load_check is None
-    ):
-        raise ValueError("replay.load_target_b must be positive and requires load_check_s")
-
-    return duration, load_check, target_b
+    return duration
 
 
-def _check_background_window(
-    background: Any,
-    schedule: Any,
-    window: Any,
-    preroll: Any,
-    target: str,
-    mode: str,
-    decoders: tuple[str, ...],
-    duration: int | float | None,
-) -> None:
-    """Validate background decode and scoring-window fields.
+def _check_scoring_window(window: Any, preroll: Any, duration: int | float | None) -> None:
+    """Validate the scoring window and preroll fields.
 
     Args:
-        background: Requested decoder occupancy, before type checks.
-        schedule: Per-minute background counts, or None when unset.
         window: Scoring bounds, or None when unset.
         preroll: Seconds of unscored arrivals at the start of the replay.
-        target: Replay target, such as proxy or a direct worker.
-        mode: Open or closed loop mode.
-        decoders: Decode worker names required by background traffic.
         duration: Validated open-loop limit, or None when unset.
 
     Raises:
-        ValueError: If background traffic or the scoring window is not usable.
+        ValueError: If the scoring window is not usable.
     """
-    if type(background) is not int or background < 0:
-        raise ValueError("replay.background_target_b must be a nonnegative integer")
-    if (background or schedule is not None) and (
-        target != "proxy" or not decoders or duration is None or mode != "open"
-    ):
-        raise ValueError("background decodes require a timed open-loop P/D proxy replay")
-
-    if schedule is not None and (
-        background
-        or not isinstance(schedule, list)
-        or duration is None
-        or len(schedule) != ceil(duration / 60)
-        or any(type(count) is not int or count < 0 for count in schedule)
-    ):
-        raise ValueError("replay.background_decodes_by_minute must give one nonnegative count per minute")
-
     if window is not None and (
         not isinstance(window, list)
         or len(window) != 2

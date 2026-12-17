@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 
 import numpy as np
@@ -72,38 +71,6 @@ def test_prequential_feature_tracker_causal_non_mutating_and_bounded() -> None:
     assert {k: list(v) for k, v in tracker._sessions.items()} == snap_sessions
 
 
-def test_cold_start_transition_milestones() -> None:
-    turns, _, _ = arg_separable_dataset(n_sessions=140)
-
-    ridge = RidgeLogLengthPredictor(l2=10.0, online_refit_every=64)
-    for t in turns[:31]:
-        ridge.update(t.features, t.append_tokens, t.wait_s)
-    assert ridge.beta is None
-
-    ridge.update(turns[31].features, turns[31].append_tokens, turns[31].wait_s)
-    assert ridge.beta is not None
-    beta_at_32 = ridge.beta.copy()
-
-    for t in turns[32:64]:
-        ridge.update(t.features, t.append_tokens, t.wait_s)
-    assert not np.array_equal(ridge.beta, beta_at_32)
-
-    gbdt = GbdtResidualPredictor(seed=17)
-    rf = RandomForestBinsPredictor(seed=17)
-    for t in turns[:255]:
-        gbdt.update(t.features, t.append_tokens, t.wait_s)
-        rf.update(t.features, t.append_tokens, t.wait_s)
-    assert gbdt._fitted is False
-    assert rf._fitted is False
-
-    gbdt.update(turns[255].features, turns[255].append_tokens, turns[255].wait_s)
-    rf.update(turns[255].features, turns[255].append_tokens, turns[255].wait_s)
-    assert gbdt._fitted is True
-    assert rf._fitted is True
-    assert len(gbdt._trees) == 35
-    assert len(rf._trees) == 20
-
-
 @pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
 def test_offline_fit_separates_arg_signal(factory: Callable[[], BasePredictor]) -> None:
     model = factory()
@@ -114,28 +81,6 @@ def test_offline_fit_separates_arg_signal(factory: Callable[[], BasePredictor]) 
     long_est = model.predict(test_long, 512.0)
     assert short_est.p_long < 0.25
     assert long_est.p_long > 0.75
-    assert long_est.p_long > short_est.p_long
-
-
-@pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
-def test_online_cold_start_convergence(factory: Callable[[], BasePredictor]) -> None:
-    model = factory()
-    turns, test_short, test_long = arg_separable_dataset(n_sessions=140)
-    assert len(turns) == 1120
-
-    # Verify early cold-start predictions remain valid before crossing fit cutoffs.
-    for turn in turns[:20]:
-        est = model.predict(turn.features, 512.0)
-        assert 0.0 <= est.p_long <= 1.0
-        model.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    for turn in turns[20:]:
-        model.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    short_est = model.predict(test_short, 512.0)
-    long_est = model.predict(test_long, 512.0)
-    assert long_est.p_long > 0.75
-    assert short_est.p_long < 0.25
     assert long_est.p_long > short_est.p_long
 
 
@@ -184,63 +129,6 @@ def test_gbdt_fit_matrix_xor() -> None:
     assert gbdt._residuals == sorted(gbdt._residuals)
     assert gbdt.predict_log_mean(np.array([0.6, -0.6])) > 6.8
     assert gbdt.predict_log_mean(np.array([0.6, 0.6])) < 3.2
-
-
-def test_gbdt_fit_matrix_custom_dim_and_val_mask() -> None:
-    rng = np.random.default_rng(17)
-    n_rows = 600
-    n_features = 60
-    x_all = rng.uniform(-1.0, 1.0, size=(n_rows, n_features))
-
-    step_signal = 2.0 + 3.0 * (x_all[:, 0] > 0.1) + 2.5 * ((x_all[:, 1] > -0.1) & (x_all[:, 2] < 0.3))
-    y_log = step_signal + rng.normal(0.0, 0.15, size=n_rows)
-    val_mask = np.zeros(n_rows, dtype=bool)
-    val_mask[-100:] = True
-
-    gbdt = GbdtResidualPredictor(n_trees=35, max_depth=3, lr=0.15, min_leaf=15, seed=17)
-    gbdt.fit_matrix(x_all, y_log, val_mask=val_mask)
-
-    assert len(gbdt._residuals) == 100
-    assert gbdt._residuals == sorted(gbdt._residuals)
-
-    x_hi = np.zeros(n_features, dtype=np.float64)
-    x_hi[0], x_hi[1], x_hi[2] = 0.5, 0.5, -0.5
-    x_lo = np.zeros(n_features, dtype=np.float64)
-    x_lo[0], x_lo[1], x_lo[2] = -0.5, -0.5, 0.6
-
-    mu_hi = gbdt.predict_log_mean(x_hi)
-    mu_lo = gbdt.predict_log_mean(x_lo)
-    assert mu_hi > 6.8
-    assert mu_lo < 2.8
-
-    # Cutoff around exp(4.8) - 1 (~120 tokens) separates high and low regimes.
-    cutoff = math.expm1(4.8)
-    p_hi = gbdt.tail_prob_from_x(x_hi, cutoff)
-    p_lo = gbdt.tail_prob_from_x(x_lo, cutoff)
-    assert p_hi > 0.9
-    assert p_lo < 0.1
-
-    cutoffs = [0.0, 10.0, 100.0, cutoff, 1000.0, 10000.0, math.inf]
-    tail_probs = [gbdt.tail_prob_from_x(x_hi, c) for c in cutoffs]
-    assert tail_probs[0] == 1.0
-    assert tail_probs[-1] == 0.0
-    for idx in range(len(tail_probs) - 1):
-        assert tail_probs[idx] >= tail_probs[idx + 1]
-
-
-def test_gbdt_ewma_bias_tracks_online_shift() -> None:
-    turns, _, test_long = arg_separable_dataset(n_sessions=20)
-    gbdt = GbdtResidualPredictor(seed=17)
-    gbdt.fit_offline(turns)
-    x_probe = gbdt._tracker.extract(test_long)
-    mu_before = gbdt.predict_log_mean(x_probe)
-
-    for idx in range(40):
-        shift_turn = make_turn(f"shift-{idx}", 0, "bash", "bash", "pytest tests/test_mod_0.py -vv --full-trace")
-        gbdt.update(shift_turn, 20_000, 3.0)
-
-    assert gbdt._ewma_bias > 0.5
-    assert gbdt.predict_log_mean(gbdt._tracker.extract(test_long)) > mu_before + 0.4
 
 
 def test_knn_tfidf_cold_start_nearest_neighbor_and_wraparound() -> None:

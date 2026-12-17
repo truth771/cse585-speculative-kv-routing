@@ -143,7 +143,6 @@ def _reject_unsupported(cfg: dict[str, Any]) -> None:
     unsupported = {
         "deployment other than pd": cfg.get("deployment") != "pd",
         "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer": kv.get("bidirectional_kv_xfer") is True,
-        "proxy.admission": proxy.get("admission") is not None,
         "proxy.inline_d_handles": bool(proxy.get("inline_d_handles")),
         "replay.mode other than open": replay.get("mode", "open") != "open",
     }
@@ -152,12 +151,8 @@ def _reject_unsupported(cfg: dict[str, Any]) -> None:
         {
             "replay.target other than proxy": replay.get("target", "proxy") != "proxy",
             "replay.duration_s unset": replay.get("duration_s") is None,
-            "replay.load_check_s": replay.get("load_check_s") is not None,
-            "replay.background_target_b": bool(replay.get("background_target_b")),
         }
     )
-
-    unsupported.update({"replay.background_decodes_by_minute": replay.get("background_decodes_by_minute") is not None})
 
     if found := [name for name, present in unsupported.items() if present]:
         raise ValueError(f"the simulator does not model: {', '.join(found)}")

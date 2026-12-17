@@ -162,27 +162,6 @@ class ChatTokenizer:
         """
         return list(self.hf.encode(text, add_special_tokens=False))
 
-    def count_text_tokens(self, text: str) -> int:
-        """Count token IDs produced by encoding the supplied text.
-
-        Args:
-            text: Text passed to encode.
-
-        Returns:
-            The count text tokens.
-        """
-        return len(self.encode(text))
-
-    def special_ids(self) -> set[int]:
-        """Return the special and added IDs excluded from filler.
-
-        Returns:
-            The special ids.
-        """
-        out = set(self.hf.all_special_ids)
-        out |= set(getattr(self.hf, "added_tokens_decoder", {}).keys())
-        return out
-
     def _render(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, add_generation_prompt: bool
     ) -> str:
@@ -311,46 +290,6 @@ class ChatTokenizer:
                 content = self.filler.ids(obs.output_len_tokens, (*key, i))
             ids += content + self.encode(piece)
         return ids
-
-    def count_assistant_tokens(self, content: str | None, tool_calls: list[dict[str, Any]] | None = None) -> int:
-        """Count the assistant message and tool calls before the end marker.
-
-        Tool calls use OpenAI function objects with dictionary arguments.
-
-        Args:
-            content: Content text.
-            tool_calls: Tool calls used by this function.
-
-        Returns:
-            The count assistant tokens.
-
-        Raises:
-            ValueError: Chat template is not prefix-stable; cannot isolate the assistant message.
-        """
-        base = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
-        prefix = self._render(base, None, add_generation_prompt=True)
-        msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
-        if tool_calls:
-            msg["tool_calls"] = tool_calls
-
-        full = self._render(base + [msg], None, add_generation_prompt=False)
-
-        if not full.startswith(prefix):
-            raise ValueError("chat template is not prefix-stable; cannot isolate the assistant message")
-
-        body = full[len(prefix) :]
-        # Strip the end-of-turn text: the longest suffix of the body that
-        # starts an observation segment (e.g. "<|im_end|>\n" for ChatML).
-
-        seg0 = self._segment_pieces(("tool",))[0]
-
-        for k in range(len(body), 0, -1):
-            if seg0.startswith(body[-k:]):
-                body = body[:-k]
-
-                break
-
-        return max(1, self.count_text_tokens(body))
 
 
 def _split_once(text: str, marker: str) -> tuple[str, str]:

@@ -1,1 +1,1 @@
-"""Check gate scoring, matrix expansion, microbenchmark grids and gate sessions."""
+"""Check the microbenchmark harness and its worker client."""

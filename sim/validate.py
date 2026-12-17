@@ -24,8 +24,7 @@ from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from replayer.session import SessionPlan
 from sim.config import build_settings, load_run_config
-from sim.run import simulate
-from sim.runlog import write_json
+from sim.run import simulate, write_json
 
 METRICS = (
     ("resume TTFT p50 (s)", ("resume_ttft_s", "p50")),

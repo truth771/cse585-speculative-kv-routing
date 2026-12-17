@@ -46,7 +46,6 @@ calibration and project replay.
 | `thresholds.py` | The threshold CLI, classification heatmaps and projections | Publishes the routing table with or without TraceLab reports |
 | `gap.py` | The replay CLI, per-policy replay and free-staging bound | Passes validated replay rows to `gap_reports.py` |
 | `gap_reports.py` | Replay CSVs and figures | Aggregates replay results and computes fixed-state projections |
-| `paths.py` | File conflict checks, temporary output storage, and atomic file replacement | Used by both CLIs and the routing-table writer |
 | `calibrate.py` | Fitting $\eta_P$, iteration overhead, memory bandwidth, $\eta_D$, link rate and transfer overhead, and the offload round trip, then checking held-out resume points | Reads the prefill, interference, resume and transfer CSVs from plan 04's microbenchmarks and writes a JSON result with parameters, fit errors and checks |
 
 ## 1 Key factors
@@ -333,9 +332,9 @@ against that route.
 | 0 | 8k | 127 ms | 227 / 100 ms | 56% | 238 / 111 ms | 53% |
 | 0 | 32k | 804 ms | 979 / 175 ms | 82% | 990 / 186 ms | 81% |
 
-### 3.4 Gate predictions
+### 3.4 Predictions to check on hardware
 
-**Interference is measurable.** Each chunk of a long append raises the victims' inter-token gap from 20 ms to about 52 ms at $b = 16$, and from 9 ms to about 52 ms at $b = 4$. Appends below $L_{free}$ show no measurable interference. The gate passes for appends of 2k tokens or more at either load point.
+**Interference is measurable.** Each chunk of a long append raises the victims' inter-token gap from 20 ms to about 52 ms at $b = 16$, and from 9 ms to about 52 ms at $b = 4$. Appends below $L_{free}$ show no measurable interference. Appends of 2k tokens or more should show it at either load point.
 
 **Staging can reduce TTFT when reactive offloads.** In the matched-pull
 case, staging hides $\min(T_{miss}, (W - t_{pred})^+)$ of the refresh.
@@ -343,7 +342,7 @@ The table gives the fully hidden limit for the controlled offload comparison.
 When reactive instead chooses inline, TTFT and the completion objective can
 move in opposite directions: at $b=4$, $M_r=32\text{k}$, inline takes 166 ms
 and staged offload takes 175 ms, but staged offload avoids victim delay.
-The hardware gate must measure the actual route comparison.
+A hardware check must measure the actual route comparison.
 
 ## 4 Validation against measurements
 
@@ -353,7 +352,7 @@ Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validat
 
 | Symbol | Quantity | Source |
 |---|---|---|
-| $T_{dec}(b, \bar X)$ | Decode iteration time | Decode sweep |
+| $T_{dec}(b, \bar X)$ | Decode iteration time | No-append controls of the interference sweep |
 | $T_{it}(n, X, b)$ | Mixed iteration time | Interference sweep |
 | $T^P_{it}(n, X, 0)$, $t_{rc,0}$, $t_{rc,1}$ | Prefill with a prefix hit and the recompute fit | Prefill sweep |
 | $\beta$, $K_P$, $K_D$ | Block size and KV capacity | Startup log |
@@ -361,7 +360,6 @@ Plan 04 owns the [measurement grid](04_benchmarking.md#microbenchmarks). Validat
 | $T_{rt}$ | Extra time of the two-hop offload path | Offload of a tiny append |
 | $\epsilon_x$ | Slowdown of D's iterations during a transfer | Transfer interference sweep |
 | $T_{miss}(M_h, M_r)$ | Exposed prefix refresh on the resume path | Resume-by-route sweep |
-| $Q_P(\rho_P)$, $v_S$ | P queueing delay against utilization | P queueing sweep |
 | Retention | Whether a staged prefix is still reused after a wait $W$ | Retention sweep |
 | $t_{pred}$ | Predictor latency | From plan 03 |
 
@@ -383,7 +381,7 @@ The validation table follows NanoFlow Table 2:
 | Inline, offload, reactive and staged resume TTFT | | | | |
 | Victim inter-token gap during the overlap | | | | |
 
-**Acceptance.** Report median absolute percentage error on positive held-out measurements. The targets are at most 15% for decode, mixed and P-prefill iteration times and for each transfer direction, and at most 20% for resume TTFT. If a target is missed, report the affected range and diagnose the cause before publishing the E1 table. Any change to the model or serving table needs its own validation on points withheld from the revised fit.
+**Acceptance.** Report median absolute percentage error on positive held-out measurements. The targets are at most 15% for decode, mixed and P-prefill iteration times and for each transfer direction, and at most 20% for resume TTFT. If a target is missed, report the affected range and diagnose the cause before publishing the routing table. Any change to the model or serving table needs its own validation on points withheld from the revised fit.
 
 **End-to-end check.** Use `gap.py` for modeled policy gaps to the free-staging bound. Compare predictions with measured runs using `analysis.compare` and the [simulator](07_simulator.md).
 
@@ -690,7 +688,7 @@ later prefix costs without a separate retention penalty.
 | F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |
 | T-M5 | Predicted versus measured results from replay trials | [Plan 06](06_measure_first.md) |
 
-## 10 Verification and remaining work
+## 10 Verification
 
 The [run guide](../analysis/model/README.md) lists the spec commands.
 The spec checks cover:
@@ -700,18 +698,3 @@ The spec checks cover:
 - The free-staging limit when transfer is free and P needs no recompute.
 - The absence of an offload crossing on equal GPUs without decode victims.
 - The cost bound and loss decomposition for every replayed resume.
-
-The project evaluation still needs:
-
-1. Fit `runs/model/params_a100.yaml` using the A100 microbenchmarks. Check the
-   fit against section 4.2 and document any interpolation used.
-2. Use the in-flight session counts that plan 06 sets to replay the training traces under
-   `reactive` and publish the calibrated routing table. Record its parameter
-   and measurement digests, serving settings and modeled load range. Evaluate
-   the predictor against that table and score G5 from the recorded sweep.
-3. Use the replay trial results to compare predicted and measured policy costs and rankings.
-
-## Open questions
-
-1. **Link bandwidth and $\tau_x$.** The projections assume 300 GB/s and $\tau_x = 0$. The measured bandwidth depends on whether UCX uses NVLink peer access or stages through host memory. This sets the pulled part of $T_{miss}$.
-2. **The size of $\epsilon_x$.** It sets most of $c_{w,x}$ at $b = 16$, so it decides whether `predictive` beats `stage_always` for pulled prefixes (section 7.3).

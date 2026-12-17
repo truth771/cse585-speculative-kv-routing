@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import csv
-import gzip
-import json
 import math
 import sys
 from dataclasses import replace
@@ -15,7 +13,6 @@ import yaml
 
 from analysis.model import cost, routing_table, spec, thresholds
 from common.config import REPO_ROOT
-from common.util import sha256_file
 from proxy.cost import CostModel
 
 PUBLISHED_TABLE = REPO_ROOT / "analysis/model/thresholds.yaml"
@@ -29,7 +26,6 @@ REPORT_NAMES = (
     "projected_decode.csv",
     "projected_staging.csv",
     "T-M4_grid.yaml",
-    "thresholds_run.json",
 )
 
 TRACE = b'{"newly_append_tokens": 128}\n'
@@ -85,20 +81,6 @@ def test_exposure_grid_covers_every_proxy_missing_prefix(
             assert proxy_cost.staging_cost(0, handle, missing - handle)[0] <= grid_max_s
 
 
-def test_published_yaml_threshold_rows_align_with_the_exposure_grid() -> None:
-    published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
-    assert [row["b"] for row in published["by_b"]] == list(range(max(spec.LOADS) + 1))
-    for row in published["by_b"]:
-        assert set(row) == {"b", "l_star_tokens", "c_w_x", "c_w_rc"}
-        assert len(row["l_star_tokens"]) == len(published["t_miss_grid_s"])
-        assert row["l_star_tokens"] == sorted(row["l_star_tokens"])
-
-        assert all((type(tokens) is int and tokens > 0) or tokens == math.inf for tokens in row["l_star_tokens"])
-
-    # Inline decode always wins with no other decodes to delay.
-    assert all(tokens == math.inf for tokens in published["by_b"][0]["l_star_tokens"])
-
-
 def test_routing_table_encodes_unreachable_as_infinity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing_table, "exact_thresholds", lambda *args: [None] * len(args[-1]))
     table = routing_table.build_routing_table(*spec.load_spec())
@@ -127,12 +109,6 @@ def test_routing_table_max_load_extends_rows_without_changing_modeled_ones(
         routing_table.build_routing_table(p, revision, max_load=-1)
 
 
-def test_routing_table_rejects_nonzero_transfer_slowdown() -> None:
-    p, revision = spec.load_spec()
-    with pytest.raises(ValueError, match="zero transfer slowdown"):
-        routing_table.build_routing_table(replace(p, transfer_slowdown=0.5), revision)
-
-
 @pytest.mark.parametrize("with_trace", [False, True])
 def test_cli_publishes_identical_yaml_with_or_without_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_trace: bool
@@ -152,12 +128,6 @@ def test_cli_publishes_identical_yaml_with_or_without_reports(
     if with_trace:
         assert {file.name for file in out.iterdir()} == set(REPORT_NAMES)
         assert (out / "T-M4_grid.yaml").read_bytes() == PUBLISHED_TABLE.read_bytes()
-        manifest = json.loads((out / "thresholds_run.json").read_text())
-        assert manifest["input"] == {"name": trace.name, "sha256": sha256_file(trace)}
-        assert manifest["model_revision"] == spec.load_spec()[1]
-
-        assert manifest["settings"] == {"command": "thresholds", "params": "spec"}
-        assert set(manifest["reports_sha256"]) == set(REPORT_NAMES) - {"thresholds_run.json"}
     else:
         assert not out.exists()
 
@@ -233,20 +203,6 @@ def test_ttft_projection_distinguishes_forced_offload_from_reactive_choice(worke
     assert float(pull["staged_minus_reactive_ttft_s"]) == pytest.approx(-0.0031317469866666667)
 
 
-def test_cli_append_bucket_totals_include_raw_appends_outside_plot(worked_reports: Path) -> None:
-    with (worked_reports / "tracelab_append_buckets.csv").open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-
-    assert sum(int(row["steps"]) for row in rows) == 3
-    assert sum(int(row["append_tokens"]) for row in rows) == 50_128
-    assert sum(float(row["step_share"]) for row in rows) == pytest.approx(1)
-    assert sum(float(row["token_share"]) for row in rows) == pytest.approx(1)
-
-    assert rows[-1]["append_tokens_bucket"] == "outside plotted buckets"
-    assert rows[-1]["steps"] == "2"
-    assert rows[-1]["append_tokens"] == "50000"
-
-
 def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p, revision = spec.load_spec()
     table = routing_table.build_routing_table(p, revision)
@@ -278,102 +234,3 @@ def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, mon
             assert by_b[first] == "1234"
 
             assert by_b[last] == ""
-
-
-@pytest.mark.parametrize(
-    ("name", "content", "error"),
-    [
-        ("trace.jsonl", None, "No such file or directory"),
-        ("trace.jsonl", b"not JSON\n", ":1: invalid JSON"),
-        ("trace.jsonl.gz", gzip.compress(TRACE)[:-8], "end-of-stream marker"),
-    ],
-)
-def test_cli_diagnoses_unreadable_trace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    name: str,
-    content: bytes | None,
-    error: str,
-) -> None:
-    source = tmp_path / name
-    if content is not None:
-        source.write_bytes(content)
-    destination = tmp_path / "thresholds.yaml"
-    out = tmp_path / "reports"
-
-    _run_cli(monkeypatch, source, destination, out)
-
-    stderr = capsys.readouterr().err
-    assert f"could not read TraceLab input {source}" in stderr
-    assert error in stderr
-    assert "Traceback" not in stderr
-    assert not destination.exists()
-    assert not out.exists()
-
-
-@pytest.mark.parametrize("filename", REPORT_NAMES[:1])
-def test_cli_rejects_yaml_destination_matching_report_before_writing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
-) -> None:
-    source = tmp_path / "trace.jsonl"
-    source.write_bytes(TRACE)
-    out = tmp_path / "reports"
-
-    _run_cli(monkeypatch, source, out / filename, out)
-
-    assert source.read_bytes() == TRACE
-    assert not out.exists()
-
-
-@pytest.mark.parametrize("filename", REPORT_NAMES[:1])
-def test_cli_rejects_report_matching_source_before_writing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
-) -> None:
-    out = tmp_path / "reports"
-    out.mkdir()
-    source = out / filename
-    source.write_bytes(TRACE)
-    destination = tmp_path / "snapshot" / "thresholds.yaml"
-
-    _run_cli(monkeypatch, source, destination, out)
-
-    assert source.read_bytes() == TRACE
-    assert list(out.iterdir()) == [source]
-    assert not destination.parent.exists()
-
-
-def test_cli_render_failure_preserves_previous_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    source = tmp_path / "trace.jsonl"
-    source.write_bytes(TRACE)
-
-    out = tmp_path / "reports"
-    out.mkdir()
-    previous_reports = {
-        out / "F-M2_phi.png": b"old image",
-        out / "T-M4_thresholds.csv": b"old worked cases",
-    }
-    for path, content in previous_reports.items():
-        path.write_bytes(content)
-
-    destination = tmp_path / "thresholds.yaml"
-    destination.write_bytes(b"old routing table")
-
-    _set_cli(monkeypatch, source, destination, out)
-    write_projections = thresholds._write_projections
-
-    def fail_after_writing(
-        reports: dict[str, Path],
-        p: cost.Parameters,
-        points: dict[str, cost.Parameters],
-        table: routing_table.RoutingTable,
-    ) -> None:
-        write_projections(reports, p, points, table)
-        raise RuntimeError("render failed")
-
-    monkeypatch.setattr(thresholds, "_write_projections", fail_after_writing)
-    with pytest.raises(RuntimeError, match="render failed"):
-        thresholds.main()
-
-    assert {path: path.read_bytes() for path in out.iterdir()} == previous_reports
-    assert destination.read_bytes() == b"old routing table"

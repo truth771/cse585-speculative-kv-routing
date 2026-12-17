@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -764,105 +764,34 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
         assert row["route_reason"] == "handle_valid" and row["error"]
 
 
-async def test_admission_holds_reservation_until_decode_stream_finishes(
+async def test_inline_decode_counts_kv_coverage_from_exported_blocks(
     cfg_factory: ConfigFactory, tmp_path: Path
 ) -> None:
-    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
-    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
-    decoding = asyncio.Event()
-    finish = asyncio.Event()
-    queue_checks = asyncio.Event()
-    prefill_count = 0
-
-    class HeldDecode(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield TOKEN
-            decoding.set()
-            await finish.wait()
-            yield FINISH + DONE
+    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="decode_inline")
+    cfg["proxy"]["inline_d_handles"] = True
+    cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
+    handle = {**P_EXPORT, "do_remote_prefill": False, "do_remote_decode": True, "remote_block_ids": [[0, 1]]}
+    tail = {"choices": [{"finish_reason": "stop"}], "kv_transfer_params": handle}
+    stream = TOKEN + f"data: {json.dumps(tail)}\n\n".encode() + DONE
 
     def workers(request: httpx.Request) -> httpx.Response:
-        nonlocal prefill_count
-        if request.url.path == "/metrics":
-            return httpx.Response(200, text='vllm:kv_cache_usage_perc{engine="0"} 0.0\n')
         if request.url.port == 8100:
-            prefill_count += 1
             return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
-        if prefill_count == 1:
-            return httpx.Response(200, stream=HeldDecode())
-
-        return httpx.Response(200, content=TOKEN + FINISH + DONE)
-
-    real_acquire = server.Admission.acquire
-
-    async def check_acquire(
-        self: server.Admission, tokens: int, *, resume: bool, disconnected: Callable[[], Awaitable[bool]]
-    ) -> Callable[[], None]:
-        if decoding.is_set():
-            queue_checks.set()
-        return await real_acquire(self, tokens, resume=resume, disconnected=disconnected)
+        return httpx.Response(200, content=stream)
 
     path = tmp_path / "proxy.jsonl"
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(server.Admission, "acquire", check_acquire)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client:
+            assert (await client.post("/v1/completions", json=_initial())).status_code == 200
 
-        _context_23 = app.router.lifespan_context(app)
+            body = _initial()
+            meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": 3, "new_tokens": 1}
+            resumed = await client.post("/v1/completions", json={**body, "prompt": [1, 2, 42], "agentic": meta})
 
-        _context_24 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
-
-        _context_25 = asyncio.timeout(3)
-
-        _context_26 = asyncio.TaskGroup()
-
-        async with _context_23, _context_24 as client, _context_25, _context_26 as tasks:
-            first = tasks.create_task(client.post("/v1/completions", json={**_initial("one"), "max_tokens": 1}))
-
-            await decoding.wait()
-
-            second = tasks.create_task(client.post("/v1/completions", json={**_initial("two"), "max_tokens": 1}))
-
-            await queue_checks.wait()
-
-            assert prefill_count == 1
-
-            finish.set()
-
-        assert first.result().content == second.result().content == TOKEN + FINISH + DONE
-
-    rows = [row for row in read_jsonl(path) if row["event"] == "decode_admission"]
-    assert [row["reserved_tokens"] for row in rows] == [16, 16]
-
-
-@pytest.mark.parametrize(
-    ("max_tokens", "message"),
-    [(None, "positive integer max_tokens"), (0, "positive integer max_tokens"), (32, "admission budget")],
-)
-async def test_admission_rejects_a_request_that_does_not_fit(
-    cfg_factory: ConfigFactory, max_tokens: int | None, message: str
-) -> None:
-    cfg = cfg_factory("pd", {"P": 8100, "D": 8200}, policy="upstream_offload")
-    cfg["proxy"]["admission"] = {"decode_capacity_tokens": 32, "resume_reserve_tokens": 16}
-
-    def workers(request: httpx.Request) -> httpx.Response:
-        raise AssertionError(f"rejected requests must not reach a worker: {request.url}")
-
-    app = server.create_app(cfg, transport=httpx.MockTransport(workers))
-
-    body = _initial()
-
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
-
-    _context_17 = app.router.lifespan_context(app)
-
-    _context_18 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
-
-    async with _context_17, _context_18 as client:
-        response = await client.post("/v1/completions", json=body)
-
-    assert response.status_code == 400
-    assert message in response.json()["error"]
+    assert resumed.status_code == 200 and b"[DONE]" in resumed.content
+    [row] = [row for row in read_jsonl(path) if row["event"] == "request" and row["route"] == "D"]
+    assert row["error"] is None
 
 
 async def test_inline_decode_without_kv_coverage_is_rejected(cfg_factory: ConfigFactory, tmp_path: Path) -> None:

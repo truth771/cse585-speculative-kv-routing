@@ -26,9 +26,7 @@ Benchmark measurements, from ``analysis.run_checks`` and ``analysis.decision_met
   precision and recall, and victim inter-token gaps during D prefills.
 
 Usage:
-    python -m analysis.metrics RUN_DIR                    # writes RUN_DIR/analysis/summary.json
-    python -m analysis.metrics RUN_A RUN_B RUN_C --compare  # side by side + coefficient of variation
-    python -m analysis.metrics RUN --slo-from-baseline UNLOADED_RUN --slo-multiplier 2
+    python -m analysis.metrics RUN_DIR...  # writes RUN_DIR/analysis/summary.json
 """
 
 from __future__ import annotations
@@ -47,9 +45,8 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from analysis.decision_metrics import bytes_transferred, predictor_live, staging_summary, victim_gaps
+from analysis.decision_metrics import bytes_transferred, predictor_live, quantiles, staging_summary, victim_gaps
 from analysis.run_checks import run_checks
-from analysis.stats import quantiles
 from common.util import read_jsonl
 
 RESUME_KINDS = ("resume", "final")
@@ -423,61 +420,8 @@ def prom_deltas(run_dir: Path) -> dict[str, dict[str, float]]:
     return out
 
 
-COMPARE_KEYS = [
-    ("resume_ttft_s", "p50"),
-    ("resume_ttft_s", "p90"),
-    ("resume_ttft_s", "p99"),
-    ("tpot_s", "p50"),
-    ("tpot_s", "p90"),
-    ("tpot_s", "p99"),
-    ("throughput_output_tok_s", None),
-]
-
-
-def compare_runs(summaries: list[dict[str, Any]]) -> pd.DataFrame:
-    """Compare selected run metrics and add their coefficients of variation.
-
-    Args:
-        summaries: Summaries walked one s at a time.
-
-    Returns:
-        The compare runs.
-    """
-    rows = []
-    for s in summaries:
-        row: dict[str, Any] = {"run": Path(s["run_dir"]).name, "policy": s.get("policy")}
-        for key, q in COMPARE_KEYS:
-            v = s.get(key)
-            row[f"{key}.{q}" if q else key] = v.get(q) if isinstance(v, dict) else v
-        rows.append(row)
-    df = pd.DataFrame(rows)
-
-    num = df.select_dtypes("number")
-    if len(df) > 1 and not num.empty:
-        cv = (num.std(ddof=1) / num.mean()).to_dict()
-        df = pd.concat([df, pd.DataFrame([{"run": "CV (std/mean)", "policy": "", **cv}])], ignore_index=True)
-    return df
-
-
-def slo_from_baseline(baseline_dir: Path, multiplier: float) -> dict[str, float | None]:
-    """SLO targets = multiplier x the unloaded baseline's p50 (the attainment rule).
-
-    Args:
-        baseline_dir: Baseline directory passed to summarize run.
-        multiplier: Multiplier as a number.
-
-    Returns:
-        Resume ttft s and tpot s.
-    """
-    s = summarize_run(baseline_dir, slo={})
-    return {
-        "resume_ttft_s": s["resume_ttft_s"]["p50"] * multiplier if s.get("resume_ttft_s", {}).get("p50") else None,
-        "tpot_s": s["tpot_s"]["p50"] * multiplier if s.get("tpot_s", {}).get("p50") else None,
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
-    """Write run summaries and optionally print their comparison.
+    """Write and print the summary of each run directory.
 
     Args:
         argv: Command-line arguments passed to parse arguments.
@@ -487,39 +431,14 @@ def main(argv: list[str] | None = None) -> int:
     """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run_dirs", nargs="+")
-    p.add_argument("--compare", action="store_true", help="print a side-by-side table with CV across runs")
-
-    p.add_argument("--slo-resume-ttft", type=float, default=None)
-    p.add_argument("--slo-tpot", type=float, default=None)
-    p.add_argument("--slo-from-baseline", default=None, help="unloaded run dir to derive SLO targets from")
-    p.add_argument("--slo-multiplier", type=float, default=2.0)
     args = p.parse_args(argv)
 
-    slo: dict[str, float | None] | None = None
-    if args.slo_from_baseline:
-        slo = slo_from_baseline(Path(args.slo_from_baseline), args.slo_multiplier)
-    if args.slo_resume_ttft is not None or args.slo_tpot is not None:
-        slo = {**(slo or {}), "resume_ttft_s": args.slo_resume_ttft, "tpot_s": args.slo_tpot}
-
-    summaries = []
-
     for rd in args.run_dirs:
-        s = summarize_run(Path(rd), slo)
-
+        s = summarize_run(Path(rd))
         out_dir = Path(rd) / "analysis"
-
         out_dir.mkdir(parents=True, exist_ok=True)
-
         (out_dir / "summary.json").write_text(json.dumps(s, indent=2, default=float) + "\n")
-
-        summaries.append(s)
-
-        if not args.compare:
-            print(json.dumps({k: v for k, v in s.items() if k != "prometheus_deltas"}, indent=2, default=float))
-
-    if args.compare:
-        with pd.option_context("display.width", 200, "display.max_columns", 20):
-            print(compare_runs(summaries).to_string(index=False))
+        print(json.dumps({k: v for k, v in s.items() if k != "prometheus_deltas"}, indent=2, default=float))
 
     return 0
 

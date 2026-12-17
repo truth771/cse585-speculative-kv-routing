@@ -463,7 +463,7 @@ def evaluate(
     Each workload starts with an independent predictor, updated only after
     each replayable eval turn. A tool turn is predicted long when its
     probability exceeds the operating point, as in the proxy's staging rule.
-    The scores do not model live admission.
+    The scores do not model the proxy's live staging admission.
 
     Args:
         traces: Converted JSONL paths keyed by the two supported benchmarks.
@@ -495,11 +495,6 @@ def evaluate(
     report_file = output_dir / "report.json"
     category_file = output_dir / "per_category.csv"
 
-    _predictor_traces.validate_output_paths(
-        [report_file, category_file],
-        [*traces.values(), thresholds_file, *manifests.values(), *histories.values(), *settings.resource_paths()],
-    )
-
     model = cost.CostModel.load(thresholds_file)
     turns, inputs = _load_eval_turns(traces, manifests, histories, settings)
 
@@ -524,7 +519,6 @@ def evaluate(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_category_report(category_file, results)
-    _predictor_traces.validate_output_paths([report_file], [category_file])
     report_file.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return report
 

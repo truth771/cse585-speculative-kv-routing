@@ -7,12 +7,11 @@ finishes. ``<stem>_meta.json`` lists the points, the excluded points and the
 worker capacities. Each point runs 5 times; transfer points run 10 times.
 
 Example:
-    uv run python -m bench.micro decode --env runpod
-    uv run python -m bench.micro interference --env runpod --gate-points
+    uv run python -m bench.micro interference --env runpod
     uv run python -m bench.micro transfer --env runpod --victims
     uv run python -m bench.micro resume --env runpod --retention
     uv run python -m bench.micro interference --env runpod --only b=16 --only append_tokens=4096,8192
-    uv run python -m bench.micro queue --env runpod --dry-run
+    uv run python -m bench.micro resume --env runpod --dry-run
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ import argparse
 import asyncio
 import csv
 import json
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -29,23 +29,20 @@ from typing import Any
 
 import yaml
 
-from bench.environments import ENVIRONMENTS
-from bench.gates.deployment import BIDIRECTIONAL_KV_OVERRIDE, clients, require_idle_gpu
+from bench.client import WorkerClient
 from bench.micro.context import Context
 from bench.micro.grids import (
     DEFAULT_REPEATS,
     TRANSFER_REPEATS,
-    decode_grid,
     exclusion,
     interference_grid,
     prefill_grid,
-    queue_grid,
     resume_grid,
     transfer_grid,
 )
 from bench.micro.resume import run_resume
-from bench.micro.sweeps import run_decode, run_interference, run_prefill, run_queue, run_transfer
-from common.config import REPO_ROOT, deployment_instances, load_config, pd_worker_names
+from bench.micro.sweeps import run_interference, run_prefill, run_transfer
+from common.config import REPO_ROOT, deployment_instances, instance_url, load_config, pd_worker_names
 from deploy import launch
 from deploy.capture_env import capture, record_effective
 
@@ -53,13 +50,22 @@ from deploy.capture_env import capture, record_effective
 
 MICRO_OVERRIDES = ["vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl=150"]
 
+# Transfer and resume pull KV from D back to P.
+BIDIRECTIONAL_KV_OVERRIDE = "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true"
+
+# Per overlay: the default output directory and the KV capacity a dry run assumes
+# until vLLM reports the real allocation.
+OVERLAYS: dict[str, tuple[Path, int]] = {
+    "runpod": (Path("runs/micro/a100"), 626_000),
+    "vastai": (Path("runs/micro/vastai-a100-40gb"), 250_000),
+    "mock": (Path("runs/micro/mock"), 626_000),
+}
+
 BENCHMARKS: dict[str, tuple[Callable[..., list[dict[str, Any]]], Callable[..., Any], int]] = {
-    "decode": (decode_grid, run_decode, DEFAULT_REPEATS),
     "interference": (interference_grid, run_interference, DEFAULT_REPEATS),
     "prefill": (prefill_grid, run_prefill, DEFAULT_REPEATS),
     "transfer": (transfer_grid, run_transfer, TRANSFER_REPEATS),
     "resume": (resume_grid, run_resume, DEFAULT_REPEATS),
-    "queue": (queue_grid, run_queue, 1),
 }
 
 
@@ -74,8 +80,6 @@ def grid_for(name: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         The computed result.
     """
     grid_fn = BENCHMARKS[name][0]
-    if name == "interference":
-        return grid_fn(args.gate_points)
     if name == "transfer":
         return grid_fn(args.victims)
     if name == "resume":
@@ -125,9 +129,6 @@ def output_name(name: str, args: argparse.Namespace) -> str:
         return "transfer_victims"
     if name == "resume" and args.retention:
         return "retention"
-
-    if name == "interference" and args.gate_points:
-        return "interference"
 
     return name
 
@@ -215,6 +216,27 @@ async def run_benchmark(
     return {"errors": errors}
 
 
+def require_idle_gpu() -> None:
+    """Stop before launching workers when another task holds a GPU.
+
+    Raises:
+        RuntimeError: If ``nvidia-smi`` lists any compute process.
+    """
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,name,used_memory", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return
+
+    if busy := [line.strip() for line in out.splitlines() if line.strip()]:
+        raise RuntimeError(f"GPU is busy; not starting workers: {busy}")
+
+
 def _micro_parser() -> argparse.ArgumentParser:
     """Build the microbenchmark command parser.
 
@@ -230,7 +252,6 @@ def _micro_parser() -> argparse.ArgumentParser:
     parser.add_argument("--victims", action="store_true", help="transfer: run b = 16 victims on D")
 
     parser.add_argument("--retention", action="store_true", help="resume: run the retention sweep")
-    parser.add_argument("--gate-points", action="store_true", help="interference: only the interference-gate points")
     parser.add_argument("--repeats", type=int, default=None)
     parser.add_argument("--max-points", type=int, default=None, help="run only the first N points")
 
@@ -330,9 +351,11 @@ def _execute_micro(
         caps["budget"] = int(cfg["vllm"]["serve_args"]["max-num-batched-tokens"])
         runnable = [p for p in points if not exclusion(name, p, caps)]
         excluded = [{"point": p, "reason": exclusion(name, p, caps)} for p in points if exclusion(name, p, caps)]
-        cs = clients(cfg)
+        model = cfg["model"]["served_name"]
+        instances = deployment_instances(cfg)
+        p_client, d_client = (WorkerClient(instance_url(cfg, instances[n]), model) for n in (producer, primary))
 
-        ctx = Context(cs[producer], cs[primary], int(cfg["vllm"]["serve_args"]["block-size"]), caps)
+        ctx = Context(p_client, d_client, int(cfg["vllm"]["serve_args"]["block-size"]), caps)
 
         async def go() -> dict[str, Any]:
             """Run the benchmark and close both worker clients.
@@ -381,9 +404,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = _micro_parser()
     args = parser.parse_args(argv)
-    profile = ENVIRONMENTS.get(args.env)
-    if profile is None:
-        parser.error(f"microbenchmarks run only with --env {' or '.join(ENVIRONMENTS)}")
+    if args.env not in OVERLAYS:
+        parser.error(f"microbenchmarks run only with --env {' or '.join(OVERLAYS)}")
+    micro_dir, dry_run_capacity = OVERLAYS[args.env]
     name = args.name
     overrides = ["deployment=pd", *MICRO_OVERRIDES]
 
@@ -403,10 +426,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     repeats = args.repeats or BENCHMARKS[name][2]
     stem = output_name(name, args)
-    out = args.out or REPO_ROOT / profile.micro_dir / name
+    out = args.out or REPO_ROOT / micro_dir / name
 
     if args.dry_run:
-        capacity = args.assume_capacity or profile.dry_run_capacity
+        capacity = args.assume_capacity or dry_run_capacity
         caps = {"P": capacity, "D": capacity}
         _print_micro_dry_run(name, points, caps, repeats, out, stem, cfg)
         return 0

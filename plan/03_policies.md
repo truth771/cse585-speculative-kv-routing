@@ -5,7 +5,7 @@ The extended proxy runs the routing and staging policies. Interfaces with other 
 ## Requirements
 
 - P and D run stock vLLM 0.34.0, as pinned in `deploy/versions.lock`.
-- The unmodified upstream proxy is the baseline. `upstream_offload` preserves parity for [valid completion traffic](#parity-definition).
+- vLLM's multi-turn disaggregation proxy is the baseline. `upstream_offload` keeps [its behavior](#upstream-behavior-to-preserve).
 - One policy runs per proxy process, selected with `--policy` at startup.
 - Adaptive policies compare the actual append length with the applicable cutoff at tool return. Prediction only decides whether to attempt staging during the tool wait.
 - The proxy never releases D's held blocks explicitly. D frees them when P reads them or when `decoder_kv_blocks_ttl` expires.
@@ -71,7 +71,6 @@ flowchart TB
 
 | Component | File | Responsibility | Owns |
 |---|---|---|---|
-| Upstream reference | `proxy/upstream/` | Unmodified copy of the upstream proxy, used only for parity tests | Source, license, provenance record |
 | Completion handler | [`proxy/server.py`](../proxy/server.py) | Validates the `agentic` field and the prompt against session state, strips metadata, and runs the policy's route plan through the executor. Commits the captured prefix and handle. | Completion boundary and route orchestration |
 | Event handlers | [`proxy/server.py`](../proxy/server.py) | Validate tool and session-end events, match tool calls to committed turns for every policy, and coordinate staging. Only `oracle` receives ground truth as a policy input. | Event boundary and session lifecycle |
 | Executor | `proxy/executor.py` | Performs worker calls for both the completion handler and staging manager. Relays D's stream and captures transfer params and generated token IDs. | Worker HTTP clients, P in-flight and D decode counters |
@@ -88,11 +87,11 @@ Policies send no HTTP requests and do not mutate session state. The server and s
 
 All policies assign a new session to the decoder holding the least open-session context. The session keeps that decoder for cache reuse. Staging and resume routing sample the assigned decoder's load independently at their decision times. Both decision records include `decode_worker` and the sampled load `b`.
 
-## Upstream base and parity
+## Upstream base
 
 ### Source
 
-[`proxy/upstream/`](../proxy/upstream/) holds the unmodified vLLM v0.34.0 reference, its license, and its [provenance](../proxy/upstream/PROVENANCE). The parity tests check its digest. The extended server and executor retain upstream attribution.
+The proxy extends vLLM's `examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py` at tag `v0.34.0` (commit `62d4bc3c`, Apache-2.0). The extended server and executor retain upstream attribution.
 
 ### Upstream behavior to preserve
 
@@ -126,27 +125,10 @@ Non-streaming agentic responses include generated token IDs except under `upstre
 
 The extended proxy uses one P/D pair and adds the `x-agentic-route` and `x-agentic-request-id` response headers.
 
-### Parity definition
-
-Parity covers normalized traffic for valid `/v1/completions` requests.
-[`tests/integration/test_parity.py`](../tests/integration/test_parity.py) drives both proxies through the same multi-turn sequence in streaming
-and non-streaming modes and compares what the mock workers and clients receive.
-
-Equal after normalization:
-
-- worker order and target (P or D) per request;
-- the full JSON body, including `prompt`, `max_tokens`, `stream` and dropped fields;
-- `kv_transfer_params`, with engine IDs, request IDs and ports normalized;
-- client-visible SSE lines and non-streaming JSON, with generated identifiers normalized.
-
-Allowed differences: the `X-Request-Id` header, the metadata field name and the two response headers above.
-
-Real-worker validation belongs to [benchmarking](04_benchmarking.md).
-
 ### Local smoke test
 
-From the repository root, run `uv run --locked pytest -q tests/integration/test_parity.py tests/integration/test_policies_e2e.py`.
-These tests use mock P and D workers and checked-in fixtures. They do not need GPUs, recorded traces, or calibrated thresholds.
+From the repository root, run `uv run --locked pytest -q tests/integration/test_policies_e2e.py`.
+This test uses mock P and D workers and checked-in fixtures. It does not need GPUs, recorded traces, or calibrated thresholds.
 
 Workload evaluation needs a converted trace ([plan 06](06_measure_first.md#quick-copilot-test)) and a thresholds table from the [cost model](01_math_model.md).
 Use the same tokenizer, context budget, and replay settings for the split, offline evaluation, and benchmark replay.
@@ -355,7 +337,7 @@ Shutdown waits for sent warm-ups before closing the worker clients.
 
 [`deploy/config.yaml`](../deploy/config.yaml) owns the shipped configuration. `reactive`, `predictive`, `stage_always` and `oracle` need the thresholds file from the [cost model](01_math_model.md). [`proxy/cost.py`](../proxy/cost.py) evaluates the final-route and staging thresholds and rejects objectives other than `completion_time`. The table's `theta_r_tokens` must match the workers' `kv_recompute_threshold`. The three staging policies also need a complete `staging` section.
 
-Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The proxy validates the table's structure and requires its rows to start at `b = 0`. The benchmark validates the calibrated table against the pinned serving profile before E1. [Routing table contract](01_math_model.md#71-offload-thresholds)
+Staging requires an explicit `vllm.serve_args.block-size`. The proxy uses that size for reuse accounting and rejects overrides in `vllm.extra_args`. The proxy validates the table's structure and requires its rows to start at `b = 0`. [Routing table contract](01_math_model.md#71-offload-thresholds)
 
 ## Decision log schema
 
@@ -369,42 +351,9 @@ The run-level `proxy_drained` event confirms shutdown finished warm-ups and clos
 Benchmarking must check it for the current run before accepting final metrics.
 A process exit code alone does not confirm the drain.
 
-## Test plan
-
-Unit and mock end-to-end tests run locally with `tests/support/mock_vllm.py`. Hardware validation belongs to [04_benchmarking.md](04_benchmarking.md).
-
-### Mock extensions
-
-- **`MockFabric`.** One object shared by the P and D mocks. It tracks D handles by `remote_request_id`. A P pull of an unknown, consumed or expired handle returns HTTP 500, as `kv_load_failure_policy: fail` does. A successful pull marks the handle consumed.
-- **Fault injection.** Fail the next matching P request or pause it until the test releases it.
-- **Handle TTL.** A short configurable TTL that models `decoder_kv_blocks_ttl`.
-- **Direct-D handle switch.** `direct_returns_handle` (default `false`) makes D return params for a request without `kv_transfer_params`, for the G1g outcome.
-- **Prefix-hit alignment.** `cache_align_tokens` rounds cache hits down to a block size.
-
-### Unit tests
-
-- `test_category.py`: `cd` stripping, environment assignments, paths, fallback to `name`, BrowseComp-Plus names.
-- `test_predictor.py`: the CDF formula, the three selection branches at `K` and `K+1`, only single-tool turns training `L[f]` and `W[f]`, update after routing, preload scaling by `latency_scale`, and rejection of invalid turns.
-- `test_predictor_split.py`: the hash is stable across processes; the training share follows `--train-percent`; the sets are disjoint and cover every session; the history file holds one row per replayable `train` turn, with its append length; the header matches `split.json`.
-- `test_predictor_eval.py`: report coverage across both workloads and all preload configurations; reject split and history artifacts that do not match the trace and planner inputs.
-- `test_cost.py`: `final_thresholds` and `should_stage` against 01's worked examples; rejection of a wrong `objective`.
-- `test_staging.py`, with an httpx mock transport: single-owner handle use, each staging check and shutdown draining.
-- Boundary validation: a malformed `agentic` field gives HTTP 400. Unknown sessions and stale events are logged and ignored. The `oracle` block never reaches a non-oracle policy.
-
-### End-to-end tests (replayer, proxy, mock P and D)
-
-- **Parity.** `upstream_offload` against the reference, as in [Parity definition](#parity-definition).
-- **Baseline flows.** `decode_inline` and `upstream_offload`, including pulls into a cold P cache.
-- **Reactive.** Short routes `D`. Long routes `D>P>D` with a valid handle and `P>D` with none or an expired one. A long append after short turns pulls only the covered tokens, and P recomputes the rest.
-- **Staging, driven by `oracle`.** Tests cover pull and recompute, including admission, failure, and abandonment. On a successful warm-up, a long append routes `Pstaged>D` with `cached_tokens` equal to the aligned prefix. A delayed warm-up ends `USED` with `late_wait_s > 0`.
-- **Predictive.** A preloaded history that marks one category long stages that category only. A false long ends `UNUSED`, and a missed long routes as `reactive` would.
-- **Stage always.** Every `tool` observation stages when the checks pass.
-- **Output equivalence.** `analysis/equivalence.py` reports identical tokens across all policies with greedy decoding.
-
 ## Risks
 
 | Risk | Signal | Response |
 |---|---|---|
-| P does not reuse blocks pulled by a warm-up under load | 04's retention check, `reuse_miss` on staged resumes | Follow the [G1 fallback](04_benchmarking.md#g1-standard-pd) and repeat the affected checks. |
 | Unused P leases from `pull` warm-ups take P memory | `p_lease_unused`; P's expired-lease counter | Lower `staging.p_inflight_cap` |
 | Late warm-ups queue behind P prefills | `late_wait_s` distribution | Lower `staging.p_inflight_cap` |

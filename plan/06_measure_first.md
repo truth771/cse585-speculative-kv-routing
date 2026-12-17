@@ -1,8 +1,8 @@
 # 06 Measure-first validation of staging
 
-This plan sets the order of work for deciding whether staging pays. It narrows [04_benchmarking.md](04_benchmarking.md) until its decision gate passes. The other plans still own their designs.
+This plan sets the order of work for deciding whether staging pays. It narrows [04_benchmarking.md](04_benchmarking.md) to the measurements that decide the result. The other plans still own their designs.
 
-Three measured terms decide the result: P's recompute time for a missing prefix, inline interference at b = 16, and the offload resume cost. Controlled microbenchmarks measure them directly. An end-to-end replay mainly validates queueing and cache effects and is the most failure-prone run, so it runs only after the gate passes.
+Three measured terms decide the result: P's recompute time for a missing prefix, inline interference at b = 16, and the offload resume cost. Controlled microbenchmarks measure them directly. An end-to-end replay mainly validates queueing and cache effects and is the most failure-prone run, so it runs only after the [decision gate](#decision-gate) passes.
 
 ## Current results
 
@@ -20,7 +20,7 @@ The 25% training split leaves 75 SWE-bench and 77 BrowseComp-Plus sessions for e
 ## Platform
 
 - **Hardware.** 2x A100 SXM4 80 GB on RunPod Secure Cloud. NVLink joins the GPUs, so KV moves without PCIe peer-to-peer.
-- **Pre-flight.** Every pod must show `NV#` between its two GPUs in `nvidia-smi topo -m` and pass the data-checked link probe in both directions before any worker starts. Otherwise terminate the pod.
+- **Pre-flight.** Every pod must show `NV#` between its two GPUs in `nvidia-smi topo -m` before any worker starts. Otherwise terminate the pod.
 - **Storage.** Run with `paths.hf_home` on the container disk. Copy results off the pod after each sweep.
 
 ## Calibration sweeps
@@ -93,7 +93,7 @@ A direct `D` request can return a handle covering the whole context when it carr
 
 ## Decision gate
 
-1. The [hardware staging gate](04_benchmarking.md#g5-staging-gain) passes in recompute mode. At b = 16, staging the missing 16k prefix before a 4k append reduced median resume TTFT by 548 ms across the pooled repeats. The repeat standard deviation used by the gate was 51 ms. No measured pull cell met the calibrated offload cutoff.
+1. Staging passes in recompute mode: at a measured point where `reactive` offloads, staged offload must cut median resume TTFT by more than three standard deviations of repeat noise. At b = 16, staging the missing 16k prefix before a 4k append reduced median resume TTFT by 548 ms across the pooled repeats. The repeat standard deviation was 51 ms. No measured pull cell met the calibrated offload cutoff.
 2. BrowseComp-Plus passes the model criterion for predictive staging. It beats reactive both with and without handles. SWE-bench fails that criterion. Reactive with handles reduces modeled cost by 3.8% to 4.8%, so the SWE-bench comparison should measure the benefit and residency cost of handles.
 
 ## Next steps
@@ -159,8 +159,8 @@ Shards are not selected. Across 606 shards, the standard deviation of stageable 
 | Step | Time | Output |
 |---|---|---|
 | 1. Rent the offer and check the topology. Copy the converted trace to the same path on the instance and check its SHA-256. | 10 min | Running instance with NVLink between every GPU pair |
-| 2. Bootstrap, then run the link probe and bring-up gate. | 40 min | `runs/vastai/gates/bringup.json` |
-| 3. Run the `transfer` microbenchmark and the link gate. Write to a fresh output directory named for the instance. | 15 min | Transfer fit for this instance |
+| 2. Bootstrap, then start the workers once and confirm that P and D serve and transfer KV. | 40 min | Healthy workers |
+| 3. Run the `transfer` microbenchmark and fit the link with `analysis.model.calibrate`. Write to a fresh output directory named for the instance. | 15 min | Transfer fit for this instance |
 | 4. Run `reactive`, then check gates A and B. | 13 min | Reactive run and eviction share |
 | 5. Run `oracle`, then check gate C. | 13 min | Oracle run and staging outcomes |
 | 6. Run `analysis.compare`. Copy all run directories off the instance. | 10 min | Paired comparison |

@@ -4,7 +4,7 @@
 
 - ``context`` holds the workers of a run and keeps victim decodes active on D.
 
-- ``sweeps`` measures decode, interference, prefill, transfer and P queueing.
+- ``sweeps`` measures interference, prefill and transfer.
 
 - ``resume`` measures resume TTFT by route and staged-prefix retention.
 

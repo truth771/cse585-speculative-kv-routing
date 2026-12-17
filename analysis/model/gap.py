@@ -31,10 +31,9 @@ from zlib import error as ZlibError
 import numpy as np
 import pandas as pd
 
-from analysis.model import cost, gap_reports, paths, provenance, spec
+from analysis.model import cost, gap_reports, spec
 from analysis.model.solver import exact_thresholds
 from analysis.model.tracelab import MICROSECONDS_PER_SECOND, ReplayWindow, ToolResume, read_tracelab
-from common.util import sha256_file
 
 POLICIES = ("upstream_offload", "decode_inline", "reactive", "stage_always", "predictive", "oracle")
 LOSSES = ("misroute_s", "exposed_s", "wasted_s", "queue_s")
@@ -1056,16 +1055,9 @@ def main() -> None:
 
     if not cost.is_nonnegative_seconds(args.prediction_s):
         parser.error("--prediction-s must be finite and nonnegative")
-    outputs = gap_reports.report_paths(args.output_dir)
-    manifest = args.output_dir / "gap_run.json"
-    try:
-        paths.validate_output_paths((spec.MODEL_SNAPSHOT, args.tracelab), (*outputs, manifest))
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
 
-    p, revision = spec.load_spec()
+    p, _ = spec.load_spec()
     try:
-        trace_sha256 = sha256_file(args.tracelab)
         trace = read_tracelab(args.tracelab, p.context_limit_tokens)
     except (OSError, EOFError, ValueError, ZlibError) as exc:
         parser.error(f"cannot read TraceLab input {args.tracelab}: {exc}")
@@ -1087,36 +1079,17 @@ def main() -> None:
     ):
         raise RuntimeError("replay violated the cost bound or gap decomposition")
 
-    with paths.stage_outputs(args.output_dir) as staged:
-        _args = (staged, frame, p)
-
-        _fields_2 = {"policies": POLICIES, "losses": LOSSES, "prediction_s": args.prediction_s}
-
-        _fields_2.update({"force_recompute": force_recompute, "reference_thresholds": reference_thresholds})
-
-        gap_reports.write_reports(*_args, **_fields_2)
-
-        staged_reports = gap_reports.report_paths(staged)
-        staged_manifest = staged / manifest.name
-
-        provenance.write_manifest(
-            staged_manifest,
-            trace=args.tracelab,
-            trace_sha256=trace_sha256,
-            model_revision=revision,
-            settings={
-                "command": "gap",
-                "params": "spec",
-                "stage_mode": args.stage_mode,
-                "prediction_s": args.prediction_s,
-            },
-            reports=staged_reports,
-        )
-
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        for source, destination in zip(staged_reports, outputs, strict=True):
-            paths.publish_output(source, destination)
-        paths.publish_output(staged_manifest, manifest)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    gap_reports.write_reports(
+        args.output_dir,
+        frame,
+        p,
+        policies=POLICIES,
+        losses=LOSSES,
+        prediction_s=args.prediction_s,
+        force_recompute=force_recompute,
+        reference_thresholds=reference_thresholds,
+    )
 
 
 if __name__ == "__main__":

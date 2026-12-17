@@ -1,6 +1,6 @@
 """Start and stop the vLLM instances of a deployment (pd | single).
 
-    python -m deploy.launch up --env 4090 --deployment pd --run-dir runs/debug [--foreground]
+    python -m deploy.launch up --env mock --deployment pd --run-dir runs/debug [--foreground]
     python -m deploy.launch up --env runpod --deployment pd --dry-run    # print commands only
     python -m deploy.launch down --run-dir runs/debug
 

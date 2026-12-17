@@ -20,7 +20,7 @@ on failure. Its ``ok`` is true only when every check passed:
 - the serving versions and effective settings matched.
 
 ``uv run python -m deploy.run --env runpod --policy upstream_offload --sessions FILE --set replay.rate=0.2``
-``uv run python -m deploy.run --env 4090 --policy reactive --sessions FILE --dry-run``
+``uv run python -m deploy.run --env vastai --policy reactive --sessions FILE --dry-run``
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def _parser() -> argparse.ArgumentParser:
     """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None)
-    p.add_argument("--env", default=None, help="overlay in deploy/env, such as 4090, runpod or vastai")
+    p.add_argument("--env", default=None, help="overlay in deploy/env, such as mock, runpod or vastai")
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
     p.add_argument("--predictor", default=None, choices=sorted(PREDICTORS))
@@ -283,7 +283,6 @@ def main(argv: list[str] | None = None) -> int:
         status["ok"] = (
             status.get("stage") == "done"
             and status.get("n_failed") == 0
-            and status.get("load_checkpoint", {}).get("ok", True)
             and (mock or not env_info["version_mismatches"])
             and not status.get("effective_problems")
             and all(check.get("ok") for check in status.get("isolation", {}).values())
@@ -330,7 +329,7 @@ def _replay_and_drain(
         summary = asyncio.run(replay(cfg, run_dir, run_id, planned, final_snapshot=False))
         status["n_failed"] = summary["n_failed"]
         status["n_sessions"] = summary.get("n_sessions")
-        for key in ("n_scheduled", "n_started", "n_censored", "n_not_started", "load_checkpoint", "load_checks"):
+        for key in ("n_scheduled", "n_started", "n_censored", "n_not_started"):
             if key in summary:
                 status[key] = summary[key]
 

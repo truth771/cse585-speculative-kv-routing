@@ -70,7 +70,7 @@ def _load_window(summary: dict[str, Any]) -> tuple[float, float] | None:
     Returns:
         The sum and the sum, or nothing when it is absent.
     """
-    if "measurement_window" in summary or "load_checkpoint" in summary:
+    if "measurement_window" in summary:
         window = summary.get("measurement_window")
         return tuple(window) if window else None
     interval = summary.get("arrival_interval") or {}

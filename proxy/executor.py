@@ -3,7 +3,7 @@
 """Execute worker HTTP phases and validate responses before forwarding them.
 
 The worker calls and response shaping derive from vLLM's
-``disagg_proxy_multiturn.py`` at commit ``62d4bc3c7e33b1b6c906e233e6af2d3506c482ca``.
+``disagg_proxy_multiturn`` example.
 The server selects phases and owns session state; this module owns the worker
 client, timings and in-flight counters.
 """
@@ -603,56 +603,6 @@ class Executor:
     async def aclose(self) -> None:
         """Close the worker HTTP client after callers finish their requests."""
         await self._client.aclose()
-
-    async def decode_kv_usage(self, worker: str) -> float | None:
-        """Return the decode worker's KV cache usage fraction, or None if it is unavailable.
-
-        Args:
-            worker: Worker name.
-
-        Returns:
-            Result of decode kv usage.
-        """
-        usage = await self._decode_metric(worker, "vllm:kv_cache_usage_perc")
-        return usage if usage is not None and 0 <= usage <= 1 else None
-
-    async def decode_running(self, worker: str) -> int | None:
-        """Return the worker's running request count, including direct traffic.
-
-        Args:
-            worker: Worker name.
-
-        Returns:
-            Result of decode running.
-        """
-        count = await self._decode_metric(worker, "vllm:num_requests_running")
-        return int(count) if count is not None and count >= 0 and float(count).is_integer() else None
-
-    async def _decode_metric(self, worker: str, metric: str) -> float | None:
-        """Decode metric.
-
-        Args:
-            worker: Worker name.
-            metric: Metric.
-
-        Returns:
-            Result of decode metric.
-        """
-        try:
-            url = self._decoders[worker].url + "/metrics"
-
-            response = await self._client.get(url, headers=_headers("admission"), timeout=1.0)
-
-            response.raise_for_status()
-        except httpx.HTTPError:
-            return None
-
-        values = re.findall(rf"^{re.escape(metric)}(?:\{{[^}}]*\}})?\s+(\S+)", response.text, re.MULTILINE)
-
-        try:
-            return max(map(float, values), default=None)
-        except ValueError:
-            return None
 
     async def prefill(
         self,

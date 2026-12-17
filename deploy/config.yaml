@@ -63,7 +63,6 @@ proxy:
   # When d_handle_ttl_s is unset, it defaults to decoder_kv_blocks_ttl minus 30 seconds.
   load_log_s: 1.0
   inline_d_handles: false               # request a fresh D handle even on inline agentic turns
-  admission: null                       # agentic decode reservations, configured per deployment
 
 cost:
   thresholds_file: analysis/model/thresholds.yaml
@@ -92,11 +91,7 @@ replay:
   mode: open                            # open (Poisson arrivals) | closed (fixed concurrency)
   rate: null                            # sessions per second, open loop; set per run
   duration_s: null                      # optional open-loop cutoff; unfinished sessions are censored
-  load_check_s: null                    # optional elapsed time for a P/D replay load check
-  load_target_b: null                   # require the recent mean D load to be within 10% of this target
-  background_target_b: 0                # target per-decoder occupancy including planned direct decode streams
-  background_decodes_by_minute: null     # fixed integer stream totals per minute across all decoders
-  measurement_window_s: null            # optional [start, end] within duration_s, independent of load checks
+  measurement_window_s: null            # optional [start, end] within duration_s
   preroll_s: 0                          # exclude sessions arriving before this offset from paired scoring
   concurrency: 4                        # sessions in flight, closed loop
   num_sessions: 50
@@ -106,8 +101,8 @@ replay:
   filler_seed: 0
   filler_corpus: null                   # text file for text-less outputs; null = random non-special token IDs
   temperature: 0.0                      # greedy, so token sequences match across policies
-  ignore_eos: true                      # false only for the output-equivalence check (analysis/equivalence.py)
-  log_token_ids: false                  # log generated token IDs per request (needed by the equivalence check)
+  ignore_eos: true                      # false only for the output-equivalence check
+  log_token_ids: false                  # log generated token IDs per request
   margin_tokens: 512                    # sessions are truncated to max_model_len - margin
   allow_repeat: false                   # reuse sessions (with a cache salt) if num_sessions > file size
   request_timeout_s: 900

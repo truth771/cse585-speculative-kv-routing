@@ -303,33 +303,25 @@ async def test_proxy_preload_and_rich_turn_context_threading(
     hist_path = tmp_path / "history.jsonl"
     turns = _make_training_turns(n_pairs=10, benchmark="tracelab-claude")
 
-    _items = [
+    header = {
+        "benchmark": "tracelab-claude",
+        "source_sha256": "b" * 64,
+        "train_session_ids": list(dict.fromkeys(t.features.session_id for t in turns)),
+    }
+    rows = [
         {
-            "benchmark": "tracelab-claude",
-            "source_sha256": "b" * 64,
-            "train_session_ids": list(dict.fromkeys(t.features.session_id for t in turns)),
+            "session_id": t.features.session_id,
+            "turn_idx": t.features.turn_idx,
+            "wait_s": t.wait_s,
+            "append_tokens": t.append_tokens,
+            "categories": list(t.features.categories),
+            "tool_calls": [dict(c) for c in t.features.tool_calls],
+            "prefix_len": t.features.prefix_tokens,
+            "assistant_tokens": t.features.assistant_tokens,
         }
+        for t in turns
     ]
-
-    _items.extend(
-        [
-            *[
-                {
-                    "session_id": t.features.session_id,
-                    "turn_idx": t.features.turn_idx,
-                    "wait_s": t.wait_s,
-                    "append_tokens": t.append_tokens,
-                    "categories": list(t.features.categories),
-                    "tool_calls": [dict(c) for c in t.features.tool_calls],
-                    "prefix_len": t.features.prefix_tokens,
-                    "assistant_tokens": t.features.assistant_tokens,
-                }
-                for t in turns
-            ]
-        ]
-    )
-
-    write_jsonl(hist_path, _items)
+    write_jsonl(hist_path, [header, *rows])
 
     seen_predict: list[TurnContext] = []
     seen_update: list[TurnContext] = []

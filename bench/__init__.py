@@ -1,1 +1,1 @@
-"""Hardware gates, microbenchmarks and experiment orchestration for the disaggregated routing study."""
+"""Run the A100 microbenchmarks and replay trials for the disaggregated routing study."""

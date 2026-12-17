@@ -8,21 +8,20 @@ The result is negative. Staging with a perfect predictor cut time to first token
 
 | Path | Role |
 |---|---|
-| `proxy/` | Extended vLLM multi-turn proxy with the routing policies, staging, the output-length predictors and decode admission |
+| `proxy/` | Extended vLLM multi-turn proxy with the routing policies, staging and the output-length predictors |
 | `replayer/` | Turns session JSONL into timed token-ID requests and tool waits |
 | `traces/` | Session schema and the Azure GitHub Copilot trace converter |
 | `sim/` | Vidur-based simulator that runs the proxy logic without GPUs. [sim/README.md](sim/README.md) |
 | `analysis/` | Per-run metrics and paired comparison (`compare`), plus the cost-model and predictor labs |
 | `analysis/model/` | Spec-based cost model, routing-table generation and calibration. [analysis/model/README.md](analysis/model/README.md) |
-| `analysis/predictors/` | Predictor exploration lab |
-| `bench/gates/` | Hardware gates: `bringup`, `nixl_same_gpu`, `pd_correctness`, `retention`, `interference`, `link` and `staging_gain`. Each writes `results/gates/<name>.json` |
+| `analysis/predictors/` | Offline predictor lab that benchmarks every predictor family on public agent traces |
 | `bench/micro/` | Microbenchmark sweeps that feed the cost-model calibration |
-| `bench/link_probe.py` | GPU copy bandwidth and peer-access probe |
 | `bench/reactive_oracle.sh` | Runs one `reactive`, `oracle` or `upstream_offload` trial on the Copilot trace |
 | `deploy/` | Configuration, environment overlays, worker launch, run isolation and provenance |
 | `plan/` | Design documents. Start with [plan/00_master_plan.md](plan/00_master_plan.md) |
+| `paper/` | Paper source. [paper/README.md](paper/README.md) |
 
-Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on a RunPod A100 pair, `--env vastai` for four 40 GB A100s or `--env vastai-2gpu` for two, and `--env mock` for local smoke runs.
+Environment overlays live in `deploy/env/`. Use `--env runpod` on a RunPod A100 pair, `--env vastai` for four 40 GB A100s on Vast.ai, and `--env mock` for local smoke runs.
 
 ## Local development
 
@@ -40,7 +39,6 @@ Dry runs print worker commands and plans without starting anything:
 ```bash
 uv run python -m deploy.launch up --env vastai --deployment pd --dry-run
 uv run python -m bench.micro resume --env runpod --dry-run
-uv run python -m bench.gates pd_correctness --env runpod --dry-run
 ```
 
 ## How the archived results were produced
@@ -52,33 +50,24 @@ uv run python -m bench.gates pd_correctness --env runpod --dry-run
 | Copilot trials, Qwen3-8B | [results/copilot-vastai-8b-2026-12-05/README.md](results/copilot-vastai-8b-2026-12-05/README.md) |
 | Simulator projection across models and layouts | [results/sim-projection-2026-12-17/README.md](results/sim-projection-2026-12-17/README.md) and [sim/README.md](sim/README.md) |
 
-Renting, bootstrapping and tearing down the A100 instances is in [deploy/vastai.md](deploy/vastai.md). The order of work, gates and decision rules are in [plan/06_measure_first.md](plan/06_measure_first.md).
+Archived READMEs record the commands used at the time. The hardware gates (`bench.gates`) and the link probe (`bench.link_probe`) were removed afterwards; the tree at commit `3b09c71` still has them.
 
-### Hardware gates and microbenchmarks
+Renting, bootstrapping and tearing down the A100 instances is in [deploy/vastai.md](deploy/vastai.md). The order of work and decision rules are in [plan/06_measure_first.md](plan/06_measure_first.md).
 
-Run these on a bootstrapped A100 host from the repository root. Each microbenchmark writes a CSV under `runs/micro/a100/<name>/`. `--only KEY=V1,V2` restricts a sweep to the listed grid values and can repeat. [plan/04_benchmarking.md](plan/04_benchmarking.md) defines every gate and sweep.
+### Microbenchmarks
+
+Run these on a bootstrapped A100 host from the repository root. Each microbenchmark writes a CSV under `runs/micro/a100/<name>/`. `--only KEY=V1,V2` restricts a sweep to the listed grid values and can repeat. [plan/04_benchmarking.md](plan/04_benchmarking.md#microbenchmarks) defines every sweep.
 
 ```bash
-uv run --frozen python -m bench.gates bringup --env runpod
-uv run --frozen python -m bench.gates nixl_same_gpu --env 4090
-uv run --frozen python -m bench.gates pd_correctness --env runpod
-uv run --frozen python -m bench.link_probe --out runs/micro/a100/link --env runpod
-
-uv run --frozen python -m bench.micro decode --env runpod
 uv run --frozen python -m bench.micro interference --env runpod
 uv run --frozen python -m bench.micro prefill --env runpod
 uv run --frozen python -m bench.micro transfer --env runpod
+uv run --frozen python -m bench.micro transfer --env runpod --victims
 uv run --frozen python -m bench.micro resume --env runpod
 uv run --frozen python -m bench.micro resume --env runpod --retention
-uv run --frozen python -m bench.micro queue --env runpod
-
-uv run --frozen python -m bench.gates retention
-uv run --frozen python -m bench.gates interference
-uv run --frozen python -m bench.gates link
-uv run --frozen python -m bench.gates staging_gain --thresholds analysis/model/thresholds.yaml
 ```
 
-The `retention`, `interference` and `link` gates read the microbenchmark output and start no workers. `staging_gain` is scored after calibration with `uv run python -m analysis.model.calibrate MICRO_DIR --out PARAMS.json`.
+`uv run python -m analysis.model.calibrate MICRO_DIR --out PARAMS.json` fits the cost model to these sweeps. [analysis/model/README.md](analysis/model/README.md) covers publishing the routing table from the fit.
 
 ### Adaptive routing and oracle recompute trials
 
@@ -104,11 +93,3 @@ uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c
 ```
 
 The same-GPU probe, the reverse-transfer P/D correctness checks, and the `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, set `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
-
-## Decode admission
-
-`proxy.admission` is off by default. Enable it for a deployment that serves agentic token-ID completions. Set `decode_capacity_tokens` to the decode worker's reported KV capacity and `resume_reserve_tokens` to the headroom kept for existing-session resumes.
-
-The proxy queues resumes ahead of new starts and reserves the block-rounded prompt and generation budget until decode finishes. Before it admits a new start, it also checks live decode KV usage. Agentic requests must set a positive integer `max_tokens`. Requests that exceed their token budget receive HTTP 400. Requests that wait longer than `wait_timeout_s` (default 90 seconds) receive HTTP 503.
-
-Only agentic completions take reservations. Send other completion traffic to a separate worker pair so that it cannot use the reserved KV.

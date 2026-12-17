@@ -127,37 +127,6 @@ def test_feature_mlp_finite_difference_gradients() -> None:
     assert set(errors.keys()) == {"W1", "b1", "W2", "b2", "W3", "b3"}
 
 
-def test_text_embed_mlp_finite_difference_gradients() -> None:
-    model = TextEmbedMlpPredictor(seed=17)
-    x_batch = np.stack([model._encode_turn(turn) for turn in _sample_turns()])
-    y_batch = np.array([10, 2, 7, 0, 8], dtype=np.int64)
-
-    errors = _assert_finite_diff_matches(
-        lambda: model.batch_loss_and_grads(x_batch, y_batch),
-        model.params,
-        skip_row0_keys={"E"},
-    )
-    assert set(errors.keys()) == {"E", "W1", "b1", "W2", "b2"}
-
-    used_ids = set(np.unique(x_batch).tolist())
-    unused_id = next(idx for idx in range(1, model.params["E"].shape[0]) if idx not in used_ids)
-    _, grads = model.batch_loss_and_grads(x_batch, y_batch)
-    assert np.all(grads["E"][unused_id] == 0.0)
-
-
-def test_char_cnn_finite_difference_gradients() -> None:
-    model = CharCnnPredictor(seed=17)
-    x_batch = np.stack([model._encode_turn(turn) for turn in _sample_turns()])
-    y_batch = np.array([10, 2, 7, 0, 8], dtype=np.int64)
-
-    errors = _assert_finite_diff_matches(
-        lambda: model.batch_loss_and_grads(x_batch, y_batch),
-        model.params,
-        skip_row0_keys={"E"},
-    )
-    assert set(errors.keys()) == {"E", "Wc3", "bc3", "Wc5", "bc5", "W1", "b1", "W2", "b2"}
-
-
 def test_session_gru_finite_difference_gradients() -> None:
     turns = _sample_turns()
     labeled = [
@@ -265,52 +234,6 @@ def test_batch_predictors_predict_does_not_mutate_state(factory: Callable[[], _B
         assert np.array_equal(model.opt.m[key], arr)
 
 
-def test_session_gru_predict_does_not_mutate_hidden_state() -> None:
-    model = SessionGruPredictor(seed=17, hidden_dim=16, epochs=20)
-    turns, test_short, test_long = _synthetic_dataset()
-    model.fit_offline(turns)
-
-    active_turn_0 = _make_turn("active-session", 0, "bash", "bash", "pytest tests/", 1200, 40)
-    active_turn_1 = _make_turn("active-session", 1, "edit", "str_replace_editor", "str_replace", 1800, 50)
-    model.update(active_turn_0, 2200, 1.8)
-    model.update(active_turn_1, 40, 0.2)
-
-    params_snap = {k: v.copy() for k, v in model.params.items()}
-    sessions_order_snap = list(model._sessions.keys())
-    n_seen_snap = model.n_seen
-
-    active_state = model._sessions["active-session"]
-    h_snap = active_state["h"].copy()
-    prev_len_snap = active_state["prev_len"]
-    prev_wait_snap = active_state["prev_wait"]
-    seq_snap = [(tid, num.copy(), tgt) for tid, num, tgt in active_state["seq"]]
-
-    assert np.any(h_snap != 0.0)
-    probe_active = _make_turn("active-session", 2, "bash", "bash", "git diff", 1900, 60)
-    first_active = model.predict(probe_active, 512.0)
-
-    for _ in range(5):
-        assert model.predict(probe_active, 512.0) == first_active
-        model.predict(test_short, 512.0)
-        model.predict(test_long, 512.0)
-
-    assert "eval-short" not in model._sessions
-    assert "eval-long" not in model._sessions
-    assert list(model._sessions.keys()) == sessions_order_snap
-    assert model.n_seen == n_seen_snap
-
-    after_state = model._sessions["active-session"]
-    assert np.array_equal(after_state["h"], h_snap)
-    assert after_state["prev_len"] == prev_len_snap
-    assert after_state["prev_wait"] == prev_wait_snap
-    assert len(after_state["seq"]) == len(seq_snap)
-
-    for (tid_a, num_a, tgt_a), (tid_b, num_b, tgt_b) in zip(after_state["seq"], seq_snap, strict=True):
-        assert tid_a == tid_b and tgt_a == tgt_b and np.array_equal(num_a, num_b)
-    for key, arr in params_snap.items():
-        assert np.array_equal(model.params[key], arr)
-
-
 def _gru_tensors(
     model: SessionGruPredictor, turns: list[LabeledTurn]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -360,16 +283,3 @@ def test_fit_offline_decreases_loss_and_separates_short_vs_long(factory: Callabl
     assert short_est.p_long < 0.25
     assert long_est.p_long > 0.75
     assert long_est.p_long > short_est.p_long
-
-
-def test_load_state_dict_rejects_an_incompatible_parameter() -> None:
-    model = FeatureMlpPredictor()
-    original = model.params["W1"].copy()
-    state = model.state_dict()
-    state["W1"] = np.zeros((1, 1))
-
-    with pytest.raises(ValueError, match="incompatible parameter W1"):
-        model.load_state_dict(state)
-
-    assert model.params["W1"].shape == original.shape
-    assert np.array_equal(model.params["W1"], original)

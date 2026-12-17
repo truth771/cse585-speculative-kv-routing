@@ -7,14 +7,10 @@ results, user replies, scaffold messages), then a final generation.
 Token lengths are in units of ``tokenizer`` (the serving model's tokenizer).
 Text fields may be null for sanitized traces such as TraceLab; the replayer
 then synthesizes filler tokens of the recorded length.
-
-Run ``python -m traces.schema check FILE`` to validate a file.
 """
 
 from __future__ import annotations
 
-import argparse
-import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal
@@ -172,17 +168,6 @@ class Session(_Strict):
         """Indicate whether the session includes text for its initial prompt."""
         return self.system_prompt is not None or self.initial_user is not None
 
-    def trace_tokens(self) -> int:
-        """Estimate context tokens from recorded lengths, excluding template overhead.
-
-        Returns:
-            The sum.
-        """
-        total = self.initial_len_tokens or 0
-        for turn in self.turns:
-            total += turn.assistant_len_tokens + sum(o.output_len_tokens for o in turn.observations)
-        return total + self.final_len_tokens
-
 
 def load_sessions(path: str | Path) -> list[Session]:
     """Read and validate all sessions in a JSONL trace file.
@@ -226,47 +211,3 @@ def write_sessions(path: str | Path, sessions: Iterable[Session]) -> int:
         The write jsonl.
     """
     return write_jsonl(path, (s.model_dump(mode="json", exclude_none=False) for s in sessions))
-
-
-def _cmd_check(args: argparse.Namespace) -> int:
-    """Compute the cmd check.
-
-    Args:
-        args: Arguments whose path is read.
-
-    Returns:
-        One when the guard holds, otherwise zero.
-    """
-    n_ok = n_bad = 0
-    for i, row in enumerate(read_jsonl(args.path)):
-        try:
-            Session.model_validate(row)
-            n_ok += 1
-        except Exception as e:  # noqa: BLE001
-            n_bad += 1
-            print(f"session #{i} ({row.get('session_id')}): {e}", file=sys.stderr)
-
-    print(f"{args.path}: {n_ok} valid, {n_bad} invalid")
-    return 1 if n_bad else 0
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Run the trace-schema check command.
-
-    Args:
-        argv: Command-line arguments passed to parse arguments.
-
-    Returns:
-        The func.
-    """
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check", help="validate a session JSONL file")
-    c.add_argument("path")
-    c.set_defaults(func=_cmd_check)
-    args = p.parse_args(argv)
-    return args.func(args)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
