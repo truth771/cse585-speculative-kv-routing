@@ -35,6 +35,6 @@ The prefill GPU can rebuild missing context while the tool runs.
 In the same sweep, rebuilding the 16k tokens before the result arrived cut the first token from 969 to 462\,ms, and a later sweep of three runs measured 378\,ms.
 Staging makes offloading cheaper but not free: 462\,ms still exceeds the 299\,ms on decode by 163\,ms.
 Offloading pays only if it spares other users more delay than it adds to this one.
-Staging can therefore help only when four conditions hold together.
-The result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it.
+Therefore, staging can help only when four conditions hold together:
+the result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it.
 \Cref{sec:rare} counts the tool calls that met all four.
