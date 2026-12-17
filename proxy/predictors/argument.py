@@ -7,27 +7,28 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from posixpath import basename
 from typing import Any
 
 import numpy as np
 
-from proxy.predictor import Estimate, Source, TurnContext, validate_wait
+from proxy.predictor import Estimate, Source, TurnContext
 from proxy.predictors.base import (
     NUM_LENGTH_BINS,
     LabeledTurn,
     ProxyPredictor,
-    WaitStore,
     bin_index,
     cdf_tail_prob,
     extract_primary_raw_text,
-    load_npz_checkpoint,
-    save_npz_checkpoint,
-    validate_offline_turn,
+    has_tool,
+    pack_lru_table,
+    record_lru_bin,
+    state_array,
+    unpack_lru_table,
 )
 
 _MAX_HIERARCHY_KEYS = 8192
+_FIT_EPOCHS = 2
 _BASH_TOOL_NAMES = frozenset({"shell", "bash", "Bash", "execute_bash", "exec_command"})
 _SETUP_CMDS = frozenset(
     {"cd", "export", "unset", "source", ".", "mkdir", "touch", "rm", "mv", "cp", "chmod", "venv", "conda"}
@@ -44,60 +45,6 @@ _REDIRECT_OUT = re.compile(r"(?:^|\s)(?:1?>|>>)\s*(?!&)\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 _WS_RE = re.compile(r"\s+")
 _SIGNED_INT_RE = re.compile(r"-?\d+")
-
-
-def _validate_nonneg_float(value: float, name: str) -> float:
-    """Validate nonneg float.
-
-    Args:
-        value: Value to validate.
-        name: Object name.
-
-    Returns:
-        Result of validate nonneg float.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and nonnegative")
-    return float(value)
-
-
-def _validate_positive_float(value: float, name: str) -> float:
-    """Validate positive float.
-
-    Args:
-        value: Value to validate.
-        name: Object name.
-
-    Returns:
-        Result of validate positive float.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be finite and positive")
-    return float(value)
-
-
-def _validate_positive_int(value: int, name: str) -> int:
-    """Validate positive int.
-
-    Args:
-        value: Value to validate.
-        name: Object name.
-
-    Returns:
-        Result of validate positive int.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-    if type(value) is not int or value < 1:
-        raise ValueError(f"{name} must be a positive integer")
-    return value
 
 
 def normalize_exe(exe: str) -> str:
@@ -548,101 +495,17 @@ def softmax(logits: np.ndarray) -> np.ndarray:
     return exps / np.sum(exps)
 
 
-def _record_lru_bin(
-    buckets: OrderedDict[str, np.ndarray],
-    key: str,
-    target_bin: int,
-    max_keys: int,
-) -> None:
-    """Record lru bin.
-
-    Args:
-        buckets: Buckets.
-        key: Lookup key.
-        target_bin: Target bin.
-        max_keys: Max keys.
-    """
-    counts = buckets.get(key)
-    if counts is None:
-        counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        buckets[key] = counts
-        while len(buckets) > max_keys:
-            buckets.popitem(last=False)
-    else:
-        buckets.move_to_end(key)
-
-    counts[target_bin] += 1.0
-
-
-def _pack_lru_bins(prefix: str, buckets: OrderedDict[str, np.ndarray]) -> tuple[list[str], np.ndarray]:
-    """Pack lru bins.
-
-    Args:
-        prefix: Prefix.
-        buckets: Buckets.
-
-    Returns:
-        Result of pack lru bins.
-    """
-    keys = list(buckets.keys())
-    if keys:
-        matrix = np.stack([buckets[k] for k in keys], axis=0).astype(np.float64)
-    else:
-        matrix = np.zeros((0, NUM_LENGTH_BINS), dtype=np.float64)
-    return keys, matrix
-
-
-def _unpack_lru_bins(
-    meta: Mapping[str, Any],
-    arrays: Mapping[str, np.ndarray],
-    keys_field: str,
-    matrix_field: str,
-    max_keys: int,
-) -> OrderedDict[str, np.ndarray]:
-    """Unpack lru bins.
-
-    Args:
-        meta: Agentic metadata, if present.
-        arrays: Arrays.
-        keys_field: Keys field.
-        matrix_field: Matrix field.
-        max_keys: Max keys.
-
-    Returns:
-        Result of unpack lru bins.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-    keys = meta.get(keys_field) or []
-    if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
-        raise ValueError(f"checkpoint has invalid {keys_field} metadata")
-    if matrix_field not in arrays:
-        raise ValueError(f"checkpoint missing {matrix_field}")
-
-    matrix = np.array(arrays[matrix_field], dtype=np.float64, copy=True)
-    if matrix.shape != (len(keys), NUM_LENGTH_BINS) or not np.all(np.isfinite(matrix)) or np.any(matrix < 0):
-        raise ValueError(f"checkpoint has invalid {matrix_field} shape or values")
-
-    out: OrderedDict[str, np.ndarray] = OrderedDict()
-    for idx, key in enumerate(keys):
-        out[key] = matrix[idx].copy()
-        while len(out) > max_keys:
-            out.popitem(last=False)
-    return out
-
-
 class SubcommandHierarchyPredictor(ProxyPredictor):
-    """Three-level hierarchical Bayesian Dirichlet smoothing over 12 length bins.
+    """Smooth 12-bin length histograms through three levels: global, executable, and subcommand.
 
-    Initialize coarse and fine Dirichlet shrinkage strengths.
+    Each level is a Dirichlet posterior whose prior is the level above.
 
     Args:
-        min_history: Minimum tool turns before non-pretrained predictions activate.
-        default_p_long: Default probability returned during cold start.
-        m_coarse: Prior weight pulling coarse executables toward global counts.
-        m_fine: Prior weight pulling fine subcommand-cap keys toward coarse counts.
-        online_adapt: Whether ``update_turn`` mutates state.
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        m_coarse: Prior weight pulling an executable toward the global counts.
+        m_fine: Prior weight pulling an executable, subcommand, and output cap toward the executable.
+        online_adapt: Whether live updates change the model.
     """
 
     name = "arg_subcommand_hierarchy"
@@ -659,94 +522,26 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
         online_adapt: bool = True,
     ) -> None:
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
-        self.m_coarse = _validate_nonneg_float(m_coarse, "m_coarse")
-        self.m_fine = _validate_nonneg_float(m_fine, "m_fine")
+        self.m_coarse = m_coarse
+        self.m_fine = m_fine
         self._max_keys = _MAX_HIERARCHY_KEYS
+        self._reset()
+
+    def _reset(self) -> None:
         self._global_bins = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
         self._coarse_bins: OrderedDict[str, np.ndarray] = OrderedDict()
-
         self._fine_bins: OrderedDict[str, np.ndarray] = OrderedDict()
 
     @staticmethod
-    def _hierarchy_keys(turn: TurnContext) -> tuple[str, str] | None:
-        """Hierarchy keys.
-
-        Args:
-            turn: Turn being updated, if any.
-
-        Returns:
-            Result of hierarchy keys.
-        """
+    def _hierarchy_keys(turn: TurnContext) -> tuple[str, str]:
+        """Return the executable key and the executable, subcommand, and cap key of a tool turn."""
         coarse, subcommand, cap = subcommand_hierarchy(turn)
         if coarse is None:
-            return None
-        fine = f"{coarse}::{subcommand or 'plain'}::{cap or 'unbounded'}"
-        return coarse, fine
+            raise ValueError("turn has no tool call")
+        return coarse, f"{coarse}::{subcommand or 'plain'}::{cap or 'unbounded'}"
 
-    def _record_turn(
-        self,
-        turn: TurnContext,
-        categories: Sequence[str | None],
-        append_tokens: int,
-        wait_s: float | None,
-    ) -> None:
-        """Record turn.
-
-        Args:
-            turn: Turn being updated, if any.
-            categories: Tool categories.
-            append_tokens: Append tokens.
-            wait_s: Observed tool wait in seconds.
-        """
-        self._waits.record(categories, wait_s)
-        if not any(cat is not None for cat in categories):
-            return
-
-        keys = self._hierarchy_keys(turn)
-        if keys is None:
-            return
-        coarse, fine = keys
-        target_bin = bin_index(append_tokens)
-
-        self._global_bins[target_bin] += 1.0
-        self._n_seen += 1
-        _record_lru_bin(self._coarse_bins, coarse, target_bin, self._max_keys)
-        _record_lru_bin(self._fine_bins, fine, target_bin, self._max_keys)
-
-    def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Reset bin tables and train on validated offline labeled turns.
-
-        Args:
-            turns: Ordered offline training turns.
-        """
-        validated = [validate_offline_turn(labeled) for labeled in turns]
-        self._global_bins.fill(0.0)
-        self._coarse_bins.clear()
-        self._fine_bins.clear()
-        self._waits.clear()
-        self._n_seen = 0
-
-        for labeled, (cats, append_tokens, wait_s) in zip(turns, validated, strict=True):
-            self._record_turn(labeled.features, cats, append_tokens, wait_s)
-
-    def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Estimate tail probability via 3-level Dirichlet smoothing without mutation.
-
-        Args:
-            turn: Pre-return turn context.
-            threshold_tokens: Inclusive append-length threshold ``L*_0``.
-
-        Returns:
-            Non-mutating ``Estimate`` for ``turn``.
-        """
-        if (cold := self._cold_start_estimate(turn)) is not None:
-            return cold
-
-        keys = self._hierarchy_keys(turn)
-        if keys is None:
-            return Estimate(self._default_p_long, (), "default", self._n_seen)
-
-        coarse, fine = keys
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        coarse, fine = self._hierarchy_keys(turn)
         uniform = np.full(NUM_LENGTH_BINS, 1.0 / NUM_LENGTH_BINS, dtype=np.float64)
         n_g = float(self._global_bins.sum())
         p_g = (self._global_bins + uniform) / (n_g + 1.0)
@@ -759,102 +554,48 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
         n_f = float(f_cnt.sum()) if f_cnt is not None else 0.0
         p_f = (f_cnt + self.m_fine * p_c) / (n_f + self.m_fine) if (f_cnt is not None and n_f > 0.0) else p_c
 
-        p_long = cdf_tail_prob(p_f, threshold_tokens)
         waits, _ = self._waits.waits_for(turn.categories)
         source: Source = "category" if (n_f > 0.0 or n_c > 0.0) else "global"
         history_n = int(round(n_f)) if n_f > 0.0 else (int(round(n_c)) if n_c > 0.0 else int(round(n_g)))
-        return Estimate(p_long, waits, source, history_n)
+        return Estimate(cdf_tail_prob(p_f, threshold_tokens), waits, source, history_n)
 
-    def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Validate turn outcome and update hierarchical bin counts unless frozen.
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        coarse, fine = self._hierarchy_keys(turn)
+        target_bin = bin_index(append_tokens)
+        self._global_bins[target_bin] += 1.0
+        record_lru_bin(self._coarse_bins, coarse, target_bin, self._max_keys)
+        record_lru_bin(self._fine_bins, fine, target_bin, self._max_keys)
 
-        Args:
-            turn: Pre-return turn context.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Elapsed tool wait in seconds, or ``None``.
-        """
-        cats, tokens, valid_wait = validate_offline_turn(LabeledTurn(turn, append_tokens, wait_s))
-        if not self.online_adapt:
-            return
-        self._record_turn(turn, cats, tokens, valid_wait)
-
-    def save_checkpoint(self, path: str | Path) -> None:
-        """Persist global, coarse, and fine bin counts and waits into ``.npz``.
-
-        Args:
-            path: Destination checkpoint path.
-        """
-        meta, wait_arrays = self._base_checkpoint_state()
-        coarse_keys, coarse_matrix = _pack_lru_bins("coarse", self._coarse_bins)
-        fine_keys, fine_matrix = _pack_lru_bins("fine", self._fine_bins)
-
-        meta.update(
-            {
-                "m_coarse": float(self.m_coarse),
-                "m_fine": float(self.m_fine),
-                "coarse_keys": coarse_keys,
-                "fine_keys": fine_keys,
-            }
-        )
-
-        arrays = {
-            **wait_arrays,
-            "global_bins": np.asarray(self._global_bins, dtype=np.float64),
-            "coarse_bins": coarse_matrix,
-            "fine_bins": fine_matrix,
+    def _state(self) -> dict[str, Any]:
+        coarse_keys, coarse_counts = pack_lru_table(self._coarse_bins)
+        fine_keys, fine_counts = pack_lru_table(self._fine_bins)
+        return {
+            "global_bins": self._global_bins.copy(),
+            "coarse_keys": coarse_keys,
+            "coarse_counts": coarse_counts,
+            "fine_keys": fine_keys,
+            "fine_counts": fine_counts,
         }
-        save_npz_checkpoint(path, meta, arrays)
 
-    def load_checkpoint(
-        self, path: str | Path, *, online_adapt: bool | None = None, latency_scale: float = 1.0
-    ) -> None:
-        """Restore hierarchical bin counts and scaled wait histories from ``.npz``.
-
-        Args:
-            path: Checkpoint path created by ``save_checkpoint``.
-            online_adapt: Optional override for live adaptation after loading.
-            latency_scale: Finite, nonnegative multiplier applied to restored waits.
-
-        Raises:
-            ValueError: If the checkpoint or parameters are invalid.
-        """
-        scale = validate_wait(latency_scale)
-        meta, arrays = load_npz_checkpoint(path, self.name)
-        if "global_bins" not in arrays:
-            raise ValueError("checkpoint missing global_bins")
-
-        global_bins = np.array(arrays["global_bins"], dtype=np.float64, copy=True)
-        if global_bins.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(global_bins)) or np.any(global_bins < 0):
-            raise ValueError("checkpoint has invalid global_bins shape or values")
-
-        coarse_bins = _unpack_lru_bins(meta, arrays, "coarse_keys", "coarse_bins", self._max_keys)
-        fine_bins = _unpack_lru_bins(meta, arrays, "fine_keys", "fine_bins", self._max_keys)
-        m_coarse = _validate_nonneg_float(float(meta.get("m_coarse", self.m_coarse)), "m_coarse")
-        m_fine = _validate_nonneg_float(float(meta.get("m_fine", self.m_fine)), "m_fine")
-
-        temp_waits = WaitStore(max_waits=self._waits.max_waits, max_categories=self._waits.max_categories)
-        temp_waits.load_npz_arrays(meta, arrays, scale)
-
-        self._global_bins = global_bins
-        self._coarse_bins = coarse_bins
-        self._fine_bins = fine_bins
-        self.m_coarse = m_coarse
-        self.m_fine = m_fine
-        self._restore_base_checkpoint(meta, arrays, online_adapt=online_adapt, latency_scale=scale)
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        self._global_bins = state_array(state, "global_bins", (NUM_LENGTH_BINS,))
+        self._coarse_bins = unpack_lru_table(state["coarse_keys"], state["coarse_counts"], self._max_keys)
+        self._fine_bins = unpack_lru_table(state["fine_keys"], state["fine_counts"], self._max_keys)
 
 
 class HashedLinearArgPredictor(ProxyPredictor):
-    """Online AdaGrad 12-bin softmax regression over hashed argument tokens.
+    """Fit an AdaGrad softmax regression over hashed argument tokens to the 12 length bins.
 
-    Initialize hashed softmax weights and AdaGrad accumulators.
+    Offline training runs two shuffled epochs with seed 17. Checkpoints keep the weights and
+    bias and restart the AdaGrad accumulators, larger when the loaded model keeps adapting.
 
     Args:
-        min_history: Minimum tool turns before non-pretrained predictions activate.
-        default_p_long: Default probability returned during cold start.
-        dim: Hash bucket dimension for feature indices.
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        dim: Number of hash buckets.
         lr: AdaGrad learning rate.
-        l2: L2 regularization strength applied to active feature weights.
-        online_adapt: Whether ``update_turn`` mutates weights and waits.
+        l2: L2 penalty on the weights of active features.
+        online_adapt: Whether live updates change the model.
     """
 
     name = "arg_hashed_linear"
@@ -872,14 +613,19 @@ class HashedLinearArgPredictor(ProxyPredictor):
         online_adapt: bool = True,
     ) -> None:
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
-        self.dim = _validate_positive_int(dim, "dim")
-        self.lr = _validate_positive_float(lr, "lr")
-        self.l2 = _validate_nonneg_float(l2, "l2")
+        self.dim = dim
+        self.lr = lr
+        self.l2 = l2
+        self._reset()
 
-        self.weights = np.zeros((self.dim, NUM_LENGTH_BINS), dtype=np.float64)
-        self.bias = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        self.acc_w = np.full((self.dim, NUM_LENGTH_BINS), 1e-2, dtype=np.float64)
-        self.acc_b = np.full(NUM_LENGTH_BINS, 1e-2, dtype=np.float64)
+    def _reset(self) -> None:
+        self._set_parameters(np.zeros((self.dim, NUM_LENGTH_BINS)), np.zeros(NUM_LENGTH_BINS), acc_w=1e-2, acc_b=1e-2)
+
+    def _set_parameters(self, weights: np.ndarray, bias: np.ndarray, *, acc_w: float, acc_b: float) -> None:
+        self.weights = weights
+        self.bias = bias
+        self.acc_w = np.full((self.dim, NUM_LENGTH_BINS), acc_w, dtype=np.float64)
+        self.acc_b = np.full(NUM_LENGTH_BINS, acc_b, dtype=np.float64)
 
     def indices_for(self, turn: TurnContext) -> list[int]:
         """Compute hashed feature indices in ``0..dim - 1`` for ``turn``.
@@ -893,14 +639,6 @@ class HashedLinearArgPredictor(ProxyPredictor):
         return [_hash_feature(token, self.dim) for token in extract_command_tokens(turn)]
 
     def _predict_probs_from_indices(self, indices: Sequence[int]) -> np.ndarray:
-        """Predict probs from indices.
-
-        Args:
-            indices: Selected positions.
-
-        Returns:
-            Result of predict probs from indices.
-        """
         logits = self.bias.copy()
         if indices:
             logits += self.weights[list(indices)].sum(axis=0)
@@ -918,12 +656,6 @@ class HashedLinearArgPredictor(ProxyPredictor):
         return self._predict_probs_from_indices(self.indices_for(turn))
 
     def _step_indices(self, indices: Sequence[int], target_bin: int) -> None:
-        """Step indices.
-
-        Args:
-            indices: Selected positions.
-            target_bin: Target bin.
-        """
         grad = self._predict_probs_from_indices(indices)
         grad[target_bin] -= 1.0
 
@@ -937,160 +669,34 @@ class HashedLinearArgPredictor(ProxyPredictor):
             self.acc_w[uniq] += g_w * g_w
             self.weights[uniq] = w_sub - (self.lr / np.sqrt(self.acc_w[uniq])) * g_w
 
-    def fit_epochs(self, turns: Sequence[LabeledTurn], epochs: int = 2) -> None:
-        """Run shuffled AdaGrad epochs over tool turns using deterministic seed 17.
-
-        Args:
-            turns: Training sequence of labeled turns.
-            epochs: Number of passes over the training samples.
-        """
-        n_epochs = _validate_positive_int(epochs, "epochs")
-        samples: list[tuple[list[int], int]] = []
-        for labeled in turns:
-            cats, append_tokens, _ = validate_offline_turn(labeled)
-            if any(cat is not None for cat in cats):
-                samples.append((self.indices_for(labeled.features), bin_index(append_tokens)))
-
-        if not samples:
-            return
-
+    def _fit(self, turns: Sequence[LabeledTurn]) -> None:
+        samples = [
+            (self.indices_for(labeled.features), bin_index(labeled.append_tokens))
+            for labeled in turns
+            if has_tool(labeled.features)
+        ]
         rng = np.random.default_rng(17)
-        for _ in range(n_epochs):
-            perm = rng.permutation(len(samples))
-            for idx in perm:
-                feat_idx, target_bin = samples[int(idx)]
-                self._step_indices(feat_idx, target_bin)
+        for _ in range(_FIT_EPOCHS):
+            for idx in rng.permutation(len(samples)):
+                feature_indices, target_bin = samples[int(idx)]
+                self._step_indices(feature_indices, target_bin)
 
-    def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Reset parameters, populate waits and counts, and run 2 AdaGrad epochs.
-
-        Args:
-            turns: Ordered offline training turns.
-        """
-        validated = [validate_offline_turn(labeled) for labeled in turns]
-        self.weights.fill(0.0)
-        self.bias.fill(0.0)
-        self.acc_w.fill(1e-2)
-        self.acc_b.fill(1e-2)
-        self._waits.clear()
-        self._n_seen = 0
-
-        for cats, _, wait_s in validated:
-            self._waits.record(cats, wait_s)
-            if any(cat is not None for cat in cats):
-                self._n_seen += 1
-
-        self.fit_epochs(turns, epochs=2)
-
-    def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Predict tail probability from hashed argument logits without mutation.
-
-        Args:
-            turn: Pre-return turn context.
-            threshold_tokens: Inclusive append-length threshold ``L*_0``.
-
-        Returns:
-            Non-mutating ``Estimate`` for ``turn``.
-        """
-        if (cold := self._cold_start_estimate(turn)) is not None:
-            return cold
-
-        probs = self.predict_bin_probs(turn)
-        p_long = cdf_tail_prob(probs, threshold_tokens)
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        p_long = cdf_tail_prob(self.predict_bin_probs(turn), threshold_tokens)
         waits, _ = self._waits.waits_for(turn.categories)
-        cats = [cat for cat in turn.categories if cat is not None]
-        source: Source = "category" if cats else "global"
-        return Estimate(p_long, waits, source, self._n_seen)
+        return Estimate(p_long, waits, "category", self._n_seen)
 
-    def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Validate turn outcome and perform one AdaGrad step unless frozen.
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._step_indices(self.indices_for(turn), bin_index(append_tokens))
 
-        Args:
-            turn: Pre-return turn context.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Elapsed tool wait in seconds, or ``None``.
-        """
-        cats, tokens, valid_wait = validate_offline_turn(LabeledTurn(turn, append_tokens, wait_s))
-        if not self.online_adapt:
-            return
+    def _state(self) -> dict[str, Any]:
+        return {"weights": self.weights.copy(), "bias": self.bias.copy()}
 
-        self._waits.record(cats, valid_wait)
-        if not any(cat is not None for cat in cats):
-            return
-
-        self._step_indices(self.indices_for(turn), bin_index(tokens))
-        self._n_seen += 1
-
-    def save_checkpoint(self, path: str | Path) -> None:
-        """Persist weights, bias, hyperparameters, and wait histories into ``.npz``.
-
-        Args:
-            path: Destination checkpoint path.
-        """
-        meta, wait_arrays = self._base_checkpoint_state()
-        meta.update(
-            {
-                "dim": int(self.dim),
-                "lr": float(self.lr),
-                "l2": float(self.l2),
-            }
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        acc_w, acc_b = (0.25, 0.05) if self.online_adapt else (1e-2, 1e-2)
+        self._set_parameters(
+            state_array(state, "weights", (self.dim, NUM_LENGTH_BINS)),
+            state_array(state, "bias", (NUM_LENGTH_BINS,)),
+            acc_w=acc_w,
+            acc_b=acc_b,
         )
-
-        arrays = {
-            **wait_arrays,
-            "weights": np.asarray(self.weights, dtype=np.float64),
-            "bias": np.asarray(self.bias, dtype=np.float64),
-        }
-        save_npz_checkpoint(path, meta, arrays)
-
-    def load_checkpoint(
-        self, path: str | Path, *, online_adapt: bool | None = None, latency_scale: float = 1.0
-    ) -> None:
-        """Restore weights, bias, hyperparameters, and scaled waits from ``.npz``.
-
-        Resets AdaGrad accumulators for clean online adaptation when ``online_adapt``
-        is enabled after loading.
-
-        Args:
-            path: Checkpoint path created by ``save_checkpoint``.
-            online_adapt: Optional override for live adaptation after loading.
-            latency_scale: Finite, nonnegative multiplier applied to restored waits.
-
-        Raises:
-            ValueError: If the checkpoint or parameters are invalid.
-        """
-        scale = validate_wait(latency_scale)
-        meta, arrays = load_npz_checkpoint(path, self.name)
-        if "weights" not in arrays or "bias" not in arrays:
-            raise ValueError("checkpoint missing weights or bias")
-
-        weights = np.array(arrays["weights"], dtype=np.float64, copy=True)
-
-        bias = np.array(arrays["bias"], dtype=np.float64, copy=True)
-
-        dim = _validate_positive_int(int(meta.get("dim", weights.shape[0])), "dim")
-
-        if weights.shape != (dim, NUM_LENGTH_BINS) or not np.all(np.isfinite(weights)):
-            raise ValueError("checkpoint has invalid weights shape or values")
-
-        if bias.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(bias)):
-            raise ValueError("checkpoint has invalid bias shape or values")
-
-        lr = _validate_positive_float(float(meta.get("lr", self.lr)), "lr")
-        l2 = _validate_nonneg_float(float(meta.get("l2", self.l2)), "l2")
-        temp_waits = WaitStore(max_waits=self._waits.max_waits, max_categories=self._waits.max_categories)
-        temp_waits.load_npz_arrays(meta, arrays, scale)
-
-        effective_adapt = self.online_adapt if online_adapt is None else bool(online_adapt)
-        acc_w_init = 0.25 if effective_adapt else 1e-2
-        acc_b_init = 0.05 if effective_adapt else 1e-2
-
-        self.dim = dim
-        self.lr = lr
-        self.l2 = l2
-
-        self.weights = weights
-        self.bias = bias
-        self.acc_w = np.full((dim, NUM_LENGTH_BINS), acc_w_init, dtype=np.float64)
-        self.acc_b = np.full(NUM_LENGTH_BINS, acc_b_init, dtype=np.float64)
-        self._restore_base_checkpoint(meta, arrays, online_adapt=online_adapt, latency_scale=scale)

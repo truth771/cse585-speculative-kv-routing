@@ -13,6 +13,7 @@ import pytest
 from analysis import _predictor_traces, predictor_split
 from common import util
 from proxy import predictor
+from proxy.predictors import make_predictor
 from replayer import tokens
 from tests.analysis import predictor_helpers as helpers
 from traces import schema
@@ -130,10 +131,11 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
         ]
     ]
 
-    estimator = predictor.Predictor(min_history=0)
+    estimator = make_predictor("baseline_empirical", min_history=0)
     estimator.preload(output / "history.jsonl")
-    assert estimator.predict(["cat"], 11) == predictor.Estimate(1, (5,), "category", 1)
-    assert estimator.predict(["unknown"], 12) == predictor.Estimate(1 / 2, (first_wait_s, 3, 5), "global", 2)
+    cat, unknown = (predictor.TurnContext("s", 0, benchmark, (name,)) for name in ("cat", "unknown"))
+    assert estimator.predict_turn(cat, 11) == predictor.Estimate(1, (5,), "category", 1)
+    assert estimator.predict_turn(unknown, 12) == predictor.Estimate(1 / 2, (first_wait_s, 3, 5), "global", 2)
 
 
 def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

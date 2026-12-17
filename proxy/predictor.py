@@ -1,6 +1,6 @@
-"""Own the predictor's empirical histories and preload format.
+"""Define the predictor interface, turn validation, and the preload history format.
 
-Length histories hold append lengths: the tokens a resume adds to the stored
+Predictors estimate append lengths: the tokens a resume adds to the stored
 prefix, which routing compares with ``L*_0``. A history JSONL begins with a
 benchmark, source SHA-256, and training session IDs. Each later row describes
 one replayable training turn.
@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypedDict, TypeGuard
 
@@ -51,55 +49,35 @@ class TurnContext:
 class PredictorProtocol(Protocol):
     """Define the uniform interface consumed by proxy policies and server hooks."""
 
-    def predict(self, categories: Sequence[str | None], threshold_tokens: float) -> Estimate:
-        """Predict long-append probability from category names only.
-
-        Args:
-            categories: Tool categories.
-            threshold_tokens: Threshold tokens.
-
-        Returns:
-            Result of predict.
-        """
-
-    def update(self, categories: Sequence[str | None], append_tokens: int, wait_s: float) -> None:
-        """Update predictor state from category names only.
-
-        Args:
-            categories: Tool categories.
-            append_tokens: Append tokens.
-            wait_s: Observed tool wait in seconds.
-        """
-
     def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Predict long-append probability from rich turn context.
+        """Estimate the tail probability and wait samples for ``turn`` without mutation.
 
         Args:
-            turn: Turn being updated, if any.
-            threshold_tokens: Threshold tokens.
+            turn: Pre-return turn context.
+            threshold_tokens: Inclusive append-length threshold ``L*_0``.
 
         Returns:
-            Result of predict turn.
+            The estimate.
         """
 
     def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float) -> None:
-        """Update predictor state from rich turn context.
+        """Record the outcome of a completed turn.
 
         Args:
-            turn: Turn being updated, if any.
-            append_tokens: Append tokens.
-            wait_s: Observed tool wait in seconds.
+            turn: Pre-return turn context.
+            append_tokens: Tokens the resume appended to the stored prefix.
+            wait_s: Elapsed tool wait in seconds.
         """
 
     def preload(self, path: str | Path, latency_scale: float = 1.0) -> dict[str, Any]:
-        """Preload validated training history from a JSONL file.
+        """Train on a validated history JSONL file.
 
         Args:
-            path: Path to the file.
-            latency_scale: Latency scale applied to recorded waits.
+            path: History file.
+            latency_scale: Multiplier applied to the file's waits.
 
         Returns:
-            Result of preload.
+            Provenance of the file, matching ``PredictorPreload``.
         """
 
 
@@ -145,19 +123,6 @@ class Estimate:
     waits_s: tuple[float, ...]
     source: Source
     history_n: int
-
-
-@dataclass
-class _History:
-    """Keep the observations available to an empirical distribution.
-
-    Attributes:
-        append_lengths_tokens: One append length per turn eligible for this history.
-        waits_s: One wait per turn eligible for this history.
-    """
-
-    append_lengths_tokens: list[int] = field(default_factory=list)
-    waits_s: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -239,24 +204,7 @@ def validate_turn(categories: object, append_tokens: object, wait_s: object) -> 
 
     if not _is_count(append_tokens):
         raise ValueError("append_tokens must be a nonnegative integer")
-    return validated, append_tokens, _validate_wait(wait_s)
-
-
-def _validate_wait(wait_s: object) -> float:
-    """Validate wait.
-
-    Args:
-        wait_s: Observed tool wait in seconds.
-
-    Returns:
-        Result of validate wait.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-    if (type(wait_s) is not int and type(wait_s) is not float) or not math.isfinite(wait_s) or wait_s < 0:
-        raise ValueError("wait_s must be finite and nonnegative")
-    return wait_s
+    return validated, append_tokens, validate_wait(wait_s)
 
 
 def _validate_optional_tool_calls(raw: object) -> tuple[dict[str, Any], ...]:
@@ -383,7 +331,7 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
             categories, append_tokens, wait_s = validate_turn(
                 row.get("categories"), row.get("append_tokens"), row.get("wait_s")
             )
-            scaled_wait = _validate_wait(wait_s * latency_scale)
+            scaled_wait = validate_wait(wait_s * latency_scale)
             tool_calls = _validate_optional_tool_calls(row.get("tool_calls"))
             prefix_tokens = _validate_optional_count(row.get("prefix_len"), "prefix_len")
             assistant_tokens = _validate_optional_count(row.get("assistant_tokens"), "assistant_tokens")
@@ -416,135 +364,3 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
             "latency_scale": latency_scale,
         },
     )
-
-
-class Predictor:
-    """Keep global and per-category length and wait samples across sessions.
-
-    Set the cold-start cutoff and probability before accumulating history.
-
-    Args:
-        min_history: Min history.
-        default_p_long: Default p long.
-
-    Raises:
-        ValueError: If the operation fails.
-    """
-
-    def __init__(self, min_history: int = 20, default_p_long: float = 0.0) -> None:
-        if not _is_count(min_history):
-            raise ValueError("min_history must be a nonnegative integer")
-        if type(default_p_long) not in (int, float) or not 0 <= default_p_long <= 1:
-            raise ValueError("default_p_long must be between 0 and 1")
-        self._min_history = min_history
-        self._default_p_long = default_p_long
-        self._global = _History()
-        self._categories: dict[str, _History] = defaultdict(_History)
-
-    def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Return empirical category or global estimate for ``turn``.
-
-        Args:
-            turn: Turn being updated, if any.
-            threshold_tokens: Threshold tokens.
-
-        Returns:
-            Result of predict turn.
-        """
-        return self.predict(turn.categories, threshold_tokens)
-
-    def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float) -> None:
-        """Record one completed turn using its category sequence.
-
-        Args:
-            turn: Turn being updated, if any.
-            append_tokens: Append tokens.
-            wait_s: Observed tool wait in seconds.
-        """
-        self.update(turn.categories, append_tokens, wait_s)
-
-    def predict(self, categories: Sequence[str | None], threshold_tokens: float) -> Estimate:
-        """Return the largest probability and its wait history without updating.
-
-        For tied probabilities, use the first tool observation. A non-tool turn
-        returns a default estimate with no wait distribution.
-
-        Args:
-            categories: Tool categories in observation order, with none for non-tools.
-            threshold_tokens: Inclusive append-length threshold ``L*_0``, possibly infinite.
-
-        Returns:
-            The winning estimate and the empirical wait samples from its history.
-        """
-        n_global = len(self._global.append_lengths_tokens)
-        if n_global <= self._min_history or not any(c is not None for c in categories):
-            return Estimate(self._default_p_long, (), "default", n_global)
-
-        best_p = -1.0
-        best_history = self._global
-        best_source: Source = "global"
-        for category in dict.fromkeys(categories):
-            if category is None:
-                continue
-
-            history = self._categories.get(category)
-            source: Source = "category"
-            if history is None or len(history.append_lengths_tokens) <= self._min_history:
-                history, source = self._global, "global"
-
-            lengths_tokens = history.append_lengths_tokens
-            p_long = sum(length_tokens >= threshold_tokens for length_tokens in lengths_tokens) / len(lengths_tokens)
-            if p_long > best_p:
-                best_p, best_history, best_source = p_long, history, source
-
-        return Estimate(best_p, tuple(best_history.waits_s), best_source, len(best_history.append_lengths_tokens))
-
-    def update(self, categories: Sequence[str | None], append_tokens: int, wait_s: float) -> None:
-        """Record one resumed turn after its decision.
-
-        Every turn adds its wait to the global history, and every tool turn
-        adds its append length. A turn whose only observation is a tool also
-        adds both to that tool's category, since the turn's outcome cannot be
-        attributed among several observations.
-
-        Args:
-            categories: Tool categories in observation order, with none for non-tools.
-            append_tokens: Tokens the resume appended to the stored prefix.
-            wait_s: Finite, nonnegative elapsed tool wait in seconds.
-        """
-        self._record(*validate_turn(categories, append_tokens, wait_s))
-
-    def _record(self, categories: Sequence[str | None], append_tokens: int, wait_s: float) -> None:
-        """Record.
-
-        Args:
-            categories: Tool categories.
-            append_tokens: Append tokens.
-            wait_s: Observed tool wait in seconds.
-        """
-        self._global.waits_s.append(wait_s)
-        if not any(category is not None for category in categories):
-            return
-
-        self._global.append_lengths_tokens.append(append_tokens)
-        if len(categories) == 1 and categories[0] is not None:
-            history = self._categories[categories[0]]
-            history.append_lengths_tokens.append(append_tokens)
-            history.waits_s.append(wait_s)
-
-    def preload(self, path: str | Path, latency_scale: float = 1.0) -> dict[str, Any]:
-        """Validate and add training history, scaling waits but not lengths.
-
-        Invalid files do not change the predictor's histories.
-
-        Args:
-            path: Training-only history JSONL.
-            latency_scale: Finite, nonnegative multiplier applied to tool waits.
-
-        Returns:
-            Validated provenance and turn counts for the preload event.
-        """
-        validated = validate_history_file(path, latency_scale)
-        for row in validated.rows:
-            self._record(row.categories, row.append_tokens, row.wait_s)
-        return dict(validated.provenance)

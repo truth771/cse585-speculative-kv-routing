@@ -14,7 +14,7 @@ import yaml
 
 from common.util import read_jsonl, sha256_file, write_jsonl
 from deploy import run as deploy_run
-from proxy import server
+from proxy import predictors, server
 from proxy.predictor import TurnContext
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import LabeledTurn
@@ -325,7 +325,7 @@ async def test_proxy_preload_and_rich_turn_context_threading(
 
     seen_predict: list[TurnContext] = []
     seen_update: list[TurnContext] = []
-    real_make_predictor = server.make_predictor
+    real_make_predictor = predictors.make_predictor
 
     def spy_make_predictor(*args: Any, **kwargs: Any) -> Any:
         pred = real_make_predictor(*args, **kwargs)
@@ -344,7 +344,7 @@ async def test_proxy_preload_and_rich_turn_context_threading(
         pred.update_turn = spy_update  # type: ignore[method-assign]
         return pred
 
-    monkeypatch.setattr(server, "make_predictor", spy_make_predictor)
+    monkeypatch.setattr(predictors, "make_predictor", spy_make_predictor)
 
     p_port, d_port = 8120, 8220
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy="predictive", latency_scale=0.5)

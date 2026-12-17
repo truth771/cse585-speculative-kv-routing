@@ -57,7 +57,7 @@ from proxy.executor import (
 from proxy.policies import COST_POLICIES, POLICIES, STAGING_POLICIES, make_policy
 from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, ValidatedRequest
 from proxy.predictor import PredictorProtocol, TurnContext
-from proxy.predictors import PREDICTORS, make_predictor
+from proxy.predictors import PREDICTORS, build_predictor
 from proxy.records import (
     DecisionLog,
     HandleState,
@@ -188,17 +188,6 @@ class _ProxySettings(_Metadata):
     d_handle_ttl_s: _Seconds
     load_log_s: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
     inline_d_handles: bool = False
-
-
-class _PredictorSettings(_Metadata):
-    """Validate proxy predictor selection and initialization options."""
-
-    name: str = "baseline_empirical"
-    min_history: _TokenCount = 20
-    default_p_long: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
-    history_file: str | None = None
-    checkpoint_file: str | None = None
-    online_adapt: bool = True
 
 
 def _prefill_scheduling_policy(cfg: dict[str, Any]) -> str | None:
@@ -477,20 +466,9 @@ class _Service:
         if policy_name != "predictive":
             return
 
-        pred_settings = _PredictorSettings.model_validate(cfg.get("predictor", {}))
-        predictor = make_predictor(
-            pred_settings.name,
-            pred_settings.min_history,
-            pred_settings.default_p_long,
-            online_adapt=pred_settings.online_adapt,
-        )
-        scale = cfg.get("replay", {}).get("latency_scale", 1.0)
-
-        if ckpt_path := resolve_path(pred_settings.checkpoint_file):
-            predictor.load_checkpoint(ckpt_path, online_adapt=pred_settings.online_adapt, latency_scale=scale)
-        if path := resolve_path(pred_settings.history_file):
-            self.preload = PredictorPreload(**predictor.preload(path, scale))
-        self.predictor = predictor
+        self.predictor, preload = build_predictor(cfg)
+        if preload is not None:
+            self.preload = PredictorPreload(**preload)
 
     def start(self, executor: Executor, log: DecisionLog) -> None:
         """Bind worker execution and logging for the application lifespan.

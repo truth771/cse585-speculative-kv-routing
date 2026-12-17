@@ -29,7 +29,9 @@ from typing import Any, Literal
 
 from analysis import _predictor_traces, predictor_split
 from common import config, util
-from proxy import category, cost, predictor
+from proxy import category, cost
+from proxy.predictor import TurnContext
+from proxy.predictors import ProxyPredictor, make_predictor
 
 _CONFIG = config.load_config()
 _DEFAULT_MIN_HISTORY = _CONFIG["predictor"]["min_history"]
@@ -237,8 +239,9 @@ def _metrics(scores: list[_Score], operating_point: float) -> dict[str, Any]:
 
 
 def _score_turns(
+    benchmark: str,
     turns: list[_predictor_traces.ReplayTurn],
-    estimator: predictor.Predictor,
+    estimator: ProxyPredictor,
     point: _Point,
     latency_scale: float,
     t_pred_s: float,
@@ -246,8 +249,9 @@ def _score_turns(
     """Score each tool turn before recording its append length and scaled wait.
 
     Args:
+        benchmark: Benchmark of the turns.
         turns: Turns walked one turn at a time.
-        estimator: Estimator whose predict is read.
+        estimator: Estimator whose predictions are scored, then updated with each turn.
         point: Point whose t stage s is read.
         latency_scale: Latency scale as a number.
         t_pred_s: T pred s as a number.
@@ -260,9 +264,10 @@ def _score_turns(
     needed_wait_s = t_pred_s + point.t_stage_s
 
     for turn in turns:
+        context = TurnContext(turn.session_id, turn.turn_idx, benchmark, tuple(turn.categories))
         tool_categories = dict.fromkeys(key for key in turn.categories if key is not None)
         if tool_categories:
-            estimate = estimator.predict(turn.categories, point.l_star_0_tokens)
+            estimate = estimator.predict_turn(context, point.l_star_0_tokens)
             waits_s = estimate.waits_s
             has_wait = bool(waits_s)
 
@@ -281,7 +286,7 @@ def _score_turns(
             for key in tool_categories:
                 by_category[key].append(score)
 
-        estimator.update(turn.categories, turn.append_tokens, turn.wait_s * latency_scale)
+        estimator.update_turn(context, turn.append_tokens, turn.wait_s * latency_scale)
 
     return scores, by_category
 
@@ -413,11 +418,13 @@ def _score_load_grid(
                     elif configuration == "cross_workload":
                         preload = next(other for other in category.BENCHMARKS if other != benchmark)
 
-                    estimator = predictor.Predictor(min_history, default_p_long)
+                    estimator = make_predictor("baseline_empirical", min_history, default_p_long)
                     if preload is not None:
                         estimator.preload(histories[preload], latency_scale)
 
-                    scores, by_category = _score_turns(turns[benchmark], estimator, point, latency_scale, t_pred_s)
+                    scores, by_category = _score_turns(
+                        benchmark, turns[benchmark], estimator, point, latency_scale, t_pred_s
+                    )
                     pooled.extend(scores)
 
                     by_benchmark[benchmark] = {

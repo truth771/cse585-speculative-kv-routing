@@ -22,7 +22,10 @@ from proxy.predictors.base import (
     cdf_tail_prob,
     extract_primary_raw_text,
     load_npz_checkpoint,
+    pack_lru_table,
+    record_lru_bin,
     save_npz_checkpoint,
+    unpack_lru_table,
     validate_offline_turn,
 )
 
@@ -476,26 +479,10 @@ class _EmpiricalBinPrior:
         if not tool_cats:
             return
 
-        b = bin_index(append_tokens)
-        self.global_bins[b] += 1.0
-        if len(tool_cats) != 1:
-            return
-
-        cat = tool_cats[0]
-
-        counts = self.cat_bins.get(cat)
-
-        if counts is None:
-            counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-
-            self.cat_bins[cat] = counts
-
-            while len(self.cat_bins) > self.max_categories:
-                self.cat_bins.popitem(last=False)
-        else:
-            self.cat_bins.move_to_end(cat)
-
-        counts[b] += 1.0
+        target_bin = bin_index(append_tokens)
+        self.global_bins[target_bin] += 1.0
+        if len(tool_cats) == 1:
+            record_lru_bin(self.cat_bins, tool_cats[0], target_bin, self.max_categories)
 
     def predict_p_long(self, categories: Sequence[str | None], threshold_tokens: float) -> tuple[float, Source]:
         """Predict p long.
@@ -539,46 +526,29 @@ class _EmpiricalBinPrior:
         return best_p, best_source
 
     def to_npz_arrays(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """To npz arrays.
-
-        Returns:
-            Result of to npz arrays.
-        """
-        keys = list(self.cat_bins.keys())
-        if keys:
-            cat_matrix = np.stack([self.cat_bins[k] for k in keys]).astype(np.float64, copy=False)
-        else:
-            cat_matrix = np.zeros((0, NUM_LENGTH_BINS), dtype=np.float64)
-        meta: dict[str, Any] = {"fb_cat_keys": keys}
-        arrays = {"fb_global_bins": self.global_bins.copy(), "fb_cat_bins": cat_matrix}
-        return meta, arrays
+        """Return the fallback counts as JSON metadata and arrays for a checkpoint."""
+        keys, cat_matrix = pack_lru_table(self.cat_bins)
+        return {"fb_cat_keys": keys}, {"fb_global_bins": self.global_bins.copy(), "fb_cat_bins": cat_matrix}
 
     def load_npz_arrays(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
-        """Load npz arrays.
+        """Restore the fallback counts written by ``to_npz_arrays``.
 
         Args:
-            meta: Agentic metadata, if present.
-            arrays: Arrays.
+            meta: Checkpoint metadata.
+            arrays: Checkpoint arrays.
 
         Raises:
-            ValueError: If the operation fails.
+            ValueError: If the counts are missing, misshapen, not finite, or negative.
         """
         if "fb_global_bins" not in arrays or "fb_cat_bins" not in arrays:
             raise ValueError("checkpoint missing empirical fallback counts")
 
-        g_bins = np.asarray(arrays["fb_global_bins"], dtype=np.float64)
-        c_bins = np.asarray(arrays["fb_cat_bins"], dtype=np.float64)
-        keys = meta.get("fb_cat_keys") or []
-
-        if g_bins.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(g_bins)) or np.any(g_bins < 0.0):
+        global_bins = np.asarray(arrays["fb_global_bins"], dtype=np.float64)
+        if global_bins.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(global_bins)) or np.any(global_bins < 0.0):
             raise ValueError("invalid empirical global fallback counts")
-        if c_bins.shape != (len(keys), NUM_LENGTH_BINS) or not np.all(np.isfinite(c_bins)) or np.any(c_bins < 0.0):
-            raise ValueError("invalid empirical category fallback counts")
 
-        self.clear()
-        self.global_bins = g_bins.copy()
-        for key, row in zip(keys, c_bins, strict=True):
-            self.cat_bins[str(key)] = row.copy()
+        self.cat_bins = unpack_lru_table(meta.get("fb_cat_keys") or [], arrays["fb_cat_bins"], self.max_categories)
+        self.global_bins = global_bins.copy()
 
 
 def extract_dense_features(turn: TurnContext) -> np.ndarray:

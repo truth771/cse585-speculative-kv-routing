@@ -21,8 +21,10 @@ from proxy.predictors.base import (
     bin_index,
     cdf_tail_prob,
     extract_primary_raw_text,
+    has_tool,
     load_npz_checkpoint,
     save_npz_checkpoint,
+    state_array,
     validate_offline_turn,
 )
 from proxy.predictors.neural import (
@@ -52,18 +54,6 @@ _WAIT_WINDOW = 512
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 _SUBWORD_RE = re.compile(r"[a-z0-9]+")
 _WS_RE = re.compile(r"\s+")
-
-
-def has_tool(turn: TurnContext) -> bool:
-    """Report whether the turn has at least one tool category.
-
-    Args:
-        turn: Pre-return turn context.
-
-    Returns:
-        ``True`` if any category is not ``None``.
-    """
-    return any(cat is not None for cat in turn.categories)
 
 
 def _category_key(turn: TurnContext) -> str | None:
@@ -329,20 +319,17 @@ class PrequentialFeatureTracker:
 
 
 class NaiveBayesArgPredictor(ProxyPredictor):
-    """Multinomial Naive Bayes over hashed argument tokens with temperature damping.
+    """Classify the append-length bin with multinomial Naive Bayes over hashed argument tokens.
 
-    Initialize token count tables and smoothing hyperparameters.
+    The log likelihood is damped by ``temp``.
 
     Args:
-        min_history: Minimum tool turns before non-pretrained predictions activate.
-        default_p_long: Default probability returned during cold start.
-        dim: Hash bucket count for deduplicated argument features.
-        alpha: Additive Laplace smoothing pseudocount per bucket.
-        temp: Temperature multiplier applied to log-likelihood sums.
-        online_adapt: Whether live updates modify token counts.
-
-    Raises:
-        ValueError: If ``dim``, ``alpha``, or ``temp`` is out of range.
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        dim: Number of hash buckets.
+        alpha: Additive smoothing pseudo-count per bucket.
+        temp: Multiplier on the log-likelihood sum.
+        online_adapt: Whether live updates change the model.
     """
 
     name = "classic_naive_bayes"
@@ -360,48 +347,19 @@ class NaiveBayesArgPredictor(ProxyPredictor):
         online_adapt: bool = True,
     ) -> None:
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
-        if type(dim) is not int or dim <= 0:
-            raise ValueError("dim must be a positive integer")
-        if not math.isfinite(alpha) or alpha <= 0.0:
-            raise ValueError("alpha must be finite and positive")
-        if not math.isfinite(temp) or temp < 0.0:
-            raise ValueError("temp must be finite and nonnegative")
-
         self.dim = dim
-        self.alpha = float(alpha)
-        self.temp = float(temp)
+        self.alpha = alpha
+        self.temp = temp
+        self._reset()
 
+    def _reset(self) -> None:
         self._class_counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        self._token_counts = np.zeros((NUM_LENGTH_BINS, dim), dtype=np.float64)
+        self._token_counts = np.zeros((NUM_LENGTH_BINS, self.dim), dtype=np.float64)
         self._total_tokens = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
 
     def _indices(self, turn: TurnContext) -> np.ndarray:
-        """Indices.
-
-        Args:
-            turn: Turn being updated, if any.
-
-        Returns:
-            Result of indices.
-        """
         raw_tokens = _arg_tokens(turn, include_char4=True, include_bigrams=False)
-        hashed = {hash_idx(tok, self.dim) for tok in raw_tokens}
-        return np.fromiter(sorted(hashed), dtype=np.int64)
-
-    def _record_tool_turn(self, turn: TurnContext, append_tokens: int) -> None:
-        """Record tool turn.
-
-        Args:
-            turn: Turn being updated, if any.
-            append_tokens: Append tokens.
-        """
-        target_bin = bin_index(append_tokens)
-        idx = self._indices(turn)
-        self._class_counts[target_bin] += 1.0
-        if len(idx) > 0:
-            self._token_counts[target_bin, idx] += 1.0
-            self._total_tokens[target_bin] += float(len(idx))
-        self._n_seen += 1
+        return np.fromiter(sorted({hash_idx(tok, self.dim) for tok in raw_tokens}), dtype=np.int64)
 
     def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
         """Compute normalized 12-bin probabilities without mutating state.
@@ -421,158 +379,39 @@ class NaiveBayesArgPredictor(ProxyPredictor):
             logits = log_prior
         else:
             denom = (self._total_tokens + self.alpha * self.dim)[:, None]
-            sub = self._token_counts[:, idx]
-            log_lik = np.log((sub + self.alpha) / denom).sum(axis=1)
-
+            log_lik = np.log((self._token_counts[:, idx] + self.alpha) / denom).sum(axis=1)
             logits = log_prior + self.temp * log_lik
 
-        shifted = logits - float(np.max(logits))
-        probs = np.exp(shifted)
+        probs = np.exp(logits - float(np.max(logits)))
         return probs / float(np.sum(probs))
 
-    def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Fit Naive Bayes token counts on validated offline turns.
-
-        Args:
-            turns: Offline labeled training turns.
-        """
-        validated = [(t, *validate_offline_turn(t)) for t in turns]
-        if self._pretrained_loaded and not self.online_adapt:
-            return
-        if self._pretrained_loaded and self.online_adapt:
-            for turn, _, tokens_val, wait_val in validated:
-                self.update_turn(turn.features, tokens_val, wait_val)
-            return
-
-        self._waits.clear()
-        self._class_counts.fill(0.0)
-        self._token_counts.fill(0.0)
-        self._total_tokens.fill(0.0)
-        self._n_seen = 0
-
-        for turn, cats, tokens_val, wait_val in validated:
-            self._waits.record(cats, wait_val)
-            if any(c is not None for c in cats):
-                self._record_tool_turn(turn.features, tokens_val)
-
-    def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Estimate tail probability from temperature-damped Naive Bayes bin probs.
-
-        Args:
-            turn: Pre-return context for the pending turn.
-            threshold_tokens: Inclusive append-length threshold ``L*_0``.
-
-        Returns:
-            Non-mutating ``Estimate`` using empirical category or global waits.
-        """
-        cold = self._cold_start_estimate(turn)
-        if cold is not None:
-            return cold
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         if self._n_seen == 0:
             return Estimate(self._default_p_long, (), "default", 0)
 
-        probs = self.predict_bin_probs(turn)
-        p_long = cdf_tail_prob(probs, threshold_tokens)
+        p_long = cdf_tail_prob(self.predict_bin_probs(turn), threshold_tokens)
         waits, source = self._waits.waits_for(turn.categories)
         return Estimate(p_long, waits, source, self._n_seen)
 
-    def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Validate and update Naive Bayes token counts and wait histories.
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        target_bin = bin_index(append_tokens)
+        idx = self._indices(turn)
+        self._class_counts[target_bin] += 1.0
+        if len(idx) > 0:
+            self._token_counts[target_bin, idx] += 1.0
+            self._total_tokens[target_bin] += float(len(idx))
 
-        Args:
-            turn: Pre-return context for the completed turn.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Observed tool wait in seconds, or ``None``.
-        """
-        cats, tokens_val, valid_wait = _validate_turn_input(turn, append_tokens, wait_s)
-        if not self.online_adapt:
-            return
+    def _state(self) -> dict[str, Any]:
+        return {
+            "class_counts": self._class_counts.copy(),
+            "token_counts": self._token_counts.copy(),
+            "total_tokens": self._total_tokens.copy(),
+        }
 
-        self._waits.record(cats, valid_wait)
-        if not any(c is not None for c in cats):
-            return
-        self._record_tool_turn(turn, tokens_val)
-
-    def save_checkpoint(self, path: str | Path) -> None:
-        """Persist Naive Bayes token counts and wait histories to ``.npz``.
-
-        Args:
-            path: Destination ``.npz`` checkpoint path.
-        """
-        meta, arrays = self._base_checkpoint_state()
-
-        meta.update(
-            {
-                "dim": int(self.dim),
-                "alpha": float(self.alpha),
-                "temp": float(self.temp),
-                "min_history": int(self._min_history),
-                "default_p_long": float(self._default_p_long),
-            }
-        )
-
-        arrays.update(
-            {
-                "class_counts": self._class_counts.astype(np.float64, copy=True),
-                "token_counts": self._token_counts.astype(np.float64, copy=True),
-                "total_tokens": self._total_tokens.astype(np.float64, copy=True),
-            }
-        )
-        save_npz_checkpoint(path, meta, arrays)
-
-    def load_checkpoint(
-        self, path: str | Path, *, online_adapt: bool | None = None, latency_scale: float = 1.0
-    ) -> None:
-        """Load Naive Bayes token counts and scaled waits from ``.npz``.
-
-        Args:
-            path: Checkpoint file created by ``save_checkpoint``.
-            online_adapt: Optional override for online adaptation after loading.
-            latency_scale: Finite, nonnegative multiplier applied to restored waits.
-
-        Raises:
-            ValueError: If required arrays are missing or have invalid shapes.
-        """
-        meta, arrays = load_npz_checkpoint(path, self.name)
-        for key in ("class_counts", "token_counts", "total_tokens"):
-            if key not in arrays:
-                raise ValueError(f"{path}: checkpoint missing array {key!r}")
-
-        dim = int(meta.get("dim", self.dim))
-        alpha = float(meta.get("alpha", self.alpha))
-        temp = float(meta.get("temp", self.temp))
-        class_counts = np.asarray(arrays["class_counts"], dtype=np.float64)
-        token_counts = np.asarray(arrays["token_counts"], dtype=np.float64)
-        total_tokens = np.asarray(arrays["total_tokens"], dtype=np.float64)
-
-        if dim <= 0 or not math.isfinite(alpha) or alpha <= 0.0 or not math.isfinite(temp) or temp < 0.0:
-            raise ValueError(f"{path}: invalid NaiveBayes hyperparameters")
-        if (
-            class_counts.shape != (NUM_LENGTH_BINS,)
-            or token_counts.shape != (NUM_LENGTH_BINS, dim)
-            or total_tokens.shape != (NUM_LENGTH_BINS,)
-        ):
-            raise ValueError(f"{path}: incompatible NaiveBayes array shapes")
-
-        invalid_counts = (
-            not np.all(np.isfinite(class_counts))
-            or np.any(class_counts < 0.0)
-            or not np.all(np.isfinite(token_counts))
-            or np.any(token_counts < 0.0)
-            or not np.all(np.isfinite(total_tokens))
-            or np.any(total_tokens < 0.0)
-        )
-
-        if invalid_counts:
-            raise ValueError(f"{path}: non-finite or negative NaiveBayes counts")
-
-        self._restore_base_checkpoint(meta, arrays, online_adapt=online_adapt, latency_scale=latency_scale)
-        self.dim = dim
-        self.alpha = alpha
-        self.temp = temp
-        self._class_counts = class_counts.copy()
-        self._token_counts = token_counts.copy()
-        self._total_tokens = total_tokens.copy()
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        self._class_counts = state_array(state, "class_counts", (NUM_LENGTH_BINS,))
+        self._token_counts = state_array(state, "token_counts", (NUM_LENGTH_BINS, self.dim))
+        self._total_tokens = state_array(state, "total_tokens", (NUM_LENGTH_BINS,))
 
 
 class KnnTfidfPredictor(ProxyPredictor):

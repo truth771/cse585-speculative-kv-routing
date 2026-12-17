@@ -14,13 +14,7 @@ from typing import Any
 import numpy as np
 
 from proxy.predictor import Estimate, Source, TurnContext, validate_wait
-from proxy.predictors.argument import (
-    HashedLinearArgPredictor,
-    SubcommandHierarchyPredictor,
-    _pack_lru_bins,
-    _unpack_lru_bins,
-    extract_command_tokens,
-)
+from proxy.predictors.argument import HashedLinearArgPredictor, SubcommandHierarchyPredictor, extract_command_tokens
 from proxy.predictors.base import (
     NUM_LENGTH_BINS,
     LabeledTurn,
@@ -29,7 +23,10 @@ from proxy.predictors.base import (
     bin_index,
     cdf_tail_prob,
     load_npz_checkpoint,
+    pack_lru_table,
     save_npz_checkpoint,
+    state_array,
+    unpack_lru_table,
     validate_offline_turn,
 )
 from proxy.predictors.classical import (
@@ -40,11 +37,7 @@ from proxy.predictors.classical import (
     _unpack_trees,
 )
 from proxy.predictors.neural import _EmpiricalBinPrior
-from proxy.predictors.statistical import (
-    SessionMarkovPredictor,
-    _deserialize_bin_table,
-    _serialize_bin_table,
-)
+from proxy.predictors.statistical import SessionMarkovPredictor
 
 __all__ = [
     "ArgSessionLinearPredictor",
@@ -464,8 +457,8 @@ def _pack_subcommand_hierarchy(
         Result of pack subcommand hierarchy.
     """
     wait_meta, wait_arrays = predictor._waits.to_npz_arrays()
-    coarse_keys, coarse_matrix = _pack_lru_bins("coarse", predictor._coarse_bins)
-    fine_keys, fine_matrix = _pack_lru_bins("fine", predictor._fine_bins)
+    coarse_keys, coarse_matrix = pack_lru_table(predictor._coarse_bins)
+    fine_keys, fine_matrix = pack_lru_table(predictor._fine_bins)
 
     meta: dict[str, Any] = {
         **wait_meta,
@@ -529,9 +522,9 @@ def _unpack_subcommand_hierarchy(
         m_fine=m_fine,
         online_adapt=online_adapt,
     )
-    pred._coarse_bins = _unpack_lru_bins(sub_meta, sub_arrays, "coarse_keys", "coarse_bins", pred._max_keys)
+    pred._coarse_bins = unpack_lru_table(sub_meta["coarse_keys"], sub_arrays["coarse_bins"], pred._max_keys)
 
-    pred._fine_bins = _unpack_lru_bins(sub_meta, sub_arrays, "fine_keys", "fine_bins", pred._max_keys)
+    pred._fine_bins = unpack_lru_table(sub_meta["fine_keys"], sub_arrays["fine_bins"], pred._max_keys)
     pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
     pred._global_bins = global_bins
@@ -554,7 +547,7 @@ def _pack_session_markov(
         Result of pack session markov.
     """
     wait_meta, wait_arrays = predictor._waits.to_npz_arrays()
-    cat_keys, bin_arrays = _serialize_bin_table(predictor._base._global_bins, predictor._base._cat_bins)
+    cat_keys, cat_matrix = pack_lru_table(predictor._base._cat_bins)
 
     meta: dict[str, Any] = {
         **wait_meta,
@@ -568,7 +561,7 @@ def _pack_session_markov(
         "max_sessions": int(predictor.max_sessions),
     }
 
-    arrays = {**wait_arrays, **bin_arrays}
+    arrays = {**wait_arrays, "global_bins": predictor._base._global_bins.copy(), "cat_bins": cat_matrix}
     return _prefix_state(prefix, meta, arrays)
 
 
@@ -618,15 +611,14 @@ def _unpack_session_markov(
         online_adapt=online_adapt,
     )
 
-    global_bins, cat_bins = _deserialize_bin_table(sub_meta, sub_arrays, pred._base._max_categories)
     pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
-    pred._base._global_bins = global_bins
-    pred._base._cat_bins = cat_bins
+    pred._base._global_bins = state_array(sub_arrays, "global_bins", (NUM_LENGTH_BINS,))
+    pred._base._cat_bins = unpack_lru_table(
+        sub_meta.get("cat_keys") or [], sub_arrays["cat_bins"], pred._base._max_categories
+    )
     pred._base.prior_strength = prior_strength
     pred._base.min_cat_waits = min_cat_waits
-    pred._base._n_seen = n_seen
-    pred._base._pretrained_loaded = True
 
     pred._n_seen = n_seen
     pred._pretrained_loaded = True
@@ -1591,10 +1583,6 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             expert.online_adapt = online_adapt
             if pretrained_loaded:
                 expert._pretrained_loaded = True
-            if isinstance(expert, SessionMarkovPredictor):
-                expert._base.online_adapt = online_adapt
-                if pretrained_loaded:
-                    expert._base._pretrained_loaded = True
 
     def _hedge_step(self, turn: TurnContext, append_tokens: int) -> None:
         """Hedge step.

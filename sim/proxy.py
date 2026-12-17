@@ -35,13 +35,12 @@ from vidur import (
     RequestArrivalEvent,
 )
 
-from common.config import resolve_path
 from proxy.category import category_key
 from proxy.cost import CostModel, effective_stage_mode
 from proxy.policies import COST_POLICIES, make_policy
 from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, ValidatedRequest
 from proxy.predictor import PredictorProtocol, TurnContext
-from proxy.predictors import make_predictor
+from proxy.predictors import build_predictor
 from proxy.records import (
     DecisionLog,
     HandleState,
@@ -246,7 +245,11 @@ class SimProxy(BaseGlobalScheduler):
             if self.cost.theta_r_tokens != settings.theta_r_tokens:
                 raise ValueError("the cost table's theta_r_tokens must match kv_recompute_threshold")
 
-        self.predictor = self._predictor(settings.cfg) if settings.policy == "predictive" else None
+        self.predictor: PredictorProtocol | None = None
+        if settings.policy == "predictive":
+            self.predictor, preload = build_predictor(settings.cfg)
+            if preload is not None:
+                self.log.write(PredictorPreload(**preload))
         staging = settings.staging
         self.policy = make_policy(
             settings.policy,
@@ -261,32 +264,6 @@ class SimProxy(BaseGlobalScheduler):
         self._running_warmups: dict[int, _Warmup] = {}
         self._handlers: dict[int, tuple[Callable[[float], Events] | None, Callable[[float], Events]]] = {}
         self._ids = count()
-
-    def _predictor(self, cfg: dict[str, Any]) -> PredictorProtocol:
-        # Follows _Service.__init__ for the predictive policy.
-        """Compute the predictor.
-
-        Args:
-            cfg: Configuration used by this function.
-
-        Returns:
-            The predictor.
-        """
-        settings = cfg.get("predictor") or {}
-        online = bool(settings.get("online_adapt", True))
-        predictor = make_predictor(
-            settings.get("name", "baseline_empirical"),
-            int(settings.get("min_history", 20)),
-            float(settings.get("default_p_long", 0.0)),
-            online_adapt=online,
-        )
-
-        scale = (cfg.get("replay") or {}).get("latency_scale", 1.0)
-        if checkpoint := resolve_path(settings.get("checkpoint_file")):
-            predictor.load_checkpoint(checkpoint, online_adapt=online, latency_scale=scale)
-        if history := resolve_path(settings.get("history_file")):
-            self.log.write(PredictorPreload(**predictor.preload(history, scale)))
-        return predictor
 
     # Engine callbacks
 

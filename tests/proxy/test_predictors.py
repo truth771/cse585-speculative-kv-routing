@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from common.util import write_jsonl
-from proxy.predictor import Estimate, Predictor, TurnContext
+from proxy.predictor import Estimate, TurnContext
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import LabeledTurn
 from proxy.predictors.hybrid import OnlineHedgeEnsemblePredictor
@@ -179,52 +179,49 @@ def test_cold_start_bounds_monotonicity_and_non_mutation(name: str) -> None:
         assert predictor.predict_turn(probe, 512.0) == first
 
 
-@pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
-def test_category_only_api_and_input_validation(name: str) -> None:
-    predictor = make_predictor(name, min_history=0, default_p_long=0.0)
-    for idx in range(5):
-        predictor.update(["search"], 1200 if idx % 2 == 0 else 60, 1.25)
+def _category_turn(*categories: str | None) -> TurnContext:
+    return TurnContext(session_id="", turn_idx=0, benchmark="", categories=categories)
 
-    est = predictor.predict(["search"], 512.0)
+
+@pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
+def test_update_validates_turns_and_predict_does_not_mutate(name: str) -> None:
+    predictor = make_predictor(name, min_history=0, default_p_long=0.0)
+    turn = _category_turn("search")
+    for idx in range(5):
+        predictor.update_turn(turn, 1200 if idx % 2 == 0 else 60, 1.25)
+
+    est = predictor.predict_turn(turn, 512.0)
     assert 0.0 <= est.p_long <= 1.0
     assert est.source in ("category", "global")
     assert len(est.waits_s) == 5
 
-    before = predictor.predict(["search"], 512.0)
     with pytest.raises(ValueError, match="nonempty list"):
-        predictor.update([], 10, 1.0)
+        predictor.update_turn(_category_turn(), 10, 1.0)
     with pytest.raises(ValueError, match="append_tokens"):
-        predictor.update(["search"], -5, 1.0)
+        predictor.update_turn(turn, -5, 1.0)
     with pytest.raises(ValueError, match="wait_s"):
-        predictor.update(["search"], 10, float("nan"))
+        predictor.update_turn(turn, 10, float("nan"))
 
-    assert predictor.predict(["search"], 512.0) == before
+    assert predictor.predict_turn(turn, 512.0) == est
 
 
-def test_baseline_empirical_parity_with_core_predictor(tmp_path: Path) -> None:
-    core = Predictor(min_history=2, default_p_long=0.1)
-    wrapped = make_predictor("baseline_empirical", min_history=2, default_p_long=0.1)
+@pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
+def test_fit_save_load_reproduces_predictions(name: str, tmp_path: Path) -> None:
+    fitted = make_predictor(name, min_history=0)
+    fitted.fit_offline(_make_arg_dataset(n_pairs=30))
+    fitted.save_checkpoint(tmp_path / "model.npz")
 
-    events = [
-        (["cat"], 50, 1.0),
-        (["cat"], 1500, 2.0),
-        (["git"], 20, 0.5),
-        (["cat", "git"], 900, 3.0),
-        ([None], 4000, 4.0),
-        (["cat"], 2000, 2.5),
-    ]
+    # Session caches are not checkpointed, so the probes come from a session the model never saw.
+    restored = make_predictor(name, min_history=0, online_adapt=False)
+    restored.load_checkpoint(tmp_path / "model.npz", online_adapt=False)
 
-    for cats, tokens, wait_s in events:
-        core.update(cats, tokens, wait_s)
-        wrapped.update(cats, tokens, wait_s)
-        for query in (["cat"], ["git"], ["unknown"], ["cat", "git"], [None]):
-            for thr in (100.0, 1000.0, float("inf")):
-                assert wrapped.predict(query, thr) == core.predict(query, thr)
-
-    hist_path = tmp_path / "hist.jsonl"
-    _write_history_jsonl(hist_path, _make_arg_dataset(n_pairs=5), include_extended=False)
-    assert wrapped.preload(hist_path, latency_scale=0.5) == core.preload(hist_path, latency_scale=0.5)
-    assert wrapped.predict(["bash"], 512.0) == core.predict(["bash"], 512.0)
+    probes = tuple(
+        _bash_turn(command, session_id="unseen_session")
+        for command in ("git status", "cat logs/full_trace.log", "unseen --flag")
+    )
+    for probe in probes:
+        for threshold in (32.0, 512.0, 2048.0):
+            assert restored.predict_turn(probe, threshold) == fitted.predict_turn(probe, threshold)
 
 
 def test_session_markov_tracks_session_autocorrelation() -> None:
