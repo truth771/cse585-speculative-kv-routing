@@ -20,8 +20,8 @@ from analysis.predictors.argument import improved_category_key
 from analysis.predictors.base import BasePredictor
 from analysis.predictors.neural import DenseFeatureMlp, TextEmbedMlpPredictor
 from proxy.predictor import Estimate, Source, TurnContext
-from proxy.predictors.argument import primary_bash_tokens
 from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob
+from proxy.predictors.features import primary_bash_tokens
 
 _BASH_NAMES = frozenset({"shell", "bash", "Bash", "execute_bash", "exec_command"})
 

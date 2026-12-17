@@ -21,7 +21,9 @@ from analysis.predictors.argument import classify_output_cap, improved_category_
 from analysis.predictors.base import BasePredictor
 from proxy.predictor import Estimate, TurnContext
 from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob, extract_primary_raw_text
-from proxy.predictors.neural import clip_grads, cross_entropy_and_grad, hash_idx, softmax_batch
+from proxy.predictors.features import hash_idx
+from proxy.predictors.models import clip_grads, cross_entropy_and_grad
+from proxy.predictors.models import softmax as softmax_batch
 
 _ARG_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 

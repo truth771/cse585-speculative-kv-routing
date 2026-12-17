@@ -20,8 +20,9 @@ import numpy as np
 
 from analysis.predictors.base import BasePredictor
 from proxy.predictor import Estimate, Source, TurnContext
-from proxy.predictors.argument import bash_modifier, normalize_exe, primary_bash_tokens, softmax
 from proxy.predictors.base import NUM_LENGTH_BINS, bin_index, cdf_tail_prob
+from proxy.predictors.features import bash_modifier, normalize_exe, primary_bash_tokens
+from proxy.predictors.models import softmax
 
 _SETUP_CMDS = frozenset(
     {"cd", "export", "unset", "source", ".", "mkdir", "touch", "rm", "mv", "cp", "chmod", "venv", "conda"}

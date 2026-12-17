@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,14 +18,10 @@ from proxy.predictors.base import (
     bin_index,
     cdf_tail_prob,
     nest_state,
-    pack_lru_table,
-    record_lru_bin,
-    state_array,
     unnest_state,
-    unpack_lru_table,
 )
+from proxy.predictors.models import BinTable, LruCache
 
-_MAX_BETA_CATEGORIES = 4096
 _SESSION_HISTORY_MAXLEN = 64
 
 
@@ -135,24 +131,10 @@ class BetaShrinkagePredictor(ProxyPredictor):
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.prior_strength = prior_strength
         self.min_cat_waits = min_cat_waits
-        self._max_categories = _MAX_BETA_CATEGORIES
         self._reset()
 
     def _reset(self) -> None:
-        self._global_bins = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        self._cat_bins: OrderedDict[str, np.ndarray] = OrderedDict()
-
-    def _global_probs(self) -> np.ndarray:
-        uniform = np.full(NUM_LENGTH_BINS, 1.0 / NUM_LENGTH_BINS, dtype=np.float64)
-        return (self._global_bins + uniform) / (float(self._global_bins.sum()) + 1.0)
-
-    def _category_probs(self, category: str, p_global: np.ndarray) -> tuple[np.ndarray, float]:
-        """Return the shrunk distribution of ``category`` and its sample count."""
-        counts = self._cat_bins.get(category)
-        n_cat = float(counts.sum()) if counts is not None else 0.0
-        if counts is None or n_cat <= 0.0:
-            return p_global, 0.0
-        return (counts + self.prior_strength * p_global) / (n_cat + self.prior_strength), n_cat
+        self._table = BinTable(prior_strength=self.prior_strength)
 
     def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
         """Return the shrunk bin distribution of the category with the largest expected length.
@@ -163,7 +145,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
         Returns:
             Probability vector aligned with ``LENGTH_BINS``.
         """
-        p_global = self._global_probs()
+        p_global = self._table.global_probs()
         bins = np.asarray(LENGTH_BINS, dtype=np.float64)
         best_probs = p_global
         best_score = -1.0
@@ -172,7 +154,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
             if category is None:
                 continue
 
-            p_cat, _ = self._category_probs(category, p_global)
+            p_cat, _ = self._table.shrunk(category, p_global)
             score = float(np.dot(p_cat, bins))
             if score > best_score:
                 best_score, best_probs = score, p_cat
@@ -187,7 +169,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
         Returns:
             The source label and the number of samples behind it.
         """
-        p_global = self._global_probs()
+        p_global = self._table.global_probs()
         bins = np.asarray(LENGTH_BINS, dtype=np.float64)
         best_n = 0.0
         best_score = -1.0
@@ -197,7 +179,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
             if category is None:
                 continue
 
-            p_cat, n_cat = self._category_probs(category, p_global)
+            p_cat, n_cat = self._table.shrunk(category, p_global)
             has_cat_history = has_cat_history or n_cat > 0.0
             score = float(np.dot(p_cat, bins))
             if score > best_score:
@@ -205,7 +187,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
 
         if has_cat_history and best_n > 0.0:
             return "category", int(round(best_n))
-        return "global", int(round(float(self._global_bins.sum())))
+        return "global", int(round(self._table.n_global))
 
     def best_estimate(self, turn: TurnContext, threshold_tokens: float) -> tuple[float, str | None, Source, int]:
         """Pick the category with the largest tail probability.
@@ -217,24 +199,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
         Returns:
             The tail probability, the winning category, its source, and its sample count.
         """
-        p_global = self._global_probs()
-        n_global = int(round(float(self._global_bins.sum())))
-        best_p = -1.0
-        best_category: str | None = None
-        best_source: Source = "global"
-        best_n = n_global
-
-        for category in dict.fromkeys(turn.categories):
-            if category is None:
-                continue
-
-            p_cat, n_cat = self._category_probs(category, p_global)
-            p_long = cdf_tail_prob(p_cat, threshold_tokens)
-            if p_long > best_p:
-                best_p, best_category = p_long, category
-                best_source = "category" if n_cat > 0.0 else "global"
-                best_n = int(round(n_cat)) if n_cat > 0.0 else n_global
-        return best_p, best_category, best_source, best_n
+        return self._table.best_tail(turn.categories, threshold_tokens)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         p_long, category, source, n = self.best_estimate(turn, threshold_tokens)
@@ -244,18 +209,13 @@ class BetaShrinkagePredictor(ProxyPredictor):
         return Estimate(p_long, waits, source, n)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        target_bin = bin_index(append_tokens)
-        self._global_bins[target_bin] += 1.0
-        if len(turn.categories) == 1:
-            record_lru_bin(self._cat_bins, turn.categories[0], target_bin, self._max_categories)
+        self._table.record_categories(turn.categories, append_tokens)
 
     def _state(self) -> dict[str, Any]:
-        keys, counts = pack_lru_table(self._cat_bins)
-        return {"global_bins": self._global_bins.copy(), "cat_keys": keys, "cat_counts": counts}
+        return self._table.state()
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        self._global_bins = state_array(state, "global_bins", (NUM_LENGTH_BINS,))
-        self._cat_bins = unpack_lru_table(state["cat_keys"], state["cat_counts"], self._max_categories)
+        self._table.load_state(state)
 
 
 class SessionMarkovPredictor(ProxyPredictor):
@@ -298,7 +258,7 @@ class SessionMarkovPredictor(ProxyPredictor):
 
     def _reset(self) -> None:
         self._base._reset()
-        self._session_history: OrderedDict[str, deque[tuple[str | None, int]]] = OrderedDict()
+        self._session_history: LruCache[deque[tuple[str | None, int]]] = LruCache(self.max_sessions)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         history = self._session_history.get(turn.session_id) if turn.session_id else None
@@ -330,15 +290,7 @@ class SessionMarkovPredictor(ProxyPredictor):
         if not turn.session_id:
             return
 
-        history = self._session_history.get(turn.session_id)
-        if history is None:
-            history = deque(maxlen=_SESSION_HISTORY_MAXLEN)
-            self._session_history[turn.session_id] = history
-            while len(self._session_history) > self.max_sessions:
-                self._session_history.popitem(last=False)
-        else:
-            self._session_history.move_to_end(turn.session_id)
-
+        history = self._session_history.touch(turn.session_id, lambda: deque(maxlen=_SESSION_HISTORY_MAXLEN))
         history.append((turn.categories[0] if len(turn.categories) == 1 else None, bin_index(append_tokens)))
 
     def _state(self) -> dict[str, Any]:

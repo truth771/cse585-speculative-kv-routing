@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,9 +12,8 @@ from typing import Any
 import numpy as np
 
 from proxy.predictor import Estimate, Source, TurnContext
-from proxy.predictors.argument import HashedLinearArgPredictor, SubcommandHierarchyPredictor, extract_command_tokens
+from proxy.predictors.argument import HashedLinearArgPredictor, SubcommandHierarchyPredictor
 from proxy.predictors.base import (
-    NUM_LENGTH_BINS,
     LabeledTurn,
     ProxyPredictor,
     bin_index,
@@ -25,7 +23,9 @@ from proxy.predictors.base import (
     state_array,
     unnest_state,
 )
-from proxy.predictors.classical import GbdtResidualPredictor, NaiveBayesArgPredictor, PrequentialFeatureTracker
+from proxy.predictors.classical import GbdtResidualPredictor, NaiveBayesArgPredictor
+from proxy.predictors.features import PrequentialFeatureTracker, command_tokens, hash_idx
+from proxy.predictors.models import COLD_FIT_MILESTONES, HashedSoftmax, LruCache
 from proxy.predictors.statistical import SessionMarkovPredictor
 
 __all__ = [
@@ -35,48 +35,12 @@ __all__ = [
 ]
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
-_COLD_MILESTONES = (256, 1024)
 _COLD_BUFFER_MAXLEN = 25_000
 _NUM_HEDGE_EXPERTS = 5
 
 
-def _hash_feature(token: str, dim: int) -> int:
-    """Hash feature.
-
-    Args:
-        token: Token.
-        dim: Dim.
-
-    Returns:
-        Result of hash feature.
-    """
-    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
-    return int.from_bytes(digest, "little") % dim
-
-
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    """Softmax.
-
-    Args:
-        logits: Logits.
-
-    Returns:
-        Result of softmax.
-    """
-    shifted = logits - np.max(logits)
-    exps = np.exp(shifted)
-    return exps / np.sum(exps)
-
-
 def _tail_probs_at_refs(bin_probs: np.ndarray) -> tuple[float, float, float]:
-    """Tail probs at refs.
-
-    Args:
-        bin_probs: Bin probs.
-
-    Returns:
-        Result of tail probs at refs.
-    """
+    """Return ``P(length >= t)`` for ``t`` of 512, 1024, and 2048 tokens."""
     vals = bin_probs.tolist()
     total = float(sum(vals))
     if total <= 0.0 or not math.isfinite(total):
@@ -146,26 +110,12 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         self._reset()
 
     def _reset(self) -> None:
-        self._set_parameters(np.zeros((self.dim, NUM_LENGTH_BINS)), np.zeros(NUM_LENGTH_BINS), acc_w=1e-2, acc_b=1e-2)
-
-    def _set_parameters(self, weights: np.ndarray, bias: np.ndarray, *, acc_w: float, acc_b: float) -> None:
-        """Install the parameters with fresh AdaGrad accumulators and no sessions."""
-        self.weights = weights
-        self.bias = bias
-        self.acc_w = np.full((self.dim, NUM_LENGTH_BINS), acc_w, dtype=np.float64)
-        self.acc_b = np.full(NUM_LENGTH_BINS, acc_b, dtype=np.float64)
-        self._sessions: OrderedDict[str, _SessionLinearState] = OrderedDict()
+        self._model = HashedSoftmax(self.dim, self.lr, self.l2)
+        self._sessions: LruCache[_SessionLinearState] = LruCache(self.max_sessions)
 
     def _feature_tokens(self, turn: TurnContext) -> list[str]:
-        """Feature tokens.
-
-        Args:
-            turn: Turn being updated, if any.
-
-        Returns:
-            Result of feature tokens.
-        """
-        tokens = [f"arg:{tok}" for tok in extract_command_tokens(turn)]
+        """Return the argument tokens, assistant text tokens, and tokens of the session state so far."""
+        tokens = [f"arg:{tok}" for tok in command_tokens(turn)]
 
         text = (turn.assistant_text or "").strip().lower()[:500]
         if text:
@@ -224,80 +174,21 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         Returns:
             List of hashed feature bucket indices without mutating state.
         """
-        return [_hash_feature(tok, self.dim) for tok in self._feature_tokens(turn)]
-
-    def _predict_probs_from_indices(self, indices: Sequence[int]) -> np.ndarray:
-        """Predict probs from indices.
-
-        Args:
-            indices: Selected positions.
-
-        Returns:
-            Result of predict probs from indices.
-        """
-        logits = self.bias.copy()
-        if indices:
-            logits += self.weights[list(indices)].sum(axis=0)
-        return _softmax(logits)
-
-    def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
-        """Return the 12-bin softmax probability vector for ``turn`` without mutation.
-
-        Args:
-            turn: Pre-return turn context.
-
-        Returns:
-            Normalized 12-bin probability vector aligned with ``LENGTH_BINS``.
-        """
-        return self._predict_probs_from_indices(self.indices_for(turn))
-
-    def _step_indices(self, indices: Sequence[int], target_bin: int) -> None:
-        """Step indices.
-
-        Args:
-            indices: Selected positions.
-            target_bin: Target bin.
-        """
-        grad = self._predict_probs_from_indices(indices)
-        grad[target_bin] -= 1.0
-
-        self.acc_b += grad * grad
-        self.bias -= (self.lr / np.sqrt(self.acc_b)) * grad
-
-        if indices:
-            uniq = np.array(sorted(set(indices)), dtype=np.int64)
-            w_sub = self.weights[uniq]
-            g_w = grad[None, :] + self.l2 * w_sub
-            self.acc_w[uniq] += g_w * g_w
-            self.weights[uniq] = w_sub - (self.lr / np.sqrt(self.acc_w[uniq])) * g_w
+        return [hash_idx(tok, self.dim) for tok in self._feature_tokens(turn)]
 
     def _advance_session(self, turn: TurnContext, target_bin: int) -> None:
-        """Advance session.
-
-        Args:
-            turn: Turn being updated, if any.
-            target_bin: Target bin.
-        """
         if self.max_sessions <= 0 or not turn.session_id:
             return
 
         cats = [c for c in turn.categories if c is not None]
         primary_cat = cats[0] if cats else None
-        state = self._sessions.get(turn.session_id)
-        if state is None:
-            state = _SessionLinearState()
-            self._sessions[turn.session_id] = state
-        else:
-            self._sessions.move_to_end(turn.session_id)
+        state = self._sessions.touch(turn.session_id, _SessionLinearState)
 
         state.prev2_bin = state.last_bin
         state.last_bin = target_bin
         state.last_cat = primary_cat
         if primary_cat is not None:
             state.cat_last_bin[primary_cat] = target_bin
-
-        while len(self._sessions) > self.max_sessions:
-            self._sessions.popitem(last=False)
 
     def _fit(self, turns: Sequence[LabeledTurn]) -> None:
         samples: list[tuple[list[int], int]] = []
@@ -309,40 +200,28 @@ class ArgSessionLinearPredictor(ProxyPredictor):
             samples.append((self.indices_for(labeled.features), target_bin))
             self._advance_session(labeled.features, target_bin)
 
-        if not samples:
-            return
-
-        rng = np.random.default_rng(17)
-        for _ in range(2):
-            for idx in rng.permutation(len(samples)):
-                feat_idx, target_bin = samples[int(idx)]
-                self._step_indices(feat_idx, target_bin)
+        self._model.fit(samples)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         if self._n_seen == 0:
             return Estimate(self._default_p_long, (), "default", 0)
 
-        p_long = cdf_tail_prob(self.predict_bin_probs(turn), threshold_tokens)
+        p_long = cdf_tail_prob(self._model.probs(self.indices_for(turn)), threshold_tokens)
         waits, _ = self._waits.waits_for(turn.categories)
         source: Source = "category" if any(cat is not None for cat in turn.categories) else "global"
         return Estimate(p_long, waits, source, self._n_seen)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
         target_bin = bin_index(append_tokens)
-        self._step_indices(self.indices_for(turn), target_bin)
+        self._model.step(self.indices_for(turn), target_bin)
         self._advance_session(turn, target_bin)
 
     def _state(self) -> dict[str, Any]:
-        return {"weights": self.weights.copy(), "bias": self.bias.copy()}
+        return self._model.state()
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        acc_w, acc_b = (0.25, 0.05) if self.online_adapt else (1e-2, 1e-2)
-        self._set_parameters(
-            state_array(state, "weights", (self.dim, NUM_LENGTH_BINS)),
-            state_array(state, "bias", (NUM_LENGTH_BINS,)),
-            acc_w=acc_w,
-            acc_b=acc_b,
-        )
+        self._model.load_state(state, online_adapt=self.online_adapt)
+        self._sessions.clear()
 
 
 class GbdtTextStackPredictor(ProxyPredictor):
@@ -504,7 +383,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
 
         if (
             (not self._pretrained_loaded or not self._stage2_ready)
-            and self._n_seen in _COLD_MILESTONES
+            and self._n_seen in COLD_FIT_MILESTONES
             and len(self._cold_x) >= 40
         ):
             self._fit_stage2(np.stack(self._cold_x), np.asarray(self._cold_y, dtype=np.float64))

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import bisect
 import math
-import re
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -19,270 +17,22 @@ from proxy.predictors.base import (
     ProxyPredictor,
     bin_index,
     cdf_tail_prob,
-    extract_primary_raw_text,
     has_tool,
     nest_state,
     state_array,
     unnest_state,
 )
-from proxy.predictors.neural import (
-    DENSE_FEATURE_DIM,
-    _classify_output_cap,
-    _EmpiricalBinPrior,
-    _improved_category_key,
-    extract_dense_features,
-    hash_idx,
-)
+from proxy.predictors.features import PrequentialFeatureTracker, command_tokens, hash_idx
+from proxy.predictors.models import COLD_FIT_MILESTONES, MAX_TRAIN_ROWS, BinTable
 
 __all__ = [
-    "NUM_CLASSICAL_FEATURES",
     "GbdtResidualPredictor",
     "KnnTfidfPredictor",
     "NaiveBayesArgPredictor",
-    "PrequentialFeatureTracker",
 ]
 
-NUM_CLASSICAL_FEATURES = 54
-_MAX_TRAIN_ROWS = 25_000
 _MAX_CALIB_RESIDUALS = 2048
-_COLD_MILESTONES = (256, 1024)
 _WAIT_WINDOW = 512
-
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
-_SUBWORD_RE = re.compile(r"[a-z0-9]+")
-_WS_RE = re.compile(r"\s+")
-
-
-def _category_key(turn: TurnContext) -> str | None:
-    """Category key.
-
-    Args:
-        turn: Turn being updated, if any.
-
-    Returns:
-        Result of category key.
-    """
-    key = _improved_category_key(turn)
-    if key is not None:
-        return key
-    return next((cat for cat in turn.categories if cat is not None), None)
-
-
-def _arg_tokens(turn: TurnContext, *, include_char4: bool, include_bigrams: bool) -> list[str]:
-    """Arg tokens.
-
-    Args:
-        turn: Turn being updated, if any.
-        include_char4: Include char4.
-        include_bigrams: Include bigrams.
-
-    Returns:
-        Result of arg tokens.
-    """
-    tokens = [f"cat:{cat}" for cat in turn.categories if cat is not None]
-    imp = _improved_category_key(turn)
-    if imp is not None:
-        tokens.append(f"imp:{imp}")
-    tokens.append(f"cap:{_classify_output_cap(turn)}")
-
-    raw = extract_primary_raw_text(turn)[:300].lower()
-    words = _TOKEN_RE.findall(raw)
-    for word in words:
-        tokens.append(f"tok:{word}")
-        if word.startswith("-"):
-            tokens.append(f"flag:{word}")
-        if "." in word and len(word) < 32:
-            ext = word.rsplit(".", 1)[-1]
-
-            if ext.isalnum():
-                tokens.append(f"ext:{ext}")
-        if include_bigrams and ("/" in word or "_" in word):
-            tokens.extend(f"sub:{part}" for part in _SUBWORD_RE.findall(word) if len(part) >= 2)
-
-    if include_bigrams:
-        tokens.extend(f"bg:{words[idx]}_{words[idx + 1]}" for idx in range(len(words) - 1))
-
-    if include_char4:
-        compact = _WS_RE.sub(" ", raw)[:160]
-        tokens.extend(f"c4:{compact[idx : idx + 4]}" for idx in range(max(0, len(compact) - 3)))
-
-    in_chars = sum(max(0, int(call.get("input_chars") or 0)) for call in turn.tool_calls)
-    tokens.append(f"lenb:{int(math.log1p(in_chars))}")
-    return tokens
-
-
-class PrequentialFeatureTracker:
-    """Extract 54 causal features combining dense turn features and session/category priors.
-
-    Initialize bounded session and category prequential statistics.
-
-    Args:
-        max_sessions: Maximum number of sessions retained in LRU order.
-        session_decay: Exponential decay factor for within-session statistics.
-        cat_decay: Exponential decay factor for per-category statistics.
-        max_categories: Maximum number of tracked category entries.
-    """
-
-    def __init__(
-        self,
-        max_sessions: int = 2048,
-        session_decay: float = 0.65,
-        cat_decay: float = 0.90,
-        max_categories: int = 4096,
-    ) -> None:
-        self.max_sessions = max_sessions
-        self.session_decay = session_decay
-        self.cat_decay = cat_decay
-        self.max_categories = max_categories
-
-        self._global_count = 0
-        self._global_log_sum = 0.0
-        self._global_long_count = 0
-        self._sessions: OrderedDict[str, list[float]] = OrderedDict()
-        self._categories: OrderedDict[str, list[float]] = OrderedDict()
-
-    def clear(self) -> None:
-        """Reset all global, category, and session statistics."""
-        self._global_count = 0
-        self._global_log_sum = 0.0
-        self._global_long_count = 0
-        self._sessions.clear()
-        self._categories.clear()
-
-    def extract(self, turn: TurnContext) -> np.ndarray:
-        """Build the 54-dimensional feature vector without mutating internal state.
-
-        Args:
-            turn: Pre-return turn context.
-
-        Returns:
-            Float64 array of shape ``(54,)``.
-        """
-        vec = np.empty(NUM_CLASSICAL_FEATURES, dtype=np.float64)
-        vec[:DENSE_FEATURE_DIM] = extract_dense_features(turn)
-
-        if self._global_count > 0:
-            global_mean = self._global_log_sum / float(self._global_count)
-            global_long = (self._global_long_count + 0.5) / (self._global_count + 1.0)
-        else:
-            global_mean = 0.0
-            global_long = 0.0
-
-        cat_key = _category_key(turn)
-        cat_stats = self._categories.get(cat_key) if cat_key is not None else None
-        if cat_stats is not None:
-            c_count, c_wsum, c_ysum, c_lsum = cat_stats
-            cat_ewma = (c_ysum + 2.0 * global_mean) / (c_wsum + 2.0)
-            cat_long = (c_lsum + 2.0 * global_long) / (c_wsum + 2.0)
-        else:
-            c_count = 0.0
-
-            cat_ewma = global_mean
-            cat_long = global_long
-
-        sess_stats = self._sessions.get(turn.session_id)
-        if sess_stats is not None:
-            s_prev, s_wsum, s_ysum, s_lsum = sess_stats
-            sess_prev = (s_prev + 0.5 * cat_ewma) / 1.5
-            sess_ewma = (s_ysum + cat_ewma) / (s_wsum + 1.0)
-            sess_long = (s_lsum + cat_long) / (s_wsum + 1.0)
-        else:
-            sess_prev = cat_ewma
-
-            sess_ewma = cat_ewma
-            sess_long = cat_long
-
-        vec[48] = sess_prev / 10.0
-        vec[49] = sess_ewma / 10.0
-        vec[50] = sess_long
-        vec[51] = cat_ewma / 10.0
-        vec[52] = cat_long
-        vec[53] = math.log1p(c_count) / 10.0
-        return vec
-
-    def update(self, turn: TurnContext, append_tokens: int) -> None:
-        """Update causal session and category statistics after observing ``append_tokens``.
-
-        Args:
-            turn: Pre-return context for the completed turn.
-            append_tokens: Observed resume append length in tokens.
-        """
-        if not has_tool(turn):
-            return
-
-        y_log = math.log1p(max(0, int(append_tokens)))
-        is_long = 1.0 if append_tokens > 1024 else 0.0
-        self._global_count += 1
-        self._global_log_sum += y_log
-        self._global_long_count += int(is_long)
-
-        cat_key = _category_key(turn)
-
-        if cat_key is not None:
-            c_stats = self._categories.get(cat_key)
-
-            if c_stats is None:
-                self._categories[cat_key] = [1.0, 1.0, y_log, is_long]
-
-                while len(self._categories) > self.max_categories:
-                    self._categories.popitem(last=False)
-            else:
-                c_stats[0] += 1.0
-
-                c_stats[1] = self.cat_decay * c_stats[1] + 1.0
-
-                c_stats[2] = self.cat_decay * c_stats[2] + y_log
-
-                c_stats[3] = self.cat_decay * c_stats[3] + is_long
-
-                self._categories.move_to_end(cat_key)
-
-        s_stats = self._sessions.get(turn.session_id)
-        if s_stats is None:
-            self._sessions[turn.session_id] = [y_log, 1.0, y_log, is_long]
-        else:
-            s_stats[0] = y_log
-            s_stats[1] = self.session_decay * s_stats[1] + 1.0
-            s_stats[2] = self.session_decay * s_stats[2] + y_log
-            s_stats[3] = self.session_decay * s_stats[3] + is_long
-
-            self._sessions.move_to_end(turn.session_id)
-
-        while len(self._sessions) > self.max_sessions:
-            self._sessions.popitem(last=False)
-
-    def state(self) -> dict[str, Any]:
-        """Return the global and category statistics as a flat dict of arrays and JSON-able values."""
-        keys = list(self._categories)
-        cat_stats = np.asarray([self._categories[key] for key in keys], dtype=np.float64).reshape(len(keys), 4)
-        return {
-            "global_stats": [int(self._global_count), float(self._global_log_sum), int(self._global_long_count)],
-            "cat_keys": keys,
-            "cat_stats": cat_stats,
-        }
-
-    def load_state(self, state: Mapping[str, Any]) -> None:
-        """Replace the statistics with a dict produced by ``state`` and drop all sessions.
-
-        Args:
-            state: Dict with the keys of ``state()``.
-
-        Raises:
-            ValueError: If the global statistics or the category statistics are malformed.
-        """
-        count, log_sum, long_count = state["global_stats"]
-        if count < 0 or long_count < 0:
-            raise ValueError("tracker global counts must be nonnegative")
-
-        keys = state["cat_keys"]
-        cat_stats = state_array(state, "cat_stats", (len(keys), 4))
-
-        self.clear()
-        self._global_count = int(count)
-        self._global_log_sum = float(log_sum)
-        self._global_long_count = int(long_count)
-        for key, row in zip(keys, cat_stats, strict=True):
-            self._categories[key] = row.tolist()
 
 
 class NaiveBayesArgPredictor(ProxyPredictor):
@@ -325,7 +75,7 @@ class NaiveBayesArgPredictor(ProxyPredictor):
         self._total_tokens = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
 
     def _indices(self, turn: TurnContext) -> np.ndarray:
-        raw_tokens = _arg_tokens(turn, include_char4=True, include_bigrams=False)
+        raw_tokens = command_tokens(turn, char4=True, bigrams=False)
         return np.fromiter(sorted({hash_idx(tok, self.dim) for tok in raw_tokens}), dtype=np.int64)
 
     def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
@@ -432,10 +182,10 @@ class KnnTfidfPredictor(ProxyPredictor):
         self._wait_arr = np.full(self.max_items, -1.0, dtype=np.float64)
         self._buf_count = 0
         self._buf_ptr = 0
-        self._fallback = _EmpiricalBinPrior(prior_strength=5.0)
+        self._fallback = BinTable()
 
     def _token_indices(self, turn: TurnContext) -> np.ndarray:
-        raw_tokens = _arg_tokens(turn, include_char4=False, include_bigrams=True)
+        raw_tokens = command_tokens(turn, char4=False, bigrams=True)
         hashed = {hash_idx(tok, self._vocab_dim) for tok in raw_tokens}
         return np.fromiter(sorted(hashed), dtype=np.int64)
 
@@ -467,7 +217,7 @@ class KnnTfidfPredictor(ProxyPredictor):
             if not has_tool(labeled.features):
                 continue
 
-            self._fallback.update(labeled.features.categories, labeled.append_tokens)
+            self._fallback.record_categories(labeled.features.categories, labeled.append_tokens)
             idx = self._token_indices(labeled.features)
             if len(idx) > 0:
                 self._doc_freq[idx] += 1
@@ -482,7 +232,7 @@ class KnnTfidfPredictor(ProxyPredictor):
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         waits, wait_source = self._waits.waits_for(turn.categories)
-        p_prior, prior_source = self._fallback.predict_p_long(turn.categories, threshold_tokens)
+        p_prior, prior_source = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
         if self._buf_count == 0:
             if prior_source == "default":
                 return Estimate(self._default_p_long, waits, "default", self._n_seen)
@@ -524,7 +274,7 @@ class KnnTfidfPredictor(ProxyPredictor):
         return Estimate(p_long, selected_waits, wait_source, self._n_seen)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        self._fallback.update(turn.categories, append_tokens)
+        self._fallback.record_categories(turn.categories, append_tokens)
         idx = self._token_indices(turn)
         if len(idx) > 0:
             self._doc_freq[idx] += 1
@@ -934,7 +684,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         self._fitted = False
         self._from_offline = False
         self._tracker = PrequentialFeatureTracker()
-        self._fallback = _EmpiricalBinPrior(prior_strength=5.0)
+        self._fallback = BinTable()
         self._online_x: list[np.ndarray] = []
         self._online_y: list[float] = []
 
@@ -1075,7 +825,7 @@ class GbdtResidualPredictor(ProxyPredictor):
             val_idx = np.empty(0, dtype=np.int64)
 
         rng = np.random.default_rng(self.seed)
-        train_idx = train_idx[subsample_rows(len(train_idx), _MAX_TRAIN_ROWS, rng)]
+        train_idx = train_idx[subsample_rows(len(train_idx), MAX_TRAIN_ROWS, rng)]
         x_train = x_mat[train_idx]
         y_train = y_vec[train_idx]
         edges = compute_bin_edges(x_train, n_bins=16)
@@ -1174,7 +924,7 @@ class GbdtResidualPredictor(ProxyPredictor):
             if not has_tool(labeled.features):
                 continue
 
-            self._fallback.update(labeled.features.categories, labeled.append_tokens)
+            self._fallback.record_categories(labeled.features.categories, labeled.append_tokens)
             xs.append(self._tracker.extract(labeled.features))
             ys.append(math.log1p(labeled.append_tokens))
             self._tracker.update(labeled.features, labeled.append_tokens)
@@ -1192,7 +942,7 @@ class GbdtResidualPredictor(ProxyPredictor):
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         waits, wait_source = self._waits.waits_for(turn.categories)
         if not self._fitted:
-            p_fb, fb_source = self._fallback.predict_p_long(turn.categories, threshold_tokens)
+            p_fb, fb_source = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
             if fb_source == "default":
                 return Estimate(self._default_p_long, waits, "default", self._n_seen)
             return Estimate(p_fb, waits, wait_source, self._n_seen)
@@ -1201,7 +951,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         return Estimate(p_long, waits, wait_source, self._n_seen)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        self._fallback.update(turn.categories, append_tokens)
+        self._fallback.record_categories(turn.categories, append_tokens)
         x = self._tracker.extract(turn)
         y_log = math.log1p(append_tokens)
         self._tracker.update(turn, append_tokens)
@@ -1210,10 +960,10 @@ class GbdtResidualPredictor(ProxyPredictor):
             err = y_log - self.predict_log_mean(x)
             self._ewma_bias += 0.05 * err
 
-        if not self._from_offline and not self._pretrained_loaded and self._n_seen <= _COLD_MILESTONES[-1]:
+        if not self._from_offline and not self._pretrained_loaded and self._n_seen <= COLD_FIT_MILESTONES[-1]:
             self._online_x.append(x)
             self._online_y.append(y_log)
-            if self._n_seen in _COLD_MILESTONES:
+            if self._n_seen in COLD_FIT_MILESTONES:
                 n_buf = len(self._online_y)
                 val_mask = np.zeros(n_buf, dtype=bool)
                 val_mask[int(0.85 * n_buf) :] = True
@@ -1224,7 +974,7 @@ class GbdtResidualPredictor(ProxyPredictor):
                     val_mask=val_mask,
                 )
 
-            if self._n_seen >= _COLD_MILESTONES[-1]:
+            if self._n_seen >= COLD_FIT_MILESTONES[-1]:
                 self._online_x.clear()
                 self._online_y.clear()
 

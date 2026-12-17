@@ -19,8 +19,9 @@ import numpy as np
 from analysis.predictors.argument import classify_output_cap, hash_feature, improved_category_key
 from analysis.predictors.base import BasePredictor
 from proxy.predictor import Estimate, Source, TurnContext
-from proxy.predictors.argument import HashedLinearArgPredictor, softmax
+from proxy.predictors.argument import HashedLinearArgPredictor
 from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob, extract_primary_raw_text
+from proxy.predictors.models import softmax
 
 _WAIT_WINDOW = 512
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")

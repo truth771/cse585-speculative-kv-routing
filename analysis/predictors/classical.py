@@ -21,9 +21,16 @@ from analysis.predictors.base import BasePredictor
 from analysis.predictors.neural import extract_dense_features
 from analysis.predictors.statistical import BetaShrinkagePredictor
 from proxy.predictor import Estimate, TurnContext
-from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob, extract_primary_raw_text
-from proxy.predictors.classical import bin_matrix, compute_bin_edges, has_tool, subsample_rows
-from proxy.predictors.neural import hash_idx
+from proxy.predictors.base import (
+    NUM_LENGTH_BINS,
+    LabeledTurn,
+    bin_index,
+    cdf_tail_prob,
+    extract_primary_raw_text,
+    has_tool,
+)
+from proxy.predictors.classical import bin_matrix, compute_bin_edges, subsample_rows
+from proxy.predictors.features import hash_idx
 
 NUM_CLASSICAL_FEATURES = 54
 

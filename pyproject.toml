@@ -2,7 +2,7 @@
 name = "agentic-pd-routing"
 version = "0.1.0"
 description = "CSE 585: speculative routing of tool-call output for P/D-disaggregated agentic serving (trace replayer, router, baselines)"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
