@@ -17,7 +17,7 @@ sim:
   # Delay from the proxy sending a worker request to the worker scheduling it: proxy and
   # vLLM frontend handling of the token-ID prompt and HTTP. It is request_overhead_s plus
   # request_overhead_s_per_token for each prompt token. The fixed part fits client minus
-  # server TTFT in results/measure-first-2026-12-05/a100/prefill/prefill.csv; the
+  # server TTFT in the A100 prefill microbenchmark sweep; the
   # per-token part is fitted with decode_overhead_s.
   request_overhead_s: 0.0046
   request_overhead_s_per_token: 6.0e-6

@@ -215,7 +215,7 @@
     }
   ],
   "refit": {
-    "from": "results/measure-first-2026-12-05/model/a100_calibration_v2.json",
+    "from": "a100_calibration_v2.json (A100 microbenchmark fit)",
     "refit_terms": [
       "transfer_overhead_s",
       "link_bytes_per_s",

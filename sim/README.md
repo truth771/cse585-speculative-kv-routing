@@ -122,7 +122,7 @@ The simulated median is inside the live interval for five of seven pairs, and th
 
 ### Staged turns over seeds
 
-A live trial is one seed, and a staged-turn median rests on 11 to 18 turns, so the simulator repeats each live Qwen3-8B pair with eight seeds. Staged turns are resumes that `reactive` offloads through P and `oracle` stages.
+A live trial is one seed, and a staged-turn median rests on 11 to 18 turns, so the simulator repeats each live Qwen3-8B pair with eight seeds. Staged turns are resumes that `reactive` offloads through P and `oracle` stages. Because live run directories are not checked in, `validation` in [projection/study.yaml](projection/study.yaml) defaults to `{}`; populate it with local live run directories before running `validate`.
 
 ```bash
 uv run python -m sim.projection validate --out runs/sim/projection/study
@@ -143,7 +143,7 @@ The inputs of the staged-turn effect match live. For P-routed `reactive` resumes
 
 ## Projections
 
-`sim.projection` repeats any configured validation trials, simulates the layouts, loads and sensitivity variants in [projection/study.yaml](projection/study.yaml) with `reactive` and `oracle`, then pairs and judges each point.
+`sim.projection` repeats any configured validation trials, simulates the layouts, loads and sensitivity variants in [projection/study.yaml](projection/study.yaml) with `reactive` and `oracle`, then pairs and judges each point. `validate` is a no-op until `validation` in `study.yaml` lists local live run directories; `grid`, `sensitivity`, and `analyze` run purely from `sim/reference/` and the converted Copilot trace.
 
 ```bash
 O=runs/sim/projection/study

@@ -284,8 +284,21 @@ def main(argv: list[str] | None = None) -> int:
         metavar="NAME=PATH",
         help="Pretrained .npz checkpoint to evaluate in pretrained_zero_shot and pretrained_online regimes.",
     )
-    parser.add_argument("--thresholds", type=Path, default=DEFAULT_THRESHOLDS_PATH, help="Thresholds YAML path.")
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory.")
+    parser.add_argument(
+        "--thresholds",
+        type=Path,
+        default=DEFAULT_THRESHOLDS_PATH,
+        help=(
+            f"Thresholds YAML path (default: {DEFAULT_THRESHOLDS_PATH}; "
+            "use analysis/model/thresholds.yaml for Qwen3-1.7B)."
+        ),
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory (default: {DEFAULT_OUT_DIR}).",
+    )
     parser.add_argument("--train-percent", type=int, default=25, help="Hash-split training percentage.")
     args = parser.parse_args(argv)
 

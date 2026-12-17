@@ -11,7 +11,7 @@ deployments:
       S0: {gpu: 0, serve_args: {gpu-memory-utilization: 0.90}}
 
 cost:
-  thresholds_file: runs/vastai/model/thresholds.yaml
+  thresholds_file: sim/reference/thresholds.yaml
 
 paths:
   hf_home: /workspace/hf
