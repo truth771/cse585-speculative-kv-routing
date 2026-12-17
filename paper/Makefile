@@ -16,5 +16,6 @@ pages: pdf
 
 check: pages
 	@! grep -nE '\\(todo|budget|figbox|src)\{|\\begin\{outline\}' sections/*.tex
+	@! grep -nw 'TK' sections/*.tex
 	@! grep -nE '(Citation|Reference) .* undefined' main.log
 	@echo "Ready to submit."

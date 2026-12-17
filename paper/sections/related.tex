@@ -1,30 +1,26 @@
 \section{Related Work}
 \label{sec:related}
-\budget{0.75}
-
-Credit each system first, then say what this paper adds.
 
 \textbf{Interference and disaggregation.}
-\begin{outline}
-  \item Sarathi-Serve~\cite{agrawal2024sarathi} chunks prefills inside one engine. DistServe~\cite{zhong2024distserve} and Splitwise~\cite{patel2024splitwise} run prefill and decode on separate GPUs. Mooncake~\cite{qin2025mooncake} adds a shared KV cache and schedules around it.
-  \item A tool result differs from a new prompt, because most of its context already sits on a decode GPU.
-\end{outline}
+Sarathi-Serve~\cite{agrawal2024sarathi} chunks prefills to bound their interference with decodes inside one engine.
+DistServe~\cite{zhong2024distserve} and Splitwise~\cite{patel2024splitwise} run prefill and decode on separate GPUs, and Mooncake~\cite{qin2025mooncake} adds a shared KV cache and schedules around it.
+These systems treat each prompt as new.
+A tool result differs, because a decode GPU already holds the rest of its context.
 
-\textbf{Routing follow-up turns. This is the closest work.}
-\begin{outline}
-  \item PPD~\cite{li2026ppd} and AMPD~\cite{he2026ampd} both choose, per request, whether a later turn's new tokens run on the decode or the prefill GPU. Our route-on-return policy belongs to this family, so do not claim it as new.
-  \item NVIDIA Dynamo~\cite{dynamo2026} offers a similar choice (conditional disaggregation). Its \texttt{speculative\_prefill} hint sends a one-token request that warms the cache for the next turn, which is close to our warm-up.
-  \item What we add: a staging decision that depends on the expected result length, and an oracle test of what that early work is worth.
-  \item \todo{Read PPD and AMPD in full before writing this paragraph. Explain why their reported gains and our null result are compatible: they measure routing, and we measure staging on top of routing.}
-\end{outline}
+\textbf{Routing follow-up turns.}
+PPD~\cite{li2026ppd} and AMPD~\cite{he2026ampd} choose, per request, whether a later turn's new tokens run on the decode or the prefill GPU.
+Our route-on-return policy belongs to this family, and we do not claim it as new.
+NVIDIA Dynamo~\cite{dynamo2026} offers a similar choice through conditional disaggregation.
+Its \texttt{speculative\_prefill} hint sends a one-token request that warms the cache for the next turn, close to our warm-up.
+PPD and AMPD measure gains from routing itself.
+We hold routing fixed and measure staging on top of it, so their gains and our null result do not conflict.
+Our addition is a staging decision tied to the expected result length, and an oracle test of what that early work is worth.
 
 \textbf{Length-aware and agent-aware scheduling.}
-\begin{outline}
-  \item LAPS~\cite{she2026laps} separates long and short prefills inside the prefill stage. PackServe~\cite{tan2026packserve} places agent requests on GPUs that run both phases, using uncached length and predicted interference.
-  \item Continuum~\cite{li2025continuum} keeps a session's KV cache for a limited time during a tool call. We use the same wait to prepare a different GPU.
-\end{outline}
+LAPS~\cite{she2026laps} separates long and short prefills inside the prefill stage.
+PackServe~\cite{tan2026packserve} places agent requests on GPUs that run both phases, using uncached length and predicted interference.
+Continuum~\cite{li2025continuum} keeps a session's KV cache for a limited time during a tool call; we use the same wait to prepare a different GPU.
 
 \textbf{Agent workloads.}
-\begin{outline}
-  \item TraceLab~\cite{zhu2026tracelab} and the Copilot study~\cite{liu2026agentic} characterize coding agents. TraceLab suggests append-length-aware prefill as an opportunity. We test one form of it.
-\end{outline}
+TraceLab~\cite{zhu2026tracelab} and the Copilot study~\cite{liu2026agentic} characterize coding-agent traffic.
+TraceLab names append-length-aware prefill as an opportunity, and we test one form of it.

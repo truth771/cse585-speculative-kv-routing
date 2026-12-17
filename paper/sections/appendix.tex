@@ -2,26 +2,123 @@
 
 \section{Cost Model}
 \label{app:cost}
-\begin{outline}
-  \item Notation, iteration time, resume cost on decode and on prefill, and the derivation of $L^*$. \src{plan/01_math_model.md}
-  \item Parameters fitted on Qwen3-1.7B, and the cutoff table derived from them for Qwen3-8B. \src{results/copilot-vastai-8b-2026-12-05/model}
-\end{outline}
+
+The model is per resume and first order: each resume's effect on other sessions adds, and load enters only through the decode batch $b$ and prefill's queueing delay $Q_P$.
+Following NanoFlow~\cite{zhu2025nanoflow}, one engine iteration that prefills $n$ tokens at prefix $X$ beside $b$ decodes with mean context $\bar X$ takes
+\begin{equation*}
+T_{it}(n, X, b) = T_{ovh} + \max\!\left(\frac{2P_m(n+b) + a\,n\,(X + n/2)}{\eta F},\; \frac{S_w + b\,\kappa \bar X + \kappa(X+n)}{B_{mem}}\right),
+\end{equation*}
+where $P_m$ is the parameters touched per token, $a = 4 N_{kv} H_q d_h$ the attention FLOPs per query-key pair, $\kappa$ the KV bytes per token, $S_w$ the weight bytes, $F$ the peak FLOP/s with achieved fraction $\eta$, and $B_{mem}$ the memory bandwidth.
+The decode-only iteration is $T_{dec} = T_{it}(0, X, b)$.
+
+\textbf{Resume on decode.}
+vLLM chunks an append of $L$ tokens into chunks of $c_k$ tokens that start at prefix $X_k$, beside the $b$ decodes.
+The resume takes $T^{in}_{res}(L) = \sum_k T_{it}(c_k, X_k, b)$ and delays the other sessions by $V^{in}(L) = b \sum_k [T_{it}(c_k, X_k, b) - T_{dec}]$.
+
+\textbf{Resume on prefill.}
+Prefill recomputes the $m$ missing tokens in $T^P_{rc}(m) \approx m\,(t_{rc,0} + t_{rc,1}(X - m/2))$, and a KV transfer of $n$ tokens costs $T_x(n) = \tau_x + \kappa n / B_x$.
+With $e$ seconds of missing-context time exposed on the critical path, an offloaded resume takes
+\begin{equation*}
+T^{off}_{res}(L, e) = T_{rt} + Q_P + e + T^P_{pf}(L, X) + T_x(L) + T_{dec},
+\end{equation*}
+where $T_{rt}$ is the extra proxy time of the two-hop path.
+Without staging, $e = T_{miss}$; with a warm-up that finished before the return, $e = 0$; with one still running, $e = (t_{pred} + T_{stage} - W)^+$ for wait $W$.
+
+\textbf{Cutoff.}
+Each resume costs $J = T_{res} + V$, which weights the delay to other sessions equally with this session's delay.
+The cutoff $L^*(b, T_{miss})$ is the smallest append at and above which $J^{off} \le J^{in}$ over the legal range.
+A solver finds it from the exact chunked equations, and the proxy interpolates the table linearly in $T_{miss}$ and $b$.
+Linearized above the free prefill length $L_{free}$, it is
+\begin{equation*}
+L^*(b, T_{miss}) \approx L^*_0(b) + \frac{T_{miss}}{(1+b)\,t_D - s_{off}},
+\end{equation*}
+where $t_D$ and $s_{off}$ are the marginal cost of one prefill token on decode and on the offload path.
+The denominator explains both trends in \cref{sec:design}: it grows with $b$, and $T_{miss}$ adds to the cutoff.
+
+\textbf{Staging condition.}
+With probability $p$ of a long append and waste $C_{waste}$ when the append turns out short, the router stages when
+$p\,\mathbb{E}[\Delta_{off} \mid L \ge L^*_0] > (1-p)\,C_{waste}$,
+where $\Delta_{off}$ is the offload cost without staging minus the cost with it.
+The oracle sets $p$ to zero or one.
+
+\textbf{Parameters.}
+The Qwen3-8B table uses the trial machine's transfer fit, $\tau_x = 62.1$\,ms and $B_x = 42.3$\,GB/s, with $\kappa = 147{,}456$ bytes per token.
+Recompute costs $t_{rc,0} = 78.1\,\mu$s per token plus $t_{rc,1} = 3.0$\,ns per token per context token.
+\Cref{tab:cutoffs} lists cutoffs from this table.
+
+\begin{table}[h]
+  \caption{Qwen3-8B offload cutoffs $L^*$ in tokens, by decode batch $b$ and time $T_{miss}$ to rebuild missing context. $\infty$: never offload. Source: \texttt{results/copilot-vastai-8b-2026-12-05/model/thresholds.yaml}.}
+  \label{tab:cutoffs}
+  \centering
+  \small
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    $b$ & $T_{miss}=0$ & 0.25\,s & 0.5\,s & 1.0\,s & 1.44\,s \\
+    \midrule
+    0 & $\infty$ & $\infty$ & $\infty$ & $\infty$ & $\infty$ \\
+    1 & 3,772 & 11,238 & 17,497 & $\infty$ & $\infty$ \\
+    2 & 1,151 & 3,425 & 5,587 & 9,635 & 12,983 \\
+    4 & 604 & 1,488 & 2,545 & 4,403 & 5,823 \\
+    8 & 443 & 853 & 1,259 & 2,298 & 2,987 \\
+    10 & 433 & 756 & 1,077 & 1,711 & 2,525 \\
+    16 & 464 & 661 & 858 & 1,248 & 1,589 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 \section{Full Trial Results}
 \label{app:trials}
-\begin{outline}
-  \item Every Qwen3-1.7B and Qwen3-8B trial, with its configuration, load check, staging outcomes and paired intervals. Include the trials where the oracle was slower. \src{results/}
-\end{outline}
+
+\Cref{tab:trials} lists every replay trial, including those where the oracle was slower.
+Each compares an oracle or predictive run with a route-on-return run at seed 0.
+``Offloaded'' pairs are returns that both runs sent to prefill; ``all'' pairs are every matched return in minutes 3 to 10.
+Intervals are 95\% and resample sessions.
+
+\begin{table}[h]
+  \caption{Replay trials on four 40\,GB A100 GPUs, Copilot traces, one seed. Preemptions are for the baseline and the compared run. Warm-ups are used of sent. TTFT changes are compared minus baseline, in ms.}
+  \label{tab:trials}
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{@{}llllrlll@{}}
+    \toprule
+    Model & Sessions & Configuration & Preempt. & Warm-ups & Pairs & Median change & Mean change \\
+    \midrule
+    1.7B & 42 & Round-robin decoders & 2 / 4 & 196 / 207 & 70 offloaded & $-43$ [$-344$, $+52$] & $-91$ [$-749$, $+489$] \\
+    1.7B & 50 & Least-context decoders, no prefill protection & 2 / 0 & 341 / 358 & 134 offloaded & $+62$ [$+14$, $+216$] & $+281$ [$-29$, $+574$] \\
+    1.7B & 50 & Plus bounded wait, low warm-up priority & 0 / 3 & 146 / 340 & 126 offloaded & $+34$ [$+2$, $+112$] & $+181$ [$-12$, $+379$] \\
+    1.7B & 50 & Plus idle-only, 0.15\,s floor, cancel on timeout & 0 / 3 & 106 / 122 & 137 offloaded & $-1$ [$-17$, $+28$] & $-1$ [$-163$, $+181$] \\
+    8B & 22 & As above & 1 / 1 & 33 / 45 & 46 offloaded & $+29$ [$-46$, $+190$] & $+583$ [$+105$, $+1{,}077$] \\
+    8B & 22 & Plus cancel on real request & 1 / 1 & 32 / 50 & 48 offloaded & $-16$ [$-113$, $+208$] & $+123$ [$-201$, $+537$] \\
+    8B & 16 & First oracle run & 0 / 0 & 23 / 38 & TK all & $+3.5$ [$+0.9$, $+7.1$] & \\
+    8B & 16 & Main oracle run (offload only if baseline would) & 0 / 0 & 16 / 19 & 275 all & $-0.5$ [$-6.0$, $+5.0$] & \\
+    8B & 16 & Main rules, prefill KV halved & 0 / 0 & 16 / 18 & 273 all & $+2.8$ [$+1.2$, $+5.8$] & \\
+    8B & 16 & Predictive, boosted trees & 0 / 0 & 7 / 44 & 17 offloaded & $-22$ [$-58$, $-2$] & \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
 
 \section{Predictors}
 \label{app:predictors}
-\begin{outline}
-  \item Features, training split, offline scores and live warm-up outcomes for each model family.
-\end{outline}
+
+The live predictor is the proxy's \texttt{classic\_gbdt}: gradient-boosted regression trees with empirical residual tails, which give the probability that a result exceeds the cutoff.
+It reads a 48-dimension feature vector available before the tool returns: hashed command indicators, logs of recent token lengths, structural command flags and character-class features.
+We pretrained it on Copilot traces from 1 June 2026, the day before the replay.
+Live, 18 of its 44 warm-ups (40.9\%) went to long results.
+Seven were used, 32 went unused and five fell back, wasting 105K tokens of computation.
+
+Offline, on held-out halves of SWE-bench and BrowseComp-Plus with Qwen3-1.7B cutoffs, tool history scored 0.93 precision and 1.00 recall on BrowseComp-Plus but at most 0.22 for both on SWE-bench.
+The archive holds no offline scores for the other model families.
 
 \section{Reproducibility}
 \label{app:repro}
-\begin{outline}
-  \item Software versions, model revisions, trace checksum, hardware topology and commands. \src{README.md}
-  \item Machines tried: an M5 Max MacBook, a 4090 (functional checks only), RunPod A40s and A100s, and several Vast.ai hosts. CloudLab lacked capacity. \todo{Say what the MacBook was used for. Only the poster mentions it.}
-\end{outline}
+
+\textbf{Software.} vLLM 0.34.0 and NIXL 1.5.2.
+Qwen3-8B at revision \texttt{b968826d} and Qwen3-1.7B at revision \texttt{70d244cc}.
+The Copilot trace file holds 13,978 sessions from 2 June 2026 (SHA-256 \texttt{a49da37c\ldots}).
+The repository README gives the commands, and each \texttt{results/} directory records its commit and configuration.
+
+\textbf{Trial machine.} Vast.ai instance 64320760: four A100-SXM4-40GB GPUs on an HGX board with four NVLink links between every pair, two AMD EPYC 7532 sockets and driver 580.178.04.
+Whole KV transfer requests fit 62.1\,ms plus 42.3\,GB/s.
+
+\textbf{Machines tried.} An M5 Max MacBook (TK), an RTX 4090 for functional checks, RunPod A40 and A100 pods, and several Vast.ai hosts with network faults before the trial machine.
+CloudLab lacked capacity.

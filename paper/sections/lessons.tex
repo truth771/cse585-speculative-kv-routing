@@ -1,32 +1,24 @@
 \section{What We Also Tried}
 \label{sec:lessons}
-\budget{0.5}
 
-Open each paragraph with the lesson, then give the attempt as its evidence, in at most four sentences.
-
-\textbf{A lower modeled cost is not a lower time to first token.}
-\begin{outline}
-  \item We tried to match published serving benchmarks with cost models built from GPU specifications and traces, then fitted the model to A100 microbenchmarks.
-  \item The fitted model predicted that oracle staging would cut total modeled cost, which is TTFT plus delay to other sessions. The cut was about 5\% on SWE-bench~\cite{jimenez2024swebench} and 7\% to 17\% on BrowseComp-Plus~\cite{chen2025browsecompplus}. On SWE-bench the whole predicted gain was in other sessions' delay. \src{results/measure-first-2026-12-05/model/gap_calibrated_v2_split25.csv}
-  \item The SWE-bench replay on two A100s showed no useful change in either: median TTFT $+0.5$\,ms ($-1.2$ to $+2.0$) and time per token $-0.1$\,ms. We did not replay BrowseComp-Plus. \src{results/measure-first-2026-12-05/upstream-reactive-oracle-r010.json}
-\end{outline}
+\textbf{A modeled cost cut did not reduce TTFT on GPUs.}
+We built cost models from GPU specifications and traces to match published serving benchmarks, then fitted them to A100 microbenchmarks.
+The fitted model predicted that oracle staging would cut total modeled cost (TTFT plus delay to other sessions) by 5\% on SWE-bench and by 7\% to 17\% on BrowseComp-Plus~\cite{chen2025browsecompplus}.
+On SWE-bench, the entire predicted gain came from other sessions' delay.
+Replayed on two A100 GPUs, SWE-bench showed no useful change: median TTFT moved $+0.5$\,ms ($-1.2$ to $+2.0$) and time per output token $-0.1$\,ms.
+We did not replay BrowseComp-Plus.
 
 \textbf{A simulator must model the link and the prefill queue to judge staging.}
-\begin{outline}
-  \item We extended Vidur~\cite{agrawal2024vidur} for TraceLab~\cite{zhu2026tracelab}, $\tau$-bench~\cite{yao2024taubench} and SWE-agent~\cite{yang2024sweagent} traces. Early copies queued on the link and on the prefill GPU. Vidur could only approximate link topology and prefill-decode interference.
-  \item \todo{Only the poster supports this paragraph. The Vidur extension is not in this repository. Add its results to \texttt{results/} or keep the paragraph qualitative.}
-\end{outline}
+We extended Vidur~\cite{agrawal2024vidur} to replay TraceLab~\cite{zhu2026tracelab}, $\tau$-bench~\cite{yao2024taubench} and SWE-agent~\cite{yang2024sweagent} traces.
+In early versions, copies queued on the link and on the prefill GPU.
+Vidur only approximated link topology and the interference between prefill and decode, the two costs that staging trades.
 
 \textbf{Check the GPU-to-GPU path before measuring.}
-\begin{outline}
-  \item On RunPod A40s without NVLink, the UCX transport library disabled direct GPU reads by default, so KV moved over TCP at 0.2 to 0.4\,GB/s until we changed a setting. On one A40 host, raw peer copies lost writes and hung. \src{results/measure-first-2026-12-05/a40-tcp-baseline/README.md} \src{results/measure-first-2026-12-05/a40-p2p-fault/p2p_suite.log}
-  \item Two 80\,GB A100s were too few, because one prefill GPU serving one decoder never evicted the context that staging would rebuild. \src{plan/06_measure_first.md}
-  \item Move the list of machines and providers to \cref{app:repro}.
-\end{outline}
+On RunPod A40 GPUs without NVLink, the UCX transport library disabled direct GPU reads by default, so KV moved over TCP at 0.2 to 0.4\,GB/s until we changed a setting.
+On one A40 host, raw peer copies lost writes and hung.
+Two 80\,GB A100 GPUs were too few: with one decoder, the prefill GPU never evicted the context that staging would rebuild.
+\Cref{app:repro} lists every machine we tried.
 
 \textbf{Score a predictor by the warm-ups it causes, not only by its length accuracy.}
-\begin{outline}
-  \item We tried tool history, Markov models, boosted trees, random forests and neural models, with and without pretraining.
-  \item In the live Copilot replay, a boosted-tree model sent 44 warm-ups, and 18 of them (40.9\%) were for long results. It covered 16.8\% of all long results. The oracle covered only 36.5\% in the same setup, because short waits and a busy prefill also block warm-ups. Do not call 16.8\% the model's recall or compare it with offline scores. \src{results/copilot-vastai-8b-2026-12-05/trials-c16}
-  \item \todo{The poster says that several predictors scored well on held-out traces. The archive has offline scores only for tool history: 0.93 precision and 1.00 recall on BrowseComp-Plus, but at most 0.22 for both on SWE-bench with calibrated cutoffs. Add the other scores or drop the claim.}
-\end{outline}
+We tried tool history, Markov models, boosted trees, random forests and neural models, with and without pretraining.
+The oracle's low warm-up coverage (\cref{sec:predictive}) shows that length accuracy alone does not predict live benefit.

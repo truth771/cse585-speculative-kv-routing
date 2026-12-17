@@ -1,14 +1,20 @@
 \section{Problem and Motivation}
 \label{sec:motivation}
-\budget{1.0}
 
-\subsection{Tool Returns in Disaggregated Serving}
-\begin{outline}
-  \item Define prefill, decode, KV cache, time to first token (TTFT) and token gap in one short paragraph.
-  \item Prefill-decode disaggregation runs prompts on a prefill GPU and generation on decode GPUs, and moves the KV cache between them.
-  \item After a turn, the decode GPU holds the session's full context. The prefill GPU has only what it last processed, less anything it evicted. The difference is the \textit{missing context}.
-  \item A tool result can stay on decode, or the router can \textit{offload} it to prefill. Each result that stays on decode adds to the missing context, so routing choices affect later turns.
-\end{outline}
+\subsection{A Tool Result Changes What the Prefill GPU Lacks}
+
+An LLM serves a request in two phases.
+Prefill reads the prompt in one parallel pass and stores each token's attention keys and values in the KV cache.
+Decode then generates one token per step and reads the whole cache at each step.
+We report two latencies: time to first token (TTFT) for the user who sent a request, and the token gap between output tokens for everyone else.
+Prefill-decode disaggregation~\cite{zhong2024distserve,patel2024splitwise} runs prefill on one GPU and decode on others, then moves the KV cache from prefill to decode.
+
+An agent turn ends with a tool call, and the next turn starts when the tool returns.
+At that point the decode GPU holds the session's full context.
+The prefill GPU holds only what it last processed, minus anything it has since evicted.
+We call the difference the \textit{missing context}.
+The router can keep a tool result on decode or \textit{offload} it to prefill.
+Each result that stays on decode adds to the missing context, so one routing choice changes the cost of later ones.
 
 \subsection{A Long Tool Result Has No Good Place to Run}
 
@@ -19,15 +25,16 @@
   \label{fig:motivation}
 \end{figure}
 
-\begin{outline}
-  \item Return to the example from the introduction and generalize it with \cref{fig:motivation}.
-  \item Keeping the result on decode: the gap grows with length, from 8.7\,ms with no result to 20.6, 28.3 and 41.9\,ms at 4k, 8k and 16k tokens. \src{results/measure-first-2026-12-05/a100/interference}
-  \item Offloading it: 969\,ms, because prefill must first reread 16k tokens. \src{results/measure-first-2026-12-05/a100/resume_recompute}
-\end{outline}
+Keeping a result on decode slows every other session on that GPU, and the cost grows with length (\cref{fig:motivation}, left).
+The mean token gap rises from 8.7\,ms with no result to 20.6, 28.3 and 41.9\,ms for results of 4k, 8k and 16k tokens.
+Offloading the 4k result spares those sessions, but its first token takes 969\,ms instead of 299\,ms, because prefill must first reread 16k tokens of missing context (\cref{fig:motivation}, right).
 
-\subsection{The Tool Wait as an Opportunity}
-\begin{outline}
-  \item The prefill GPU can rebuild missing context while the tool runs. In the same sweep, staging cuts the first token from 969 to 462\,ms. A later sweep of three runs measured 378\,ms. \src{results/measure-first-2026-12-05/a100/resume_recompute} \src{results/measure-first-2026-12-05/a100/resume_16k_4k}
-  \item State the limit here: 462\,ms is still slower than 299\,ms on decode. Staging makes offloading cheaper. Offloading pays only if it also spares other users enough delay.
-  \item Staging can therefore help only under four conditions: the result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it. \Cref{sec:rare} measures how often they held.
-\end{outline}
+\subsection{The Tool Wait Can Hide Part of the Prefill Cost}
+
+The prefill GPU can rebuild missing context while the tool runs.
+In the same sweep, rebuilding the 16k tokens before the result arrived cut the first token from 969 to 462\,ms, and a later sweep of three runs measured 378\,ms.
+Staging makes offloading cheaper but not free: 462\,ms still exceeds the 299\,ms on decode by 163\,ms.
+Offloading pays only if it spares other users more delay than it adds to this one.
+Staging can therefore help only when four conditions hold together.
+The result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it.
+\Cref{sec:rare} counts the tool calls that met all four.

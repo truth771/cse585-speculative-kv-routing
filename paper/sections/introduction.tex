@@ -1,38 +1,36 @@
 \section{Introduction}
 \label{sec:intro}
-\budget{1.25, including the abstract}
 
-\textbf{Paragraph 1. The problem, by example.}
-\begin{outline}
-  \item Consider a coding agent whose tool returns 4,000 tokens. The model must read them before it can answer. If the decode GPU that holds the conversation reads them, other users' token gap rises from 8.7 to 20.6\,ms. If the prefill GPU reads them and is missing 16,000 tokens of context, the first token takes 969\,ms instead of 299\,ms (\cref{fig:motivation}).
-  \item Say that these are Qwen3-1.7B microbenchmarks on two A100s at 16 concurrent decodes.
-  \item Long results are common. By our count, 25.5\% of tool returns in one weekday of GitHub Copilot traces~\cite{liu2026agentic} added at least 1,024 tokens. This covers the 13,978 sessions of at most 40,960 tokens, and the added tokens include any user message. \src{plan/06_measure_first.md}
-\end{outline}
+Consider a coding agent whose tool returns 4,000 tokens.
+The model must read those tokens before it can answer, and in prefill-decode disaggregated serving, either of two GPUs can read them.
+If the decode GPU that holds the conversation reads the result, other users wait 20.6\,ms between tokens instead of 8.7\,ms.
+If the prefill GPU reads it while missing 16,000 tokens of context, the first token takes 969\,ms instead of 299\,ms (\cref{fig:motivation}).
+These numbers come from Qwen3-1.7B microbenchmarks on two A100 GPUs with 16 concurrent decodes.
+Long results are common: in one weekday of GitHub Copilot traces~\cite{liu2026agentic}, 25.5\% of tool returns in 13,978 sessions added at least 1,024 tokens.
 
-\textbf{Paragraph 2. What is unsolved.}
-\begin{outline}
-  \item Chunked prefill~\cite{agrawal2024sarathi} bounds the interference, disaggregation~\cite{zhong2024distserve} separates the phases, and Continuum~\cite{li2025continuum} keeps the cache during a tool call. These three leave open where a long tool result should run.
-  \item Recent routers~\cite{li2026ppd,he2026ampd} choose between decode and prefill for each follow-up turn, once it arrives. NVIDIA Dynamo~\cite{dynamo2026} can also warm the next turn's context in advance. The open question is when that early work pays.
-\end{outline}
+Existing systems leave open where a long tool result runs.
+Chunked prefill~\cite{agrawal2024sarathi} bounds the interference on one GPU, disaggregation~\cite{zhong2024distserve} separates prefill from decode, and Continuum~\cite{li2025continuum} keeps the KV cache during a tool call.
+Recent routers~\cite{li2026ppd,he2026ampd} choose decode or prefill for each follow-up turn once it arrives.
+NVIDIA Dynamo~\cite{dynamo2026} can also warm the next turn's context in advance.
+None of these systems tells an operator when that early work pays.
 
-\textbf{Paragraph 3. Our idea.}
-\begin{outline}
-  \item Short results stay on decode. Long results go to prefill, and the tool wait is used to rebuild the context that prefill is missing. We call this \textit{staging}.
-  \item Staging must start before the result's length is known. We call the combination \textit{speculative routing}: the router acts on an expected length during the wait, then makes the final choice with the actual length.
-  \item Before relying on a predictor, we ask what perfect predictions would gain. We use an \textit{oracle} that is given each recorded length and wait.
-\end{outline}
+We keep short results on decode and send long results to prefill.
+While the tool runs, the prefill GPU rebuilds the context it is missing, so a long result starts sooner when it arrives.
+We call this \textit{staging}.
+Staging must start before the result's length is known.
+The router therefore acts on an expected length during the wait, then makes the final choice with the actual length; we call the combination \textit{speculative routing}.
+Before relying on a predictor, we measure what perfect predictions gain, using an \textit{oracle} that receives each recorded length and wait.
 
-\textbf{Paragraph 4. What we found. State the main idea here, in one sentence.}
-\begin{outline}
-  \item Knowing a tool result's length in advance is not enough. Staging pays only when the result should leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU time to rebuild it.
-  \item Some long results did get faster. But in the main run only 53 of 470 tool calls had a result long enough to leave decode, and 34 of those got no warm-up (\cref{sec:rare}).
-  \item Cost models, simulation and offline predictor scores could not settle the question in advance (\cref{sec:lessons}).
-\end{outline}
+\textbf{Knowing a tool result's length in advance is not enough.}
+Staging pays only when the result is long enough to leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU time to rebuild it.
+In our main replay, 53 of 470 tool calls had a result long enough to leave decode, and 34 of those 53 received no warm-up (\cref{sec:rare}).
+Staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}), but aggregate latency did not change.
+A live run with a learned predictor did not reduce it either (\cref{sec:predictive}).
+Cost models, simulation and offline predictor scores did not settle the question in advance (\cref{sec:lessons}).
 
-\textbf{Contributions.}
-\begin{outline}
-  \item We measure both costs of a 4,000-token result on disaggregated vLLM with Qwen3-1.7B: 2.4 times the token gap for other users on decode, and 3.2 times the time to first token when the result goes to a prefill GPU that is missing 16,000 tokens (\cref{sec:motivation}).
-  \item We build a router that picks the GPU from the result's length, the decode load and the missing context, and that stages context during the tool wait, on unmodified vLLM workers (\cref{sec:design}).
-  \item We find no measurable aggregate gain from staging even with perfect length knowledge: $-0.5$\,ms median over 275 matched returns (95\% interval $-6.0$ to $+5.0$), in one seed (\cref{sec:aggregate}).
-  \item We show where the opportunity is lost: of 470 tool calls, 53 had results above the cutoff and 19 got a warm-up (\cref{sec:rare}).
-\end{outline}
+We make four contributions.
+First, we measure both costs of a long tool result on disaggregated vLLM and show that the tool wait can hide part of the prefill cost (\cref{sec:motivation}).
+Second, we build a router on unmodified vLLM workers that stages context during the wait (\cref{sec:design}).
+It picks a GPU from the result's length, the decode load and the missing context.
+Third, we find no measurable aggregate gain from staging even with perfect length knowledge: $-0.5$\,ms median over 275 matched returns (95\% interval $-6.0$ to $+5.0$), with one seed (\cref{sec:aggregate}).
+Fourth, we trace where the opportunity disappears, condition by condition (\cref{sec:rare}).
