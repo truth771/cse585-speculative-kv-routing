@@ -10,8 +10,8 @@ A tool result differs, because a decode GPU already holds the rest of its contex
 \textbf{Routing follow-up turns.}
 PPD~\cite{li2026ppd} and AMPD~\cite{he2026ampd} choose, per request, whether a later turn's new tokens run on the decode or the prefill GPU.
 Our route-on-return policy belongs to this family, and we do not claim it as new.
-NVIDIA Dynamo~\cite{dynamo2026} offers a similar choice through conditional disaggregation.
-Its \texttt{speculative\_prefill} hint sends a one-token request that warms the cache for the next turn, close to our warm-up.
+NVIDIA Dynamo's \texttt{speculative\_prefill} hint~\cite{dynamo2026} sends a one-token request after each response to warm the cache for the next turn, close to our warm-up.
+Dynamo issues it whatever the coming result's length, while our router stages only when it expects a long result.
 PPD and AMPD measure gains from routing itself.
 We hold routing fixed and measure staging on top of it, so their gains and our null result do not conflict.
 Our addition is a staging decision tied to the expected result length, and an oracle test of what that early work is worth.
