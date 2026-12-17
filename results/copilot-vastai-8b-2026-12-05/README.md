@@ -109,6 +109,8 @@ With `staging.preserve_reactive_routing=true` (commit `0987d6c`), `oracle` keeps
 
 Keeping `l_star_m` flipped `geomean_ratio` from +4.8% slower to −1.4% faster and median diff from +3.5 ms to −0.5 ms (both CIs include 0). Because only 16 of 454 resumes (3.5%) were staged at 16 sessions, overall all-resume TTFT is statistically indistinguishable from `reactive`, while p90/p99 remain dominated by decoder-side queueing variance on `D`.
 
+This trial ran the proxy before commit `2ae9d7f`. That proxy evaluated `l_star_m` at the session's P coverage including warm-ups. A finished warm-up leaves no miss, which lowers `l_star_m` to `l_star_0`, so a staged resume could still offload a turn that `reactive` keeps on `D`. The route mixes above stayed close, but the run does not show routing identical to `reactive`. `2ae9d7f` evaluates every cutoff at the miss without warm-up coverage.
+
 ## P-cache pressure sensitivity (`trials-c16-1p7d/`, P `gpu-memory-utilization=0.65`)
 
 To test a 6:1 D:P KV capacity ratio (67,344 KV tokens on P vs 403,344 across D/D2/D3, keeping decoders at `0.90`), we ran `reactive` and `oracle` at 16 sessions, seed 0, with `preempt_on_p_arrival=true` and `preserve_reactive_routing=true`. Note this models only the KV eviction ratio, not 1P:7D prefill arrival rate.
