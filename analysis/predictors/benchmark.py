@@ -105,7 +105,12 @@ def evaluate_predictor_on_benchmark(
     if regime == "in_domain" and train_sessions:
         estimator.fit_offline([t for s in train_sessions for t in s.turns])
 
-    run = scoring.score_prequential(estimator, eval_sessions, [pt.l_star_0_tokens for pt in points])
+    run = scoring.score_prequential(
+        estimator,
+        eval_sessions,
+        [pt.l_star_0_tokens for pt in points],
+        needed_waits_s=[pt.t_stage_s for pt in points],
+    )
     has_real_waits = bool(eval_sessions[0].has_real_waits)
     p50_us = float(np.percentile(run.infer_ns, 50) / 1000.0) if run.infer_ns else 0.0
     p99_us = float(np.percentile(run.infer_ns, 99) / 1000.0) if run.infer_ns else 0.0

@@ -309,3 +309,18 @@ def test_datasets_loaders_and_dialogue_parsers(tmp_path: Path) -> None:
     assert len(tau_turns) == 1
     assert tau_turns[0].categories == ("search",)
     assert tau_turns[0].tool_calls[0]["args"] == {"q": "abc"}
+
+
+def test_score_prequential_needed_waits_matches_full_waits() -> None:
+    sessions = _synthetic_sessions("synth", "w", has_real_waits=True)
+    point = scoring.OperatingPoint(8, "pull", 8192, 0, "pull", 1000.0, 0.5, 0.25, 1.5, 0.4)
+
+    full = scoring.score_prequential(make_predictor("baseline_empirical", min_history=0), sessions, [1000.0])
+    fast = scoring.score_prequential(
+        make_predictor("baseline_empirical", min_history=0),
+        sessions,
+        [1000.0],
+        needed_waits_s=[point.t_stage_s],
+    )
+    assert all(turn.waits_s == () for turn in fast.turns)
+    assert fast.point_scores(point) == full.point_scores(point)

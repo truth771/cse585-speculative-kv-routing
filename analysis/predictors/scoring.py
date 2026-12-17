@@ -110,6 +110,7 @@ class ScoredTurn:
     covered: bool
     categories: tuple[str, ...]
     first_seen: bool
+    wait_summary: dict[float, tuple[bool, float]] | None = None
 
 
 @dataclass(frozen=True)
@@ -169,21 +170,34 @@ class ScoredRun:
             if first_seen_only and not turn.first_seen:
                 continue
 
-            has_wait = bool(turn.waits_s)
+            if turn.wait_summary is not None and needed_wait_s in turn.wait_summary:
+                has_wait = bool(turn.wait_summary)
+                wait_covers, wait_cover_prob = turn.wait_summary[needed_wait_s]
+            else:
+                has_wait = bool(turn.waits_s)
+                wait_covers = has_wait and median(turn.waits_s) >= needed_wait_s
+                wait_cover_prob = sum(w >= needed_wait_s for w in turn.waits_s) / len(turn.waits_s) if has_wait else 0.0
             scores.append(
                 PointScore(
                     p_long=turn.probabilities[index],
                     is_long=turn.append_tokens >= point.l_star_0_tokens,
                     covered=turn.covered,
                     has_wait=has_wait,
-                    wait_covers=has_wait and median(turn.waits_s) >= needed_wait_s,
-                    wait_cover_probability=sum(w >= needed_wait_s for w in turn.waits_s) / len(turn.waits_s)
-                    if has_wait
-                    else 0.0,
+                    wait_covers=wait_covers,
+                    wait_cover_probability=wait_cover_prob,
                 )
             )
 
         return scores
+
+
+def _summarize_waits(waits_s: tuple[float, ...], needed_waits: tuple[float, ...]) -> dict[float, tuple[bool, float]]:
+    """Precompute ``(wait_covers, wait_cover_prob)`` for every requested wait threshold."""
+    if not waits_s:
+        return {}
+    arr = np.asarray(waits_s, dtype=np.float64)
+    med = float(np.median(arr))
+    return {w: (med >= w, float(np.mean(arr >= w))) for w in needed_waits}
 
 
 def score_prequential(
@@ -192,6 +206,7 @@ def score_prequential(
     cutoffs: Iterable[float],
     *,
     latency_scale: float = 1.0,
+    needed_waits_s: Iterable[float] | None = None,
 ) -> ScoredRun:
     """Predict every tool turn before the predictor learns it, then update on every turn.
 
@@ -204,6 +219,8 @@ def score_prequential(
         sessions: Sessions in replay order.
         cutoffs: Length cutoffs to predict at.
         latency_scale: Nonnegative multiplier for recorded waits.
+        needed_waits_s: Optional wait thresholds to precompute on the fly so large
+            unbounded wait tuples do not have to be retained per turn.
 
     Returns:
         The scored tool turns.
@@ -214,6 +231,7 @@ def score_prequential(
     ordered = tuple(sorted(set(cutoffs)))
     if not ordered:
         raise ValueError("score_prequential needs at least one cutoff")
+    needed = tuple(sorted(set(needed_waits_s))) if needed_waits_s is not None else None
     scored: list[ScoredTurn] = []
     infer_ns: list[int] = []
 
@@ -230,15 +248,18 @@ def score_prequential(
                 first = estimator.predict_turn(features, ordered[0])
                 infer_ns.append(time.perf_counter_ns() - start)
                 estimates = [first, *(estimator.predict_turn(features, cutoff) for cutoff in ordered[1:])]
+                waits_raw = estimates[0].waits_s
+                wait_summary = _summarize_waits(waits_raw, needed) if needed is not None else None
 
                 scored.append(
                     ScoredTurn(
                         probabilities=tuple(estimate.p_long for estimate in estimates),
                         append_tokens=turn.append_tokens,
-                        waits_s=estimates[0].waits_s,
+                        waits_s=() if wait_summary is not None else waits_raw,
                         covered=estimates[0].source != "default",
                         categories=tool_categories,
                         first_seen=signature not in seen_signatures,
+                        wait_summary=wait_summary,
                     )
                 )
                 seen_signatures.add(signature)

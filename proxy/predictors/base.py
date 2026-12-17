@@ -149,11 +149,15 @@ class WaitStore:
         self.max_categories = max_categories
         self.global_waits: deque[float] = deque(maxlen=max_waits)
         self.cat_waits: OrderedDict[str, deque[float]] = OrderedDict()
+        self._global_cache: tuple[float, ...] | None = None
+        self._cat_cache: dict[str, tuple[float, ...]] = {}
 
     def clear(self) -> None:
         """Drop all stored global and per-category wait samples."""
         self.global_waits.clear()
         self.cat_waits.clear()
+        self._global_cache = None
+        self._cat_cache.clear()
 
     def record(self, categories: Sequence[str | None], wait_s: float | None) -> None:
         """Append one validated wait sample to global and eligible category histories.
@@ -166,6 +170,7 @@ class WaitStore:
             return
         w = validate_wait(wait_s)
         self.global_waits.append(w)
+        self._global_cache = None
 
         if len(categories) == 1 and categories[0] is not None:
             cat = categories[0]
@@ -178,11 +183,13 @@ class WaitStore:
                 self.cat_waits[cat] = bucket
 
                 while len(self.cat_waits) > self.max_categories:
-                    self.cat_waits.popitem(last=False)
+                    evicted, _ = self.cat_waits.popitem(last=False)
+                    self._cat_cache.pop(evicted, None)
             else:
                 self.cat_waits.move_to_end(cat)
 
             bucket.append(w)
+            self._cat_cache.pop(cat, None)
 
     def waits_for(self, categories: Sequence[str | None], *, min_cat: int = 3) -> tuple[tuple[float, ...], Source]:
         """Select per-category waits when populated, else global waits.
@@ -196,8 +203,14 @@ class WaitStore:
         """
         for cat in categories:
             if cat is not None and cat in self.cat_waits and len(self.cat_waits[cat]) >= min_cat:
-                return tuple(self.cat_waits[cat]), "category"
-        return tuple(self.global_waits), "global"
+                cached = self._cat_cache.get(cat)
+                if cached is None:
+                    cached = tuple(self.cat_waits[cat])
+                    self._cat_cache[cat] = cached
+                return cached, "category"
+        if self._global_cache is None:
+            self._global_cache = tuple(self.global_waits)
+        return self._global_cache, "global"
 
     def state(self) -> dict[str, Any]:
         """Return the samples as a flat dict of arrays and JSON-able values."""

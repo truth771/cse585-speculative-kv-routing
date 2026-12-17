@@ -382,6 +382,14 @@ class GbdtResidualPredictor(ProxyPredictor):
         p_long = (len(self._residuals) - pos + 0.5) / (len(self._residuals) + 1.0)
         return float(min(1.0, max(0.0, p_long)))
 
+    def _calib_mask(self, n: int) -> np.ndarray | None:
+        if n < 100:
+            return None
+        mask = np.zeros(n, dtype=bool)
+        rng = np.random.default_rng(self.seed)
+        mask[rng.choice(n, size=max(20, int(0.15 * n)), replace=False)] = True
+        return mask
+
     def _fit(self, turns: Sequence[LabeledTurn]) -> None:
         xs: list[np.ndarray] = []
         ys: list[float] = []
@@ -395,10 +403,7 @@ class GbdtResidualPredictor(ProxyPredictor):
 
         if not xs:
             return
-        val_mask = np.zeros(len(ys), dtype=bool)
-        if len(ys) >= 100:
-            val_mask[int(0.85 * len(ys)) :] = True
-        self._fit_matrix(np.stack(xs), np.array(ys, dtype=np.float64), val_mask=val_mask if len(ys) >= 100 else None)
+        self._fit_matrix(np.stack(xs), np.array(ys, dtype=np.float64), val_mask=self._calib_mask(len(ys)))
         self._from_offline = True
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
@@ -424,9 +429,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         if not self._from_offline and not self._pretrained_loaded and self._n_seen <= COLD_FIT_MILESTONES[-1]:
             if (rows := self._cold.add(x, y_log, self._n_seen)) is not None:
                 x_all, y_all = rows
-                val_mask = np.zeros(len(y_all), dtype=bool)
-                val_mask[int(0.85 * len(y_all)) :] = True
-                self._fit_matrix(x_all, y_all, val_mask=val_mask)
+                self._fit_matrix(x_all, y_all, val_mask=self._calib_mask(len(y_all)))
 
     def _state(self) -> dict[str, Any]:
         return {
