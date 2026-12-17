@@ -69,3 +69,7 @@ convention = "google"
 
 [tool.ty.environment]
 python = ".venv"
+
+[tool.ty.src]
+# Archived outputs are not maintained here.
+exclude = ["results"]

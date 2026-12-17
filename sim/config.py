@@ -347,25 +347,16 @@ def build_settings(cfg: dict[str, Any]) -> SimSettings:
         tensor_parallel[name] = int(args.get("tensor-parallel-size", 1))
         overhead = overheads[name]
 
-        _fields_3 = {
-            "peak_flops_per_s": params["peak_flops_per_s"],
-            "memory_bytes_per_s": params["memory_bytes_per_s"],
-            "eta": params["eta_p"] if name in prefills else params["eta_d"],
-            "overhead_s": params["overhead_s"] if overhead is None else _number(overhead, "sim overhead"),
-            "tensor_parallel": tensor_parallel[name],
-        }
-
-        _fields_3.update(
-            {
-                "allreduce_bytes_per_s": _number(
-                    sim.get("allreduce_bytes_per_s"), "sim.allreduce_bytes_per_s", positive=True
-                ),
-                "allreduce_latency_s": _number(sim.get("allreduce_latency_s", 0.0), "sim.allreduce_latency_s"),
-                "attention_flops_per_s": params.get("attention_flops_per_s"),
-            }
+        timing = RooflineConfig(
+            peak_flops_per_s=params["peak_flops_per_s"],
+            memory_bytes_per_s=params["memory_bytes_per_s"],
+            eta=params["eta_p"] if name in prefills else params["eta_d"],
+            overhead_s=params["overhead_s"] if overhead is None else _number(overhead, "sim overhead"),
+            tensor_parallel=tensor_parallel[name],
+            allreduce_bytes_per_s=_number(sim.get("allreduce_bytes_per_s"), "sim.allreduce_bytes_per_s", positive=True),
+            allreduce_latency_s=_number(sim.get("allreduce_latency_s", 0.0), "sim.allreduce_latency_s"),
+            attention_flops_per_s=params.get("attention_flops_per_s"),
         )
-
-        timing = RooflineConfig(**_fields_3)
 
         replicas.append(
             ReplicaConfig(
@@ -392,60 +383,41 @@ def build_settings(cfg: dict[str, Any]) -> SimSettings:
         for dst in decoders
     )
 
-    _fields_2 = {
-        "parameters": shape["parameters"],
-        "layers": shape["layers"],
-        "query_heads": shape["query_heads"],
-        "kv_heads": shape["kv_heads"],
-        "head_dim": shape["head_dim"],
-        "element_bytes": shape.get("element_bytes", 2),
-        "hidden_size": shape.get("hidden_size"),
-        "weight_element_bytes": shape.get("weight_element_bytes"),
-    }
-
-    _fields_2.update(
-        {
-            "expert_parameters": shape.get("expert_parameters", 0),
-            "experts": shape.get("experts", 0),
-            "active_experts": shape.get("active_experts", 0),
-        }
+    model = ModelConfig(
+        parameters=shape["parameters"],
+        layers=shape["layers"],
+        query_heads=shape["query_heads"],
+        kv_heads=shape["kv_heads"],
+        head_dim=shape["head_dim"],
+        element_bytes=shape.get("element_bytes", 2),
+        hidden_size=shape.get("hidden_size"),
+        weight_element_bytes=shape.get("weight_element_bytes"),
+        expert_parameters=shape.get("expert_parameters", 0),
+        experts=shape.get("experts", 0),
+        active_experts=shape.get("active_experts", 0),
     )
-
-    model = ModelConfig(**_fields_2)
 
     kv = ((cfg.get("vllm") or {}).get("kv_transfer") or {}).get("kv_connector_extra_config") or {}
     replay = cfg["replay"]
 
-    _fields = {
-        "cfg": cfg,
-        "cluster": ClusterConfig(model, tuple(replicas), links),
-        "prefills": prefills,
-        "decoders": decoders,
-        "policy": policy,
-        "thresholds_file": thresholds,
-        "staging": _staging(cfg, policy),
-        "theta_r_tokens": int(kv.get("kv_recompute_threshold", 64)),
-        "request_overhead_s": _number(sim.get("request_overhead_s", 0.0), "sim.request_overhead_s"),
-    }
-
-    _fields.update(
-        {
-            "request_overhead_s_per_token": _number(
-                sim.get("request_overhead_s_per_token", 0.0), "sim.request_overhead_s_per_token"
-            ),
-            "round_trip_s": _number(params.get("round_trip_s", 0.0), "round_trip_s"),
-            "load_log_s": _number((cfg.get("proxy") or {}).get("load_log_s", 1.0), "proxy.load_log_s", positive=True),
-        }
+    return SimSettings(
+        cfg=cfg,
+        cluster=ClusterConfig(model, tuple(replicas), links),
+        prefills=prefills,
+        decoders=decoders,
+        policy=policy,
+        thresholds_file=thresholds,
+        staging=_staging(cfg, policy),
+        theta_r_tokens=int(kv.get("kv_recompute_threshold", 64)),
+        request_overhead_s=_number(sim.get("request_overhead_s", 0.0), "sim.request_overhead_s"),
+        request_overhead_s_per_token=_number(
+            sim.get("request_overhead_s_per_token", 0.0), "sim.request_overhead_s_per_token"
+        ),
+        round_trip_s=_number(params.get("round_trip_s", 0.0), "round_trip_s"),
+        load_log_s=_number((cfg.get("proxy") or {}).get("load_log_s", 1.0), "proxy.load_log_s", positive=True),
+        poll_s=_number(replay.get("metrics_poll_s", 2.0), "replay.metrics_poll_s", positive=True),
+        placement=_placement(sim, prefills, decoders),
     )
-
-    _fields.update(
-        {
-            "poll_s": _number(replay.get("metrics_poll_s", 2.0), "replay.metrics_poll_s", positive=True),
-            "placement": _placement(sim, prefills, decoders),
-        }
-    )
-
-    return SimSettings(**_fields)
 
 
 def request_delay_s(settings: SimSettings, prompt_tokens: int) -> float:

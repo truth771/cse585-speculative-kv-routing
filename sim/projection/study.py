@@ -321,25 +321,18 @@ def load_study(path: Path = STUDY_FILE) -> Study:
         for name, spec in sens["variants"].items()
     }
 
-    _fields = {
-        "reference_config": REPO_ROOT / ref["config"],
-        "reference_calibration": REPO_ROOT / ref["calibration"],
-        "gpus": gpus,
-        "layouts": layouts,
-        "seeds": tuple(sweep["seeds"]),
-        "processes": int(sweep["processes"]),
-        "window_s": (float(analysis["window_s"][0]), float(analysis["window_s"][1])),
-    }
-
-    _fields.update(
-        {
-            "overload_factor": float(analysis["overload_factor"]),
-            "growing_factor": float(analysis["growing_factor"]),
-            "max_decoder_kv": float(analysis["max_decoder_kv"]),
-            "sensitivity_points": points,
-            "variants": variants,
-            "trials": trials,
-        }
+    return Study(
+        reference_config=REPO_ROOT / ref["config"],
+        reference_calibration=REPO_ROOT / ref["calibration"],
+        gpus=gpus,
+        layouts=layouts,
+        seeds=tuple(sweep["seeds"]),
+        processes=int(sweep["processes"]),
+        window_s=(float(analysis["window_s"][0]), float(analysis["window_s"][1])),
+        overload_factor=float(analysis["overload_factor"]),
+        growing_factor=float(analysis["growing_factor"]),
+        max_decoder_kv=float(analysis["max_decoder_kv"]),
+        sensitivity_points=points,
+        variants=variants,
+        trials=trials,
     )
-
-    return Study(**_fields)

@@ -167,25 +167,18 @@ def pair_seed(reactive: Path, oracle: Path, window: tuple[float, float]) -> Seed
 
     summary = json.loads((reactive / "analysis.json").read_text())
 
-    _fields_2 = {
-        "reactive_mean_s": st.mean(r.ttft for r in scored),
-        "late_early": st.mean(late) / st.mean(early) if early and late else math.nan,
-        "decoder_kv": summary["run_checks"]["d_kv_usage_avg"],
-        "p_routed_median_ms": 1000 * st.median(via_p) if via_p else None,
-        "geo_change": math.exp(st.mean(math.log(oo[k].ttft / rr[k].ttft) for k in keys)) - 1,
-    }
-
-    _fields_2.update(
-        {
-            "mean_change": st.mean(diffs) / st.mean(rr[k].ttft for k in keys),
-            "n_pairs": len(keys),
-            "staged_share": sum(oo[k].route == STAGED for k in keys) / len(keys),
-            "turn_reactive_ttft": [rr[k].ttft for k in keys if rr[k].route == OFFLOADED and oo[k].route == STAGED],
-            "turns": turns,
-        }
+    return SeedResult(
+        reactive_mean_s=st.mean(r.ttft for r in scored),
+        late_early=st.mean(late) / st.mean(early) if early and late else math.nan,
+        decoder_kv=summary["run_checks"]["d_kv_usage_avg"],
+        p_routed_median_ms=1000 * st.median(via_p) if via_p else None,
+        geo_change=math.exp(st.mean(math.log(oo[k].ttft / rr[k].ttft) for k in keys)) - 1,
+        mean_change=st.mean(diffs) / st.mean(rr[k].ttft for k in keys),
+        n_pairs=len(keys),
+        staged_share=sum(oo[k].route == STAGED for k in keys) / len(keys),
+        turn_reactive_ttft=[rr[k].ttft for k in keys if rr[k].route == OFFLOADED and oo[k].route == STAGED],
+        turns=turns,
     )
-
-    return SeedResult(**_fields_2)
 
 
 @dataclass
@@ -245,63 +238,41 @@ def summarize_point(label: str, variant: str, sessions: int, gpus: int, seeds: l
     turn_medians = [1000 * st.median(t[0] for t in s.turns) for s in seeds if s.turns]
     nan = math.nan
 
-    _fields = {
-        "layout": label,
-        "variant": variant,
-        "sessions": sessions,
-        "per_gpu": sessions / gpus,
-        "seeds": len(seeds),
-        "pairs": sum(s.n_pairs for s in seeds),
-        "reactive_mean_s": st.mean(s.reactive_mean_s for s in seeds),
-        "late_early": max(s.late_early for s in seeds),
-        "decoder_kv": st.mean(s.decoder_kv for s in seeds),
-        "staged_share": st.mean(s.staged_share for s in seeds),
-        "turns": len(turns),
-    }
-
-    _fields.update(
-        {
-            "turn_median_ms": 1000 * st.median(t[0] for t in turns) if turns else nan,
-            "turn_median_ci_ms": pooled_interval([[1000 * t[0] for t in s.turns] for s in seeds]),
-            "turn_seed_medians_ms": turn_medians,
-            "turn_p_phase_ms": 1000 * st.median(t[1] for t in turns) if turns else nan,
-            "turn_d_phase_ms": 1000 * st.median(t[2] for t in turns) if turns else nan,
-        }
+    return PointResult(
+        layout=label,
+        variant=variant,
+        sessions=sessions,
+        per_gpu=sessions / gpus,
+        seeds=len(seeds),
+        pairs=sum(s.n_pairs for s in seeds),
+        reactive_mean_s=st.mean(s.reactive_mean_s for s in seeds),
+        late_early=max(s.late_early for s in seeds),
+        decoder_kv=st.mean(s.decoder_kv for s in seeds),
+        staged_share=st.mean(s.staged_share for s in seeds),
+        turns=len(turns),
+        turn_median_ms=1000 * st.median(t[0] for t in turns) if turns else nan,
+        turn_median_ci_ms=pooled_interval([[1000 * t[0] for t in s.turns] for s in seeds]),
+        turn_seed_medians_ms=turn_medians,
+        turn_p_phase_ms=1000 * st.median(t[1] for t in turns) if turns else nan,
+        turn_d_phase_ms=1000 * st.median(t[2] for t in turns) if turns else nan,
+        turn_mean_ms=1000 * st.mean(t[0] for t in turns) if turns else nan,
+        turn_mean_ci_ms=pooled_interval([[1000 * t[0] for t in s.turns] for s in seeds], st.mean),
+        turn_mean_relative=(
+            st.mean(t[0] for t in turns) / st.mean(r for s in seeds for r in s.turn_reactive_ttft) if turns else nan
+        ),
+        turn_miss_median_tokens=st.median(t[4] for t in turns) if turns else nan,
+        turn_large_miss_share=sum(t[4] >= MISS_BUCKETS[1][1] for t in turns) / len(turns) if turns else nan,
+        turn_median_by_miss_ms={
+            name: 1000 * st.median(b) if (b := [t[0] for t in turns if lo <= t[4] < hi]) else None
+            for name, lo, hi in MISS_BUCKETS
+        },
+        lost_share=sum(t[3] for t in turns) / len(turns) if turns else nan,
+        p_routed_median_ms=st.mean(via_p) if via_p else nan,
+        geo_change=st.mean(s.geo_change for s in seeds),
+        geo_change_ci=seed_interval([s.geo_change for s in seeds]),
+        mean_change=st.mean(s.mean_change for s in seeds),
+        mean_change_ci=seed_interval([s.mean_change for s in seeds]),
     )
-
-    _fields.update(
-        {
-            "turn_mean_ms": 1000 * st.mean(t[0] for t in turns) if turns else nan,
-            "turn_mean_ci_ms": pooled_interval([[1000 * t[0] for t in s.turns] for s in seeds], st.mean),
-            "turn_mean_relative": st.mean(t[0] for t in turns) / st.mean(r for s in seeds for r in s.turn_reactive_ttft)
-            if turns
-            else nan,
-            "turn_miss_median_tokens": st.median(t[4] for t in turns) if turns else nan,
-        }
-    )
-
-    _fields.update(
-        {
-            "turn_large_miss_share": sum(t[4] >= MISS_BUCKETS[1][1] for t in turns) / len(turns) if turns else nan,
-            "turn_median_by_miss_ms": {
-                name: 1000 * st.median(b) if (b := [t[0] for t in turns if lo <= t[4] < hi]) else None
-                for name, lo, hi in MISS_BUCKETS
-            },
-            "lost_share": sum(t[3] for t in turns) / len(turns) if turns else nan,
-            "p_routed_median_ms": st.mean(via_p) if via_p else nan,
-        }
-    )
-
-    _fields.update(
-        {
-            "geo_change": st.mean(s.geo_change for s in seeds),
-            "geo_change_ci": seed_interval([s.geo_change for s in seeds]),
-            "mean_change": st.mean(s.mean_change for s in seeds),
-            "mean_change_ci": seed_interval([s.mean_change for s in seeds]),
-        }
-    )
-
-    return PointResult(**_fields)
 
 
 def judge(points: list[PointResult], overload_factor: float, growing_factor: float, max_decoder_kv: float) -> None:

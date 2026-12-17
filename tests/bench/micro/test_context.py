@@ -18,13 +18,13 @@ def test_victim_gaps_overlap_a_window() -> None:
     assert pool.achieved(0.0, 0.3) == 1.0
 
 
-def test_victim_pool_reports_a_finished_stream_and_a_startup_timeout() -> None:
+def test_victim_pool_reports_a_finished_stream_and_a_startup_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = context.VictimPool(WorkerClient("http://127.0.0.1:9", "qwen"), b=1, context_tokens=1, seed=0)
 
     async def broken(*_args: object, **_kwargs: object) -> None:
         raise WorkerError("decode failed")
 
-    pool.client.complete = broken  # type: ignore[method-assign]
+    monkeypatch.setattr(pool.client, "complete", broken)
     try:
         with pytest.raises(WorkerError, match="decode failed"):
             asyncio.run(pool.start(min_tokens=1, timeout_s=5))
@@ -35,7 +35,7 @@ def test_victim_pool_reports_a_finished_stream_and_a_startup_timeout() -> None:
         await asyncio.sleep(5)
 
     pool = context.VictimPool(WorkerClient("http://127.0.0.1:9", "qwen"), b=1, context_tokens=1, seed=1)
-    pool.client.complete = stalled  # type: ignore[method-assign]
+    monkeypatch.setattr(pool.client, "complete", stalled)
     try:
         with pytest.raises(TimeoutError, match="steady decode"):
             asyncio.run(pool.start(min_tokens=1, timeout_s=0.05))

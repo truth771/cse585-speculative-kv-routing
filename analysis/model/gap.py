@@ -673,7 +673,7 @@ class _Replay:
         base = min(turn.inline.total_s, base_offload)
         gain_s, waste_s, effect_s = self._counterfactual(turn, chosen)
 
-        _fields = {
+        row: _Row = {
             "provider": turn.window.provider,
             "b": self.b,
             "policy": self.policy,
@@ -686,34 +686,23 @@ class _Replay:
             "recompute_tokens": recompute_tokens,
             "missing_s": missing_s,
             "long": turn.long,
+            "predictor_target": _predictor_target(r.append_tokens, self.threshold_tokens),
+            "staged": stage is not None,
+            "staged_used": used,
+            "offload": offload,
+            "resume_s": chosen.resume_s,
+            "victim_s": chosen.victim_s,
+            "cost_s": chosen.total_s + wasted_s,
+            "bound_s": base,
+            "misroute_s": (base_offload if offload else turn.inline.total_s) - base,
+            "exposed_s": chosen.total_s - turn.ready.total_s if offload else 0.0,
+            "wasted_s": wasted_s,
+            "queue_s": self.p.queue_s if offload else 0.0,
+            "counterfactual_gain_s": gain_s,
+            "counterfactual_waste_s": waste_s,
+            "counterfactual_effect_s": effect_s,
         }
-
-        _fields.update(
-            {
-                "predictor_target": _predictor_target(r.append_tokens, self.threshold_tokens),
-                "staged": stage is not None,
-                "staged_used": used,
-                "offload": offload,
-                "resume_s": chosen.resume_s,
-                "victim_s": chosen.victim_s,
-                "cost_s": chosen.total_s + wasted_s,
-                "bound_s": base,
-                "misroute_s": (base_offload if offload else turn.inline.total_s) - base,
-            }
-        )
-
-        _fields.update(
-            {
-                "exposed_s": chosen.total_s - turn.ready.total_s if offload else 0.0,
-                "wasted_s": wasted_s,
-                "queue_s": self.p.queue_s if offload else 0.0,
-                "counterfactual_gain_s": gain_s,
-                "counterfactual_waste_s": waste_s,
-                "counterfactual_effect_s": effect_s,
-            }
-        )
-
-        self.rows.append(_fields)
+        self.rows.append(row)
 
         if self.policy == "predictive":
             if turn.window.provider not in self.history:

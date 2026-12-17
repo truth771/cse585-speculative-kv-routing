@@ -109,52 +109,35 @@ class ReplayOptions:
         servers = metrics_servers(cfg)
         _check_scoring_window(window, preroll, duration)
 
-        _fields = {
-            "sessions_file": sessions_file,
-            "target": target,
-            "target_url": target_url.rstrip("/"),
-            "served_model": cfg["model"]["served_name"],
-            "tokenizer": cfg["model"].get("tokenizer") or cfg["model"]["name"],
-            "max_model_len": int(cfg["model"]["max_model_len"]),
-            "margin_tokens": int(r.get("margin_tokens", 512)),
-            "mode": mode,
-            "rate": float(r.get("rate") or 0.0),
-        }
-
-        _fields.update(
-            {
-                "concurrency": int(r.get("concurrency") or 1),
-                "num_sessions": r.get("num_sessions"),
-                "max_in_flight": r.get("max_in_flight"),
-                "latency_scale": float(r.get("latency_scale", 1.0)),
-                "seed": int(r.get("seed", 0)),
-                "filler_seed": int(r.get("filler_seed", 0)),
-                "filler_corpus": resolve_path(r.get("filler_corpus")),
-                "temperature": float(r.get("temperature", 0.0)),
-            }
+        return cls(
+            sessions_file=sessions_file,
+            target=target,
+            target_url=target_url.rstrip("/"),
+            served_model=cfg["model"]["served_name"],
+            tokenizer=cfg["model"].get("tokenizer") or cfg["model"]["name"],
+            max_model_len=int(cfg["model"]["max_model_len"]),
+            margin_tokens=int(r.get("margin_tokens", 512)),
+            mode=mode,
+            rate=float(r.get("rate") or 0.0),
+            concurrency=int(r.get("concurrency") or 1),
+            num_sessions=r.get("num_sessions"),
+            max_in_flight=r.get("max_in_flight"),
+            latency_scale=float(r.get("latency_scale", 1.0)),
+            seed=int(r.get("seed", 0)),
+            filler_seed=int(r.get("filler_seed", 0)),
+            filler_corpus=resolve_path(r.get("filler_corpus")),
+            temperature=float(r.get("temperature", 0.0)),
+            allow_repeat=bool(r.get("allow_repeat", False)),
+            ignore_eos=bool(r.get("ignore_eos", True)),
+            log_token_ids=bool(r.get("log_token_ids", False)),
+            request_timeout_s=float(r.get("request_timeout_s", 900)),
+            policy_label=(cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
+            run_id=run_id,
+            metrics_servers=servers,
+            duration_s=duration,
+            measurement_window_s=(window[0], window[1]) if window is not None else None,
+            preroll_s=preroll,
         )
-
-        _fields.update(
-            {
-                "allow_repeat": bool(r.get("allow_repeat", False)),
-                "ignore_eos": bool(r.get("ignore_eos", True)),
-                "log_token_ids": bool(r.get("log_token_ids", False)),
-                "request_timeout_s": float(r.get("request_timeout_s", 900)),
-                "policy_label": (cfg.get("proxy", {}).get("policy") if target == "proxy" else "direct") or "unknown",
-                "run_id": run_id,
-                "metrics_servers": servers,
-            }
-        )
-
-        _fields.update(
-            {
-                "duration_s": duration,
-                "measurement_window_s": (window[0], window[1]) if window is not None else None,
-                "preroll_s": preroll,
-            }
-        )
-
-        return cls(**_fields)
 
 
 def _duration_limit(replay: dict[str, Any], mode: str) -> int | float | None:

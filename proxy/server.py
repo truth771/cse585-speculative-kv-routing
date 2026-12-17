@@ -673,29 +673,22 @@ class _Service:
         if self.policy.name == "oracle" and event.oracle is not None:
             truth = OracleTruth(event.oracle.new_tokens, event.oracle.wait_s)
 
-        _fields = {
-            "categories": matched.categories,
-            "b": self.executor.decode_active(session.decode_worker),
-            "m_h": log.m_h,
-            "m_r": log.m_r,
-            "mode": mode,
-            "oracle": truth,
-            "t_pred_s": (monotonic() - matched.received_at_s) + stage.config.warmup_overhead_s,
-            "session_id": session.session_id,
-            "turn_idx": turn.idx,
-            "source": matched.source,
-            "tool_calls": matched.tool_calls,
-        }
-
-        _fields.update(
-            {
-                "prefix_len": matched.prefix_len,
-                "assistant_tokens": matched.assistant_tokens,
-                "unstaged_miss": unstaged_miss,
-            }
+        inputs = ToolEvent(
+            categories=matched.categories,
+            b=self.executor.decode_active(session.decode_worker),
+            m_h=log.m_h,
+            m_r=log.m_r,
+            mode=mode,
+            oracle=truth,
+            t_pred_s=(monotonic() - matched.received_at_s) + stage.config.warmup_overhead_s,
+            session_id=session.session_id,
+            turn_idx=turn.idx,
+            source=matched.source,
+            tool_calls=matched.tool_calls,
+            prefix_len=matched.prefix_len,
+            assistant_tokens=matched.assistant_tokens,
+            unstaged_miss=unstaged_miss,
         )
-
-        inputs = ToolEvent(**_fields)
 
         decision = self.policy.decide_staging(inputs)
 
@@ -1192,6 +1185,7 @@ class _Service:
         m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
 
         unstaged = self._unstaged_miss(warmup, current, mismatch, stamp)
+        assert entry.request_kind is not None and entry.n is not None
 
         return ValidatedRequest(
             entry.request_kind,
@@ -1356,20 +1350,22 @@ class _Service:
         Returns:
             The prompt token IDs.
         """
-        prompt = body.get("prompt")
-        _Service._require_completion_prompt(endpoint, prompt)
+        prompt = _Service._require_completion_prompt(endpoint, body.get("prompt"))
         _Service._require_model_and_sampling(body)
         _Service._require_stream_flags(body)
         _Service._require_turn_counts(meta, prompt)
         return prompt
 
     @staticmethod
-    def _require_completion_prompt(endpoint: str, prompt: Any) -> None:
+    def _require_completion_prompt(endpoint: str, prompt: Any) -> list[int]:
         """Reject a prompt that is not a nonempty token-ID list.
 
         Args:
             endpoint: Request path.
             prompt: Prompt value from the body.
+
+        Returns:
+            The validated prompt token IDs.
 
         Raises:
             ValueError: If the prompt is missing or not a flat token-ID list.
@@ -1381,6 +1377,7 @@ class _Service:
             or any(type(token) is not int or token < 0 for token in prompt)
         ):
             raise ValueError("agentic requests require a nonempty flat token-ID completion prompt")
+        return prompt
 
     @staticmethod
     def _require_model_and_sampling(body: dict[str, Any]) -> None:

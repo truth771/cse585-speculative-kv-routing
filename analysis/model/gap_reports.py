@@ -206,11 +206,14 @@ def _plot_workload_density(
     )
 
     if hist.max() > 0:
-        _args = (wait_edges_s, append_edges_tokens, np.ma.masked_equal(hist.T, 0))
-
-        _fields = {"alpha": 0.25, "cmap": "Oranges", "norm": LogNorm(vmin=1, vmax=max(2, hist.max()))}
-
-        ax.pcolormesh(*_args, **_fields)
+        ax.pcolormesh(
+            wait_edges_s,
+            append_edges_tokens,
+            np.ma.masked_equal(hist.T, 0),
+            alpha=0.25,
+            cmap="Oranges",
+            norm=LogNorm(vmin=1, vmax=max(2, hist.max())),
+        )
 
     covered_share = hist.sum() / len(load_rows)
     ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)

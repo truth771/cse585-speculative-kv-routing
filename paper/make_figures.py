@@ -26,7 +26,6 @@ FIGURES = Path(__file__).resolve().parent / "figures"
 
 # ICML columns are 3.25 inches wide. Type 42 avoids the Type 3 fonts that ICML rejects.
 COLUMN_IN = 3.25
-STYLE = {"font.size": 7, "font.family": "sans-serif", "pdf.fonttype": 42, "axes.linewidth": 0.6}
 
 APPEND = 4096
 MISSING_PREFIX = 16384
@@ -38,8 +37,8 @@ T_MISS_LINES = [0.0, 0.25, 1.0]
 def token_gaps() -> pd.Series:
     """Return other sessions' median token gap in ms, indexed by the inline append length."""
     sweep = pd.read_csv(A100 / "interference" / "interference.csv")
-    gaps = sweep.groupby("append_tokens")["victim_gap_mean_s"].median()
-    gaps.loc[0] = sweep["control_gap_mean_s"].median()
+    gaps = pd.Series(sweep.groupby("append_tokens")["victim_gap_mean_s"].median(), dtype=float)
+    gaps.loc[0] = float(sweep["control_gap_mean_s"].median())
     return gaps.sort_index() * 1000
 
 
@@ -137,7 +136,7 @@ def main() -> None:
     """Write every figure to ``paper/figures``."""
     FIGURES.mkdir(exist_ok=True)
 
-    with plt.rc_context(STYLE):
+    with plt.rc_context({"font.size": 7, "font.family": "sans-serif", "pdf.fonttype": 42, "axes.linewidth": 0.6}):
         motivation(FIGURES / "motivation.pdf")
         routing_cutoff(FIGURES / "cutoff.pdf")
 

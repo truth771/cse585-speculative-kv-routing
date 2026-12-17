@@ -281,7 +281,7 @@ def fit_round_trip(p: cost.Parameters, cells: Cells) -> tuple[float, list[dict[s
     Returns:
         The round trip and the pairs.
     """
-    pairs = []
+    pairs: list[dict[str, Any]] = []
     for (m_h, m_r, n, b), routes in cells.items():
         x = _resume_prefix(m_h, m_r)
         r = cost.Resume(n, x, b, VICTIM_CONTEXT)
@@ -307,7 +307,7 @@ def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
     Returns:
         The check.
     """
-    out = []
+    out: list[dict[str, Any]] = []
     for (m_h, m_r, n, b), routes in sorted(cells.items()):
         x = _resume_prefix(m_h, m_r)
         r = cost.Resume(n, x, b, VICTIM_CONTEXT)

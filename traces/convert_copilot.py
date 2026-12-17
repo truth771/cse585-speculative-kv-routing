@@ -307,30 +307,23 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
     first_prompt, _, _ = _tokens(calls[0][1])
     _, last_completion, _ = _tokens(calls[-1][1])
 
-    _fields = {
-        "session_id": f"{SOURCE}:{session_id}",
-        "source": f"{SOURCE}/{raw.get('date', 'unknown')}",
-        "tokenizer": options.tokenizer,
-        "initial_len_tokens": max(1, first_prompt),
-        "turns": turns,
-        "final_len_tokens": max(1, last_completion),
-    }
-
-    _fields.update(
-        {
-            "meta": {
-                "tokenizer_revision": options.revision,
-                "token_counts": "source-model tokenizers",
-                "date": raw.get("date"),
-                "models": sorted({call.get("model") or "unknown" for _, call in calls}),
-                "n_user_turns": len(user_turns),
-                "capped_waits": capped,
-                "estimated_appends": estimated,
-            }
-        }
+    return Session(
+        session_id=f"{SOURCE}:{session_id}",
+        source=f"{SOURCE}/{raw.get('date', 'unknown')}",
+        tokenizer=options.tokenizer,
+        initial_len_tokens=max(1, first_prompt),
+        turns=turns,
+        final_len_tokens=max(1, last_completion),
+        meta={
+            "tokenizer_revision": options.revision,
+            "token_counts": "source-model tokenizers",
+            "date": raw.get("date"),
+            "models": sorted({call.get("model") or "unknown" for _, call in calls}),
+            "n_user_turns": len(user_turns),
+            "capped_waits": capped,
+            "estimated_appends": estimated,
+        },
     )
-
-    return Session(**_fields)
 
 
 def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[tuple[Path, int, str]]:
