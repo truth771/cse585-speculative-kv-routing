@@ -9,7 +9,7 @@ Run these commands from `paper/`. They need a TeX Live installation with `latexm
 | Command | Result |
 |---|---|
 | `make pdf` | Builds `main.pdf` |
-| `make figures` | Regenerates `figures/` from `results/` |
+| `make figures` | Regenerates `figures/` (requires local archived results under `results/`; pre-built figures are checked in) |
 | `make pages` | Builds the paper and fails if the main body passes page 8 |
 | `make check` | Runs `make pages`, then fails on leftover outline markup, `TK` placeholders or undefined references |
 

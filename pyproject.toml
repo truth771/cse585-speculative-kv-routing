@@ -50,8 +50,6 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-# Archived outputs are not maintained here.
-extend-exclude = ["results"]
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -69,7 +67,3 @@ convention = "google"
 
 [tool.ty.environment]
 python = ".venv"
-
-[tool.ty.src]
-# Archived outputs are not maintained here.
-exclude = ["results"]

@@ -2,7 +2,7 @@
 
 This repository replays agent sessions against one vLLM prefill server (P) and one or more decode servers (D). The proxy assigns each session to a decoder and decides where each resume runs. It tests whether staging a session's prefix on P during a tool wait speeds up long resumes.
 
-The result is negative. Staging with a perfect predictor cut time to first token (TTFT) by tens of milliseconds on the few resumes it covered. It did not improve resumes overall in the live trials or in the simulator. The archived data is in `results/`.
+The result is negative. Staging with a perfect predictor cut time to first token (TTFT) by tens of milliseconds on the few resumes it covered. It did not improve resumes overall in the live trials or in the simulator.
 
 ## Components
 
@@ -18,7 +18,6 @@ The result is negative. Staging with a perfect predictor cut time to first token
 | `bench/micro/` | Microbenchmark sweeps that feed the cost-model calibration |
 | `bench/reactive_oracle.sh` | Runs one `reactive`, `oracle` or `upstream_offload` trial on the Copilot trace |
 | `deploy/` | Configuration, environment overlays, worker launch, run isolation and provenance |
-| `plan/` | Design documents. Start with [plan/00_master_plan.md](plan/00_master_plan.md) |
 | `paper/` | Paper source. [paper/README.md](paper/README.md) |
 
 Environment overlays live in `deploy/env/`. Use `--env runpod` on a RunPod A100 pair, `--env vastai` for four 40 GB A100s on Vast.ai, and `--env mock` for local smoke runs.
@@ -41,22 +40,13 @@ uv run python -m deploy.launch up --env vastai --deployment pd --dry-run
 uv run python -m bench.micro resume --env runpod --dry-run
 ```
 
-## How the archived results were produced
+## Reproducing the experiments
 
-| Result | Where |
-|---|---|
-| Measure-first calibration and the model replay | [results/measure-first-2026-12-05/README.md](results/measure-first-2026-12-05/README.md) and [plan/06_measure_first.md](plan/06_measure_first.md) |
-| Copilot trials, Qwen3-1.7B | [results/copilot-vastai-2026-12-05/README.md](results/copilot-vastai-2026-12-05/README.md) |
-| Copilot trials, Qwen3-8B | [results/copilot-vastai-8b-2026-12-05/README.md](results/copilot-vastai-8b-2026-12-05/README.md) |
-| Simulator projection across models and layouts | [results/sim-projection-2026-12-17/README.md](results/sim-projection-2026-12-17/README.md) and [sim/README.md](sim/README.md) |
-
-Archived READMEs record the commands used at the time. The hardware gates (`bench.gates`) and the link probe (`bench.link_probe`) were removed afterwards; the tree at commit `3b09c71` still has them.
-
-Renting, bootstrapping and tearing down the A100 instances is in [deploy/vastai.md](deploy/vastai.md). The order of work and decision rules are in [plan/06_measure_first.md](plan/06_measure_first.md).
+Renting, bootstrapping and tearing down the A100 instances is in [deploy/vastai.md](deploy/vastai.md). The simulator reference inputs live in `sim/reference/` and its workflow is documented in [sim/README.md](sim/README.md).
 
 ### Microbenchmarks
 
-Run these on a bootstrapped A100 host from the repository root. Each microbenchmark writes a CSV under `runs/micro/a100/<name>/`. `--only KEY=V1,V2` restricts a sweep to the listed grid values and can repeat. [plan/04_benchmarking.md](plan/04_benchmarking.md#microbenchmarks) defines every sweep.
+Run these on a bootstrapped A100 host from the repository root. Each microbenchmark writes a CSV under `runs/micro/a100/<name>/`. `--only KEY=V1,V2` restricts a sweep to the listed grid values and can repeat.
 
 ```bash
 uv run --frozen python -m bench.micro interference --env runpod
@@ -86,7 +76,7 @@ bash bench/reactive_oracle.sh reactive 36 0 --set paths.hf_home=null --dry-run
 bash bench/reactive_oracle.sh oracle 36 0 --set paths.hf_home=null --dry-run
 ```
 
-On the prepared instance, omit the local override and `--dry-run`. Run the policies with the same concurrency and seed. Use 36 sessions in flight on 40 GB GPUs and 90 on 80 GB GPUs, so that the decoders are full. All trials disable D-to-P handle export and reuse. P-to-D transfer stays enabled. [Plan 06](plan/06_measure_first.md#adaptive-routing-and-oracle-recompute-comparison) defines the comparisons, warm-up and scoring windows.
+On the prepared instance, omit the local override and `--dry-run`. Run the policies with the same concurrency and seed. Use 36 sessions in flight on 40 GB GPUs and 90 on 80 GB GPUs, so that the decoders are full. All trials disable D-to-P handle export and reuse. P-to-D transfer stays enabled.
 
 ```bash
 uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c36  # vastai-c90 on 80 GB GPUs

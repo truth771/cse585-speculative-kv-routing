@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from common.config import load_yaml
+from common.config import REPO_ROOT, load_yaml
 from proxy.cost import CostModel
 from sim.projection.__main__ import validation_points
 from sim.projection.analyze import analyze, judge, pair_seed, pooled_interval, seed_interval
@@ -82,7 +82,7 @@ def test_reference_layout_is_the_live_layout_with_its_calibration_and_table(tmp_
     live_cfg = load_yaml(study.reference_config)
     roles = [inst["kv_role"] for inst in live_cfg["deployments"]["pd"]["instances"].values()]
     assert (layout.n_p, layout.n_d) == (roles.count("kv_producer"), roles.count("kv_consumer"))
-    live_table = CostModel.load(study.reference_config.parents[2] / "model" / "thresholds.yaml")
+    live_table = CostModel.load(REPO_ROOT / live_cfg["cost"]["thresholds_file"])
     table = CostModel.load(inputs.thresholds)
     assert table.batch_sizes == live_table.batch_sizes
 
@@ -187,8 +187,31 @@ def test_verdicts_need_a_staged_turn_interval_clear_of_zero_on_a_healthy_baselin
     assert verdicts[REFERENCE_LABEL, 8] == ("excluded", "decoder KV")
 
 
-def test_validation_repeats_each_live_pair_from_its_own_configurations():
-    study = load_study()
+def write_validation_run(run_dir: Path, policy: str, sessions: int) -> str:
+    cfg = load_yaml(REPO_ROOT / "sim" / "reference" / "config.yaml")
+    cfg["proxy"]["policy"] = policy
+    cfg["replay"]["max_in_flight"] = sessions
+    run_dir.mkdir(parents=True)
+    (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg))
+    return str(run_dir)
+
+
+def test_validation_repeats_each_live_pair_from_its_own_configurations(tmp_path):
+    validation = {
+        "c16": {
+            "reactive": write_validation_run(tmp_path / "trials-c16" / "r", "reactive", 16),
+            "oracle": write_validation_run(tmp_path / "trials-c16" / "o", "oracle", 16),
+            "staged_turn_median_ms": -100.0,
+            "staged_turns": 10,
+        },
+        "c22-preempt": {
+            "reactive": write_validation_run(tmp_path / "trials-c22" / "r", "reactive", 22),
+            "oracle": write_validation_run(tmp_path / "trials-c22-preempt" / "o", "oracle", 22),
+            "staged_turn_median_ms": -150.0,
+            "staged_turns": 12,
+        },
+    }
+    study = load_study(write_study(tmp_path, validation=validation))
     points = validation_points(study)
     assert len(points) == len(study.trials) * 2 * len(study.seeds)
 
@@ -199,8 +222,14 @@ def test_validation_repeats_each_live_pair_from_its_own_configurations():
 
 
 def test_a_validation_run_must_match_its_policy(tmp_path):
-    trial = load_yaml(STUDY_FILE)["validation"]["c16"]
-    path = write_study(tmp_path, **{"validation": {"c16": {**trial, "oracle": trial["reactive"]}}})
+    reactive = write_validation_run(tmp_path / "trials-c16" / "r", "reactive", 16)
+    trial = {
+        "reactive": reactive,
+        "oracle": reactive,
+        "staged_turn_median_ms": -100.0,
+        "staged_turns": 10,
+    }
+    path = write_study(tmp_path, validation={"c16": trial})
     with pytest.raises(ValueError, match="not a oracle run"):
         load_study(path)
 

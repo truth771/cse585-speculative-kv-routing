@@ -2,7 +2,7 @@
 
 The simulator replays agent sessions through the proxy's routing and staging logic on simulated vLLM workers. It needs no GPUs and simulates a 10-minute trial in a few seconds, after about a minute of session planning. It writes the same run directory as `deploy.run`, so `analysis.metrics` and `analysis.compare` work on simulated runs unchanged.
 
-[plan/07_simulator.md](../plan/07_simulator.md) describes the design and what is not modeled. The engine is a trimmed fork of Microsoft Vidur in [vidur/](vidur/README.md).
+The engine is a trimmed fork of Microsoft Vidur in [vidur/](vidur/README.md).
 
 ## Setup
 
@@ -17,11 +17,10 @@ Planning tokenizes prompts with the configured model's tokenizer. Add `--set pat
 
 ## Run
 
-Repeat an archived trial with its resolved configuration:
+Run from the reference configuration in `sim/reference/config.yaml`:
 
 ```bash
-R=results/copilot-vastai-8b-2026-12-05/trials-c16/20261206-040232-pd-oracle-ls1-s0
-uv run python -m sim.run --config $R/config.yaml --set paths.hf_home=null --out runs/sim/c16-oracle
+uv run python -m sim.run --config sim/reference/config.yaml --set paths.hf_home=null --out runs/sim/c16-oracle
 ```
 
 Or build a run from the base configuration and an environment overlay, as `deploy.run` does:
@@ -102,7 +101,7 @@ What the comparison shows:
 - Tails are short. The simulator underestimates the resume TTFT p90 by 8 to 24% and the TPOT p90 by about 10%.
 - At 22 sessions in flight, the simulator is optimistic. Resume TTFT is too low, throughput is about 10% too high, and decoders preempt 11 to 16 times where the live run preempted once.
 - Under `upstream_offload`, P is the bottleneck. The simulator is about 12% slow on resume TTFT and 6% low on throughput.
-- The resume prefix hit ratio is not comparable for routes with a KV transfer. The simulator reports the decoder's local prefix hit, while live vLLM reports a much smaller per-request value. See [plan/07_simulator.md](../plan/07_simulator.md#goals-and-limits).
+- The resume prefix hit ratio is not comparable for routes with a KV transfer. The simulator reports the decoder's local prefix hit, while live vLLM reports a much smaller per-request value.
 
 - The policy effect on mean resume TTFT over all resumes is not reproduced. At 16 sessions, live `oracle` is 10 to 12% slower than `reactive` and the simulator puts it about 1% faster; at 22 sessions, live `oracle` is 6 to 8% faster and the simulator puts it 0 to 7% slower. Means are driven by a few multi-second resumes.
 - The policy effect on typical resumes is reproduced. At 16 sessions, the paired median change is 0 ms in the simulator and −0.5 ms live, and the geometric-mean ratio of paired resume TTFT is 0.97 to 1.02 over three simulated seeds against 0.986 live (1.012 live with P at 0.65 memory).
@@ -111,7 +110,7 @@ Use the simulator to compare policies and settings near the calibrated load. Rep
 
 ### Paired policy effect on P-routed resumes
 
-Every archived trial pair has a `paired.txt` from [`paired.py`](../results/copilot-vastai-2026-12-05/scripts/paired.py): the paired TTFT difference of resumes that both runs sent through P, scored in minutes 3 to 10, with session-bootstrap intervals. Running the same script on the simulated pair gives the comparison below. The Qwen3-1.7B trials use their own calibration and routing table, unchanged decode and request overheads, and the Qwen3-8B trace file. Both models share a tokenizer, so the trace has the same token counts. The model pin is overridden because the simulator takes the model shape from the calibration.
+Every live trial pair was scored by the paired TTFT difference of resumes that both runs sent through P, in minutes 3 to 10, with session-bootstrap intervals. Running the same comparison on the simulated pair gives the table below. The Qwen3-1.7B trials use their own calibration and routing table, unchanged decode and request overheads, and the Qwen3-8B trace file. Both models share a tokenizer, so the trace has the same token counts. The model pin is overridden because the simulator takes the model shape from the calibration.
 
 ```bash
 B=results/copilot-vastai-2026-12-05
@@ -134,11 +133,11 @@ uv run python $B/scripts/paired.py runs/sim/validate-1p7b/trials-c50-balanced/*-
 | Qwen3-1.7B | c50 bounded priority | +34 [+2, +112] | +5 | +181 [−12, +379] | −15 |
 | Qwen3-1.7B | c50 idle cancel | −1 [−17, +28] | +4 | −1 [−163, +181] | +110 |
 
-The simulated median is inside the live interval for five of seven pairs, and the simulated mean for six. The two median misses are the c50 trials where live staging was slower. Their proxy commits waited unconditionally for warm-ups, or left timed-out warm-ups running on P ([results README](../results/copilot-vastai-2026-12-05/README.md)). The simulator models the current proxy, which bounds the wait and cancels late warm-ups, and the trial that ran that proxy (idle cancel) matches. The c42 trials assigned decoders in rotation and overloaded them, and the simulator, which assigns by open context, puts reactive resume TTFT at a quarter of live.
+The simulated median is inside the live interval for five of seven pairs, and the simulated mean for six. The two median misses are the c50 trials where live staging was slower because those earlier proxy revisions waited unconditionally for warm-ups, or left timed-out warm-ups running on P. The simulator models the current proxy, which bounds the wait and cancels late warm-ups, and the trial that ran that proxy (idle cancel) matches. The c42 trials assigned decoders in rotation and overloaded them, and the simulator, which assigns by open context, puts reactive resume TTFT at a quarter of live.
 
 ### Staged turns over seeds
 
-A live trial is one seed, and a staged-turn median rests on 11 to 18 turns, so the simulator repeats each live Qwen3-8B pair with eight seeds. Staged turns are resumes that `reactive` offloads through P and `oracle` stages. The live values come from the [trial README](../results/copilot-vastai-8b-2026-12-05/README.md).
+A live trial is one seed, and a staged-turn median rests on 11 to 18 turns, so the simulator repeats each live Qwen3-8B pair with eight seeds. Staged turns are resumes that `reactive` offloads through P and `oracle` stages.
 
 ```bash
 uv run python -m sim.projection validate --out runs/sim/projection/study
@@ -159,7 +158,7 @@ The inputs of the staged-turn effect match live. For P-routed `reactive` resumes
 
 ## Projections
 
-`sim.projection` repeats the live trials, simulates the layouts, loads and sensitivity variants in [projection/study.yaml](projection/study.yaml) with `reactive` and `oracle`, then pairs and judges each point. The [plan](../plan/07_simulator.md#projections) defines the method and what a verdict means.
+`sim.projection` repeats any configured validation trials, simulates the layouts, loads and sensitivity variants in [projection/study.yaml](projection/study.yaml) with `reactive` and `oracle`, then pairs and judges each point.
 
 ```bash
 O=runs/sim/projection/study

@@ -14,12 +14,19 @@ from replayer.session import SessionPlan, TurnPlan
 from sim.config import build_settings, load_run_config
 from sim.run import simulate
 
-ARCHIVE = REPO_ROOT / "results" / "copilot-vastai-8b-2026-12-05" / "trials-c16"
+REFERENCE_CONFIG = REPO_ROOT / "sim" / "reference" / "config.yaml"
 
 
-def archived_config(policy: str) -> Path:
-    (path,) = ARCHIVE.glob(f"*-pd-{policy}-*/config.yaml")
-    return path
+def run_config(policy: str, *overrides: str) -> dict:
+    return load_run_config(
+        REFERENCE_CONFIG,
+        [
+            "paths.hf_home=null",
+            f"proxy.policy={policy}",
+            "staging.preserve_reactive_routing=false",
+            *overrides,
+        ],
+    )
 
 
 def turn(idx: int, tool_tokens: int, wait_s: float) -> TurnPlan:
@@ -38,15 +45,12 @@ def plans() -> list[SessionPlan]:
 
 
 def run(tmp_path: Path, policy: str, *overrides: str) -> dict:
-    cfg = load_run_config(
-        archived_config(policy),
-        [
-            "paths.hf_home=null",
-            "replay.duration_s=120",
-            "replay.measurement_window_s=null",
-            "replay.max_in_flight=4",
-            *overrides,
-        ],
+    cfg = run_config(
+        policy,
+        "replay.duration_s=120",
+        "replay.measurement_window_s=null",
+        "replay.max_in_flight=4",
+        *overrides,
     )
 
     settings = build_settings(cfg)
@@ -90,9 +94,9 @@ def test_oracle_warms_p_during_a_long_tool_wait(tmp_path):
 
 
 def test_unsupported_options_are_rejected():
-    cfg = load_run_config(
-        archived_config("reactive"),
-        ["paths.hf_home=null", "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true"],
+    cfg = run_config(
+        "reactive",
+        "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true",
     )
     with pytest.raises(ValueError, match="bidirectional"):
         build_settings(cfg)
@@ -126,10 +130,10 @@ def test_sessions_spread_over_several_prefill_workers(tmp_path):
 
 
 def test_tensor_parallel_workers_scale_their_kv_links():
-    cfg = load_run_config(archived_config("reactive"), ["paths.hf_home=null", "vllm.serve_args.tensor-parallel-size=2"])
+    cfg = run_config("reactive", "vllm.serve_args.tensor-parallel-size=2")
     settings = build_settings(cfg)
 
-    single = build_settings(load_run_config(archived_config("reactive"), ["paths.hf_home=null"]))
+    single = build_settings(run_config("reactive"))
     assert all(r.timing.tensor_parallel == 2 for r in settings.cluster.replicas)
     assert settings.cluster.links[0].bytes_per_s == 2 * single.cluster.links[0].bytes_per_s
 
@@ -163,6 +167,6 @@ def test_a_run_can_replay_another_runs_placement(tmp_path):
 
 def test_replayed_placement_must_name_deployed_workers(tmp_path):
     source = placement_log(tmp_path / "source", "D9")
-    cfg = load_run_config(archived_config("oracle"), ["paths.hf_home=null", f"sim.placement_from={source}"])
+    cfg = run_config("oracle", f"sim.placement_from={source}")
     with pytest.raises(ValueError, match="D9"):
         build_settings(cfg)

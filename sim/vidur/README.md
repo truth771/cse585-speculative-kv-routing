@@ -1,6 +1,6 @@
 # Vidur fork
 
-This package is a trimmed fork of [Microsoft Vidur](https://github.com/microsoft/vidur), an LLM inference simulator. It is forked from upstream commit `abae7f63aa857300f5cdc6f5e0d27860cd24721b` under the MIT license in [LICENSE](LICENSE). The project's simulator in `sim/` drives it. [plan/07_simulator.md](../../plan/07_simulator.md) describes the engine model.
+This package is a trimmed fork of [Microsoft Vidur](https://github.com/microsoft/vidur), an LLM inference simulator. It is forked from upstream commit `abae7f63aa857300f5cdc6f5e0d27860cd24721b` under the MIT license in [LICENSE](LICENSE). The project's simulator in `sim/` drives it.
 
 ## Kept from upstream
 

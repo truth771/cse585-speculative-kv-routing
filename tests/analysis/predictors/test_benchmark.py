@@ -271,8 +271,25 @@ def test_run_benchmark_writes_csv_summary_and_supports_pretrained_checkpoints(tm
 
 
 def test_datasets_loaders_and_dialogue_parsers(tmp_path: Path) -> None:
-    # Checked-in repo eval_turns.json loads cleanly with real waits.
-    repo = datasets.load_repo_eval_turns()
+    # eval_turns.json loads cleanly with real waits.
+    eval_path = tmp_path / "eval_turns.json"
+    eval_path.write_text(
+        json.dumps(
+            [
+                {
+                    "benchmark": "swebench-verified",
+                    "session_id": "s1",
+                    "initial_tokens": 500,
+                    "final_max_tokens": 32,
+                    "turns": [
+                        {"turn_idx": 0, "output_tokens": 40, "tools": ["bash"], "append_tokens": 1200, "wait_s": 1.5}
+                    ],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    repo = datasets.load_repo_eval_turns(eval_path)
     assert repo
     assert all(sess.has_real_waits for sessions in repo.values() for sess in sessions)
 

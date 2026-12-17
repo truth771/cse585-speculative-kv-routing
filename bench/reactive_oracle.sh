@@ -19,7 +19,7 @@ shift 3
 
 env_name=${BENCH_ENV:-vastai}
 sessions=${BENCH_SESSIONS:-data/traces/copilot-2026-06-02.jsonl}
-thresholds=${BENCH_THRESHOLDS:-results/measure-first-2026-12-05/model/thresholds_a100.yaml}
+thresholds=${BENCH_THRESHOLDS:-sim/reference/thresholds.yaml}
 
 exec "${BENCH_PYTHON:-.venv/bin/python}" -m deploy.run \
     --env "$env_name" --deployment pd --policy "$policy" \

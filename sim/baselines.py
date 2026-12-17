@@ -38,14 +38,7 @@ from sim.projection.analyze import OFFLOADED, STAGED, load_resumes, pooled_inter
 from sim.projection.sweep import MAX_PLANS_IN_MEMORY, resume_rows
 from sim.run import simulate, write_json
 
-DEFAULT_CONFIG = (
-    REPO_ROOT
-    / "results"
-    / "copilot-vastai-8b-2026-12-05"
-    / "trials-c16-same-route"
-    / "20261206-052654-pd-oracle-ls1-s0"
-    / "config.yaml"
-)
+DEFAULT_CONFIG = REPO_ROOT / "sim" / "reference" / "config.yaml"
 DEFAULT_SEEDS = (0, 1, 2, 3, 4, 5, 6, 7)
 WINDOW_S = (180.0, 600.0)
 

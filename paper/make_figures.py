@@ -101,8 +101,15 @@ def routing_cutoff(out: Path) -> None:
     for color, t_miss in zip(SERIES, T_MISS_LINES, strict=False):
         line = table[t_miss].replace(float("inf"), float("nan")).dropna()
         ax.plot(line.index, line.values, color=color, linewidth=1.2, marker="o", markersize=2.2)
-        ax.annotate(labels[t_miss], (line.index[-1], line.values[-1]), xytext=(3, 0),
-                    textcoords="offset points", va="center", fontsize=6, color=INK_2)
+        ax.annotate(
+            labels[t_miss],
+            (line.index[-1], line.values[-1]),
+            xytext=(3, 0),
+            textcoords="offset points",
+            va="center",
+            fontsize=6,
+            color=INK_2,
+        )
 
     for value, label, va, shift in [
         (lengths["p50"], "median result", "top", 0.93),

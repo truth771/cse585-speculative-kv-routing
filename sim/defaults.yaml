@@ -2,7 +2,7 @@
 # A run's own `sim` keys, or `--set sim.KEY=VALUE`, override these.
 sim:
   # Cost-model fit from analysis.model.calibrate: model shape, rates, transfer fit and offload round trip.
-  calibration: results/copilot-vastai-8b-2026-12-05/model/calibration.json
+  calibration: sim/reference/calibration.json
   # KV capacity per worker in tokens, from each vLLM worker's startup log.
   # `default` applies to workers without their own entry. A tensor-parallel
   # worker's capacity is that of its whole group.

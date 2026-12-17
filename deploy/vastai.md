@@ -46,7 +46,7 @@ To reorder the devices, set `CUDA_VISIBLE_DEVICES` to the allocated GPU UUIDs in
 
 ## Run a trial
 
-Copy the converted Copilot trace to `data/traces/` on the instance and compare its checksum with [Plan 06](../plan/06_measure_first.md#quick-copilot-test), which defines the test and its expected result.
+Copy the converted Copilot trace to `data/traces/` on the instance and verify its SHA-256 checksum:
 
 ```bash
 scp -i KEY -P PORT data/traces/copilot-2026-06-02.jsonl root@HOST:/workspace/repo/data/traces/
@@ -62,7 +62,7 @@ bash bench/reactive_oracle.sh oracle "$SESSIONS" 0
 uv run --frozen python -m analysis.compare "runs/reactive-oracle/copilot/vastai-c$SESSIONS"
 ```
 
-To calibrate the cost model on this instance, run the calibration sweeps ([Microbenchmarks](../plan/04_benchmarking.md#microbenchmarks)), then fit and publish the routing table. The sweeps write to `runs/micro/vastai-a100-40gb/<name>/` unless `--out` is given. Use a fresh directory for each instance or GPU assignment.
+To calibrate the cost model on this instance, run the calibration sweeps, then fit and publish the routing table. The sweeps write to `runs/micro/vastai-a100-40gb/<name>/` unless `--out` is given. Use a fresh directory for each instance or GPU assignment.
 
 ```bash
 for sweep in prefill interference transfer resume; do

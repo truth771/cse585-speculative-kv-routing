@@ -1,4 +1,0 @@
-retention,route,stage_mode,append_tokens,b,wait_s,m_h,m_r,repeat,resume_ttft_s,p_local_compute_tokens,p_local_hit_tokens,p_external_tokens,m_h_actual,m_r_actual,warmup_s,ready_before_return,victim_gap_mean_s,achieved_b,point
-False,staged,recompute,4096,16,10.0,1024,16384,0,0.37822580337524414,4096.0,17536.0,0.0,1087,16449,0.5936806201934814,True,0.011256275077660879,16.0,0
-False,staged,recompute,4096,16,10.0,1024,16384,1,0.3649270534515381,4096.0,17536.0,0.0,1087,16449,0.6161801815032959,True,0.010122895240783691,16.0,0
-False,staged,recompute,4096,16,10.0,1024,16384,2,0.3818516731262207,4096.0,17536.0,0.0,1087,16449,0.6034817695617676,True,0.017598976808435775,17.0,0

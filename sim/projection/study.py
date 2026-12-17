@@ -247,7 +247,7 @@ def _study_trials(raw: dict[str, Any]) -> dict[str, Trial]:
         ValueError: If a run's policy, session count, or worker count disagrees.
     """
     trials = {}
-    for name, spec in raw["validation"].items():
+    for name, spec in (raw.get("validation") or {}).items():
         dirs = {}
         for policy in POLICIES:
             run = REPO_ROOT / spec[policy]

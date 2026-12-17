@@ -1,1 +1,0 @@
-RESULT READ 256 MB initiator dev0: best 2.3 ms = 110.51 GB/s, all times [0.018, 0.002, 0.002, 0.002], data_ok=True

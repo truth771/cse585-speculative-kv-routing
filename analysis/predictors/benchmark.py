@@ -26,7 +26,7 @@ from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import ProxyPredictor
 from proxy.predictors.turns import SessionRecord
 
-DEFAULT_THRESHOLDS_PATH = Path("results/measure-first-2026-12-05/model/thresholds_a100.yaml")
+DEFAULT_THRESHOLDS_PATH = Path("sim/reference/thresholds.yaml")
 DEFAULT_OUT_DIR = Path("runs/predictor_lab")
 PRETRAINED_REGIMES = ("pretrained_zero_shot", "pretrained_online")
 

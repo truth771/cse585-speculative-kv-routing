@@ -1,12 +1,12 @@
 # Projection study: staging's effect on layouts and models that were never run live.
-# Design and acceptance rules: plan/07_simulator.md#projections. Usage: sim/README.md#projections.
+# Usage: sim/README.md#projections.
 
 # The validated live setup that every projection extends.
 reference:
   # Run configuration whose workload, proxy and staging settings every projected run uses.
-  config: results/copilot-vastai-8b-2026-12-05/trials-c16-same-route/20261206-052654-pd-oracle-ls1-s0/config.yaml
+  config: sim/reference/config.yaml
   # A100 Qwen3-8B calibration. Projected GPUs keep its efficiencies, overheads and link fit.
-  calibration: results/copilot-vastai-8b-2026-12-05/model/calibration.json
+  calibration: sim/reference/calibration.json
   # The live KV capacity of each worker, from the vLLM startup log.
   kv_capacity_tokens: 134448
   gpu: a100
@@ -142,25 +142,8 @@ analysis:
   # Mean decoder KV use above this is outside the validated range (live trials ran at 0.36 to 0.59).
   max_decoder_kv: 0.6
 
-# Live Qwen3-8B trial pairs repeated with the sweep's seeds. Each target is the live median TTFT
-# change of staged turns (offloaded by reactive, staged by oracle) and the number of such pairs,
-# from results/copilot-vastai-8b-2026-12-05/README.md.
-validation:
-  c16:
-    reactive: results/copilot-vastai-8b-2026-12-05/trials-c16/20261206-034956-pd-reactive-ls1-s0
-    oracle: results/copilot-vastai-8b-2026-12-05/trials-c16/20261206-040232-pd-oracle-ls1-s0
-    staged_turn_median_ms: -42
-    staged_turns: 11
-  c22:
-    reactive: results/copilot-vastai-8b-2026-12-05/trials-c22/20261206-030220-pd-reactive-ls1-s0
-    oracle: results/copilot-vastai-8b-2026-12-05/trials-c22/20261206-031530-pd-oracle-ls1-s0
-    staged_turn_median_ms: -78
-    staged_turns: 16
-  c22-preempt:
-    reactive: results/copilot-vastai-8b-2026-12-05/trials-c22/20261206-030220-pd-reactive-ls1-s0
-    oracle: results/copilot-vastai-8b-2026-12-05/trials-c22-preempt/20261206-033346-pd-oracle-ls1-s0
-    staged_turn_median_ms: -102
-    staged_turns: 18
+# Optional live trial pairs to repeat with the sweep's seeds (populate with local run directories).
+validation: {}
 
 # One assumption changed at a time on selected layouts. `calibration` multiplies calibration
 # parameters and rebuilds the routing table; `set` overrides the run configuration.

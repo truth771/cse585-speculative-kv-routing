@@ -1,7 +1,7 @@
 """Time iterations with a compute and memory roofline.
 
 This extends the per-iteration equation of the project's cost model
-(``plan/01_math_model.md``) from one resume plus identical decode victims to
+(``analysis/model``) from one resume plus identical decode victims to
 any mix of requests. For request ``i`` computing ``n_i`` tokens on ``c_i``
 tokens of existing KV:
 
