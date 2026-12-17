@@ -15,22 +15,21 @@ NVIDIA Dynamo~\cite{dynamo2026} can also warm the next turn's context in advance
 However, none of these systems tells an operator when that early work pays off.
 
 Our approach keeps short results on decode and sends long results to prefill.
-While the tool runs, the prefill GPU rebuilds the context it is missing by sending it a warm-up request, so a long result can resume sooner when it arrives.
+While the tool runs, the router sends the prefill GPU a warm-up request that rebuilds the context it is missing, so a long result can resume sooner when it arrives.
 We call this \textit{staging}.
-Staging must start before the result's length is known to improve latency.
+To improve latency, staging must start before the result's length is known.
 The router therefore acts on a predicted length during the wait, then makes the final choice with the actual length; we call the combination \textit{speculative routing}.
 Before relying on a predictor, we measure what perfect predictions gain, using an \textit{oracle} that receives each recorded length and wait.
 
 \textbf{Knowing a tool result's length in advance is not enough.}
 Staging reduces latency only when the result is long enough to leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU ample time to rebuild it.
 In our main replay, 53 of 470 tool calls had a result long enough to leave decode, and 34 of those 53 were never staged (\cref{sec:rare}).
-Staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}), but aggregate latency did not change.
-A live run with a learned predictor did not reduce it either (\cref{sec:predictive}).
-Cost models and offline predictor scores did not settle the question in advance, but a simulator that models link queues and prefill scheduling reproduced the live result (\cref{sec:lessons}).
+Staging helped the turns it reached: staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}).
+In all, 16 of 454 returns used a warm-up, too few to move aggregate latency, and a learned predictor with seven used warm-ups did not move it either (\cref{sec:predictive}).
+Cost models and offline predictor scores did not anticipate this null result, but a simulator that models link queues and prefill scheduling reproduced it (\cref{sec:lessons}).
 
 We make four contributions.
 First, we measure both costs of a long tool result on disaggregated vLLM and show that the tool wait can hide part of the prefill cost (\cref{sec:motivation}).
-Second, we build a router on unmodified vLLM workers that stages context during the wait (\cref{sec:design}).
-It picks a GPU from the result's length, the decode load and the missing context.
+Second, we build a router on unmodified vLLM workers that picks a GPU from the result's length, decode load and missing context, and stages context during the wait (\cref{sec:design}).
 Third, we find no measurable aggregate gain from staging even with perfect length knowledge: $-0.5$\,ms median over 275 matched returns (95\% interval $-6.0$ to $+5.0$), with one seed (\cref{sec:aggregate}).
-Fourth, we trace where the opportunity disappears, condition by condition (\cref{sec:rare}).
+Fourth, we count the tool calls that met each condition for staging, showing which conditions prevented it (\cref{sec:rare}).
