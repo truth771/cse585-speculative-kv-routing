@@ -14,6 +14,7 @@ The Qwen3-8B cutoffs extrapolate from Qwen3-1.7B measurements, and the replay us
 
 We will repeat the replay across seeds and trace days and test larger models.
 We will add three baselines: every result on decode, other prefill-to-decode splits, and KV caches kept in host memory.
-We hypothesize that larger models favor staging, because each recomputed token takes longer and a prefill GPU of fixed memory holds less context, so it evicts sooner.
-Halving prefill's KV capacity raised the share of offloads missing 1,000 or more tokens from 25\% to 32\%.
-We have not tested whether larger models turn that pressure into an aggregate gain.
+Simulation suggests that larger models raise the gain per staged turn but not the aggregate.
+Over eight seeds at healthy loads, staged turns gained 13 to 50\,ms at the median for models from 8B to 235B parameters.
+Only 0.1\% to 17.9\% of returns were staged, so geometric mean TTFT over all returns changed by $+1.0\%$ to $-3.4\%$.
+These projections extrapolate a timing model fitted on one GPU and one model, so only hardware runs can confirm them.

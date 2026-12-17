@@ -26,7 +26,7 @@ Staging pays only when the result is long enough to leave decode, prefill lacks 
 In our main replay, 53 of 470 tool calls had a result long enough to leave decode, and 34 of those 53 received no warm-up (\cref{sec:rare}).
 Staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}), but aggregate latency did not change.
 A live run with a learned predictor did not reduce it either (\cref{sec:predictive}).
-Cost models, simulation and offline predictor scores did not settle the question in advance (\cref{sec:lessons}).
+Cost models and offline predictor scores did not settle the question in advance, but a simulator that models link queues and prefill scheduling reproduced the live result (\cref{sec:lessons}).
 
 We make four contributions.
 First, we measure both costs of a long tool result on disaggregated vLLM and show that the tool wait can hide part of the prefill cost (\cref{sec:motivation}).

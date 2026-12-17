@@ -44,6 +44,7 @@ The averages disagree in direction: the mean rose from 658 to 703\,ms and p90 fr
 This is our second oracle configuration at this load.
 The first applied the staged cutoff to every staged result, staged 23 of 453 returns (5.1\%), and ran slower: median $+3.5$\,ms ($+0.9$ to $+7.1$), ratio 1.048 (0.968 to 1.132).
 We then added the rule of \cref{sec:design} that stages only results route on return would offload, and reran only the oracle against the same baseline run.
+Because of the proxy flaw noted in \cref{sec:design}, routing still differed slightly: the two runs sent 112 and 116 requests to prefill.
 
 Over whole runs, p99 TTFT was 6.9\,s in both oracle runs and in the predictive run, against 6.1\,s for route on return.
 All three share that one baseline run and used 16, 23 and seven warm-ups, so the tail does not track staging.

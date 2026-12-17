@@ -56,7 +56,8 @@ Staging sends prefill a \textit{warm-up}: a request that carries the session's c
 Prefill computes only the tokens that its cache lacks.
 The router stages when it expects a long result and the expected time saved exceeds the expected wasted work.
 Our main trial adds a conservative rule: stage a result only if route on return would offload it without staging.
-Staging can then speed up offloads but does not create new ones.
+The rule aims to speed up offloads without creating new ones.
+Our proxy fell short of that aim: it computed each cutoff from prefill's context including warm-ups, so a warm-up could still move a result from decode to prefill.
 We chose this rule after a first trial without it (\cref{sec:aggregate}).
 
 Further rules keep warm-ups from delaying real requests.
