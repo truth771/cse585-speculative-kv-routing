@@ -1,28 +1,59 @@
-"""Statistical and session-state predictors adapted for live proxy routing."""
+"""Statistical and session-state predictors: empirical, Beta-shrunk, recency-weighted, log-normal, and session-aware."""
 
 from __future__ import annotations
 
+import math
 import sys
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
 
 from proxy.predictor import Estimate, Source, TurnContext
 from proxy.predictors.base import (
-    LENGTH_BINS,
     NUM_LENGTH_BINS,
     ProxyPredictor,
     WaitStore,
     bin_index,
     cdf_tail_prob,
     nest_state,
+    pack_ragged,
+    sole_tool_category,
+    state_array,
     unnest_state,
+    unpack_ragged,
 )
-from proxy.predictors.models import BinTable, LruCache
+from proxy.predictors.models import BinTable, LengthSamples, LruCache
 
-_SESSION_HISTORY_MAXLEN = 64
+SESSION_HISTORY_MAXLEN = 64
+_MAX_CATEGORIES = 4096
+
+
+def recency_bin_counts(
+    history: Iterable[tuple[str | None, int]], categories: set[str], decay: float, same_cat_boost: float
+) -> tuple[np.ndarray, float]:
+    """Count the length bins of earlier session turns, weighting recent turns more.
+
+    Args:
+        history: ``(category, length bin)`` of earlier turns, oldest first.
+        categories: Tool categories of the pending turn.
+        decay: Weight multiplier for each step back, starting at weight one for the latest turn.
+        same_cat_boost: Weight multiplier for earlier turns whose category is in ``categories``.
+
+    Returns:
+        The weighted count of each bin and the total weight.
+    """
+    counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
+    total = 0.0
+    weight = 1.0
+
+    for earlier_category, earlier_bin in reversed(history):
+        effective = weight * (same_cat_boost if earlier_category in categories else 1.0)
+        counts[earlier_bin] += effective
+        total += effective
+        weight *= decay
+    return counts, total
 
 
 class BaselineEmpiricalPredictor(ProxyPredictor):
@@ -45,8 +76,7 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
         self._reset()
 
     def _reset(self) -> None:
-        self._lengths: list[int] = []
-        self._cat_lengths: dict[str, list[int]] = {}
+        self._samples = LengthSamples(max_keys=sys.maxsize)
 
     def _cold_start_estimate(self, turn: TurnContext) -> Estimate | None:
         """Apply ``min_history`` to the history size even after a checkpoint load."""
@@ -56,62 +86,44 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         best_p = -1.0
-        best_lengths = self._lengths
-        best_category: str | None = None
+        best_source_key: str | None = None
 
         for category in dict.fromkeys(turn.categories):
             if category is None:
                 continue
 
-            lengths = self._cat_lengths.get(category)
-            if lengths is None or len(lengths) <= self._min_history:
-                lengths, source_category = self._lengths, None
-            else:
-                source_category = category
-
-            p_long = sum(length >= threshold_tokens for length in lengths) / len(lengths)
+            source_key = category if self._samples.count(category) > self._min_history else None
+            p_long = self._samples.tail_count(source_key, threshold_tokens) / self._samples.count(source_key)
             if p_long > best_p:
-                best_p, best_lengths, best_category = p_long, lengths, source_category
+                best_p, best_source_key = p_long, source_key
 
-        if best_category is None:
-            return Estimate(best_p, tuple(self._waits.global_waits), "global", len(best_lengths))
-        return Estimate(best_p, tuple(self._waits.cat_waits.get(best_category, ())), "category", len(best_lengths))
+        history_n = self._samples.count(best_source_key)
+        if best_source_key is None:
+            return Estimate(best_p, tuple(self._waits.global_waits), "global", history_n)
+        return Estimate(best_p, tuple(self._waits.cat_waits.get(best_source_key, ())), "category", history_n)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        self._lengths.append(append_tokens)
-        if len(turn.categories) == 1:
-            self._cat_lengths.setdefault(turn.categories[0], []).append(append_tokens)
+        self._samples.record(turn.categories[0] if len(turn.categories) == 1 else None, append_tokens)
 
     def _state(self) -> dict[str, Any]:
-        keys = list(self._cat_lengths)
-        return {
-            "lengths": np.asarray(self._lengths, dtype=np.int64),
-            "cat_keys": keys,
-            "cat_counts": [len(self._cat_lengths[key]) for key in keys],
-            "cat_lengths": np.asarray([n for key in keys for n in self._cat_lengths[key]], dtype=np.int64),
-        }
+        return self._samples.state()
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        keys, counts, flat = state["cat_keys"], state["cat_counts"], state["cat_lengths"].tolist()
-        if len(keys) != len(counts) or sum(counts) != len(flat):
-            raise ValueError("category lengths do not match their counts")
-
-        self._lengths = state["lengths"].tolist()
-        self._cat_lengths = {}
-        start = 0
-        for key, count in zip(keys, counts, strict=True):
-            self._cat_lengths[key] = flat[start : start + count]
-            start += count
+        self._samples.load_state(state)
 
 
 class BetaShrinkagePredictor(ProxyPredictor):
-    """Shrink per-category 12-bin length histograms toward a global Dirichlet prior.
+    """Shrink the exact tail rate of each category toward the global rate.
+
+    A category with ``n`` lengths, ``k`` of them at or above the threshold, has the rate
+    ``(k + s * p_global) / (n + s)`` for prior strength ``s``. The global rate is
+    ``(k + 0.5) / (n + 1)``. Among the categories of a turn, the largest rate wins, and the
+    first wins ties.
 
     Args:
         min_history: Tool turns required before leaving the cold-start default.
         default_p_long: Tail probability returned during cold start.
-        prior_strength: Pseudo-count pulling a category toward the global distribution.
-        min_cat_waits: Category wait samples required before preferring them to global waits.
+        prior_strength: Pseudo-count pulling a category toward the global rate.
         online_adapt: Whether live updates change the model.
     """
 
@@ -124,98 +136,239 @@ class BetaShrinkagePredictor(ProxyPredictor):
         min_history: int = 20,
         default_p_long: float = 0.0,
         prior_strength: float = 5.0,
-        min_cat_waits: int = 3,
         *,
         online_adapt: bool = True,
     ) -> None:
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.prior_strength = prior_strength
-        self.min_cat_waits = min_cat_waits
         self._reset()
 
     def _reset(self) -> None:
-        self._table = BinTable(prior_strength=self.prior_strength)
-
-    def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
-        """Return the shrunk bin distribution of the category with the largest expected length.
-
-        Args:
-            turn: Pre-return turn context.
-
-        Returns:
-            Probability vector aligned with ``LENGTH_BINS``.
-        """
-        p_global = self._table.global_probs()
-        bins = np.asarray(LENGTH_BINS, dtype=np.float64)
-        best_probs = p_global
-        best_score = -1.0
-
-        for category in dict.fromkeys(turn.categories):
-            if category is None:
-                continue
-
-            p_cat, _ = self._table.shrunk(category, p_global)
-            score = float(np.dot(p_cat, bins))
-            if score > best_score:
-                best_score, best_probs = score, p_cat
-        return best_probs.copy()
-
-    def source_for(self, turn: TurnContext) -> tuple[Source, int]:
-        """Return the history that the largest expected length selects, and its sample count.
-
-        Args:
-            turn: Pre-return turn context with at least one tool category.
-
-        Returns:
-            The source label and the number of samples behind it.
-        """
-        p_global = self._table.global_probs()
-        bins = np.asarray(LENGTH_BINS, dtype=np.float64)
-        best_n = 0.0
-        best_score = -1.0
-        has_cat_history = False
-
-        for category in dict.fromkeys(turn.categories):
-            if category is None:
-                continue
-
-            p_cat, n_cat = self._table.shrunk(category, p_global)
-            has_cat_history = has_cat_history or n_cat > 0.0
-            score = float(np.dot(p_cat, bins))
-            if score > best_score:
-                best_score, best_n = score, n_cat
-
-        if has_cat_history and best_n > 0.0:
-            return "category", int(round(best_n))
-        return "global", int(round(self._table.n_global))
-
-    def best_estimate(self, turn: TurnContext, threshold_tokens: float) -> tuple[float, str | None, Source, int]:
-        """Pick the category with the largest tail probability.
-
-        Args:
-            turn: Pre-return turn context with at least one tool category.
-            threshold_tokens: Inclusive append-length threshold.
-
-        Returns:
-            The tail probability, the winning category, its source, and its sample count.
-        """
-        return self._table.best_tail(turn.categories, threshold_tokens)
+        self._samples = LengthSamples(prior_strength=self.prior_strength)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        p_long, category, source, n = self.best_estimate(turn, threshold_tokens)
-        waits, _ = self._waits.waits_for(
-            (category,) if category is not None else turn.categories, min_cat=self.min_cat_waits
-        )
-        return Estimate(p_long, waits, source, n)
+        p_long, category, source, history_n = self._samples.best_tail(turn.categories, threshold_tokens)
+        waits, _ = self._waits.waits_for((category,) if category is not None else turn.categories)
+        return Estimate(p_long, waits, source, history_n)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        self._table.record_categories(turn.categories, append_tokens)
+        self._samples.record_categories(turn.categories, append_tokens)
 
     def _state(self) -> dict[str, Any]:
-        return self._table.state()
+        return self._samples.state()
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        self._table.load_state(state)
+        self._samples.load_state(state)
+
+
+class EwmaRecencyPredictor(ProxyPredictor):
+    """Weight the latest append lengths of each category more, shrunk toward a global recency estimate.
+
+    The global window and the window of each category (for turns with one tool
+    observation) keep the latest ``window_size`` lengths. Each step back in a window
+    multiplies the weight of a length by ``gamma``. A category estimate is the weighted
+    share of lengths at or above the threshold, shrunk toward the global estimate with
+    pseudo-weight ``prior_weight``. The category with the largest estimate wins, and the
+    first wins ties.
+
+    Args:
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        gamma: Weight multiplier for each step back in a window.
+        window_size: Lengths kept per window.
+        prior_weight: Pseudo-weight pulling a category toward the global estimate.
+        online_adapt: Whether live updates change the model.
+    """
+
+    name = "ewma_recency"
+    family = "statistical"
+    supports_args = False
+
+    def __init__(
+        self,
+        min_history: int = 20,
+        default_p_long: float = 0.0,
+        gamma: float = 0.92,
+        window_size: int = 64,
+        prior_weight: float = 3.0,
+        *,
+        online_adapt: bool = True,
+    ) -> None:
+        super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+        self.gamma = gamma
+        self.window_size = window_size
+        self.prior_weight = prior_weight
+        self._reset()
+
+    def _reset(self) -> None:
+        self._lengths: deque[int] = deque(maxlen=self.window_size)
+        self._cat_lengths: LruCache[deque[int]] = LruCache(_MAX_CATEGORIES)
+
+    def _weighted_hits(self, lengths: deque[int] | None, threshold_tokens: float) -> tuple[float, float]:
+        """Return the weight of the lengths at or above the threshold and the total weight."""
+        hits = total = 0.0
+        weight = 1.0
+        for length in reversed(lengths or ()):
+            if length >= threshold_tokens:
+                hits += weight
+            total += weight
+            weight *= self.gamma
+        return hits, total
+
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        g_hits, g_total = self._weighted_hits(self._lengths, threshold_tokens)
+        p_global = (g_hits + 0.5) / (g_total + 1.0)
+
+        best_p = -1.0
+        best_category: str | None = None
+        best_source: Source = "global"
+        best_n = len(self._lengths)
+
+        for category in dict.fromkeys(turn.categories):
+            if category is None:
+                continue
+
+            lengths = self._cat_lengths.get(category)
+            c_hits, c_total = self._weighted_hits(lengths, threshold_tokens)
+            p_cat = (c_hits + self.prior_weight * p_global) / (c_total + self.prior_weight)
+            if p_cat > best_p:
+                best_p, best_category = p_cat, category
+                best_source = "category" if lengths else "global"
+                best_n = len(lengths) if lengths else len(self._lengths)
+
+        waits, _ = self._waits.waits_for((best_category,) if best_category is not None else turn.categories)
+        return Estimate(best_p, waits, best_source, best_n)
+
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._lengths.append(append_tokens)
+        if (category := sole_tool_category(turn.categories)) is not None:
+            self._cat_lengths.touch(category, lambda: deque(maxlen=self.window_size)).append(append_tokens)
+
+    def _state(self) -> dict[str, Any]:
+        keys, counts, lengths = pack_ragged(self._cat_lengths, np.int64)
+        return {
+            "lengths": np.asarray(self._lengths, dtype=np.int64),
+            "cat_keys": keys,
+            "cat_counts": counts,
+            "cat_lengths": lengths,
+        }
+
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        groups = unpack_ragged(state["cat_keys"], state["cat_counts"], state["cat_lengths"])
+
+        self._lengths = deque(state["lengths"].tolist(), maxlen=self.window_size)
+        self._cat_lengths = LruCache(_MAX_CATEGORIES)
+        for key, lengths in groups.items():
+            self._cat_lengths[key] = deque(lengths, maxlen=self.window_size)
+
+
+class LogNormalPredictor(ProxyPredictor):
+    """Model log append length as a normal distribution per category, shrunk toward the global one.
+
+    A category with ``n`` turns of mean ``m`` has the mean ``(n * m + s * mu) / (n + s)``
+    for global mean ``mu`` and prior strength ``s``. Its variance is the pooled
+    within-category, global, and between-mean variance, never below ``var_floor``. Only
+    turns with one tool observation count toward a category. The category with the
+    largest tail probability wins, and the first wins ties.
+
+    Args:
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        prior_strength: Pseudo-count ``s`` pulling a category toward the global distribution.
+        var_floor: Smallest variance of log1p length.
+        online_adapt: Whether live updates change the model.
+    """
+
+    name = "lognormal_dist"
+    family = "statistical"
+    supports_args = False
+
+    def __init__(
+        self,
+        min_history: int = 20,
+        default_p_long: float = 0.0,
+        prior_strength: float = 5.0,
+        var_floor: float = 0.25,
+        *,
+        online_adapt: bool = True,
+    ) -> None:
+        super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+        self.prior_strength = prior_strength
+        self.var_floor = var_floor
+        self._reset()
+
+    def _reset(self) -> None:
+        # Each moment row holds the turn count, the sum of log1p lengths, and the sum of their squares.
+        self._global = np.zeros(3, dtype=np.float64)
+        self._cats: LruCache[np.ndarray] = LruCache(_MAX_CATEGORIES)
+
+    def _category_tail_prob(self, moments: np.ndarray | None, mu_g: float, var_g: float, threshold: float) -> float:
+        if moments is None:
+            mu, var = mu_g, var_g
+        else:
+            n, total, total_sq = moments.tolist()
+            mean = total / n
+            spread = max(0.0, total_sq - n * mean * mean)
+            m = self.prior_strength
+
+            mu = (n * mean + m * mu_g) / (n + m)
+            between = (n * m / (n + m)) * ((mean - mu_g) ** 2)
+            var = max(self.var_floor, (spread + m * var_g + between) / (n + m))
+
+        z = (math.log1p(threshold) - mu) / math.sqrt(var)
+        return float(min(1.0, max(0.0, 0.5 * math.erfc(z / math.sqrt(2.0)))))
+
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        n_global, total, total_sq = self._global.tolist()
+        mu_g = total / n_global
+        var_g = max(self.var_floor, max(0.0, total_sq - n_global * mu_g * mu_g) / n_global)
+
+        best_p = -1.0
+        best_category: str | None = None
+        best_source: Source = "global"
+        best_n = int(n_global)
+
+        for category in dict.fromkeys(turn.categories):
+            if category is None:
+                continue
+
+            moments = self._cats.get(category)
+            if threshold_tokens <= 0.0:
+                p_cat = 1.0
+            elif math.isinf(threshold_tokens):
+                p_cat = 0.0
+            else:
+                p_cat = self._category_tail_prob(moments, mu_g, var_g, threshold_tokens)
+
+            if p_cat > best_p:
+                best_p, best_category = p_cat, category
+                best_source = "category" if moments is not None else "global"
+                best_n = int(moments[0]) if moments is not None else int(n_global)
+
+        waits, _ = self._waits.waits_for((best_category,) if best_category is not None else turn.categories)
+        return Estimate(best_p, waits, best_source, best_n)
+
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        y = math.log1p(append_tokens)
+        row = np.array([1.0, y, y * y])
+
+        self._global += row
+        if (category := sole_tool_category(turn.categories)) is not None:
+            self._cats.touch(category, lambda: np.zeros(3, dtype=np.float64))[:] += row
+
+    def _state(self) -> dict[str, Any]:
+        keys = list(self._cats)
+        moments = np.stack([self._cats[key] for key in keys]) if keys else np.zeros((0, 3))
+        return {"global_moments": self._global.copy(), "cat_keys": keys, "cat_moments": moments}
+
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        keys = state["cat_keys"]
+        moments = state_array(state, "cat_moments", (len(keys), 3))
+
+        self._global = state_array(state, "global_moments", (3,))
+        self._cats = LruCache(_MAX_CATEGORIES)
+        for key, row in zip(keys, moments, strict=True):
+            self._cats[key] = row.copy()
 
 
 class SessionMarkovPredictor(ProxyPredictor):
@@ -253,49 +406,39 @@ class SessionMarkovPredictor(ProxyPredictor):
         self.session_prior_weight = session_prior_weight
         self.same_cat_boost = same_cat_boost
         self.max_sessions = max_sessions
-        self._base = BetaShrinkagePredictor(prior_strength=5.0)
         self._reset()
 
     def _reset(self) -> None:
-        self._base._reset()
+        self._prior = BinTable(prior_strength=5.0)
         self._session_history: LruCache[deque[tuple[str | None, int]]] = LruCache(self.max_sessions)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         history = self._session_history.get(turn.session_id) if turn.session_id else None
-        waits, _ = self._waits.waits_for(turn.categories, min_cat=self._base.min_cat_waits)
+        waits, _ = self._waits.waits_for(turn.categories)
 
         if not history:
-            p_long, _, source, history_n = self._base.best_estimate(turn, threshold_tokens)
+            p_long, _, source, history_n = self._prior.best_tail(turn.categories, threshold_tokens)
             return Estimate(p_long, waits, source, history_n)
 
         current_categories = {category for category in turn.categories if category is not None}
-        session_bins = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        total = 0.0
-        weight = 1.0
-
-        for earlier_category, earlier_bin in reversed(history):
-            effective = weight * (self.same_cat_boost if earlier_category in current_categories else 1.0)
-            session_bins[earlier_bin] += effective
-            total += effective
-            weight *= self.session_decay
-
-        blended = (session_bins + self.session_prior_weight * self._base.predict_bin_probs(turn)) / (
+        session_bins, total = recency_bin_counts(history, current_categories, self.session_decay, self.same_cat_boost)
+        blended = (session_bins + self.session_prior_weight * self._prior.longest_probs(turn.categories)) / (
             total + self.session_prior_weight
         )
-        source, history_n = self._base.source_for(turn)
+        source, history_n = self._prior.longest_source(turn.categories)
         return Estimate(cdf_tail_prob(blended, threshold_tokens), waits, source, history_n)
 
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        self._base._update(turn, append_tokens, wait_s)
+        self._prior.record_categories(turn.categories, append_tokens)
         if not turn.session_id:
             return
 
-        history = self._session_history.touch(turn.session_id, lambda: deque(maxlen=_SESSION_HISTORY_MAXLEN))
+        history = self._session_history.touch(turn.session_id, lambda: deque(maxlen=SESSION_HISTORY_MAXLEN))
         history.append((turn.categories[0] if len(turn.categories) == 1 else None, bin_index(append_tokens)))
 
     def _state(self) -> dict[str, Any]:
-        return nest_state("prior.", self._base._state())
+        return nest_state("prior.", self._prior.state())
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        self._base._load_state(unnest_state("prior.", state))
+        self._prior.load_state(unnest_state("prior.", state))
         self._session_history.clear()

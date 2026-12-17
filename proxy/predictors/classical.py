@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -22,17 +21,56 @@ from proxy.predictors.base import (
     state_array,
     unnest_state,
 )
-from proxy.predictors.features import PrequentialFeatureTracker, command_tokens, hash_idx
-from proxy.predictors.models import COLD_FIT_MILESTONES, MAX_TRAIN_ROWS, BinTable
+from proxy.predictors.features import (
+    NUM_TRACKER_FEATURES,
+    PrequentialFeatureTracker,
+    command_tokens,
+    hash_idx,
+)
+from proxy.predictors.models import (
+    COLD_FIT_MILESTONES,
+    MAX_TRAIN_ROWS,
+    N_HISTOGRAM_BINS,
+    BinTable,
+    ColdFitBuffer,
+    FlatTree,
+    FlatTreeBuilder,
+    bin_matrix,
+    compute_bin_edges,
+    pack_trees,
+    subsample_rows,
+    unpack_trees,
+)
 
 __all__ = [
     "GbdtResidualPredictor",
     "KnnTfidfPredictor",
     "NaiveBayesArgPredictor",
+    "RandomForestBinsPredictor",
+    "RidgeLogLengthPredictor",
 ]
 
 _MAX_CALIB_RESIDUALS = 2048
+_MAX_FOREST_ROWS = 20_000
 _WAIT_WINDOW = 512
+
+
+class _CountsFallbackPredictor(ProxyPredictor):
+    """Base of the models that answer from per-category length counts until they have fitted.
+
+    A subclass sets ``self._fallback`` in ``_reset``, records every tool turn in it, and
+    stores its state.
+    """
+
+    _fallback: BinTable
+
+    def _prior_estimate(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        """Estimate from the length counts alone, or return the default while they are empty."""
+        waits, wait_source = self._waits.waits_for(turn.categories)
+        p_prior, source = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
+        if source == "default":
+            return Estimate(self._default_p_long, waits, "default", self._n_seen)
+        return Estimate(p_prior, waits, wait_source, self._n_seen)
 
 
 class NaiveBayesArgPredictor(ProxyPredictor):
@@ -131,7 +169,7 @@ class NaiveBayesArgPredictor(ProxyPredictor):
         self._total_tokens = state_array(state, "total_tokens", (NUM_LENGTH_BINS,))
 
 
-class KnnTfidfPredictor(ProxyPredictor):
+class KnnTfidfPredictor(_CountsFallbackPredictor):
     """Average the append lengths of the nearest stored turns by IDF-weighted random-projection cosine.
 
     The neighbor estimate is blended with an empirical per-category prior. Stored turns
@@ -231,13 +269,11 @@ class KnnTfidfPredictor(ProxyPredictor):
             self._store_item(self._embed(idx), length, wait_s)
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        waits, wait_source = self._waits.waits_for(turn.categories)
-        p_prior, prior_source = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
         if self._buf_count == 0:
-            if prior_source == "default":
-                return Estimate(self._default_p_long, waits, "default", self._n_seen)
-            return Estimate(p_prior, waits, wait_source, self._n_seen)
+            return self._prior_estimate(turn, threshold_tokens)
 
+        waits, wait_source = self._waits.waits_for(turn.categories)
+        p_prior, _ = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
         if threshold_tokens <= 0.0:
             return Estimate(1.0, waits, wait_source, self._n_seen)
         if math.isinf(threshold_tokens) and threshold_tokens > 0.0:
@@ -325,259 +361,6 @@ class KnnTfidfPredictor(ProxyPredictor):
         self._fallback.load_state(unnest_state("fallback.", state))
 
 
-@dataclass(frozen=True)
-class _FlatTree:
-    """Compact flat node arrays for fast scalar and batch tree inference."""
-
-    feat: tuple[int, ...]
-    thresh: tuple[float, ...]
-    left: tuple[int, ...]
-    right: tuple[int, ...]
-    values: np.ndarray
-    values_tuple: tuple[float, ...]
-
-
-def _eval_tree_batch(tree: _FlatTree, x_mat: np.ndarray) -> np.ndarray:
-    """Eval tree batch.
-
-    Args:
-        tree: Boosted tree.
-        x_mat: X mat.
-
-    Returns:
-        Result of eval tree batch.
-    """
-    n_rows = x_mat.shape[0]
-    out = np.empty(n_rows, dtype=tree.values.dtype)
-    stack: list[tuple[int, np.ndarray]] = [(0, np.arange(n_rows, dtype=np.int64))]
-
-    while stack:
-        node, rows = stack.pop()
-        f = tree.feat[node]
-        if f < 0:
-            out[rows] = tree.values[node]
-            continue
-
-        go_left = x_mat[rows, f] <= tree.thresh[node]
-        if np.any(go_left):
-            stack.append((tree.left[node], rows[go_left]))
-        if not np.all(go_left):
-            stack.append((tree.right[node], rows[~go_left]))
-    return out
-
-
-def compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
-    """Compute per-feature histogram bin edges from column quantiles.
-
-    Columns with at most ``n_bins`` distinct values use midpoints between them.
-    Unused edge slots are ``inf``.
-
-    Args:
-        x: Feature matrix of shape ``(rows, features)``.
-        n_bins: Maximum bins per feature.
-
-    Returns:
-        Edge matrix of shape ``(features, n_bins - 1)``.
-    """
-    n_features = x.shape[1]
-    n_edges = n_bins - 1
-    edges = np.full((n_features, n_edges), np.inf, dtype=np.float64)
-    qs = np.linspace(1.0 / n_bins, 1.0 - 1.0 / n_bins, n_edges)
-
-    for f in range(n_features):
-        col = x[:, f]
-        uniq = np.unique(col)
-        if len(uniq) <= 1:
-            continue
-        if len(uniq) <= n_bins:
-            mids = 0.5 * (uniq[:-1] + uniq[1:])
-
-            edges[f, : len(mids)] = mids
-        else:
-            cand = np.unique(np.quantile(col, qs))
-
-            cand = cand[cand < float(uniq[-1])]
-
-            if len(cand) == 0:
-                edges[f, 0] = 0.5 * (float(uniq[0]) + float(uniq[-1]))
-            else:
-                edges[f, : len(cand)] = cand
-
-    return edges
-
-
-def bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """Map each feature value to its histogram bin index.
-
-    Args:
-        x: Feature matrix of shape ``(rows, features)``.
-        edges: Edge matrix from ``compute_bin_edges``.
-
-    Returns:
-        ``uint8`` bin indices with the shape of ``x``.
-    """
-    n_rows, n_features = x.shape
-    binned = np.empty((n_rows, n_features), dtype=np.uint8)
-    for f in range(n_features):
-        binned[:, f] = np.searchsorted(edges[f], x[:, f], side="left")
-    return binned
-
-
-def subsample_rows(n_rows: int, max_rows: int, rng: np.random.Generator) -> np.ndarray:
-    """Choose up to ``max_rows`` row indices without replacement.
-
-    Args:
-        n_rows: Total number of rows.
-        max_rows: Maximum rows to keep.
-        rng: Random generator used when subsampling.
-
-    Returns:
-        Sorted ``int64`` row indices; all rows when ``n_rows <= max_rows``.
-    """
-    if n_rows <= max_rows:
-        return np.arange(n_rows, dtype=np.int64)
-    chosen = rng.choice(n_rows, size=max_rows, replace=False)
-    return np.sort(chosen).astype(np.int64)
-
-
-def _empty_packed_trees() -> dict[str, np.ndarray]:
-    """Return packed arrays for a forest with no trees.
-
-    Returns:
-        Empty node arrays and a single zero offset.
-    """
-    return {
-        "node_feat": np.empty(0, dtype=np.int32),
-        "node_thresh": np.empty(0, dtype=np.float64),
-        "node_left": np.empty(0, dtype=np.int32),
-        "node_right": np.empty(0, dtype=np.int32),
-        "node_val": np.empty(0, dtype=np.float64),
-        "tree_offsets": np.zeros(1, dtype=np.int32),
-    }
-
-
-def _pack_trees(trees: Sequence[_FlatTree]) -> dict[str, np.ndarray]:
-    """Concatenate the trees into node arrays and tree offsets.
-
-    Args:
-        trees: Boosted trees.
-
-    Returns:
-        Node arrays and offsets, as read by ``_unpack_trees``.
-    """
-    if not trees:
-        return _empty_packed_trees()
-
-    offsets = [0]
-    feat_parts: list[np.ndarray] = []
-    thresh_parts: list[np.ndarray] = []
-    left_parts: list[np.ndarray] = []
-    right_parts: list[np.ndarray] = []
-    val_parts: list[np.ndarray] = []
-
-    for tree in trees:
-        offsets.append(offsets[-1] + len(tree.feat))
-        feat_parts.append(np.asarray(tree.feat, dtype=np.int32))
-        thresh_parts.append(np.asarray(tree.thresh, dtype=np.float64))
-        left_parts.append(np.asarray(tree.left, dtype=np.int32))
-        right_parts.append(np.asarray(tree.right, dtype=np.int32))
-        val_parts.append(tree.values.astype(np.float64, copy=False))
-
-    return {
-        "node_feat": np.concatenate(feat_parts),
-        "node_thresh": np.concatenate(thresh_parts),
-        "node_left": np.concatenate(left_parts),
-        "node_right": np.concatenate(right_parts),
-        "node_val": np.concatenate(val_parts),
-        "tree_offsets": np.asarray(offsets, dtype=np.int32),
-    }
-
-
-def _unpack_trees(arrays: Mapping[str, np.ndarray]) -> list[_FlatTree]:
-    """Rebuild the trees written by ``_pack_trees``.
-
-    Args:
-        arrays: Packed node arrays.
-
-    Returns:
-        The boosted trees.
-
-    Raises:
-        ValueError: If the arrays are misshapen, not finite, or point outside their tree.
-    """
-    node_feat = np.asarray(arrays["node_feat"], dtype=np.int32)
-    node_thresh = np.asarray(arrays["node_thresh"], dtype=np.float64)
-    node_left = np.asarray(arrays["node_left"], dtype=np.int32)
-    node_right = np.asarray(arrays["node_right"], dtype=np.int32)
-    node_val = np.asarray(arrays["node_val"], dtype=np.float64)
-    tree_offsets = np.asarray(arrays["tree_offsets"], dtype=np.int32)
-
-    n_nodes = len(node_feat)
-
-    if (
-        node_feat.ndim != 1
-        or node_thresh.shape != (n_nodes,)
-        or node_left.shape != (n_nodes,)
-        or node_right.shape != (n_nodes,)
-        or node_val.shape != (n_nodes,)
-    ):
-        raise ValueError("incompatible GBDT node array shapes")
-
-    if tree_offsets.ndim != 1 or len(tree_offsets) < 1 or int(tree_offsets[0]) != 0 or int(tree_offsets[-1]) != n_nodes:
-        raise ValueError("invalid GBDT tree_offsets")
-
-    if not np.all(np.isfinite(node_thresh)) or not np.all(np.isfinite(node_val)):
-        raise ValueError("non-finite values in GBDT tree nodes")
-
-    trees: list[_FlatTree] = []
-    for t in range(len(tree_offsets) - 1):
-        start = int(tree_offsets[t])
-        end = int(tree_offsets[t + 1])
-        if end <= start:
-            raise ValueError("empty GBDT tree slice in checkpoint")
-
-        size = end - start
-        feat_slice = tuple(int(v) for v in node_feat[start:end])
-        left_slice = tuple(int(v) for v in node_left[start:end])
-        right_slice = tuple(int(v) for v in node_right[start:end])
-        for f_idx, l_idx, r_idx in zip(feat_slice, left_slice, right_slice, strict=True):
-            if f_idx >= 0 and (not (0 <= l_idx < size) or not (0 <= r_idx < size)):
-                raise ValueError("out-of-bounds child index in GBDT checkpoint")
-
-        vals = node_val[start:end].copy()
-
-        trees.append(
-            _FlatTree(
-                feat=feat_slice,
-                thresh=tuple(float(v) for v in node_thresh[start:end]),
-                left=left_slice,
-                right=right_slice,
-                values=vals,
-                values_tuple=tuple(float(v) for v in vals),
-            )
-        )
-
-    return trees
-
-
-def _store_leaf(vals_list: list[float], pred_train: np.ndarray, rows: np.ndarray, node_id: int, leaf_val: float) -> int:
-    """Record a leaf prediction and return its node id.
-
-    Args:
-        vals_list: Leaf values indexed by node.
-        pred_train: Training predictions updated in place.
-        rows: Rows that reached this node.
-        node_id: Index of the node being finished.
-        leaf_val: Prediction stored at the leaf.
-
-    Returns:
-        The finished node id.
-    """
-    vals_list[node_id] = leaf_val
-    pred_train[rows] += leaf_val
-    return node_id
-
-
 def _best_histogram_split(
     xb: np.ndarray,
     rows: np.ndarray,
@@ -632,7 +415,7 @@ def _best_histogram_split(
     return xb_sub, valid, best_feat, best_bin, best_score, parent_score
 
 
-class GbdtResidualPredictor(ProxyPredictor):
+class GbdtResidualPredictor(_CountsFallbackPredictor):
     """Fit histogram gradient-boosted trees on log append length with empirical residual tails.
 
     Offline fitting uses the last 15 percent of 100 or more turns for residual
@@ -676,7 +459,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         self._reset()
 
     def _reset(self) -> None:
-        self._trees: list[_FlatTree] = []
+        self._trees: list[FlatTree] = []
         self._base_score = 0.0
         self._ewma_bias = 0.0
         self._residuals: list[float] = []
@@ -685,8 +468,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         self._from_offline = False
         self._tracker = PrequentialFeatureTracker()
         self._fallback = BinTable()
-        self._online_x: list[np.ndarray] = []
-        self._online_y: list[float] = []
+        self._cold = ColdFitBuffer()
 
     def _fit_one_tree(
         self,
@@ -696,47 +478,31 @@ class GbdtResidualPredictor(ProxyPredictor):
         pred_train: np.ndarray,
         eff_min_leaf: int,
         tree_idx: int,
-    ) -> _FlatTree:
-        """Fit one tree.
+    ) -> FlatTree:
+        """Fit one tree to the residuals and add its leaf values to ``pred_train`` in place.
 
         Args:
-            xb: Xb.
-            edges: Bin edges.
-            resid: Resid.
-            pred_train: Pred train.
-            eff_min_leaf: Eff min leaf.
-            tree_idx: Tree idx.
+            xb: Binned training features.
+            edges: Histogram bin edges of the features.
+            resid: Residual of each training row.
+            pred_train: Current training predictions, updated in place.
+            eff_min_leaf: Minimum rows on each side of a split.
+            tree_idx: Index of this tree in the ensemble.
 
         Returns:
-            Result of fit one tree.
+            The fitted tree.
         """
         n_rows, n_features = xb.shape
-        n_bins = 16
-        offsets = (np.arange(n_features, dtype=np.int32) * n_bins)[None, :]
+        offsets = (np.arange(n_features, dtype=np.int32) * N_HISTOGRAM_BINS)[None, :]
+        builder = FlatTreeBuilder()
 
-        feat_list: list[int] = []
-        thresh_list: list[float] = []
-        left_list: list[int] = []
-        right_list: list[int] = []
-        vals_list: list[float] = []
+        def finish_leaf(node_id: int, rows: np.ndarray, value: float) -> int:
+            builder.set_value(node_id, value)
+            pred_train[rows] += value
+            return node_id
 
         def build(rows: np.ndarray, depth: int) -> int:
-            """Build.
-
-            Args:
-                rows: Table rows.
-                depth: Tree depth.
-
-            Returns:
-                Result of build.
-            """
-            node_id = len(feat_list)
-            feat_list.append(-1)
-            thresh_list.append(0.0)
-            left_list.append(-1)
-            right_list.append(-1)
-            vals_list.append(0.0)
-
+            node_id = builder.add_leaf()
             n_node = len(rows)
             r_sub = resid[rows]
             sum_r = float(np.sum(r_sub))
@@ -744,14 +510,14 @@ class GbdtResidualPredictor(ProxyPredictor):
             node_sse = float(np.sum(r_sub * r_sub)) - (sum_r * sum_r) / float(max(1, n_node))
 
             if depth >= self.max_depth or n_node < 2 * eff_min_leaf or node_sse <= 1e-9:
-                return _store_leaf(vals_list, pred_train, rows, node_id, self.lr * mean_r)
+                return finish_leaf(node_id, rows, self.lr * mean_r)
 
             xb_sub, valid, best_feat, best_bin, best_score, parent_score = _best_histogram_split(
                 xb,
                 rows,
                 r_sub,
                 offsets,
-                n_bins=n_bins,
+                n_bins=N_HISTOGRAM_BINS,
                 n_features=n_features,
                 n_node=n_node,
                 sum_r=sum_r,
@@ -769,30 +535,20 @@ class GbdtResidualPredictor(ProxyPredictor):
 
                         best_score = parent_score + 1.0
                 if not math.isfinite(best_score) or best_score <= parent_score + 1e-9:
-                    return _store_leaf(vals_list, pred_train, rows, node_id, self.lr * mean_r)
+                    return finish_leaf(node_id, rows, self.lr * mean_r)
 
             threshold = float(edges[best_feat, best_bin])
             if not math.isfinite(threshold):
-                return _store_leaf(vals_list, pred_train, rows, node_id, self.lr * mean_r)
+                return finish_leaf(node_id, rows, self.lr * mean_r)
 
             go_left = xb_sub[:, best_feat] <= best_bin
-            feat_list[node_id] = best_feat
-            thresh_list[node_id] = threshold
-            left_list[node_id] = build(rows[go_left], depth + 1)
-            right_list[node_id] = build(rows[~go_left], depth + 1)
+            left = build(rows[go_left], depth + 1)
+            right = build(rows[~go_left], depth + 1)
+            builder.split(node_id, best_feat, threshold, left, right)
             return node_id
 
         build(np.arange(n_rows, dtype=np.int64), 0)
-        vals_arr = np.array(vals_list, dtype=np.float64)
-
-        return _FlatTree(
-            feat=tuple(feat_list),
-            thresh=tuple(thresh_list),
-            left=tuple(left_list),
-            right=tuple(right_list),
-            values=vals_arr,
-            values_tuple=tuple(vals_list),
-        )
+        return builder.build()
 
     def fit_matrix(self, x_all: np.ndarray, y_log: np.ndarray, val_mask: np.ndarray | None = None) -> None:
         """Fit histogram MSE GBDT and calibrate empirical residuals on a feature matrix.
@@ -828,14 +584,14 @@ class GbdtResidualPredictor(ProxyPredictor):
         train_idx = train_idx[subsample_rows(len(train_idx), MAX_TRAIN_ROWS, rng)]
         x_train = x_mat[train_idx]
         y_train = y_vec[train_idx]
-        edges = compute_bin_edges(x_train, n_bins=16)
+        edges = compute_bin_edges(x_train)
         xb_train = bin_matrix(x_train, edges)
 
         base_score = float(np.mean(y_train))
         pred_train = np.full(len(y_train), base_score, dtype=np.float64)
         eff_min_leaf = min(self.min_leaf, max(1, len(y_train) // 8))
 
-        trees: list[_FlatTree] = []
+        trees: list[FlatTree] = []
         for tree_idx in range(self.n_trees):
             resid = y_train - pred_train
             trees.append(self._fit_one_tree(xb_train, edges, resid, pred_train, eff_min_leaf, tree_idx))
@@ -846,7 +602,7 @@ class GbdtResidualPredictor(ProxyPredictor):
             y_cal = y_vec[val_sub]
             pred_cal = np.full(len(y_cal), base_score, dtype=np.float64)
             for tree in trees:
-                pred_cal += _eval_tree_batch(tree, x_cal)
+                pred_cal += tree.eval_batch(x_cal)
 
             cal_res = y_cal - pred_cal
         else:
@@ -874,17 +630,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         total = self._base_score + self._ewma_bias
 
         for tree in self._trees:
-            node = 0
-            feat = tree.feat
-            thresh = tree.thresh
-            left = tree.left
-            right = tree.right
-
-            f = feat[0]
-            while f >= 0:
-                node = left[node] if xv[f] <= thresh[node] else right[node]
-                f = feat[node]
-            total += tree.values_tuple[node]
+            total += float(tree.values[tree.leaf(xv)])
         return total
 
     def tail_prob_from_x(self, x: np.ndarray, threshold_tokens: float) -> float:
@@ -940,13 +686,10 @@ class GbdtResidualPredictor(ProxyPredictor):
         self._from_offline = True
 
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        waits, wait_source = self._waits.waits_for(turn.categories)
         if not self._fitted:
-            p_fb, fb_source = self._fallback.prior_tail_prob(turn.categories, threshold_tokens)
-            if fb_source == "default":
-                return Estimate(self._default_p_long, waits, "default", self._n_seen)
-            return Estimate(p_fb, waits, wait_source, self._n_seen)
+            return self._prior_estimate(turn, threshold_tokens)
 
+        waits, wait_source = self._waits.waits_for(turn.categories)
         p_long = self.tail_prob_from_x(self._tracker.extract(turn), threshold_tokens)
         return Estimate(p_long, waits, wait_source, self._n_seen)
 
@@ -961,26 +704,15 @@ class GbdtResidualPredictor(ProxyPredictor):
             self._ewma_bias += 0.05 * err
 
         if not self._from_offline and not self._pretrained_loaded and self._n_seen <= COLD_FIT_MILESTONES[-1]:
-            self._online_x.append(x)
-            self._online_y.append(y_log)
-            if self._n_seen in COLD_FIT_MILESTONES:
-                n_buf = len(self._online_y)
-                val_mask = np.zeros(n_buf, dtype=bool)
-                val_mask[int(0.85 * n_buf) :] = True
-
-                self.fit_matrix(
-                    np.stack(self._online_x),
-                    np.array(self._online_y, dtype=np.float64),
-                    val_mask=val_mask,
-                )
-
-            if self._n_seen >= COLD_FIT_MILESTONES[-1]:
-                self._online_x.clear()
-                self._online_y.clear()
+            if (rows := self._cold.add(x, y_log, self._n_seen)) is not None:
+                x_all, y_all = rows
+                val_mask = np.zeros(len(y_all), dtype=bool)
+                val_mask[int(0.85 * len(y_all)) :] = True
+                self.fit_matrix(x_all, y_all, val_mask=val_mask)
 
     def _state(self) -> dict[str, Any]:
         return {
-            **_pack_trees(self._trees),
+            **pack_trees(self._trees),
             "sorted_residuals": np.asarray(self._residuals, dtype=np.float64),
             "base_score": self._base_score,
             "ewma_bias": self._ewma_bias,
@@ -992,7 +724,7 @@ class GbdtResidualPredictor(ProxyPredictor):
         }
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
-        self._trees = _unpack_trees(state)
+        self._trees = unpack_trees(state)
         self._base_score = float(state["base_score"])
         self._ewma_bias = float(state["ewma_bias"])
         self._residuals = sorted(float(v) for v in state["sorted_residuals"])
@@ -1001,5 +733,345 @@ class GbdtResidualPredictor(ProxyPredictor):
         self._from_offline = bool(state["from_offline"])
         self._fallback.load_state(unnest_state("fallback.", state))
         self._tracker.load_state(unnest_state("tracker.", state))
-        self._online_x.clear()
-        self._online_y.clear()
+        self._cold.clear()
+
+
+class RidgeLogLengthPredictor(_CountsFallbackPredictor):
+    """Fit L2 ridge regression of log1p append length on the 54 tracker features, with a Gaussian tail.
+
+    The model keeps the normal equations. Offline fitting solves them once and takes the
+    residual variance from the training rows. Online, they are solved again after 32 tool
+    turns and then every ``online_refit_every`` turns, with the variance taken from the
+    equations. The residual standard deviation is at least 0.5. Before the first solve,
+    an empirical per-category prior answers.
+
+    Args:
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        l2: L2 penalty on the 54 feature weights. The intercept is barely penalized.
+        online_refit_every: Tool turns between online solves.
+        online_adapt: Whether live updates change the model.
+    """
+
+    name = "classic_ridge_loglen"
+    family = "classical"
+    supports_args = True
+
+    def __init__(
+        self,
+        min_history: int = 20,
+        default_p_long: float = 0.0,
+        l2: float = 10.0,
+        online_refit_every: int = 128,
+        *,
+        online_adapt: bool = True,
+    ) -> None:
+        super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+        self.l2 = l2
+        self.online_refit_every = online_refit_every
+        self._penalty = np.diag([max(1e-6, float(l2))] * NUM_TRACKER_FEATURES + [1e-8])
+        self._reset()
+
+    def _reset(self) -> None:
+        dim = NUM_TRACKER_FEATURES + 1
+        self._xtx = np.zeros((dim, dim), dtype=np.float64)
+        self._xty = np.zeros(dim, dtype=np.float64)
+        self._yty = 0.0
+        self._resid_var = 0.25
+        self._beta: np.ndarray | None = None
+        self._tracker = PrequentialFeatureTracker()
+        self._fallback = BinTable()
+
+    def _row(self, turn: TurnContext) -> np.ndarray:
+        """Return the tracker features followed by the intercept term."""
+        row = np.empty(NUM_TRACKER_FEATURES + 1, dtype=np.float64)
+        row[:NUM_TRACKER_FEATURES] = self._tracker.extract(turn)
+        row[NUM_TRACKER_FEATURES] = 1.0
+        return row
+
+    def _solve(self, x_mat: np.ndarray | None = None, y: np.ndarray | None = None) -> None:
+        """Solve the normal equations and set the residual variance from ``x_mat`` and ``y`` if given."""
+        beta = np.linalg.solve(self._xtx + self._penalty, self._xty)
+        if x_mat is not None and y is not None:
+            residual = y - x_mat @ beta
+            mse = float(np.mean(residual * residual))
+        else:
+            rss = self._yty - 2.0 * float(beta @ self._xty) + float(beta @ (self._xtx @ beta))
+            mse = max(0.0, rss) / float(max(1, self._n_seen))
+
+        self._beta = beta
+        self._resid_var = max(0.25, mse)
+
+    def _fit(self, turns: Sequence[LabeledTurn]) -> None:
+        rows: list[np.ndarray] = []
+        targets: list[float] = []
+        for labeled in turns:
+            if not has_tool(labeled.features):
+                continue
+
+            self._fallback.record_categories(labeled.features.categories, labeled.append_tokens)
+            rows.append(self._row(labeled.features))
+            targets.append(math.log1p(labeled.append_tokens))
+            self._tracker.update(labeled.features, labeled.append_tokens)
+
+        if not rows:
+            return
+        x_mat = np.stack(rows)
+        y = np.array(targets, dtype=np.float64)
+
+        self._xtx += x_mat.T @ x_mat
+        self._xty += x_mat.T @ y
+        self._yty += float(y @ y)
+        self._solve(x_mat, y)
+
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        if self._beta is None:
+            return self._prior_estimate(turn, threshold_tokens)
+
+        waits, wait_source = self._waits.waits_for(turn.categories)
+        if threshold_tokens <= 0.0:
+            return Estimate(1.0, waits, wait_source, self._n_seen)
+        if math.isinf(threshold_tokens):
+            return Estimate(0.0, waits, wait_source, self._n_seen)
+
+        mu = float(self._tracker.extract(turn) @ self._beta[:NUM_TRACKER_FEATURES] + self._beta[NUM_TRACKER_FEATURES])
+        sigma = max(0.5, math.sqrt(self._resid_var))
+        z = (math.log1p(threshold_tokens) - mu) / (math.sqrt(2.0) * sigma)
+        return Estimate(float(min(1.0, max(0.0, 0.5 * math.erfc(z)))), waits, wait_source, self._n_seen)
+
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._fallback.record_categories(turn.categories, append_tokens)
+        row = self._row(turn)
+        y = math.log1p(append_tokens)
+        self._tracker.update(turn, append_tokens)
+
+        self._xtx += np.outer(row, row)
+        self._xty += row * y
+        self._yty += y * y
+
+        if self._n_seen >= 32 and (self._beta is None or self._n_seen % self.online_refit_every == 0):
+            self._solve()
+
+    def _state(self) -> dict[str, Any]:
+        dim = NUM_TRACKER_FEATURES + 1
+        return {
+            "xtx": self._xtx.copy(),
+            "xty": self._xty.copy(),
+            "yty": self._yty,
+            "resid_var": self._resid_var,
+            "beta": np.zeros(dim) if self._beta is None else self._beta.copy(),
+            "solved": self._beta is not None,
+            **nest_state("fallback.", self._fallback.state()),
+            **nest_state("tracker.", self._tracker.state()),
+        }
+
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        dim = NUM_TRACKER_FEATURES + 1
+        self._xtx = state_array(state, "xtx", (dim, dim))
+        self._xty = state_array(state, "xty", (dim,))
+        self._yty = float(state["yty"])
+        self._resid_var = max(0.25, float(state["resid_var"]))
+        self._beta = state_array(state, "beta", (dim,)) if state["solved"] else None
+        self._fallback.load_state(unnest_state("fallback.", state))
+        self._tracker.load_state(unnest_state("tracker.", state))
+
+
+class RandomForestBinsPredictor(_CountsFallbackPredictor):
+    """Fit a histogram random forest of Gini trees on the 54 tracker features to the 12 length bins.
+
+    Each tree grows on a bootstrap sample, and each split considers ``sqrt(54)`` random
+    features. A leaf holds the Laplace-smoothed bin distribution of its rows, and the
+    forest averages the leaves. Offline fitting uses at most 20,000 rows. Online, an
+    unfitted model fits at 256 and 1024 turns. Before the first fit, an empirical
+    per-category prior answers.
+
+    Args:
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        n_trees: Number of trees.
+        max_depth: Maximum depth of each tree.
+        min_leaf: Minimum training rows per leaf.
+        seed: Seed of the row subsampling, bootstrap samples and feature choice.
+        online_adapt: Whether live updates change the model.
+    """
+
+    name = "classic_random_forest"
+    family = "classical"
+    supports_args = True
+
+    def __init__(
+        self,
+        min_history: int = 20,
+        default_p_long: float = 0.0,
+        n_trees: int = 20,
+        max_depth: int = 5,
+        min_leaf: int = 15,
+        seed: int = 17,
+        *,
+        online_adapt: bool = True,
+    ) -> None:
+        super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+        self.n_trees = n_trees
+        self.max_depth = max_depth
+        self.min_leaf = min_leaf
+        self.seed = seed
+        self._reset()
+
+    def _reset(self) -> None:
+        self._trees: list[FlatTree] = []
+        self._fitted = False
+        self._from_offline = False
+        self._tracker = PrequentialFeatureTracker()
+        self._fallback = BinTable()
+        self._cold = ColdFitBuffer()
+
+    def _fit_one_tree(
+        self,
+        xb: np.ndarray,
+        edges: np.ndarray,
+        y_bins: np.ndarray,
+        boot_rows: np.ndarray,
+        eff_min_leaf: int,
+        rng: np.random.Generator,
+    ) -> FlatTree:
+        """Grow one tree on a bootstrap sample.
+
+        Args:
+            xb: Binned training features.
+            edges: Histogram bin edges of the features.
+            y_bins: Length bin of each training row.
+            boot_rows: Bootstrap row indices.
+            eff_min_leaf: Minimum rows on each side of a split.
+            rng: Random generator choosing the features of each split.
+
+        Returns:
+            The fitted tree, with a length bin distribution in each leaf.
+        """
+        n_features = xb.shape[1]
+        m_try = max(1, min(n_features, math.isqrt(n_features)))
+        offsets = (np.arange(m_try, dtype=np.int32) * N_HISTOGRAM_BINS)[None, :]
+        builder = FlatTreeBuilder((NUM_LENGTH_BINS,))
+
+        def build(rows: np.ndarray, depth: int) -> int:
+            y_sub = y_bins[rows]
+            n_node = len(rows)
+            node_counts = np.bincount(y_sub, minlength=NUM_LENGTH_BINS).astype(np.float64)
+            node_id = builder.add_leaf((node_counts + 0.5) / (float(n_node) + 0.5 * NUM_LENGTH_BINS))
+
+            if depth >= self.max_depth or n_node < 2 * eff_min_leaf or int(np.count_nonzero(node_counts)) <= 1:
+                return node_id
+
+            cand_feats = rng.choice(n_features, size=m_try, replace=False)
+            xb_cand = xb[rows][:, cand_feats].astype(np.int32)
+            flat_idx = ((xb_cand + offsets) * NUM_LENGTH_BINS + y_sub[:, None]).ravel()
+            hist = np.bincount(flat_idx, minlength=m_try * N_HISTOGRAM_BINS * NUM_LENGTH_BINS).reshape(
+                m_try, N_HISTOGRAM_BINS, NUM_LENGTH_BINS
+            )
+
+            c_left = np.cumsum(hist[:, :-1, :], axis=1).astype(np.float64)
+            c_right = node_counts[None, None, :] - c_left
+            n_left = c_left.sum(axis=2)
+            n_right = float(n_node) - n_left
+            valid = (n_left >= eff_min_leaf) & (n_right >= eff_min_leaf)
+
+            parent_score = float(np.sum(node_counts * node_counts)) / float(n_node)
+            scores = np.where(
+                valid,
+                np.sum(c_left * c_left, axis=2) / np.maximum(n_left, 1.0)
+                + np.sum(c_right * c_right, axis=2) / np.maximum(n_right, 1.0),
+                -np.inf,
+            )
+
+            cand_pos, best_bin = divmod(int(np.argmax(scores)), N_HISTOGRAM_BINS - 1)
+            best_score = float(scores[cand_pos, best_bin])
+            if not math.isfinite(best_score) or best_score <= parent_score + 1e-9:
+                return node_id
+
+            best_feat = int(cand_feats[cand_pos])
+            threshold = float(edges[best_feat, best_bin])
+            if not math.isfinite(threshold):
+                return node_id
+
+            go_left = xb_cand[:, cand_pos] <= best_bin
+            left = build(rows[go_left], depth + 1)
+            right = build(rows[~go_left], depth + 1)
+            builder.split(node_id, best_feat, threshold, left, right)
+            return node_id
+
+        build(boot_rows, 0)
+        return builder.build()
+
+    def _fit_forest(self, x_all: np.ndarray, y_bins: np.ndarray) -> None:
+        rng = np.random.default_rng(self.seed)
+        rows = subsample_rows(len(y_bins), _MAX_FOREST_ROWS, rng)
+        x_train, y_train = x_all[rows], y_bins[rows]
+
+        edges = compute_bin_edges(x_train)
+        xb_train = bin_matrix(x_train, edges)
+        n_train = len(y_train)
+        eff_min_leaf = min(self.min_leaf, max(1, n_train // 8))
+
+        trees: list[FlatTree] = []
+        for _ in range(self.n_trees):
+            boot = rng.integers(0, n_train, size=n_train, dtype=np.int64)
+            trees.append(self._fit_one_tree(xb_train, edges, y_train, boot, eff_min_leaf, rng))
+
+        self._trees = trees
+        self._fitted = True
+
+    def _fit(self, turns: Sequence[LabeledTurn]) -> None:
+        xs: list[np.ndarray] = []
+        ys: list[int] = []
+        for labeled in turns:
+            if not has_tool(labeled.features):
+                continue
+
+            self._fallback.record_categories(labeled.features.categories, labeled.append_tokens)
+            xs.append(self._tracker.extract(labeled.features))
+            ys.append(bin_index(labeled.append_tokens))
+            self._tracker.update(labeled.features, labeled.append_tokens)
+
+        if not xs:
+            return
+        self._fit_forest(np.stack(xs), np.array(ys, dtype=np.int64))
+        self._from_offline = True
+
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        if not self._fitted:
+            return self._prior_estimate(turn, threshold_tokens)
+
+        x = self._tracker.extract(turn).tolist()
+        probs = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
+        for tree in self._trees:
+            probs += tree.values[tree.leaf(x)]
+        probs /= float(max(1, len(self._trees)))
+
+        waits, wait_source = self._waits.waits_for(turn.categories)
+        return Estimate(cdf_tail_prob(probs, threshold_tokens), waits, wait_source, self._n_seen)
+
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._fallback.record_categories(turn.categories, append_tokens)
+        x = self._tracker.extract(turn)
+        y_bin = bin_index(append_tokens)
+        self._tracker.update(turn, append_tokens)
+
+        if not self._from_offline and not self._pretrained_loaded and self._n_seen <= COLD_FIT_MILESTONES[-1]:
+            if (rows := self._cold.add(x, y_bin, self._n_seen)) is not None:
+                self._fit_forest(*rows)
+
+    def _state(self) -> dict[str, Any]:
+        return {
+            **pack_trees(self._trees, (NUM_LENGTH_BINS,)),
+            "fitted": self._fitted,
+            "from_offline": self._from_offline,
+            **nest_state("fallback.", self._fallback.state()),
+            **nest_state("tracker.", self._tracker.state()),
+        }
+
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        self._trees = unpack_trees(state, (NUM_LENGTH_BINS,))
+        self._fitted = bool(state["fitted"])
+        self._from_offline = bool(state["from_offline"])
+        self._fallback.load_state(unnest_state("fallback.", state))
+        self._tracker.load_state(unnest_state("tracker.", state))
+        self._cold.clear()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -20,21 +19,23 @@ from proxy.predictors.base import (
     cdf_tail_prob,
     has_tool,
     nest_state,
+    sole_tool_category,
     state_array,
     unnest_state,
 )
 from proxy.predictors.classical import GbdtResidualPredictor, NaiveBayesArgPredictor
-from proxy.predictors.features import PrequentialFeatureTracker, command_tokens, hash_idx
+from proxy.predictors.features import PrequentialFeatureTracker, assistant_text_tokens, command_tokens, hash_idx
 from proxy.predictors.models import COLD_FIT_MILESTONES, HashedSoftmax, LruCache
-from proxy.predictors.statistical import SessionMarkovPredictor
+from proxy.predictors.statistical import SESSION_HISTORY_MAXLEN, SessionMarkovPredictor, recency_bin_counts
 
 __all__ = [
     "ArgSessionLinearPredictor",
     "GbdtTextStackPredictor",
+    "LinearSessionBayesPredictor",
     "OnlineHedgeEnsemblePredictor",
 ]
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_LONG_BIN = bin_index(1024)  # length bins at or above this count as long turns
 _COLD_BUFFER_MAXLEN = 25_000
 _NUM_HEDGE_EXPERTS = 5
 
@@ -117,12 +118,7 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         """Return the argument tokens, assistant text tokens, and tokens of the session state so far."""
         tokens = [f"arg:{tok}" for tok in command_tokens(turn)]
 
-        text = (turn.assistant_text or "").strip().lower()[:500]
-        if text:
-            words = _WORD_RE.findall(text)[:80]
-            tokens.extend(f"asst:u:{w}" for w in words)
-            tokens.extend(f"asst:b:{words[i]}_{words[i + 1]}" for i in range(len(words) - 1))
-            tokens.append(f"asst:tlen:{int(math.log1p(len(text)))}")
+        tokens.extend(f"asst:{tok}" for tok in assistant_text_tokens(turn))
 
         if turn.assistant_tokens is not None:
             tokens.append(f"asst:alen:{min(20, int(math.log1p(max(0, turn.assistant_tokens))))}")
@@ -221,6 +217,118 @@ class ArgSessionLinearPredictor(ProxyPredictor):
 
     def _load_state(self, state: Mapping[str, Any]) -> None:
         self._model.load_state(state, online_adapt=self.online_adapt)
+        self._sessions.clear()
+
+
+@dataclass
+class _SessionBayesState:
+    """Recent ``(category, length bin)`` of a session and how often it repeated its previous length class."""
+
+    history: deque[tuple[str | None, int]] = field(default_factory=lambda: deque(maxlen=SESSION_HISTORY_MAXLEN))
+    agree: float = 0.0
+    total: float = 0.0
+
+
+class LinearSessionBayesPredictor(ProxyPredictor):
+    """Blend the hashed linear prior with a recency-weighted session histogram, gated by session consistency.
+
+    The prior is ``arg_hashed_linear``. The session histogram counts the earlier turns of
+    the session, with recent turns and turns of the same category weighted more. Its weight
+    in the blend is ``0.3 + 2.2 * consistency`` times the total session weight, capped at 4,
+    against a prior weight of 3. Consistency is the share of turns that matched the length
+    class (below or at least 1024 tokens) of the previous turn in the session. It is
+    shrunk toward the same share over all sessions. Session state is not part of the checkpoint.
+
+    Args:
+        min_history: Tool turns required before leaving the cold-start default.
+        default_p_long: Tail probability returned during cold start.
+        dim: Number of hash buckets of the linear prior.
+        lr: AdaGrad learning rate of the linear prior.
+        l2: L2 penalty of the linear prior.
+        decay: Weight multiplier for each step back in a session.
+        same_cat_boost: Weight multiplier for earlier turns of a category in the pending turn.
+        max_sessions: Sessions kept in the recency-ordered cache.
+        online_adapt: Whether live updates change the model.
+    """
+
+    name = "hybrid_linear_plus_session_bayes"
+    family = "hybrid"
+    supports_args = True
+
+    def __init__(
+        self,
+        min_history: int = 20,
+        default_p_long: float = 0.0,
+        dim: int = 2048,
+        lr: float = 0.2,
+        l2: float = 1e-4,
+        decay: float = 0.7,
+        same_cat_boost: float = 2.0,
+        max_sessions: int = 2048,
+        *,
+        online_adapt: bool = True,
+    ) -> None:
+        super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+        self.dim = dim
+        self.lr = lr
+        self.l2 = l2
+        self.decay = decay
+        self.same_cat_boost = same_cat_boost
+        self.max_sessions = max_sessions
+        self._reset()
+
+    def _reset(self) -> None:
+        self._linear = HashedLinearArgPredictor(min_history=0, dim=self.dim, lr=self.lr, l2=self.l2)
+        self._sessions: LruCache[_SessionBayesState] = LruCache(self.max_sessions)
+        self._repeat_agree = 0.0
+        self._repeat_total = 0.0
+
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        linear_probs = self._linear.predict_bin_probs(turn)
+        waits, _ = self._waits.waits_for(turn.categories)
+
+        state = self._sessions.get(turn.session_id)
+        if state is None or not state.history:
+            return Estimate(cdf_tail_prob(linear_probs, threshold_tokens), waits, "category", self._n_seen)
+
+        current_categories = {category for category in turn.categories if category is not None}
+        counts, total = recency_bin_counts(state.history, current_categories, self.decay, self.same_cat_boost)
+
+        global_consistency = (self._repeat_agree + 1.0) / (self._repeat_total + 2.0)
+        if state.total > 0.0:
+            consistency = (state.agree + 4.0 * global_consistency) / (state.total + 4.0)
+        else:
+            consistency = global_consistency
+
+        session_weight = (0.3 + (2.5 - 0.3) * consistency) * min(total, 4.0)
+        prior_weight = 3.0
+        combined = (prior_weight * linear_probs + session_weight * (counts / total)) / (prior_weight + session_weight)
+        return Estimate(cdf_tail_prob(combined, threshold_tokens), waits, "category", self._n_seen)
+
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._linear.update_turn(turn, append_tokens, wait_s)
+
+        target_bin = bin_index(append_tokens)
+        state = self._sessions.get(turn.session_id)
+        if state is not None and state.history:
+            agree = float((target_bin >= _LONG_BIN) == (state.history[-1][1] >= _LONG_BIN))
+            self._repeat_agree += agree
+            self._repeat_total += 1.0
+            state.agree += agree
+            state.total += 1.0
+
+        state = self._sessions.touch(turn.session_id, _SessionBayesState)
+        state.history.append((sole_tool_category(turn.categories), target_bin))
+
+    def _state(self) -> dict[str, Any]:
+        return {
+            "repeat_stats": np.array([self._repeat_agree, self._repeat_total]),
+            **nest_state("linear.", self._linear._state()),
+        }
+
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        self._repeat_agree, self._repeat_total = state_array(state, "repeat_stats", (2,)).tolist()
+        self._load_child(self._linear, "linear.", state)
         self._sessions.clear()
 
 

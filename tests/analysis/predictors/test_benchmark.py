@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from typing import Any
 
 import pytest
@@ -10,10 +11,10 @@ import pytest
 from analysis.model import gap
 from analysis.model.tracelab import ReplayWindow, ToolResume
 from analysis.predictor_split import is_training_session
+from analysis.predictors import ShippedPredictor
 from analysis.predictors import benchmark as benchmark_mod
 from analysis.predictors.base import BasePredictor, SessionRecord
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
-from analysis.predictors.statistical import BetaShrinkagePredictor, EwmaRecencyPredictor
 from proxy.predictor import Estimate, TurnContext
 from proxy.predictors.base import LabeledTurn
 
@@ -374,11 +375,23 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
     stage_always = replay_policy_cost(sessions, p, waste, 16, "stage_always")
     oracle = replay_policy_cost(sessions, p, waste, 16, "oracle")
     ewma = replay_policy_cost(
-        sessions, p, waste, 16, "predictor", predictor_factory=EwmaRecencyPredictor, train_turns=train_turns
+        sessions,
+        p,
+        waste,
+        16,
+        "predictor",
+        predictor_factory=partial(ShippedPredictor, "ewma_recency"),
+        train_turns=train_turns,
     )
 
     beta = replay_policy_cost(
-        sessions, p, waste, 16, "predictor", predictor_factory=BetaShrinkagePredictor, train_turns=train_turns
+        sessions,
+        p,
+        waste,
+        16,
+        "predictor",
+        predictor_factory=partial(ShippedPredictor, "beta_shrinkage"),
+        train_turns=train_turns,
     )
 
     assert reactive["n_turns"] == 3

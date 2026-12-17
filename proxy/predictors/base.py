@@ -201,12 +201,12 @@ class WaitStore:
 
     def state(self) -> dict[str, Any]:
         """Return the samples as a flat dict of arrays and JSON-able values."""
-        keys = list(self.cat_waits)
+        keys, counts, values = pack_ragged(self.cat_waits, np.float64)
         return {
             "wait_global": np.asarray(list(self.global_waits), dtype=np.float64),
             "wait_cat_keys": keys,
-            "wait_cat_counts": [len(self.cat_waits[key]) for key in keys],
-            "wait_cat_vals": np.asarray([w for key in keys for w in self.cat_waits[key]], dtype=np.float64),
+            "wait_cat_counts": counts,
+            "wait_cat_vals": values,
         }
 
     def load_state(self, state: Mapping[str, Any]) -> None:
@@ -218,16 +218,12 @@ class WaitStore:
         Raises:
             ValueError: If the category counts do not match the sample array.
         """
-        keys, counts, values = state["wait_cat_keys"], state["wait_cat_counts"], state["wait_cat_vals"].tolist()
-        if len(keys) != len(counts) or sum(counts) != len(values):
-            raise ValueError("category wait counts do not match their samples")
+        groups = unpack_ragged(state["wait_cat_keys"], state["wait_cat_counts"], state["wait_cat_vals"])
 
         self.clear()
         self.global_waits.extend(state["wait_global"].tolist())
-        start = 0
-        for key, count in zip(keys, counts, strict=True):
-            self.cat_waits[key] = deque(values[start : start + count], maxlen=self.max_waits)
-            start += count
+        for key, waits in groups.items():
+            self.cat_waits[key] = deque(waits, maxlen=self.max_waits)
 
 
 def save_npz_checkpoint(path: str | Path, meta: dict[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
@@ -295,6 +291,12 @@ def validate_offline_turn(turn: LabeledTurn) -> tuple[list[str | None], int, flo
     return categories, append_tokens, None if turn.wait_s is None else validate_wait(turn.wait_s)
 
 
+def sole_tool_category(categories: Sequence[str | None]) -> str | None:
+    """Return the tool category of a turn with exactly one tool observation, else ``None``."""
+    tools = [category for category in categories if category is not None]
+    return tools[0] if len(tools) == 1 else None
+
+
 def has_tool(turn: TurnContext) -> bool:
     """Return whether any observation of ``turn`` is a tool call."""
     return any(category is not None for category in turn.categories)
@@ -337,6 +339,47 @@ def state_array(state: Mapping[str, Any], key: str, shape: tuple[int, ...]) -> n
     if array.shape != shape:
         raise ValueError(f"state {key!r} has shape {array.shape}, expected {shape}")
     return array
+
+
+def pack_ragged(groups: Mapping[str, Sequence[float]], dtype: type) -> tuple[list[str], list[int], np.ndarray]:
+    """Flatten named sequences into keys, sequence lengths, and one concatenated array.
+
+    Args:
+        groups: Sequences by key.
+        dtype: NumPy dtype of the concatenated array.
+
+    Returns:
+        ``(keys, counts, values)``, as read by ``unpack_ragged``.
+    """
+    keys = list(groups)
+    counts = [len(groups[key]) for key in keys]
+    return keys, counts, np.asarray([value for key in keys for value in groups[key]], dtype=dtype)
+
+
+def unpack_ragged(keys: Sequence[str], counts: Sequence[int], values: np.ndarray) -> dict[str, list[Any]]:
+    """Split the arrays written by ``pack_ragged`` back into one list per key.
+
+    Args:
+        keys: Group keys.
+        counts: Number of values of each key.
+        values: Concatenated values.
+
+    Returns:
+        Lists by key, in key order.
+
+    Raises:
+        ValueError: If the counts do not add up to the number of values.
+    """
+    flat = values.tolist()
+    if len(keys) != len(counts) or sum(counts) != len(flat):
+        raise ValueError("group counts do not match their values")
+
+    groups: dict[str, list[Any]] = {}
+    start = 0
+    for key, count in zip(keys, counts, strict=True):
+        groups[key] = flat[start : start + count]
+        start += count
+    return groups
 
 
 def nest_state(prefix: str, state: Mapping[str, Any]) -> dict[str, Any]:

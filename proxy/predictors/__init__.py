@@ -8,49 +8,86 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from common.config import resolve_path
-from proxy.predictors.argument import HashedLinearArgPredictor, SubcommandHierarchyPredictor
+from proxy.predictors.argument import (
+    ArgumentCapPredictor,
+    AssistantTextLinearPredictor,
+    CompoundKeyPredictor,
+    HashedLinearArgPredictor,
+    SubcommandHierarchyPredictor,
+)
 from proxy.predictors.base import LabeledTurn, ProxyPredictor
-from proxy.predictors.classical import GbdtResidualPredictor, KnnTfidfPredictor
+from proxy.predictors.classical import (
+    GbdtResidualPredictor,
+    KnnTfidfPredictor,
+    NaiveBayesArgPredictor,
+    RandomForestBinsPredictor,
+    RidgeLogLengthPredictor,
+)
 from proxy.predictors.hybrid import (
     ArgSessionLinearPredictor,
     GbdtTextStackPredictor,
+    LinearSessionBayesPredictor,
     OnlineHedgeEnsemblePredictor,
 )
 from proxy.predictors.neural import FeatureMlpPredictor
-from proxy.predictors.statistical import BaselineEmpiricalPredictor, SessionMarkovPredictor
+from proxy.predictors.statistical import (
+    BaselineEmpiricalPredictor,
+    BetaShrinkagePredictor,
+    EwmaRecencyPredictor,
+    LogNormalPredictor,
+    SessionMarkovPredictor,
+)
 
 PREDICTORS: dict[str, type[ProxyPredictor]] = {
-    "baseline_empirical": BaselineEmpiricalPredictor,
-    "session_markov": SessionMarkovPredictor,
-    "arg_subcommand_hierarchy": SubcommandHierarchyPredictor,
-    "arg_hashed_linear": HashedLinearArgPredictor,
-    "classic_knn_tfidf": KnnTfidfPredictor,
-    "classic_gbdt": GbdtResidualPredictor,
-    "nn_feature_mlp": FeatureMlpPredictor,
+    cls.name: cls
+    for cls in (
+        BaselineEmpiricalPredictor,
+        BetaShrinkagePredictor,
+        EwmaRecencyPredictor,
+        LogNormalPredictor,
+        SessionMarkovPredictor,
+        CompoundKeyPredictor,
+        SubcommandHierarchyPredictor,
+        ArgumentCapPredictor,
+        HashedLinearArgPredictor,
+        AssistantTextLinearPredictor,
+        FeatureMlpPredictor,
+        NaiveBayesArgPredictor,
+        RidgeLogLengthPredictor,
+        GbdtResidualPredictor,
+        RandomForestBinsPredictor,
+        KnnTfidfPredictor,
+        ArgSessionLinearPredictor,
+        LinearSessionBayesPredictor,
+        GbdtTextStackPredictor,
+        OnlineHedgeEnsemblePredictor,
+    )
 }
-
-PREDICTORS.update(
-    {
-        "hybrid_arg_session_linear": ArgSessionLinearPredictor,
-        "hybrid_gbdt_with_text_oof": GbdtTextStackPredictor,
-        "hybrid_online_hedge_ensemble": OnlineHedgeEnsemblePredictor,
-    }
-)
 
 __all__ = [
     "ArgSessionLinearPredictor",
+    "ArgumentCapPredictor",
+    "AssistantTextLinearPredictor",
     "BaselineEmpiricalPredictor",
+    "BetaShrinkagePredictor",
+    "CompoundKeyPredictor",
+    "EwmaRecencyPredictor",
     "FeatureMlpPredictor",
     "GbdtResidualPredictor",
     "GbdtTextStackPredictor",
     "HashedLinearArgPredictor",
     "KnnTfidfPredictor",
     "LabeledTurn",
+    "LinearSessionBayesPredictor",
+    "LogNormalPredictor",
+    "NaiveBayesArgPredictor",
     "OnlineHedgeEnsemblePredictor",
     "PREDICTORS",
-    "ProxyPredictor",
-    "SessionMarkovPredictor",
     "PredictorSettings",
+    "ProxyPredictor",
+    "RandomForestBinsPredictor",
+    "RidgeLogLengthPredictor",
+    "SessionMarkovPredictor",
     "SubcommandHierarchyPredictor",
     "build_predictor",
     "make_predictor",

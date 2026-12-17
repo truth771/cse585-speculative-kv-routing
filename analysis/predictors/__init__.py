@@ -1,8 +1,9 @@
 """Registry of the 27 lab predictor designs across 6 families.
 
-The 10 designs that ship in the proxy are scored through ``ShippedPredictor``,
-which wraps the class from ``proxy.predictors`` so the lab measures deployed
-behavior. The other 17 designs are lab-only and live in this package.
+The 20 designs in ``proxy.predictors.PREDICTORS`` are scored through
+``ShippedPredictor``, which wraps the proxy class so the lab measures deployed
+behavior. The other 7 designs are lab-only and live in this package: three
+neural designs and four pretrained designs.
 """
 
 from __future__ import annotations
@@ -10,21 +11,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
 
-from analysis.predictors.argument import (
-    ArgumentCapPredictor,
-    AssistantTextLinearPredictor,
-    CompoundKeyPredictor,
-)
 from analysis.predictors.base import BasePredictor, SessionRecord
-from analysis.predictors.classical import (
-    NaiveBayesArgPredictor,
-    RandomForestBinsPredictor,
-    RidgeLogLengthPredictor,
-)
-from analysis.predictors.hybrid import (
-    LinearSessionBayesPredictor,
-    PretrainedHashedLinearPredictor,
-)
+from analysis.predictors.hybrid import PretrainedHashedLinearPredictor
 from analysis.predictors.neural import (
     CharCnnPredictor,
     SessionGruPredictor,
@@ -36,23 +24,18 @@ from analysis.predictors.pretrain import (
     PretrainedTraceLabPriorPredictor,
 )
 from analysis.predictors.shipped import ShippedPredictor
-from analysis.predictors.statistical import (
-    BetaShrinkagePredictor,
-    EwmaRecencyPredictor,
-    LogNormalPredictor,
-)
 
 PREDICTOR_REGISTRY: dict[str, Callable[[], BasePredictor]] = {
     "baseline_empirical": partial(ShippedPredictor, "baseline_empirical"),
-    "beta_shrinkage": BetaShrinkagePredictor,
-    "ewma_recency": EwmaRecencyPredictor,
-    "lognormal_dist": LogNormalPredictor,
+    "beta_shrinkage": partial(ShippedPredictor, "beta_shrinkage"),
+    "ewma_recency": partial(ShippedPredictor, "ewma_recency"),
+    "lognormal_dist": partial(ShippedPredictor, "lognormal_dist"),
     "session_markov": partial(ShippedPredictor, "session_markov"),
-    "arg_compound_key": CompoundKeyPredictor,
+    "arg_compound_key": partial(ShippedPredictor, "arg_compound_key"),
     "arg_subcommand_hierarchy": partial(ShippedPredictor, "arg_subcommand_hierarchy"),
-    "arg_caps_heuristic": ArgumentCapPredictor,
+    "arg_caps_heuristic": partial(ShippedPredictor, "arg_caps_heuristic"),
     "arg_hashed_linear": partial(ShippedPredictor, "arg_hashed_linear"),
-    "assistant_text_linear": AssistantTextLinearPredictor,
+    "assistant_text_linear": partial(ShippedPredictor, "assistant_text_linear"),
     "nn_feature_mlp": partial(ShippedPredictor, "nn_feature_mlp"),
     "nn_text_embed_mlp": TextEmbedMlpPredictor,
     "nn_char_cnn": CharCnnPredictor,
@@ -60,13 +43,13 @@ PREDICTOR_REGISTRY: dict[str, Callable[[], BasePredictor]] = {
     "pretrain_tracelab_prior": PretrainedTraceLabPriorPredictor,
     "pretrain_swesmith_text_nn": PretrainedTextNnPredictor,
     "pretrain_lodo_feature_mlp": PretrainedMultiCorpusMlpPredictor,
-    "classic_naive_bayes": NaiveBayesArgPredictor,
-    "classic_ridge_loglen": RidgeLogLengthPredictor,
+    "classic_naive_bayes": partial(ShippedPredictor, "classic_naive_bayes"),
+    "classic_ridge_loglen": partial(ShippedPredictor, "classic_ridge_loglen"),
     "classic_gbdt": partial(ShippedPredictor, "classic_gbdt"),
-    "classic_random_forest": RandomForestBinsPredictor,
+    "classic_random_forest": partial(ShippedPredictor, "classic_random_forest"),
     "classic_knn_tfidf": partial(ShippedPredictor, "classic_knn_tfidf"),
     "hybrid_arg_session_linear": partial(ShippedPredictor, "hybrid_arg_session_linear"),
-    "hybrid_linear_plus_session_bayes": LinearSessionBayesPredictor,
+    "hybrid_linear_plus_session_bayes": partial(ShippedPredictor, "hybrid_linear_plus_session_bayes"),
     "hybrid_gbdt_with_text_oof": partial(ShippedPredictor, "hybrid_gbdt_with_text_oof"),
     "hybrid_pretrained_hashed_linear": PretrainedHashedLinearPredictor,
     "hybrid_online_hedge_ensemble": partial(ShippedPredictor, "hybrid_online_hedge_ensemble"),

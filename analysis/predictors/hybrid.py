@@ -1,36 +1,29 @@
-"""Lab-only hybrid predictors (Family F).
+"""Lab-only hybrid predictor: a hashed linear model that can start from pretrained weights.
 
-Implements a consistency-gated blend of a hashed linear prior with session
-history, and a fast hashed-linear pretrained transfer predictor. The shipped
-hybrid designs are scored through ``analysis.predictors.shipped``.
+The other hybrid designs are scored through ``analysis.predictors.shipped``.
 """
 
 from __future__ import annotations
 
 import math
 import re
-from collections import OrderedDict, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from analysis.predictors.argument import classify_output_cap, hash_feature, improved_category_key
 from analysis.predictors.base import BasePredictor
 from proxy.predictor import Estimate, Source, TurnContext
-from proxy.predictors.argument import HashedLinearArgPredictor
 from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob, extract_primary_raw_text
+from proxy.predictors.features import classify_output_cap, hash_idx, improved_category_key
 from proxy.predictors.models import softmax
 
 _WAIT_WINDOW = 512
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 
-__all__ = [
-    "LinearSessionBayesPredictor",
-    "PretrainedHashedLinearPredictor",
-]
+__all__ = ["PretrainedHashedLinearPredictor"]
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
@@ -194,158 +187,6 @@ def _extract_arg_and_asst_tokens(turn: TurnContext) -> list[str]:
     return tokens
 
 
-@dataclass
-class _SessionBayesState:
-    """Bounded per-session bin history and repetition agreement counters."""
-
-    history: deque[tuple[str | None, int]] = field(default_factory=lambda: deque(maxlen=64))
-    agree: float = 0.0
-    total: float = 0.0
-
-
-class LinearSessionBayesPredictor(BasePredictor):
-    """Consistency-gated Bayesian posterior over linear arg prior and session counts.
-
-    The 12-bin prior comes from the proxy ``HashedLinearArgPredictor``, used
-    only through ``predict_bin_probs`` and ``update_turn``. This class counts
-    the tool turns it has fed to the prior and stays on the default estimate
-    until the first one.
-
-    Args:
-        dim: Hash width for the ``HashedLinearArgPredictor`` prior.
-        lr: AdaGrad learning rate for the linear prior.
-        l2: L2 regularization for the linear prior.
-        decay: Recency decay per step within a session.
-        same_cat_boost: Weight multiplier for same-category predecessor turns.
-        max_sessions: Maximum number of active sessions tracked in LRU order.
-    """
-
-    name = "hybrid_linear_plus_session_bayes"
-    family = "hybrid"
-    supports_args = True
-
-    def __init__(
-        self,
-        dim: int = 2048,
-        lr: float = 0.2,
-        l2: float = 1e-4,
-        decay: float = 0.7,
-        same_cat_boost: float = 2.0,
-        max_sessions: int = 2048,
-    ) -> None:
-        self._linear = HashedLinearArgPredictor(min_history=0, dim=dim, lr=lr, l2=l2)
-        self._n_seen = 0
-        self.decay = decay
-        self.same_cat_boost = same_cat_boost
-        self.max_sessions = max_sessions
-
-        self._sessions: OrderedDict[str, _SessionBayesState] = OrderedDict()
-        self._repeat_agree = 0.0
-        self._repeat_total = 0.0
-        self._waits = _WaitTracker()
-
-    def _session_distribution(self, turn: TurnContext, state: _SessionBayesState) -> tuple[np.ndarray, float]:
-        """Compute the session distribution.
-
-        Args:
-            turn: Turn whose categories is read.
-            state: State whose history is read.
-
-        Returns:
-            The scaled value and the den.
-        """
-        current_cats = {c for c in turn.categories if c is not None}
-        counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
-        den = 0.0
-        weight = 1.0
-
-        for prev_cat, prev_bin in reversed(state.history):
-            mult = self.same_cat_boost if (prev_cat is not None and prev_cat in current_cats) else 1.0
-            eff_w = weight * mult
-            counts[prev_bin] += eff_w
-            den += eff_w
-            weight *= self.decay
-
-        return counts / den, den
-
-    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Blend 12-bin linear prior and consistency-gated session distribution.
-
-        Args:
-            turn: Pre-return features for the pending turn.
-            threshold_tokens: Inclusive append-length threshold.
-
-        Returns:
-            Non-mutating ``Estimate`` for ``turn``.
-        """
-        n_seen = self._n_seen
-        cats = [c for c in turn.categories if c is not None]
-        if n_seen == 0 or not cats:
-            return Estimate(0.0, (), "default", n_seen)
-
-        linear_probs = self._linear.predict_bin_probs(turn)
-        state = self._sessions.get(turn.session_id)
-        if state is None or not state.history:
-            p_long = cdf_tail_prob(linear_probs, threshold_tokens)
-            return Estimate(p_long, self._waits.waits_for(turn), "category", n_seen)
-
-        sess_probs, den = self._session_distribution(turn, state)
-        global_consistency = (self._repeat_agree + 1.0) / (self._repeat_total + 2.0)
-        if state.total > 0.0:
-            consistency = (state.agree + 4.0 * global_consistency) / (state.total + 4.0)
-        else:
-            consistency = global_consistency
-
-        consistency_scale = 0.3 + (2.5 - 0.3) * consistency
-        sess_weight = consistency_scale * min(den, 4.0)
-        prior_strength = 3.0
-        combined = (prior_strength * linear_probs + sess_weight * sess_probs) / (prior_strength + sess_weight)
-
-        p_long = cdf_tail_prob(combined, threshold_tokens)
-        return Estimate(p_long, self._waits.waits_for(turn), "category", n_seen)
-
-    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Update linear prior, repetition consistency statistics, and session buffer.
-
-        Args:
-            turn: Pre-return features for the completed turn.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Observed tool wait in seconds, or ``None``.
-        """
-        self._waits.record(turn, wait_s)
-        cats = [c for c in turn.categories if c is not None]
-        if not cats:
-            return
-
-        # The proxy predictor raises on invalid waits, so pass only a valid wait or None.
-        self._linear.update_turn(turn, append_tokens, _valid_wait(wait_s))
-        self._n_seen += 1
-        target_bin = bin_index(append_tokens)
-        cat = cats[0] if len(cats) == 1 else None
-        if self.max_sessions <= 0:
-            return
-
-        state = self._sessions.get(turn.session_id)
-        if state is None:
-            state = _SessionBayesState()
-            self._sessions[turn.session_id] = state
-        else:
-            if state.history:
-                _, prev_bin = state.history[-1]
-                # Index 7 corresponds to 1024 tokens in LENGTH_BINS.
-
-                agree = 1.0 if (target_bin >= 7) == (prev_bin >= 7) else 0.0
-                self._repeat_agree += agree
-                self._repeat_total += 1.0
-                state.agree += agree
-                state.total += 1.0
-            self._sessions.move_to_end(turn.session_id)
-
-        state.history.append((cat, target_bin))
-        while len(self._sessions) > self.max_sessions:
-            self._sessions.popitem(last=False)
-
-
 class PretrainedHashedLinearPredictor(BasePredictor):
     """Pretrainable hashed linear 12-bin model supporting zero-shot or online adaptation.
 
@@ -396,7 +237,7 @@ class PretrainedHashedLinearPredictor(BasePredictor):
         Returns:
             The indices.
         """
-        return [hash_feature(tok, self.dim) for tok in _extract_arg_and_asst_tokens(turn)]
+        return [hash_idx(tok, self.dim) for tok in _extract_arg_and_asst_tokens(turn)]
 
     def fit_pretrain(self, turns: Sequence[LabeledTurn], epochs: int = 2) -> None:
         """Pretrain hashed linear weights on an external turn corpus.

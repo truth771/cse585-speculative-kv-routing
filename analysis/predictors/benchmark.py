@@ -1,7 +1,7 @@
 """Parallel predictor benchmarking harness, metrics, plots, and report generator.
 
-Evaluates all 27 predictors (10 shipped designs via ``ShippedPredictor`` and
-17 lab-only designs) across downloaded public datasets and checked-in repo
+Evaluates all 27 predictors (20 proxy designs via ``ShippedPredictor`` and
+7 lab-only designs) across downloaded public datasets and checked-in repo
 traces using ``ProcessPoolExecutor``, then runs calibrated A100 cost-model
 replays on datasets with real tool wait durations.
 """

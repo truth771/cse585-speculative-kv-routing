@@ -39,6 +39,7 @@ _SED_RANGE = re.compile(r"\bsed\b[^\n|;]*-n\s*['\"]?(\d+)\s*,\s*(\d+)p")
 _REDIRECT_OUT = re.compile(r"(?:^|\s)(?:1?>|>>)\s*(?!&)\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 _SUBWORD_RE = re.compile(r"[a-z0-9]+")
+_WORD_RE = re.compile(r"[a-z0-9_]+")
 _WS_RE = re.compile(r"\s+")
 _INT_RE = re.compile(r"\d+")
 
@@ -155,7 +156,8 @@ def _command_string(call: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _first_tool_category(turn: TurnContext) -> str | None:
+def first_tool_category(turn: TurnContext) -> str | None:
+    """Return the first tool category of ``turn``, or ``None`` when no observation is a tool."""
     return next((cat for cat in turn.categories if cat is not None), None)
 
 
@@ -170,7 +172,7 @@ def improved_category_key(turn: TurnContext) -> str | None:
         other calls, the first tool category when there is no call, or ``None``.
     """
     if not turn.tool_calls:
-        return _first_tool_category(turn)
+        return first_tool_category(turn)
 
     call = turn.tool_calls[0]
     name = call.get("name") or (turn.categories[0] if turn.categories else None)
@@ -201,7 +203,7 @@ def category_key(turn: TurnContext) -> str | None:
         The key, or ``None`` when the turn has no tool category.
     """
     key = improved_category_key(turn)
-    return key if key is not None else _first_tool_category(turn)
+    return key if key is not None else first_tool_category(turn)
 
 
 def _bash_mode(exe: str, words: list[str], seg: str, cmd: str) -> str:
@@ -243,7 +245,7 @@ def subcommand_parts(turn: TurnContext) -> tuple[str | None, str | None]:
         when there is no call.
     """
     if not turn.tool_calls:
-        return _first_tool_category(turn), None
+        return first_tool_category(turn), None
 
     call = turn.tool_calls[0]
     name = str(call.get("name") or (turn.categories[0] if turn.categories else "tool"))
@@ -394,6 +396,26 @@ def command_tokens(turn: TurnContext, *, char4: bool = True, bigrams: bool = Fal
         tokens.extend(f"c4:{compact[idx : idx + 4]}" for idx in range(max(0, len(compact) - 3)))
 
     tokens.append(f"lenb:{int(math.log1p(_input_chars(turn)))}")
+    return tokens
+
+
+def assistant_text_tokens(turn: TurnContext) -> list[str]:
+    """Extract word, word-pair, and length tokens from the assistant text before the tool call.
+
+    Args:
+        turn: Pre-return turn context.
+
+    Returns:
+        Tokens prefixed ``u:``, ``b:`` and ``tlen:``, or an empty list without text.
+    """
+    text = (turn.assistant_text or "").strip().lower()[:500]
+    if not text:
+        return []
+
+    words = _WORD_RE.findall(text)[:80]
+    tokens = [f"u:{word}" for word in words]
+    tokens.extend(f"b:{words[idx]}_{words[idx + 1]}" for idx in range(len(words) - 1))
+    tokens.append(f"tlen:{int(math.log1p(len(text)))}")
     return tokens
 
 

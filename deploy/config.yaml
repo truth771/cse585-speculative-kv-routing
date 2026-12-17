@@ -68,7 +68,12 @@ cost:
   thresholds_file: analysis/model/thresholds.yaml
 
 predictor:
-  name: baseline_empirical             # baseline_empirical | session_markov | arg_subcommand_hierarchy | arg_hashed_linear | classic_knn_tfidf | classic_gbdt | nn_feature_mlp | hybrid_arg_session_linear | hybrid_gbdt_with_text_oof | hybrid_online_hedge_ensemble
+  # name is one of:
+  #   baseline_empirical | beta_shrinkage | ewma_recency | lognormal_dist | session_markov
+  #   arg_compound_key | arg_subcommand_hierarchy | arg_caps_heuristic | arg_hashed_linear | assistant_text_linear
+  #   nn_feature_mlp | classic_naive_bayes | classic_ridge_loglen | classic_gbdt | classic_random_forest | classic_knn_tfidf
+  #   hybrid_arg_session_linear | hybrid_linear_plus_session_bayes | hybrid_gbdt_with_text_oof | hybrid_online_hedge_ensemble
+  name: baseline_empirical
   min_history: 20
   default_p_long: 0.0
   history_file: null
