@@ -27,14 +27,14 @@ Each result that stays on decode adds to the missing context, so one routing cho
 
 Keeping a result on decode slows every other session on that GPU, and the cost grows with length (\cref{fig:motivation}, left).
 The mean token gap rises from 8.7\,ms with no result to 20.6, 28.3 and 41.9\,ms for results of 4k, 8k and 16k tokens.
-Offloading the 4k result spares those sessions, but its first token takes 969\,ms instead of 299\,ms, because prefill must first reread 16k tokens of missing context (\cref{fig:motivation}, right).
+Offloading the 4k result spares those sessions, but its first token takes 969\,ms instead of the 299\,ms it takes on decode, because prefill must first reread 16k tokens of missing context (\cref{fig:motivation}, right).
 
 \subsection{The Tool Wait Can Hide Part of the Prefill Cost}
 
 The prefill GPU can rebuild missing context while the tool runs.
 In the same sweep, rebuilding the 16k tokens before the result arrived cut the first token from 969 to 462\,ms, and a later sweep of three runs measured 378\,ms.
 Staging makes offloading cheaper but not free: 462\,ms still exceeds the 299\,ms on decode by 163\,ms.
-Offloading pays only if it spares other users more delay than it adds to this one.
+Offloading reduces total delay only if it spares other users more delay than it adds to this one.
 Therefore, staging can help only when four conditions hold together:
 the result is long, decode is busy enough to justify offloading, prefill is missing context, and the wait gives an idle prefill GPU time to rebuild it.
 \Cref{sec:rare} counts the tool calls that met all four.
