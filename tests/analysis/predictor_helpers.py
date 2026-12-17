@@ -6,7 +6,6 @@ import pytest
 
 from analysis import _predictor_traces, predictor_split
 from proxy.predictor import TurnContext
-from proxy.predictors.base import LabeledTurn
 from replayer import tokens
 from traces import schema
 
@@ -73,30 +72,3 @@ def make_turn(
         prefix_tokens=prefix_tokens,
         assistant_tokens=assistant_tokens,
     )
-
-
-def arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], TurnContext, TurnContext]:
-    # Share the same base category so predictors must rely on tool arguments.
-    turns: list[LabeledTurn] = []
-
-    for sess_idx in range(n_sessions):
-        for turn_idx in range(4):
-            command = f"cat src/mod_{turn_idx}.py | head -n 10"
-            short_turn = make_turn(f"short-{sess_idx}", turn_idx, "bash", "bash", command, 150 + turn_idx, 20)
-
-            long_turn = make_turn(
-                f"long-{sess_idx}",
-                turn_idx,
-                "bash",
-                "bash",
-                f"pytest tests/test_mod_{turn_idx}.py -vv --full-trace",
-                prefix_tokens=3200 + turn_idx,
-                assistant_tokens=110,
-            )
-
-            turns.append(LabeledTurn(short_turn, 28, 0.15))
-            turns.append(LabeledTurn(long_turn, 3200, 2.4))
-
-    test_short = make_turn("eval-short", 0, "bash", "bash", "cat src/mod_0.py | head -n 10", 160, 22)
-    test_long = make_turn("eval-long", 0, "bash", "bash", "pytest tests/test_mod_0.py -vv --full-trace", 3300, 115)
-    return turns, test_short, test_long

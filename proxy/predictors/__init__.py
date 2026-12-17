@@ -29,7 +29,12 @@ from proxy.predictors.hybrid import (
     LinearSessionBayesPredictor,
     OnlineHedgeEnsemblePredictor,
 )
-from proxy.predictors.neural import FeatureMlpPredictor
+from proxy.predictors.neural import (
+    CharCnnPredictor,
+    FeatureMlpPredictor,
+    SessionGruPredictor,
+    TextEmbedMlpPredictor,
+)
 from proxy.predictors.statistical import (
     BaselineEmpiricalPredictor,
     BetaShrinkagePredictor,
@@ -52,6 +57,9 @@ PREDICTORS: dict[str, type[ProxyPredictor]] = {
         HashedLinearArgPredictor,
         AssistantTextLinearPredictor,
         FeatureMlpPredictor,
+        TextEmbedMlpPredictor,
+        CharCnnPredictor,
+        SessionGruPredictor,
         NaiveBayesArgPredictor,
         RidgeLogLengthPredictor,
         GbdtResidualPredictor,
@@ -70,6 +78,7 @@ __all__ = [
     "AssistantTextLinearPredictor",
     "BaselineEmpiricalPredictor",
     "BetaShrinkagePredictor",
+    "CharCnnPredictor",
     "CompoundKeyPredictor",
     "EwmaRecencyPredictor",
     "FeatureMlpPredictor",
@@ -87,8 +96,10 @@ __all__ = [
     "ProxyPredictor",
     "RandomForestBinsPredictor",
     "RidgeLogLengthPredictor",
+    "SessionGruPredictor",
     "SessionMarkovPredictor",
     "SubcommandHierarchyPredictor",
+    "TextEmbedMlpPredictor",
     "build_predictor",
     "make_predictor",
 ]

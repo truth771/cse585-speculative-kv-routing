@@ -1,9 +1,11 @@
 """Parallel predictor benchmarking harness, metrics, plots, and report generator.
 
-Evaluates all 27 predictors (20 proxy designs via ``ShippedPredictor`` and
-7 lab-only designs) across downloaded public datasets and checked-in repo
-traces using ``ProcessPoolExecutor``, then runs calibrated A100 cost-model
-replays on datasets with real tool wait durations.
+Scores every design in ``proxy.predictors.PREDICTORS`` across downloaded public
+datasets and checked-in repo traces using ``ProcessPoolExecutor``, then runs
+calibrated A100 cost-model replays on datasets with real tool wait durations.
+The regimes are ``in_domain`` (trained on the benchmark's training split),
+``cold_start`` (untrained), and the two pretrained regimes of ``PRETRAINED_SOURCES``,
+where a design starts from a checkpoint trained on other corpora.
 """
 
 from __future__ import annotations
@@ -24,9 +26,7 @@ from typing import Any
 import matplotlib
 import numpy as np
 
-from analysis.predictors import PREDICTOR_REGISTRY
 from analysis.predictors.base import (
-    BasePredictor,
     SessionRecord,
     command_signature,
     split_sessions,
@@ -37,14 +37,10 @@ from analysis.predictors.datasets import (
     load_all_eval_benchmarks,
     load_pretrain_corpora,
 )
-from analysis.predictors.hybrid import PretrainedHashedLinearPredictor
-from analysis.predictors.pretrain import (
-    PretrainedMultiCorpusMlpPredictor,
-    PretrainedTextNnPredictor,
-    PretrainedTraceLabPriorPredictor,
-)
 from proxy.cost import CostModel
-from proxy.predictors.base import LabeledTurn
+from proxy.predictors import PREDICTORS, make_predictor
+from proxy.predictors.base import LabeledTurn, ProxyPredictor
+from proxy.predictors.models import evenly_sampled
 
 matplotlib.use("Agg")
 
@@ -314,140 +310,100 @@ def compute_binary_metrics(
     }
 
 
-def _lodo_group(benchmark: str) -> str:
-    """Compute the lodo group.
+PRETRAINED_REGIMES = ("pretrained_zero_shot", "pretrained_online")
+_LODO_GROUPS = ("tracelab", "swesmith", "openhands", "taubench", "repo")
 
-    Args:
-        benchmark: Benchmark whose startswith is read.
 
-    Returns:
-        The lodo group.
+@dataclass(frozen=True)
+class PretrainedSource:
+    """Pair a library design with the corpus it is trained on for the pretrained regimes.
+
+    The pretrained regimes score ``design`` from a checkpoint trained on turns of another
+    corpus. ``pretrained_zero_shot`` freezes it and ``pretrained_online`` keeps adapting.
+
+    Attributes:
+        design: Name in ``proxy.predictors.PREDICTORS``.
+        corpus: Pretraining corpus name, or ``None`` to train leave-one-dataset-out on every
+            corpus outside the scored benchmark's ``_lodo_group``.
+        max_turns: Turns kept from each corpus, spread evenly, or ``None`` to keep all.
     """
+
+    design: str
+    corpus: str | None
+    max_turns: int | None
+
+
+PRETRAINED_SOURCES = (
+    PretrainedSource("arg_subcommand_hierarchy", "tracelab", None),
+    PretrainedSource("nn_text_embed_mlp", "swesmith", 24_000),
+    PretrainedSource("nn_feature_mlp", None, 9000),
+    PretrainedSource("arg_hashed_linear", None, 9000),
+)
+_PRETRAINED_BY_DESIGN = {source.design: source for source in PRETRAINED_SOURCES}
+
+
+def _lodo_group(benchmark: str) -> str:
+    """Return the dataset group of ``benchmark``, which leave-one-dataset-out training excludes."""
     if benchmark.startswith("tracelab"):
         return "tracelab"
-
     if benchmark.startswith("swesmith"):
         return "swesmith"
-
-    if benchmark == "openhands":
-        return "openhands"
-
-    if benchmark == "taubench":
-        return "taubench"
-
+    if benchmark in ("openhands", "taubench"):
+        return benchmark
     return "repo"
 
 
-def _subsample_turns(turns: list[LabeledTurn], cap: int) -> list[LabeledTurn]:
-    """Compute the subsample turns.
-
-    Args:
-        turns: Turns used by this function.
-        cap: Cap as a number.
-
-    Returns:
-        The turns.
-    """
-    if len(turns) <= cap:
-        return turns
-
-    step = len(turns) / float(cap)
-
-    return [turns[int(i * step)] for i in range(cap)]
+def _artifact_key(source: PretrainedSource, group: str) -> str:
+    return f"{source.design}_{source.corpus or f'lodo_{group}'}"
 
 
-def _cache_lodo_predictors(
-    pretrain_dir: Path, corpora: dict[str, list[SessionRecord]], artifacts: dict[str, str]
-) -> None:
-    """Fit leave-one-dataset-out checkpoints that are not already on disk.
+def _pretraining_turns(
+    source: PretrainedSource, group: str, corpora: dict[str, list[SessionRecord]]
+) -> list[LabeledTurn]:
+    """Pool the capped turns of the corpora ``source`` trains on for a benchmark group."""
+    names = [source.corpus] if source.corpus else sorted(name for name in corpora if name != group)
 
-    Args:
-        pretrain_dir: Directory that stores the cached checkpoints.
-        corpora: Pretraining sessions keyed by dataset name.
-        artifacts: Paths recorded for checkpoints that exist after this call.
-    """
-    for target_group in ("tracelab", "swesmith", "openhands", "taubench", "repo"):
-        lodo_path = pretrain_dir / f"lodo_{target_group}.npz"
-
-        lodo_lin_path = pretrain_dir / f"lodo_lin_{target_group}.npz"
-
-        if not lodo_path.exists() or not lodo_lin_path.exists():
-            pooled: list[LabeledTurn] = []
-
-            for name, sess_list in sorted(corpora.items()):
-                if name == target_group:
-                    continue
-
-                turns = [t for s in sess_list for t in s.turns]
-
-                pooled.extend(_subsample_turns(turns, 9000))
-
-            if pooled and not lodo_path.exists():
-                lodo_pred = PretrainedMultiCorpusMlpPredictor()
-
-                lodo_pred.fit_pretrain(pooled)
-
-                lodo_pred.save(lodo_path)
-
-            if pooled and not lodo_lin_path.exists():
-                lodo_lin = PretrainedHashedLinearPredictor()
-
-                lodo_lin.fit_pretrain(pooled)
-
-                lodo_lin.save(lodo_lin_path)
-
-        if lodo_path.exists():
-            artifacts[f"lodo_{target_group}"] = str(lodo_path)
-
-        if lodo_lin_path.exists():
-            artifacts[f"lodo_lin_{target_group}"] = str(lodo_lin_path)
+    pooled: list[LabeledTurn] = []
+    for name in names:
+        turns = [t for s in corpora.get(name, ()) for t in s.turns]
+        pooled.extend(turns if source.max_turns is None else evenly_sampled(turns, source.max_turns))
+    return pooled
 
 
 def prepare_pretrain_artifacts(pretrain_dir: Path, corpora: dict[str, list[SessionRecord]]) -> dict[str, str]:
-    """Train and cache Family D pretraining checkpoints into ``pretrain_dir``.
+    """Train and cache one checkpoint for each pretrained source and benchmark group.
+
+    A checkpoint that already exists in ``pretrain_dir`` is reused. A source with a
+    fixed corpus has one checkpoint. A leave-one-dataset-out source has one per group.
 
     Args:
-        pretrain_dir: Pretrain directory whose mkdir is read.
-        corpora: Corpora passed to cache lodo predictors.
+        pretrain_dir: Directory that stores the checkpoints. It is created if absent.
+        corpora: Pretraining sessions keyed by corpus name.
 
     Returns:
-        The artifacts.
+        Checkpoint paths keyed by ``_artifact_key``, for the checkpoints that exist.
     """
     pretrain_dir.mkdir(parents=True, exist_ok=True)
 
     artifacts: dict[str, str] = {}
+    for source in PRETRAINED_SOURCES:
+        for group in (source.corpus,) if source.corpus else _LODO_GROUPS:
+            key = _artifact_key(source, group)
+            path = pretrain_dir / f"{key}.npz"
 
-    if "tracelab" in corpora:
-        tl_path = pretrain_dir / "tracelab_prior.json"
+            if not path.exists() and (turns := _pretraining_turns(source, group, corpora)):
+                predictor = make_predictor(source.design)
+                predictor.fit_offline(turns)
+                predictor.save_checkpoint(path)
 
-        if not tl_path.exists():
-            tl_turns = [t for s in corpora["tracelab"] for t in s.turns]
-
-            tl_pred = PretrainedTraceLabPriorPredictor()
-
-            tl_pred.fit_pretrain(tl_turns)
-
-            tl_pred.save(tl_path)
-
-        artifacts["tracelab_prior"] = str(tl_path)
-
-    if "swesmith" in corpora:
-        swe_path = pretrain_dir / "swesmith_text_nn.npz"
-
-        if not swe_path.exists():
-            swe_turns = [t for s in corpora["swesmith"] for t in s.turns]
-
-            swe_pred = PretrainedTextNnPredictor()
-
-            swe_pred.fit_pretrain(_subsample_turns(swe_turns, 24_000))
-
-            swe_pred.save(swe_path)
-
-        artifacts["swesmith_text_nn"] = str(swe_path)
-
-    _cache_lodo_predictors(pretrain_dir, corpora, artifacts)
-
+            if path.exists():
+                artifacts[key] = str(path)
     return artifacts
+
+
+def _pretrained_artifact(source: PretrainedSource, benchmark: str, artifacts: dict[str, str]) -> str | None:
+    """Return the checkpoint path ``source`` uses to score ``benchmark``, if it was trained."""
+    return artifacts.get(_artifact_key(source, source.corpus or _lodo_group(benchmark)))
 
 
 def _build_predictor_for_task(
@@ -455,61 +411,39 @@ def _build_predictor_for_task(
     benchmark: str,
     regime: str,
     artifacts: dict[str, str],
-) -> BasePredictor:
-    """Build the predictor for task.
+) -> ProxyPredictor:
+    """Build a library design, loading its pretrained checkpoint in the pretrained regimes.
 
     Args:
-        predictor_name: Predictor name text.
-        benchmark: Benchmark passed to lodo group.
-        regime: Regime text.
-        artifacts: Artifacts used by this function.
+        predictor_name: Name in ``PREDICTORS``.
+        benchmark: Benchmark being scored. It selects the leave-one-dataset-out checkpoint.
+        regime: ``in_domain``, ``cold_start`` or one of ``PRETRAINED_REGIMES``.
+        artifacts: Checkpoint paths from ``prepare_pretrain_artifacts``.
 
     Returns:
-        The built predictor for task.
+        An untrained predictor, or one restored from its checkpoint and frozen unless
+        ``regime`` is ``pretrained_online``.
+
+    Raises:
+        ValueError: If ``predictor_name`` is not a design.
+        KeyError: In a pretrained regime, if ``predictor_name`` has no pretrained source or checkpoint.
     """
-    online_adapt = regime == "pretrained_online"
+    predictor = make_predictor(predictor_name)
+    if regime in PRETRAINED_REGIMES:
+        path = _pretrained_artifact(_PRETRAINED_BY_DESIGN[predictor_name], benchmark, artifacts)
+        if path is None:
+            raise KeyError(f"no pretrained checkpoint of {predictor_name} for {benchmark}")
+        predictor.load_checkpoint(path, online_adapt=regime == "pretrained_online")
+    return predictor
 
-    if predictor_name == "pretrain_tracelab_prior":
-        path = Path(artifacts["tracelab_prior"])
 
-        return PretrainedTraceLabPriorPredictor.load(path, online_adapt=online_adapt)
-
-    if predictor_name == "pretrain_swesmith_text_nn":
-        pred = PretrainedTextNnPredictor(online_adapt=online_adapt)
-
-        pred.load(Path(artifacts["swesmith_text_nn"]))
-
-        pred.reset_to_pretrained(online_adapt=online_adapt)
-
-        return pred
-
-    if predictor_name == "pretrain_lodo_feature_mlp":
-        pred = PretrainedMultiCorpusMlpPredictor(online_adapt=online_adapt)
-
-        group = _lodo_group(benchmark)
-
-        pred.load(Path(artifacts[f"lodo_{group}"]))
-
-        pred.reset_to_pretrained(online_adapt=online_adapt)
-
-        return pred
-
-    if predictor_name == "hybrid_pretrained_hashed_linear":
-        pred = PretrainedHashedLinearPredictor(online_adapt=online_adapt)
-
-        group = _lodo_group(benchmark)
-
-        pred.load(Path(artifacts[f"lodo_lin_{group}"]))
-
-        pred.reset_to_pretrained(online_adapt=online_adapt)
-
-        return pred
-
-    return PREDICTOR_REGISTRY[predictor_name]()
+def _row_family(family: str, regime: str) -> str:
+    """Return the family reported for a row. Rows of the pretrained regimes form the family ``pretrain``."""
+    return "pretrain" if regime in PRETRAINED_REGIMES else family
 
 
 def _metric_rows(
-    estimator: BasePredictor,
+    estimator: ProxyPredictor,
     benchmark: str,
     regime: str,
     points: Sequence[OperatingPoint],
@@ -568,7 +502,7 @@ def _metric_rows(
 
         row = {
             "predictor": estimator.name,
-            "family": estimator.family,
+            "family": _row_family(estimator.family, regime),
             "benchmark": benchmark,
             "regime": regime,
             "b": pt.b,
@@ -687,7 +621,7 @@ def evaluate_predictor_on_benchmark(
                 for idx, cutoff in enumerate(unique_cutoffs):
                     t0 = time.perf_counter_ns()
 
-                    est = estimator.predict(turn.features, cutoff)
+                    est = estimator.predict_turn(turn.features, cutoff)
 
                     t1 = time.perf_counter_ns()
 
@@ -714,7 +648,7 @@ def evaluate_predictor_on_benchmark(
 
                         wait_prob_by_ts[ts].append(prob_ok)
 
-            estimator.update(turn.features, turn.append_tokens, turn.wait_s)
+            estimator.update_turn(turn.features, turn.append_tokens, turn.wait_s)
 
     p50_us = float(np.percentile(infer_ns, 50) / 1000.0) if infer_ns else 0.0
 
@@ -819,7 +753,7 @@ def _run_cost_task(task: tuple[str, str, str, int, bool]) -> dict[str, Any]:
 
         row["predictor"] = predictor_name
 
-        row["family"] = PREDICTOR_REGISTRY[predictor_name]().family
+        row["family"] = _row_family(PREDICTORS[predictor_name].family, regime)
 
         row["regime"] = regime
 
@@ -983,7 +917,11 @@ def _plot_cost_savings(cost_rows: list[dict[str, Any]], fig_dir: Path) -> None:
             match = [
                 r
                 for r in cost_rows
-                if r["benchmark"] == bm and r["b"] == 16 and not r["inline_handles"] and r["predictor"] == pname
+                if r["benchmark"] == bm
+                and r["b"] == 16
+                and not r["inline_handles"]
+                and r["predictor"] == pname
+                and r["regime"] != "pretrained_online"
             ]
 
             savings.append(100.0 * (ref - match[0]["cost_s"]) / ref if match else 0.0)
@@ -1007,6 +945,21 @@ def _plot_cost_savings(cost_rows: list[dict[str, Any]], fig_dir: Path) -> None:
     fig.savefig(fig_dir / "cost_replay_b16.png", dpi=160)
 
     plt.close(fig)
+
+
+_COLD_START_PLOT_DESIGNS = (
+    "baseline_empirical",
+    "beta_shrinkage",
+    "arg_caps_heuristic",
+    "arg_hashed_linear",
+    "hybrid_arg_session_linear",
+    "hybrid_online_hedge_ensemble",
+)
+
+
+def _policy_label(row: dict[str, Any]) -> str:
+    """Name the design of a row, marking the pretrained regime so it is not mixed with the in-domain one."""
+    return f"{row['predictor']} (pretrained)" if row["regime"] == "pretrained_online" else row["predictor"]
 
 
 def _plot_figures(
@@ -1041,13 +994,13 @@ def _plot_figures(
         if r["b"] == 8
         and r["mode"] == "pull"
         and r["benchmark"] in primary_bms
-        and ((r["family"] != "pretrain" and r["regime"] == "in_domain") or r["regime"] == "pretrained_online")
+        and r["regime"] in ("in_domain", "pretrained_online")
     ]
 
     by_pred: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for r in sub:
-        by_pred[r["predictor"]].append(r)
+        by_pred[_policy_label(r)].append(r)
 
     if by_pred:
         _plot_accuracy_figures(by_pred, family_colors, fig_dir)
@@ -1057,37 +1010,10 @@ def _plot_figures(
 
     cs_rows = [r for r in metrics_rows if r["b"] == 8 and r["mode"] == "pull" and r["benchmark"] in cs_bms]
 
-    targets = [
-        ("baseline_empirical (cold)", "baseline_empirical", "cold_start"),
-        ("beta_shrinkage (cold)", "beta_shrinkage", "cold_start"),
-        ("arg_caps_heuristic (cold)", "arg_caps_heuristic", "cold_start"),
-        ("arg_hashed_linear (cold)", "arg_hashed_linear", "cold_start"),
-        ("hybrid_arg_session_linear (cold)", "hybrid_arg_session_linear", "cold_start"),
-    ]
-
-    targets.extend(
-        [
-            ("hybrid_online_hedge_ensemble (cold)", "hybrid_online_hedge_ensemble", "cold_start"),
-            ("pretrain_tracelab_prior (0-shot)", "pretrain_tracelab_prior", "pretrained_zero_shot"),
-            ("pretrain_tracelab_prior (+online)", "pretrain_tracelab_prior", "pretrained_online"),
-            ("pretrain_swesmith_text_nn (0-shot)", "pretrain_swesmith_text_nn", "pretrained_zero_shot"),
-        ]
-    )
-
-    targets.extend(
-        [
-            ("pretrain_swesmith_text_nn (+online)", "pretrain_swesmith_text_nn", "pretrained_online"),
-            ("pretrain_lodo_feature_mlp (0-shot)", "pretrain_lodo_feature_mlp", "pretrained_zero_shot"),
-            ("pretrain_lodo_feature_mlp (+online)", "pretrain_lodo_feature_mlp", "pretrained_online"),
-        ]
-    )
-
-    targets.extend(
-        [
-            ("hybrid_pretrained_hashed_linear (0-shot)", "hybrid_pretrained_hashed_linear", "pretrained_zero_shot"),
-            ("hybrid_pretrained_hashed_linear (+online)", "hybrid_pretrained_hashed_linear", "pretrained_online"),
-        ]
-    )
+    targets = [(f"{name} (cold)", name, "cold_start") for name in _COLD_START_PLOT_DESIGNS]
+    for source in PRETRAINED_SOURCES:
+        targets.append((f"{source.design} (0-shot)", source.design, "pretrained_zero_shot"))
+        targets.append((f"{source.design} (+online)", source.design, "pretrained_online"))
 
     labels, vals = [], []
 
@@ -1149,13 +1075,13 @@ def _write_summary_and_report(
         if r["b"] == 8
         and r["mode"] == "pull"
         and r["benchmark"] in primary_bms
-        and ((r["family"] != "pretrain" and r["regime"] == "in_domain") or r["regime"] == "pretrained_online")
+        and r["regime"] in ("in_domain", "pretrained_online")
     ]
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for r in focus:
-        grouped[r["predictor"]].append(r)
+        grouped[_policy_label(r)].append(r)
 
     leaderboard: list[dict[str, Any]] = []
 
@@ -1259,12 +1185,7 @@ _COST_PREDICTORS = (
     "arg_hashed_linear",
     "nn_feature_mlp",
     "nn_text_embed_mlp",
-)
-
-_COST_PREDICTORS += (
     "nn_session_gru",
-    "pretrain_tracelab_prior",
-    "pretrain_lodo_feature_mlp",
     "classic_naive_bayes",
     "classic_ridge_loglen",
     "classic_gbdt",
@@ -1273,7 +1194,6 @@ _COST_PREDICTORS += (
     "hybrid_arg_session_linear",
     "hybrid_linear_plus_session_bayes",
     "hybrid_gbdt_with_text_oof",
-    "hybrid_pretrained_hashed_linear",
     "hybrid_online_hedge_ensemble",
 )
 
@@ -1285,55 +1205,26 @@ def _evaluation_tasks(
 
     Args:
         splits: Train and eval sessions keyed by benchmark.
-        artifacts: Pretraining checkpoint paths keyed by artifact name.
+        artifacts: Pretraining checkpoint paths from ``prepare_pretrain_artifacts``.
 
     Returns:
-        Tasks as predictor name, benchmark, and regime.
+        Tasks as predictor name, benchmark, and regime. Each pretrained source adds both
+        pretrained regimes for the benchmarks it has a checkpoint for.
     """
     eval_tasks: list[tuple[str, str, str]] = []
 
     for bm in sorted(splits):
-        has_train = bool(splits[bm]["train"])
-
-        for pname, factory in PREDICTOR_REGISTRY.items():
-            family = factory().family
-
-            if family == "pretrain":
-                _append_pretrained_task(eval_tasks, pname, bm, artifacts)
-            elif has_train:
+        for pname in PREDICTORS:
+            if splits[bm]["train"]:
                 eval_tasks.append((pname, bm, "in_domain"))
-
-            if family != "pretrain" and pname in _COLD_START_PREDICTORS:
+            if pname in _COLD_START_PREDICTORS:
                 eval_tasks.append((pname, bm, "cold_start"))
 
+        for source in PRETRAINED_SOURCES:
+            if _pretrained_artifact(source, bm, artifacts):
+                eval_tasks.extend((source.design, bm, regime) for regime in PRETRAINED_REGIMES)
+
     return eval_tasks
-
-
-def _append_pretrained_task(tasks: list[tuple[str, str, str]], pname: str, bm: str, artifacts: dict[str, str]) -> None:
-    """Append the zero-shot and online tasks when this predictor's checkpoint exists.
-
-    Args:
-        tasks: Task list to extend.
-        pname: Predictor name.
-        bm: Benchmark name.
-        artifacts: Pretraining checkpoint paths keyed by artifact name.
-    """
-    if pname == "pretrain_tracelab_prior" and "tracelab_prior" in artifacts:
-        tasks.append((pname, bm, "pretrained_zero_shot"))
-
-        tasks.append((pname, bm, "pretrained_online"))
-    elif pname == "pretrain_swesmith_text_nn" and "swesmith_text_nn" in artifacts:
-        tasks.append((pname, bm, "pretrained_zero_shot"))
-
-        tasks.append((pname, bm, "pretrained_online"))
-    elif pname == "pretrain_lodo_feature_mlp" and f"lodo_{_lodo_group(bm)}" in artifacts:
-        tasks.append((pname, bm, "pretrained_zero_shot"))
-
-        tasks.append((pname, bm, "pretrained_online"))
-    elif pname == "hybrid_pretrained_hashed_linear" and f"lodo_lin_{_lodo_group(bm)}" in artifacts:
-        tasks.append((pname, bm, "pretrained_zero_shot"))
-
-        tasks.append((pname, bm, "pretrained_online"))
 
 
 def _cost_replay_tasks(
@@ -1343,59 +1234,35 @@ def _cost_replay_tasks(
 
     Args:
         splits: Train and eval sessions keyed by benchmark.
-        artifacts: Pretraining checkpoint paths keyed by artifact name.
+        artifacts: Pretraining checkpoint paths from ``prepare_pretrain_artifacts``.
 
     Returns:
-        Tasks as predictor, benchmark, regime, batch size, and inline-handle flag.
+        Tasks as predictor, benchmark, regime, batch size, and inline-handle flag. The
+        reference policies and designs of ``_COST_PREDICTORS`` run in-domain, or cold when
+        the benchmark has no training split. Each pretrained source runs ``pretrained_online``.
     """
     cost_tasks: list[tuple[str, str, str, int, bool]] = []
 
     wait_bms = [bm for bm, group in splits.items() if group["eval"] and group["eval"][0].has_real_waits]
 
     for bm in wait_bms:
-        has_train = bool(splits[bm]["train"])
+        regimes = [(pname, _cost_regime(pname, bool(splits[bm]["train"]))) for pname in _COST_PREDICTORS]
+        regimes.extend(
+            (source.design, "pretrained_online")
+            for source in PRETRAINED_SOURCES
+            if _pretrained_artifact(source, bm, artifacts)
+        )
 
         handle_opts = (False, True) if bm.startswith("repo-") else (False,)
-
         for batch, inline_handles in ((b, ih) for b in (4, 16) for ih in handle_opts):
-            for pname in _COST_PREDICTORS:
-                regime = _cost_regime(pname, bm, has_train, artifacts)
-
-                if regime is not None:
-                    cost_tasks.append((pname, bm, regime, batch, inline_handles))
+            cost_tasks.extend((pname, bm, regime, batch, inline_handles) for pname, regime in regimes)
 
     return cost_tasks
 
 
-def _cost_regime(pname: str, bm: str, has_train: bool, artifacts: dict[str, str]) -> str | None:
-    """Return the cost-replay regime, or None when its checkpoint is missing.
-
-    Args:
-        pname: Predictor or reference policy name.
-        bm: Benchmark name.
-        has_train: Whether the benchmark has a training split.
-        artifacts: Pretraining checkpoint paths keyed by artifact name.
-
-    Returns:
-        Regime name, or None when this predictor should be skipped.
-    """
+def _cost_regime(pname: str, has_train: bool) -> str:
     if pname in ("reactive", "stage_always", "oracle"):
         return "reference"
-
-    if pname == "hybrid_pretrained_hashed_linear":
-        if f"lodo_lin_{_lodo_group(bm)}" in artifacts:
-            return "pretrained_online"
-
-        return None
-
-    if pname.startswith("pretrain_"):
-        key = "tracelab_prior" if pname == "pretrain_tracelab_prior" else f"lodo_{_lodo_group(bm)}"
-
-        if key in artifacts:
-            return "pretrained_online"
-
-        return None
-
     return "in_domain" if has_train else "cold_start"
 
 

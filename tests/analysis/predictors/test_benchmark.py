@@ -8,15 +8,16 @@ from typing import Any
 
 import pytest
 
+import proxy.predictors
 from analysis.model import gap
 from analysis.model.tracelab import ReplayWindow, ToolResume
 from analysis.predictor_split import is_training_session
-from analysis.predictors import ShippedPredictor
 from analysis.predictors import benchmark as benchmark_mod
-from analysis.predictors.base import BasePredictor, SessionRecord
+from analysis.predictors.base import SessionRecord
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
 from proxy.predictor import Estimate, TurnContext
-from proxy.predictors.base import LabeledTurn
+from proxy.predictors import make_predictor
+from proxy.predictors.base import LabeledTurn, ProxyPredictor
 
 
 def _make_turn(
@@ -209,20 +210,22 @@ def test_compute_binary_metrics_exact_values_and_waits() -> None:
 def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.MonkeyPatch) -> None:
     call_logs: list[list[tuple[str, str, int, float | int]]] = []
 
-    class _SpyPredictor(BasePredictor):
+    class _SpyPredictor(ProxyPredictor):
         name = "test_spy"
         family = "statistical"
 
-        def __init__(self) -> None:
+        def __init__(self, min_history: int = 20, default_p_long: float = 0.0, *, online_adapt: bool = True) -> None:
+            super().__init__(min_history, default_p_long, online_adapt=online_adapt)
             self.events: list[tuple[str, str, int, float | int]] = []
             self.updated: list[tuple[str, int, int]] = []
             call_logs.append(self.events)
 
         def fit_offline(self, turns: Any) -> None:
             self.events.append(("fit_offline", "batch", len(turns), 0))
-            super().fit_offline(turns)
+            for turn in turns:
+                self.update_turn(turn.features, turn.append_tokens, turn.wait_s)
 
-        def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+        def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
             self.events.append(("predict", turn.session_id, turn.turn_idx, threshold_tokens))
             # Verify no current or future evaluation turns exist in updated history.
             for seen_sid, seen_idx, _ in self.updated:
@@ -231,11 +234,26 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
             p_long = 0.9 if seen_long > 0 else 0.1
             return Estimate(p_long, (1.0,), "global", len(self.updated))
 
-        def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
             self.events.append(("update", turn.session_id, turn.turn_idx, append_tokens))
             self.updated.append((turn.session_id, turn.turn_idx, append_tokens))
 
-    monkeypatch.setitem(benchmark_mod.PREDICTOR_REGISTRY, "test_spy", _SpyPredictor)
+        def _reset(self) -> None:
+            raise NotImplementedError
+
+        def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
+            raise NotImplementedError
+
+        def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+            raise NotImplementedError
+
+        def _state(self) -> dict[str, Any]:
+            raise NotImplementedError
+
+        def _load_state(self, state: Any) -> None:
+            raise NotImplementedError
+
+    monkeypatch.setitem(proxy.predictors.PREDICTORS, "test_spy", _SpyPredictor)
 
     train_sessions = [
         SessionRecord(
@@ -380,7 +398,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
         waste,
         16,
         "predictor",
-        predictor_factory=partial(ShippedPredictor, "ewma_recency"),
+        predictor_factory=partial(make_predictor, "ewma_recency"),
         train_turns=train_turns,
     )
 
@@ -390,7 +408,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
         waste,
         16,
         "predictor",
-        predictor_factory=partial(ShippedPredictor, "beta_shrinkage"),
+        predictor_factory=partial(make_predictor, "beta_shrinkage"),
         train_turns=train_turns,
     )
 

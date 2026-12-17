@@ -14,7 +14,7 @@ The result is negative. Staging with a perfect predictor cut time to first token
 | `sim/` | Vidur-based simulator that runs the proxy logic without GPUs. [sim/README.md](sim/README.md) |
 | `analysis/` | Per-run metrics and paired comparison (`compare`), plus the cost-model and predictor labs |
 | `analysis/model/` | Spec-based cost model, routing-table generation and calibration. [analysis/model/README.md](analysis/model/README.md) |
-| `analysis/predictors/` | Offline predictor lab that benchmarks 27 designs on public agent traces: the 20 proxy predictors plus 7 lab-only designs |
+| `analysis/predictors/` | Offline scorer and dataset loaders that benchmark the 23 proxy predictor designs on public agent traces, in the in-domain, cold-start and pretrained regimes |
 | `bench/micro/` | Microbenchmark sweeps that feed the cost-model calibration |
 | `bench/reactive_oracle.sh` | Runs one `reactive`, `oracle` or `upstream_offload` trial on the Copilot trace |
 | `deploy/` | Configuration, environment overlays, worker launch, run isolation and provenance |

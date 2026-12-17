@@ -1,20 +1,15 @@
-"""Shared interface, session container, and helpers for lab predictor designs.
-
-Each predictor consumes an immutable ``proxy.predictor.TurnContext``, returns a standard
-``proxy.predictor.Estimate``, and learns only after its prediction is scored.
-"""
+"""Session container, JSONL I/O, and helpers for scoring predictors offline."""
 
 from __future__ import annotations
 
 import json
-from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from analysis.predictor_split import is_training_session
-from proxy.predictor import Estimate, TurnContext
+from proxy.predictor import TurnContext
 from proxy.predictors.base import LabeledTurn
 
 
@@ -37,55 +32,6 @@ class SessionRecord:
     final_tokens: int
     has_real_waits: bool
     turns: tuple[LabeledTurn, ...]
-
-
-class BasePredictor(ABC):
-    """Define the uniform online and offline prediction contract.
-
-    Attributes:
-        name: Short identifier for reports and registry lookup.
-        family: Predictor family such as ``statistical`` or ``neural``.
-        supports_args: Whether the predictor inspects tool arguments.
-        supports_assistant_text: Whether the predictor inspects assistant text.
-    """
-
-    name: str = "base"
-    family: str = "base"
-    supports_args: bool = False
-    supports_assistant_text: bool = False
-
-    def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Train on an offline sequence of labeled turns.
-
-        The default implementation replays turns sequentially through ``update``.
-
-        Args:
-            turns: Training turns in session and turn order.
-        """
-        for turn in turns:
-            self.update(turn.features, turn.append_tokens, turn.wait_s)
-
-    @abstractmethod
-    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Estimate long-append probability and waits without mutating state.
-
-        Args:
-            turn: Pre-return features for the pending turn.
-            threshold_tokens: Inclusive append-length threshold ``L*_0(b)``.
-
-        Returns:
-            An ``Estimate`` compatible with the proxy cost model.
-        """
-
-    @abstractmethod
-    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Record the observed outcome of a turn after prediction.
-
-        Args:
-            turn: Pre-return features for the completed turn.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Observed tool wait in seconds, or ``None`` if unrecorded.
-        """
 
 
 def split_sessions(

@@ -23,6 +23,12 @@ from proxy.predictors.models import LruCache
 
 DENSE_FEATURE_DIM = 48
 NUM_TRACKER_FEATURES = 54
+TEXT_VOCAB = 4096
+TEXT_MAX_LEN = 48
+CHAR_VOCAB = 96
+CHAR_MAX_LEN = 128
+SESSION_TOOL_BUCKETS = 64
+SESSION_NUM_DIM = 6
 
 _BASH_TOOL_NAMES = frozenset({"shell", "bash", "Bash", "execute_bash", "exec_command"})
 _SETUP_COMMANDS = frozenset(
@@ -476,6 +482,78 @@ def extract_dense_features(turn: TurnContext) -> np.ndarray:
     vec[46] = float(len(turn.tool_calls)) / 4.0
     vec[47] = float(bool(raw))
     return vec
+
+
+def text_token_ids(turn: TurnContext) -> np.ndarray:
+    """Hash tool names, argument words, flags and character 4-grams into fixed-length embedding ids.
+
+    Args:
+        turn: Pre-return turn context.
+
+    Returns:
+        Int64 array of shape ``(TEXT_MAX_LEN,)`` with ids in ``1..TEXT_VOCAB - 1``. Zero pads.
+    """
+    tokens = [f"c:{cat}" for cat in turn.categories if cat is not None]
+
+    raw = extract_primary_raw_text(turn).lower()[:240]
+    for word in _TOKEN_RE.findall(raw):
+        tokens.append(f"w:{word}")
+        if word.startswith("-"):
+            tokens.append(f"f:{word}")
+
+    compact = _WS_RE.sub(" ", raw)[:100]
+    tokens.extend(f"g:{compact[idx : idx + 4]}" for idx in range(max(0, len(compact) - 3)))
+
+    ids = np.zeros(TEXT_MAX_LEN, dtype=np.int64)
+    for pos, token in enumerate(tokens[:TEXT_MAX_LEN]):
+        ids[pos] = 1 + hash_idx(token, TEXT_VOCAB - 1)
+    return ids
+
+
+def char_ids(turn: TurnContext) -> np.ndarray:
+    """Encode the leading characters of the tool call as ids.
+
+    Args:
+        turn: Pre-return turn context.
+
+    Returns:
+        Int64 array of shape ``(CHAR_MAX_LEN,)``. Printable ASCII maps to ``1..95``, other
+        characters to 95, and padding to 0.
+    """
+    ids = np.zeros(CHAR_MAX_LEN, dtype=np.int64)
+    for pos, char in enumerate(extract_primary_raw_text(turn)[:CHAR_MAX_LEN]):
+        code = ord(char)
+        ids[pos] = code - 31 if 32 <= code <= 126 else 95
+    return ids
+
+
+def session_step_inputs(turn: TurnContext, prev_append: int, prev_wait: float) -> tuple[int, np.ndarray]:
+    """Build the inputs of one step of a per-session sequence model.
+
+    Args:
+        turn: Pre-return turn context.
+        prev_append: Append tokens of the session's previous turn.
+        prev_wait: Tool wait in seconds of the session's previous turn.
+
+    Returns:
+        The hashed id of the first tool category (0 without one) and ``SESSION_NUM_DIM`` scaled
+        numbers.
+    """
+    tools = [cat for cat in turn.categories if cat is not None]
+    tool_id = hash_idx(tools[0], SESSION_TOOL_BUCKETS) if tools else 0
+
+    numbers = np.array(
+        [
+            math.log1p(max(0, prev_append)) / 10.0,
+            float(prev_append >= 1024),
+            math.log1p(max(0.0, prev_wait)) / 4.0,
+            math.log1p(max(0, turn.prefix_tokens or 0)) / 12.0,
+            math.log1p(max(0, turn.assistant_tokens or 0)) / 8.0,
+            min(2.0, turn.turn_idx / 50.0),
+        ],
+        dtype=np.float64,
+    )
+    return tool_id, numbers
 
 
 def _new_stats() -> list[float]:

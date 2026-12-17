@@ -1,4 +1,4 @@
-"""Calibrated A100 cost-model replay for evaluating any ``BasePredictor``.
+"""Calibrated A100 cost-model replay for evaluating any ``ProxyPredictor``.
 
 Replays session turns through the exact ``analysis.model.cost`` equations and
 ``a100_calibration_v2.json`` serving parameters to quantify end-to-end resume
@@ -16,8 +16,8 @@ from typing import Any
 
 from analysis.model import calibrate, cost, spec
 from analysis.model.solver import exact_thresholds
-from analysis.predictors.base import BasePredictor, SessionRecord
-from proxy.predictors.base import LabeledTurn
+from analysis.predictors.base import SessionRecord
+from proxy.predictors.base import LabeledTurn, ProxyPredictor
 
 DEFAULT_CALIBRATION_PATH = Path("results/measure-first-2026-12-05/model/a100_calibration_v2.json")
 
@@ -164,7 +164,7 @@ def _fit_sessions_to_context(
 def _should_stage_from_estimate(
     p: cost.Parameters,
     waste_weights: tuple[float, float],
-    predictor: BasePredictor,
+    predictor: ProxyPredictor,
     turn: LabeledTurn,
     threshold_tokens: float,
     work: cost.PrefixWork,
@@ -176,7 +176,7 @@ def _should_stage_from_estimate(
     Args:
         p: P used by this function.
         waste_weights: Waste weights used by this function.
-        predictor: Predictor whose predict is read.
+        predictor: Predictor to query.
         turn: Turn whose features is read.
         threshold_tokens: Threshold tokens passed to predict.
         work: Work whose total s is read.
@@ -186,7 +186,7 @@ def _should_stage_from_estimate(
     Returns:
         The should stage from estimate.
     """
-    estimate = predictor.predict(turn.features, threshold_tokens)
+    estimate = predictor.predict_turn(turn.features, threshold_tokens)
 
     if not estimate.waits_s or work.total_s <= 0 or miss.total_s <= 0:
         return False
@@ -223,7 +223,7 @@ def _planned_stage(
     resume: cost.Resume,
     inline: Any,
     waste_weights: tuple[float, float],
-    predictor: BasePredictor | None,
+    predictor: ProxyPredictor | None,
     turn: LabeledTurn,
     threshold_tokens: int,
 ) -> tuple[cost.PrefixWork | None, int, float]:
@@ -385,7 +385,7 @@ def _account_turn(
     is_long: bool,
     totals: tuple[float, float, float, float],
     counts: tuple[int, int, int, int, int],
-    predictor: BasePredictor | None,
+    predictor: ProxyPredictor | None,
     turn: LabeledTurn,
     prefix: int,
     cache: _PrefixCache,
@@ -455,7 +455,7 @@ def _account_turn(
     n_offload += int(offload)
 
     if predictor is not None:
-        predictor.update(turn.features, turn.append_tokens, turn.wait_s)
+        predictor.update_turn(turn.features, turn.append_tokens, turn.wait_s)
 
     prompt_tokens = prefix + turn.append_tokens
 
@@ -489,7 +489,7 @@ def replay_policy_cost(
     b: int,
     policy_mode: str,
     *,
-    predictor_factory: Callable[[], BasePredictor] | None = None,
+    predictor_factory: Callable[[], ProxyPredictor] | None = None,
     train_turns: Sequence[LabeledTurn] = (),
     prediction_s: float = 0.05,
     inline_handles: bool = False,
@@ -519,7 +519,7 @@ def replay_policy_cost(
     if policy_mode == "predictor" and predictor_factory is None:
         raise ValueError("predictor_factory is required for policy_mode='predictor'")
 
-    predictor: BasePredictor | None = None
+    predictor: ProxyPredictor | None = None
 
     if predictor_factory is not None:
         predictor = predictor_factory()

@@ -85,6 +85,100 @@ def clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
             grads[key] *= scale
 
 
+def evenly_sampled[T](rows: Sequence[T], max_rows: int) -> Sequence[T]:
+    """Return at most ``max_rows`` rows spread evenly over ``rows``, keeping their order."""
+    if len(rows) <= max_rows:
+        return rows
+    step = len(rows) / float(max_rows)
+    return [rows[int(i * step)] for i in range(max_rows)]
+
+
+class Adam:
+    """Adam over named parameter arrays, with optional decoupled weight decay (AdamW).
+
+    Every step first clips the gradients to a global norm of 5. With a positive
+    ``weight_decay``, matrices (parameters with two or more dimensions) shrink by
+    ``lr * weight_decay`` before the Adam update. Vectors are not decayed.
+
+    Args:
+        params: Parameters to optimize. Only their shapes are read.
+        lr: Default learning rate.
+        weight_decay: Decoupled decay coefficient. Zero gives plain Adam.
+    """
+
+    def __init__(self, params: dict[str, np.ndarray], lr: float = 3e-3, weight_decay: float = 0.0) -> None:
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.t = 0
+        self.m = {key: np.zeros_like(value) for key, value in params.items()}
+        self.v = {key: np.zeros_like(value) for key, value in params.items()}
+
+    def step(self, params: dict[str, np.ndarray], grads: dict[str, np.ndarray], lr: float | None = None) -> None:
+        """Update ``params`` in place. ``grads`` are clipped in place.
+
+        Args:
+            params: Parameters to update.
+            grads: Gradients with the keys of ``params``.
+            lr: Learning rate for this step, or ``None`` for the default.
+        """
+        clip_grads(grads)
+        rate = self.lr if lr is None else lr
+        self.t += 1
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        b1_corr = 1.0 - b1**self.t
+        b2_corr = 1.0 - b2**self.t
+
+        for key, param in params.items():
+            grad = grads[key]
+            if self.weight_decay > 0 and param.ndim >= 2:
+                param -= rate * self.weight_decay * param
+            self.m[key] = b1 * self.m[key] + (1.0 - b1) * grad
+            self.v[key] = b2 * self.v[key] + (1.0 - b2) * (grad * grad)
+            m_hat = self.m[key] / b1_corr
+            v_hat = self.v[key] / b2_corr
+            param -= rate * m_hat / (np.sqrt(v_hat) + eps)
+
+
+@dataclass(frozen=True)
+class SessionSplit:
+    """Rule that holds out every seventh session for early stopping.
+
+    Attributes:
+        min_rows: Fewer rows than this are all used for training.
+        min_sessions: Fewer sessions than this are all used for training.
+        min_side: When either side of the split has fewer rows than this, everything trains.
+    """
+
+    min_rows: int
+    min_sessions: int
+    min_side: int
+
+    def indices(self, session_ids: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        """Split row indices by session so no session spans both sides.
+
+        Args:
+            session_ids: Session id of each row.
+
+        Returns:
+            ``(train, validation)`` index arrays. Validation is empty when the rule does not split.
+        """
+        everything = np.arange(len(session_ids), dtype=np.int64)
+        none = np.empty(0, dtype=np.int64)
+        if len(session_ids) < self.min_rows:
+            return everything, none
+
+        order = list(dict.fromkeys(session_ids))
+        if len(order) < self.min_sessions:
+            return everything, none
+
+        held_out = {sid for i, sid in enumerate(order) if i % 7 == 0}
+        train = [i for i, sid in enumerate(session_ids) if sid not in held_out]
+        val = [i for i, sid in enumerate(session_ids) if sid in held_out]
+        if len(val) < self.min_side or len(train) < self.min_side:
+            return everything, none
+        return np.asarray(train, dtype=np.int64), np.asarray(val, dtype=np.int64)
+
+
 class LruCache[T](OrderedDict[str, T]):
     """Recency-ordered map that evicts its least recently touched key beyond ``max_items``.
 
