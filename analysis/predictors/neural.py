@@ -1,15 +1,16 @@
-"""Pure-NumPy neural network predictors (Family C).
+"""Lab-only pure-NumPy neural network predictors (Family C).
 
-Implements four compact, distinct neural architectures over the shared 12-bin
-length distribution: a structured feature MLP, a hashed token-embedding MLP,
-a character-level 1D CNN, and a per-session recurrent GRU.
+Implements compact neural architectures over the shared 12-bin length
+distribution: a hashed token-embedding MLP, a character-level 1D CNN, and a
+per-session recurrent GRU. ``DenseFeatureMlp`` is the unregistered network
+behind ``pretrain_lodo_feature_mlp``. The shipped ``nn_feature_mlp`` design is
+scored through ``analysis.predictors.shipped``.
 """
 
 from __future__ import annotations
 
 import math
 import re
-import zlib
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Sequence
 from typing import Any
@@ -17,16 +18,10 @@ from typing import Any
 import numpy as np
 
 from analysis.predictors.argument import classify_output_cap, improved_category_key
-from analysis.predictors.base import (
-    NUM_LENGTH_BINS,
-    BasePredictor,
-    LabeledTurn,
-    TurnFeatures,
-    bin_index,
-    cdf_tail_prob,
-    extract_primary_raw_text,
-)
-from proxy.predictor import Estimate
+from analysis.predictors.base import BasePredictor
+from proxy.predictor import Estimate, TurnContext
+from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob, extract_primary_raw_text
+from proxy.predictors.neural import clip_grads, cross_entropy_and_grad, hash_idx, softmax_batch
 
 _ARG_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 
@@ -51,69 +46,6 @@ def _valid_wait(wait_s: float | None) -> float | None:
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
-
-
-def _hash_idx(text: str, mod: int) -> int:
-    """Hash the idx.
-
-    Args:
-        text: Text whose encode is read.
-        mod: Mod as a number.
-
-    Returns:
-        The hash index.
-    """
-    return zlib.crc32(text.encode("utf-8")) % mod
-
-
-def _softmax_batch(logits: np.ndarray) -> np.ndarray:
-    """Compute the softmax batch.
-
-    Args:
-        logits: Numeric logits.
-
-    Returns:
-        The scaled value.
-    """
-    shifted = logits - np.max(logits, axis=1, keepdims=True)
-    exps = np.exp(shifted)
-    return exps / np.sum(exps, axis=1, keepdims=True)
-
-
-def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[float, np.ndarray]:
-    """Compute the cross entropy and grad.
-
-    Args:
-        logits: Logits whose shape is read.
-        targets: Numeric targets.
-
-    Returns:
-        The loss and the grad.
-    """
-    probs = _softmax_batch(logits)
-    n = logits.shape[0]
-    chosen = np.clip(probs[np.arange(n), targets], 1e-12, 1.0)
-    loss = float(-np.mean(np.log(chosen)))
-
-    grad = probs.copy()
-    grad[np.arange(n), targets] -= 1.0
-    grad /= float(n)
-    return loss, grad
-
-
-def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
-    """Compute the clip grads.
-
-    Args:
-        grads: Grads whose values is read.
-        max_norm: Max norm as a number.
-    """
-    total_sq = sum(float(np.sum(g * g)) for g in grads.values())
-    norm = math.sqrt(total_sq)
-    if norm > max_norm:
-        scale = max_norm / norm
-        for key in grads:
-            grads[key] *= scale
 
 
 class _AdamW:
@@ -155,7 +87,7 @@ class _AdamW:
             grads: Grads passed to clip grads.
             lr_override: Lr override as a number.
         """
-        _clip_grads(grads)
+        clip_grads(grads)
         self.t += 1
         lr = self.lr if lr_override is None else lr_override
         b1, b2, eps = 0.9, 0.999, 1e-8
@@ -181,7 +113,7 @@ class _WaitTracker:
         self.global_waits: deque[float] = deque(maxlen=512)
         self.cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=512))
 
-    def record(self, turn: TurnFeatures, wait_s: float | None) -> None:
+    def record(self, turn: TurnContext, wait_s: float | None) -> None:
         """Record.
 
         Args:
@@ -196,7 +128,7 @@ class _WaitTracker:
         if len(cats) == 1:
             self.cat_waits[cats[0]].append(valid)
 
-    def waits_for(self, turn: TurnFeatures) -> tuple[float, ...]:
+    def waits_for(self, turn: TurnContext) -> tuple[float, ...]:
         """Compute the waits for.
 
         Args:
@@ -213,7 +145,7 @@ class _WaitTracker:
         return tuple(self.global_waits)
 
 
-def extract_dense_features(turn: TurnFeatures) -> np.ndarray:
+def extract_dense_features(turn: TurnContext) -> np.ndarray:
     """Extract a fixed 48-dimensional cross-harness dense feature vector.
 
     Args:
@@ -225,11 +157,11 @@ def extract_dense_features(turn: TurnFeatures) -> np.ndarray:
     vec = np.zeros(_FEATURE_DIM, dtype=np.float64)
     cats = [c for c in turn.categories if c is not None]
     for cat in cats:
-        vec[_hash_idx(cat, 32)] += 1.0
+        vec[hash_idx(cat, 32)] += 1.0
 
     imp_key = improved_category_key(turn)
     if imp_key is not None:
-        vec[_hash_idx(imp_key, 32)] += 0.5
+        vec[hash_idx(imp_key, 32)] += 0.5
 
     raw = extract_primary_raw_text(turn)
     lower = raw.lower()
@@ -258,7 +190,7 @@ def extract_dense_features(turn: TurnFeatures) -> np.ndarray:
     return vec
 
 
-def encode_text_ids(turn: TurnFeatures) -> np.ndarray:
+def encode_text_ids(turn: TurnContext) -> np.ndarray:
     """Hash tool names, argument tokens, and char 4-grams into a fixed ID array.
 
     Args:
@@ -283,11 +215,11 @@ def encode_text_ids(turn: TurnFeatures) -> np.ndarray:
         tokens.append(f"g:{compact[i : i + 4]}")
 
     for pos, tok in enumerate(tokens[:_TEXT_MAX_LEN]):
-        ids[pos] = 1 + _hash_idx(tok, _TEXT_VOCAB - 1)
+        ids[pos] = 1 + hash_idx(tok, _TEXT_VOCAB - 1)
     return ids
 
 
-def encode_char_ids(turn: TurnFeatures) -> np.ndarray:
+def encode_char_ids(turn: TurnContext) -> np.ndarray:
     """Encode printable ASCII characters of the tool call into ``0..95``.
 
     Args:
@@ -357,7 +289,7 @@ class _BatchNeuralBase(BasePredictor):
         self.opt: _AdamW | None = None
         self.waits = _WaitTracker()
         self.n_seen = 0
-        self._online_buf: deque[tuple[TurnFeatures, int]] = deque(maxlen=64)
+        self._online_buf: deque[tuple[TurnContext, int]] = deque(maxlen=64)
 
     def state_dict(self) -> dict[str, np.ndarray]:
         """Return a copy of all model parameters.
@@ -391,7 +323,7 @@ class _BatchNeuralBase(BasePredictor):
         if reset_waits:
             self.waits = _WaitTracker()
 
-    def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+    def _encode_turn(self, turn: TurnContext) -> np.ndarray:
         """Reject invalid encode turn.
 
         Args:
@@ -445,7 +377,7 @@ class _BatchNeuralBase(BasePredictor):
             The loss and the grads.
         """
         logits, cache = self._forward_batch(x_batch)
-        loss, grad_logits = _cross_entropy_and_grad(logits, y_batch)
+        loss, grad_logits = cross_entropy_and_grad(logits, y_batch)
         grads = self._backward_batch(grad_logits, cache)
         return loss, grads
 
@@ -485,7 +417,7 @@ class _BatchNeuralBase(BasePredictor):
             if len(val_idx) > 0:
                 val_logits, _ = self._forward_batch(x_all[val_idx])
 
-                val_loss, _ = _cross_entropy_and_grad(val_logits, y_all[val_idx])
+                val_loss, _ = cross_entropy_and_grad(val_logits, y_all[val_idx])
 
                 if val_loss < best_val - 1e-4:
                     best_val = val_loss
@@ -504,7 +436,7 @@ class _BatchNeuralBase(BasePredictor):
         self.load_state_dict(best_state, reset_waits=False)
         self.n_seen += len(tool_turns)
 
-    def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
+    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         """Predict tail probability without modifying weights or replay buffers.
 
         Args:
@@ -519,11 +451,11 @@ class _BatchNeuralBase(BasePredictor):
 
         x = self._encode_turn(turn)[None, ...]
         logits, _ = self._forward_batch(x)
-        probs = _softmax_batch(logits)[0]
+        probs = softmax_batch(logits)[0]
         p_long = cdf_tail_prob(probs, threshold_tokens)
         return Estimate(p_long, self.waits.waits_for(turn), "category", self.n_seen)
 
-    def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
+    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
         """Record wait and perform periodic mini-batch online AdamW updates.
 
         Args:
@@ -549,10 +481,12 @@ class _BatchNeuralBase(BasePredictor):
         self.opt.step(self.params, grads, lr_override=self.online_lr)
 
 
-class FeatureMlpPredictor(_BatchNeuralBase):
+class DenseFeatureMlp(_BatchNeuralBase):
     """Two-hidden-layer MLP over 48 cross-harness structured features.
 
-    Initialize a 48 -> 64 -> 32 -> 12 ReLU MLP.
+    This is the network behind ``pretrain_lodo_feature_mlp``. It is not
+    registered: the registered ``nn_feature_mlp`` design is the proxy's
+    ``FeatureMlpPredictor``. Initialize a 48 -> 64 -> 32 -> 12 ReLU MLP.
 
     Args:
         seed: Seed passed to initial.
@@ -561,7 +495,7 @@ class FeatureMlpPredictor(_BatchNeuralBase):
         online_lr: Online lr passed to initial.
     """
 
-    name = "nn_feature_mlp"
+    name = "dense_feature_mlp"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 14, lr: float = 3e-3, online_lr: float = 1e-3) -> None:
@@ -579,7 +513,7 @@ class FeatureMlpPredictor(_BatchNeuralBase):
 
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
-    def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+    def _encode_turn(self, turn: TurnContext) -> np.ndarray:
         """Encode the turn.
 
         Args:
@@ -661,7 +595,7 @@ class TextEmbedMlpPredictor(_BatchNeuralBase):
         self.params["E"][0] = 0.0
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
-    def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+    def _encode_turn(self, turn: TurnContext) -> np.ndarray:
         """Encode the turn.
 
         Args:
@@ -786,7 +720,7 @@ class CharCnnPredictor(_BatchNeuralBase):
         self.params["E"][0] = 0.0
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
-    def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+    def _encode_turn(self, turn: TurnContext) -> np.ndarray:
         """Encode the turn.
 
         Args:
@@ -985,7 +919,7 @@ class SessionGruPredictor(BasePredictor):
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._online_seq_buf: deque[list[tuple[int, np.ndarray, int]]] = deque(maxlen=16)
 
-    def _step_inputs(self, turn: TurnFeatures, prev_append: int, prev_wait: float) -> tuple[int, np.ndarray]:
+    def _step_inputs(self, turn: TurnContext, prev_append: int, prev_wait: float) -> tuple[int, np.ndarray]:
         """Compute the step inputs.
 
         Args:
@@ -997,7 +931,7 @@ class SessionGruPredictor(BasePredictor):
             The tool identifier and the number.
         """
         cats = [c for c in turn.categories if c is not None]
-        tool_id = _hash_idx(cats[0], _GRU_TOOL_BUCKETS) if cats else 0
+        tool_id = hash_idx(cats[0], _GRU_TOOL_BUCKETS) if cats else 0
 
         num = np.array(
             [
@@ -1068,7 +1002,7 @@ class SessionGruPredictor(BasePredictor):
             caches.append(cell_cache)
 
             logits = h @ p["W_out"] + p["b_out"]
-            probs = _softmax_batch(logits)
+            probs = softmax_batch(logits)
             logits_seq[:, t] = logits
             probs_seq[:, t] = probs
             chosen = np.clip(probs[np.arange(b_size), targets[:, t]], 1e-12, 1.0)
@@ -1220,7 +1154,7 @@ class SessionGruPredictor(BasePredictor):
             self._sessions.move_to_end(session_id)
         return state
 
-    def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
+    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         """Compute one GRU step from current session hidden state without mutating it.
 
         Args:
@@ -1242,11 +1176,11 @@ class SessionGruPredictor(BasePredictor):
         x_t = np.concatenate([self.params["E_tool"][tid], num])[None, :]
         h_next, _ = self._gru_cell_forward(x_t, h_prev)
         logits = h_next @ self.params["W_out"] + self.params["b_out"]
-        probs = _softmax_batch(logits)[0]
+        probs = softmax_batch(logits)[0]
         p_long = cdf_tail_prob(probs, threshold_tokens)
         return Estimate(p_long, self.waits.waits_for(turn), "category", self.n_seen)
 
-    def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
+    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
         """Advance the session hidden state and periodically run online sequence BPTT.
 
         Args:

@@ -7,12 +7,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from analysis.predictors.base import LabeledTurn, TurnFeatures
 from analysis.predictors.pretrain import (
     PretrainedMultiCorpusMlpPredictor,
     PretrainedTextNnPredictor,
     PretrainedTraceLabPriorPredictor,
 )
+from proxy.predictor import TurnContext
+from proxy.predictors.base import LabeledTurn
 
 
 def _make_turn(
@@ -23,8 +24,8 @@ def _make_turn(
     command: str,
     prefix_tokens: int,
     assistant_tokens: int,
-) -> TurnFeatures:
-    return TurnFeatures(
+) -> TurnContext:
+    return TurnContext(
         session_id=session_id,
         turn_idx=turn_idx,
         benchmark="synthetic",

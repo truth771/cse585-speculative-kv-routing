@@ -16,7 +16,8 @@ from typing import Any
 
 from analysis.model import calibrate, cost, spec
 from analysis.model.solver import exact_thresholds
-from analysis.predictors.base import BasePredictor, LabeledTurn, SessionRecord
+from analysis.predictors.base import BasePredictor, SessionRecord
+from proxy.predictors.base import LabeledTurn
 
 DEFAULT_CALIBRATION_PATH = Path("results/measure-first-2026-12-05/model/a100_calibration_v2.json")
 

@@ -49,15 +49,15 @@ _REDIRECT_OUT = re.compile(r"(?:^|\s)(?:1?>|>>)\s*(?!&)\S+")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 
 
-def _hash_idx(text: str, mod: int) -> int:
-    """Hash idx.
+def hash_idx(text: str, mod: int) -> int:
+    """Hash text deterministically into ``0..mod - 1`` using CRC32.
 
     Args:
-        text: Text to parse.
-        mod: Mod.
+        text: Text to hash.
+        mod: Number of buckets.
 
     Returns:
-        Result of hash idx.
+        Bucket index.
     """
     return zlib.crc32(text.encode("utf-8")) % mod
 
@@ -594,27 +594,27 @@ def extract_dense_features(turn: TurnContext) -> np.ndarray:
     vec = np.zeros(DENSE_FEATURE_DIM, dtype=np.float64)
     for cat in turn.categories:
         if cat is not None:
-            vec[_hash_idx(cat, 32)] += 1.0
+            vec[hash_idx(cat, 32)] += 1.0
 
     imp_key = _improved_category_key(turn)
     if imp_key is not None:
-        vec[_hash_idx(imp_key, 32)] += 0.5
+        vec[hash_idx(imp_key, 32)] += 0.5
 
     sub_key = _subcommand_key(turn)
     if sub_key is not None and sub_key != imp_key:
-        vec[_hash_idx(f"sub:{sub_key}", 32)] += 0.5
+        vec[hash_idx(f"sub:{sub_key}", 32)] += 0.5
 
     raw = extract_primary_raw_text(turn)
     lower = raw.lower()
     cap = _classify_output_cap(turn)
-    vec[_hash_idx(f"cap:{cap}", 32)] += 0.5
+    vec[hash_idx(f"cap:{cap}", 32)] += 0.5
 
     ext_count = 0
     for tok in _TOKEN_RE.findall(lower[:240]):
         if "." in tok and len(tok) < 32:
             ext = tok.rsplit(".", 1)[-1]
             if ext.isalnum():
-                vec[_hash_idx(f"ext:{ext}", 32)] += 0.25
+                vec[hash_idx(f"ext:{ext}", 32)] += 0.25
                 ext_count += 1
 
     in_chars = sum(max(0, int(c.get("input_chars") or 0)) for c in turn.tool_calls) or len(raw)
@@ -640,31 +640,31 @@ def extract_dense_features(turn: TurnContext) -> np.ndarray:
     return vec
 
 
-def _softmax_batch(logits: np.ndarray) -> np.ndarray:
-    """Softmax batch.
+def softmax_batch(logits: np.ndarray) -> np.ndarray:
+    """Return the row-wise numerically stable softmax of a logit matrix.
 
     Args:
-        logits: Logits.
+        logits: Matrix of shape ``(rows, classes)``.
 
     Returns:
-        Result of softmax batch.
+        Row-normalized probabilities of the same shape.
     """
     shifted = logits - np.max(logits, axis=1, keepdims=True)
     exps = np.exp(shifted)
     return exps / np.sum(exps, axis=1, keepdims=True)
 
 
-def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[float, np.ndarray]:
-    """Cross entropy and grad.
+def cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[float, np.ndarray]:
+    """Compute mean cross-entropy and its gradient with respect to the logits.
 
     Args:
-        logits: Logits.
-        targets: Targets.
+        logits: Matrix of shape ``(rows, classes)``.
+        targets: Integer class index per row.
 
     Returns:
-        Result of cross entropy and grad.
+        ``(loss, grad)`` where ``grad`` has the shape of ``logits``.
     """
-    probs = _softmax_batch(logits)
+    probs = softmax_batch(logits)
     n = logits.shape[0]
     chosen = np.clip(probs[np.arange(n), targets], 1e-12, 1.0)
     loss = float(-np.mean(np.log(chosen)))
@@ -675,12 +675,12 @@ def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[fl
     return loss, grad
 
 
-def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
-    """Clip grads.
+def clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
+    """Scale all gradients in place so their global L2 norm is at most ``max_norm``.
 
     Args:
-        grads: Gradients.
-        max_norm: Max norm.
+        grads: Gradient arrays keyed by parameter name, modified in place.
+        max_norm: Largest allowed global L2 norm.
     """
     total_sq = sum(float(np.sum(g * g)) for g in grads.values())
     norm = math.sqrt(total_sq)
@@ -736,7 +736,7 @@ class _Adam:
             params: KV transfer parameters.
             grads: Gradients.
         """
-        _clip_grads(grads)
+        clip_grads(grads)
         self.t += 1
         b1, b2, eps = 0.9, 0.999, 1e-8
         b1_corr = 1.0 - b1**self.t
@@ -879,7 +879,7 @@ class FeatureMlpPredictor(ProxyPredictor):
             Result of loss and grads.
         """
         logits, cache = self._forward_cache(x_norm)
-        ce_loss, grad_logits = _cross_entropy_and_grad(logits, y_bins)
+        ce_loss, grad_logits = cross_entropy_and_grad(logits, y_bins)
         p = self._params
 
         dw3 = cache["a2"].T @ grad_logits + self.l2 * p["w3"]
@@ -936,7 +936,7 @@ class FeatureMlpPredictor(ProxyPredictor):
                 continue
 
             val_logits, _ = self._forward_cache(x_norm[val_idx])
-            val_loss, _ = _cross_entropy_and_grad(val_logits, y_bins[val_idx])
+            val_loss, _ = cross_entropy_and_grad(val_logits, y_bins[val_idx])
             if val_loss < best_val - 1e-4:
                 best_val = val_loss
                 best_state = {k: v.copy() for k, v in self._params.items()}
@@ -1020,7 +1020,7 @@ class FeatureMlpPredictor(ProxyPredictor):
         x_raw = extract_dense_features(turn)[None, :]
         x_norm = self._standardize_batch(x_raw)
         logits, _ = self._forward_cache(x_norm)
-        probs = _softmax_batch(logits)[0]
+        probs = softmax_batch(logits)[0]
         p_long = cdf_tail_prob(probs, threshold_tokens)
         return Estimate(p_long, waits, wait_source, self._n_seen)
 
@@ -1049,7 +1049,7 @@ class FeatureMlpPredictor(ProxyPredictor):
             x_norm = self._standardize_batch(x_raw[None, :])
             y_arr = np.array([target_bin], dtype=np.int64)
             _, grads = self._loss_and_grads(x_norm, y_arr)
-            _clip_grads(grads)
+            clip_grads(grads)
             for key, param in self._params.items():
                 param -= self.online_lr * grads[key]
 

@@ -16,17 +16,12 @@ from typing import Any
 
 import numpy as np
 
-from analysis.predictors.argument import _primary_bash_tokens, improved_category_key
-from analysis.predictors.base import (
-    NUM_LENGTH_BINS,
-    BasePredictor,
-    LabeledTurn,
-    TurnFeatures,
-    bin_index,
-    cdf_tail_prob,
-)
-from analysis.predictors.neural import FeatureMlpPredictor, TextEmbedMlpPredictor
-from proxy.predictor import Estimate, Source
+from analysis.predictors.argument import improved_category_key
+from analysis.predictors.base import BasePredictor
+from analysis.predictors.neural import DenseFeatureMlp, TextEmbedMlpPredictor
+from proxy.predictor import Estimate, Source, TurnContext
+from proxy.predictors.argument import primary_bash_tokens
+from proxy.predictors.base import NUM_LENGTH_BINS, LabeledTurn, bin_index, cdf_tail_prob
 
 _BASH_NAMES = frozenset({"shell", "bash", "Bash", "execute_bash", "exec_command"})
 
@@ -45,7 +40,7 @@ def _valid_wait(wait_s: float | None) -> float | None:
     return float(wait_s)
 
 
-def _hierarchical_keys(turn: TurnFeatures) -> tuple[str, str, str] | None:
+def _hierarchical_keys(turn: TurnContext) -> tuple[str, str, str] | None:
     """Compute the hierarchical keys.
 
     Args:
@@ -75,7 +70,7 @@ def _hierarchical_keys(turn: TurnFeatures) -> tuple[str, str, str] | None:
             coarse = "shell"
 
             if isinstance(cmd, str) and cmd:
-                exe, _, _ = _primary_bash_tokens(cmd)
+                exe, _, _ = primary_bash_tokens(cmd)
 
             elif isinstance(exes, (list, tuple)) and exes:
                 exe = str(exes[0]).lower()
@@ -272,7 +267,7 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
             return
         super().fit_offline(turns)
 
-    def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
+    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         """Predict tail probability blending TraceLab hierarchical prior with target history.
 
         Args:
@@ -312,7 +307,7 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
             waits = self._target_waits_global or self._prior_waits_exe.get(exe) or self._prior_waits_global
         return Estimate(cdf_tail_prob(final_probs, threshold_tokens), tuple(waits), source, hist_n)
 
-    def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
+    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
         """Adapt target counts online when enabled and record target waits.
 
         Args:
@@ -404,7 +399,7 @@ class _PretrainedNeuralTransferBase(BasePredictor):
             return
         self.net.fit_offline(turns)
 
-    def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
+    def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         """Delegate prediction to the pretrained neural network.
 
         Args:
@@ -416,7 +411,7 @@ class _PretrainedNeuralTransferBase(BasePredictor):
         """
         return self.net.predict(turn, threshold_tokens)
 
-    def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
+    def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
         """Record waits and optionally perform online fine-tuning.
 
         Args:
@@ -482,7 +477,7 @@ class PretrainedTextNnPredictor(_PretrainedNeuralTransferBase):
 class PretrainedMultiCorpusMlpPredictor(_PretrainedNeuralTransferBase):
     """Feature MLP pretrained via leave-one-dataset-out (LODO) multi-corpus transfer.
 
-    Initialize a cross-harness transferable ``FeatureMlpPredictor``.
+    Initialize a cross-harness transferable ``DenseFeatureMlp``.
 
     Args:
         seed: Seed passed to Feature Mlp Predictor.
@@ -498,7 +493,7 @@ class PretrainedMultiCorpusMlpPredictor(_PretrainedNeuralTransferBase):
         super().__init__(online_adapt=online_adapt, online_lr=online_lr)
         self.seed = seed
         self.epochs = epochs
-        self.net = FeatureMlpPredictor(
+        self.net = DenseFeatureMlp(
             seed=seed,
             epochs=epochs,
             online_lr=online_lr if online_adapt else 0.0,

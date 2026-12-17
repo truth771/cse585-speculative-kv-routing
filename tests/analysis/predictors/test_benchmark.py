@@ -10,16 +10,12 @@ import pytest
 from analysis.model import gap
 from analysis.model.tracelab import ReplayWindow, ToolResume
 from analysis.predictor_split import is_training_session
-from analysis.predictors import (
-    BaselineEmpiricalPredictor,
-    BetaShrinkagePredictor,
-)
-from analysis.predictors import (
-    benchmark as benchmark_mod,
-)
-from analysis.predictors.base import BasePredictor, LabeledTurn, SessionRecord, TurnFeatures
+from analysis.predictors import benchmark as benchmark_mod
+from analysis.predictors.base import BasePredictor, SessionRecord
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
-from proxy.predictor import Estimate
+from analysis.predictors.statistical import BetaShrinkagePredictor, EwmaRecencyPredictor
+from proxy.predictor import Estimate, TurnContext
+from proxy.predictors.base import LabeledTurn
 
 
 def _make_turn(
@@ -45,7 +41,7 @@ def _make_turn(
         "command_skeleton": None,
     }
 
-    features = TurnFeatures(
+    features = TurnContext(
         session_id=session_id,
         turn_idx=turn_idx,
         benchmark=benchmark,
@@ -225,7 +221,7 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
             self.events.append(("fit_offline", "batch", len(turns), 0))
             super().fit_offline(turns)
 
-        def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
+        def predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
             self.events.append(("predict", turn.session_id, turn.turn_idx, threshold_tokens))
             # Verify no current or future evaluation turns exist in updated history.
             for seen_sid, seen_idx, _ in self.updated:
@@ -234,7 +230,7 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
             p_long = 0.9 if seen_long > 0 else 0.1
             return Estimate(p_long, (1.0,), "global", len(self.updated))
 
-        def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
+        def update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
             self.events.append(("update", turn.session_id, turn.turn_idx, append_tokens))
             self.updated.append((turn.session_id, turn.turn_idx, append_tokens))
 
@@ -377,8 +373,8 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
     reactive = replay_policy_cost(sessions, p, waste, 16, "reactive")
     stage_always = replay_policy_cost(sessions, p, waste, 16, "stage_always")
     oracle = replay_policy_cost(sessions, p, waste, 16, "oracle")
-    baseline = replay_policy_cost(
-        sessions, p, waste, 16, "predictor", predictor_factory=BaselineEmpiricalPredictor, train_turns=train_turns
+    ewma = replay_policy_cost(
+        sessions, p, waste, 16, "predictor", predictor_factory=EwmaRecencyPredictor, train_turns=train_turns
     )
 
     beta = replay_policy_cost(
@@ -399,7 +395,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
     assert oracle["cost_s"] <= reactive["cost_s"]
     assert oracle["cost_s"] <= stage_always["cost_s"]
 
-    for pred_res, expected_name in ((baseline, "baseline_empirical"), (beta, "beta_shrinkage")):
+    for pred_res, expected_name in ((ewma, "ewma_recency"), (beta, "beta_shrinkage")):
         assert pred_res["policy"] == expected_name
         assert pred_res["n_staged"] == 1
         assert pred_res["n_staged_used"] == 1

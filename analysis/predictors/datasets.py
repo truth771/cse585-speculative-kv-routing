@@ -22,14 +22,14 @@ import httpx
 import numpy as np
 
 from analysis.predictors.base import (
-    LabeledTurn,
     SessionRecord,
-    TurnFeatures,
     load_sessions_jsonl,
     save_sessions_jsonl,
 )
 from common.config import read_model_pin
 from proxy.category import category_key
+from proxy.predictor import TurnContext
+from proxy.predictors.base import LabeledTurn
 
 EXTERNAL_DIR = Path("data/external")
 
@@ -288,7 +288,7 @@ def _swesmith_sessions(
                 "command_skeleton": None,
             }
 
-            feat = TurnFeatures(
+            feat = TurnContext(
                 session_id=sid,
                 turn_idx=t_idx,
                 benchmark=benchmark,
@@ -620,7 +620,7 @@ def _openhands_sessions(raw_sessions: list[dict[str, Any]], tok_lens: list[int],
                 "command_skeleton": None,
             }
 
-            feat = TurnFeatures(
+            feat = TurnContext(
                 session_id=sid,
                 turn_idx=t_idx,
                 benchmark="openhands",
@@ -873,7 +873,7 @@ def _taubench_sessions(raw_sessions: list[dict[str, Any]], tok_lens: list[int], 
             if not cats:
                 continue
 
-            feat = TurnFeatures(
+            feat = TurnContext(
                 session_id=sid,
                 turn_idx=t_idx,
                 benchmark="taubench",
@@ -1061,7 +1061,7 @@ def _build_tracelab_turn(
 
     cats, norm_calls, wait_s, sum_result_chars = _normalize_tracelab_calls(raw_calls)
 
-    feat = TurnFeatures(
+    feat = TurnContext(
         session_id=session_id,
         turn_idx=turn_idx,
         benchmark=benchmark,
@@ -1304,7 +1304,7 @@ def load_repo_eval_turns(path: Path = REPO_EVAL_TURNS) -> dict[str, list[Session
                 for tool in tools
             )
 
-            feat = TurnFeatures(
+            feat = TurnContext(
                 session_id=sid,
                 turn_idx=int(t["turn_idx"]),
                 benchmark=bm,
@@ -1399,7 +1399,7 @@ def load_local_captured_traces(traces_dir: Path = LOCAL_TRACES_DIR) -> dict[str,
                     for obs in raw_turn.observations
                 )
 
-                feat = TurnFeatures(
+                feat = TurnContext(
                     session_id=s.session_id,
                     turn_idx=turn_plan.turn_idx,
                     benchmark=bm,

@@ -1,7 +1,8 @@
 """Parallel predictor benchmarking harness, metrics, plots, and report generator.
 
-Evaluates all 27 predictors across downloaded public datasets and checked-in
-repo traces using ``ProcessPoolExecutor``, then runs calibrated A100 cost-model
+Evaluates all 27 predictors (10 shipped designs via ``ShippedPredictor`` and
+17 lab-only designs) across downloaded public datasets and checked-in repo
+traces using ``ProcessPoolExecutor``, then runs calibrated A100 cost-model
 replays on datasets with real tool wait durations.
 """
 
@@ -26,7 +27,6 @@ import numpy as np
 from analysis.predictors import PREDICTOR_REGISTRY
 from analysis.predictors.base import (
     BasePredictor,
-    LabeledTurn,
     SessionRecord,
     command_signature,
     split_sessions,
@@ -44,6 +44,7 @@ from analysis.predictors.pretrain import (
     PretrainedTraceLabPriorPredictor,
 )
 from proxy.cost import CostModel
+from proxy.predictors.base import LabeledTurn
 
 matplotlib.use("Agg")
 

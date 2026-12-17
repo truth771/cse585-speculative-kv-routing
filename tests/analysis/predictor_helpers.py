@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from analysis import _predictor_traces, predictor_split
-from analysis.predictors.base import LabeledTurn, TurnFeatures
+from proxy.predictor import TurnContext
+from proxy.predictors.base import LabeledTurn
 from replayer import tokens
 from traces import schema
 
@@ -59,11 +60,11 @@ def make_turn(
     command: str,
     prefix_tokens: int = 200,
     assistant_tokens: int = 40,
-) -> TurnFeatures:
+) -> TurnContext:
     categories = (category,)
     tool_calls = ({"name": name, "args": {"command": command}},) if category is not None else ()
 
-    return TurnFeatures(
+    return TurnContext(
         session_id=session_id,
         turn_idx=turn_idx,
         benchmark="synthetic",
@@ -74,7 +75,7 @@ def make_turn(
     )
 
 
-def arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], TurnFeatures, TurnFeatures]:
+def arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], TurnContext, TurnContext]:
     # Share the same base category so predictors must rely on tool arguments.
     turns: list[LabeledTurn] = []
 

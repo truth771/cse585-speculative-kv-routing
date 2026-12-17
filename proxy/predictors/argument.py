@@ -100,14 +100,17 @@ def _validate_positive_int(value: int, name: str) -> int:
     return value
 
 
-def _normalize_exe(exe: str) -> str:
-    """Normalize exe.
+def normalize_exe(exe: str) -> str:
+    """Collapse an executable path to a canonical lowercase name.
+
+    The basename is lowercased and python, pip, and grep variants map to
+    ``python``, ``pip``, and ``grep``.
 
     Args:
-        exe: Exe.
+        exe: Executable token, possibly quoted or a path.
 
     Returns:
-        Result of normalize exe.
+        Canonical executable name.
     """
     base = basename(exe.strip("'\"")).lower()
     if base.startswith("python3") or base in ("python2", "python"):
@@ -135,14 +138,18 @@ def _first_non_assign_word(segment: str) -> list[str]:
     return words[pos:]
 
 
-def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
-    """Primary bash tokens.
+def primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
+    """Pick the segment of a shell command that names its main executable.
+
+    Setup commands such as ``cd`` and a leading ``echo`` are skipped when a later
+    segment exists.
 
     Args:
         command: Shell command text.
 
     Returns:
-        Result of primary bash tokens.
+        ``(executable, words, segment)``, or ``("shell", [], command)`` when no
+        segment has a word.
     """
     segments = [seg.strip() for seg in _SEGMENT_SPLIT.split(command) if seg.strip()]
     chosen_words: list[str] = []
@@ -151,7 +158,7 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
         words = _first_non_assign_word(seg)
         if not words:
             continue
-        exe = _normalize_exe(words[0])
+        exe = normalize_exe(words[0])
 
         chosen_words = words
         chosen_seg = seg
@@ -160,17 +167,18 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
 
     if not chosen_words:
         return "shell", [], command
-    return _normalize_exe(chosen_words[0]), chosen_words, chosen_seg
+    return normalize_exe(chosen_words[0]), chosen_words, chosen_seg
 
 
-def _bash_modifier(command: str) -> str:
-    """Bash modifier.
+def bash_modifier(command: str) -> str:
+    """Return the output-shaping suffix of a shell command.
 
     Args:
         command: Shell command text.
 
     Returns:
-        Result of bash modifier.
+        One of ``|heredoc``, ``|wc``, ``|head``, ``|tail``, ``|grep``, ``>file``,
+        or the empty string.
     """
     lower = command.lower()
     if "<<" in lower:
@@ -244,13 +252,13 @@ def improved_category_key(turn: TurnContext) -> str | None:
 
     cmd = _command_string(call)
     if cmd is not None and name in _BASH_TOOL_NAMES:
-        exe, _, _ = _primary_bash_tokens(cmd)
-        return f"{exe}{_bash_modifier(cmd)}"
+        exe, _, _ = primary_bash_tokens(cmd)
+        return f"{exe}{bash_modifier(cmd)}"
 
     exes = call.get("executables")
     if isinstance(exes, (list, tuple)) and exes:
-        primary = _normalize_exe(str(exes[-1] if str(exes[0]) in _SETUP_CMDS and len(exes) > 1 else exes[0]))
-        return f"{primary}{_bash_modifier(cmd or '')}"
+        primary = normalize_exe(str(exes[-1] if str(exes[0]) in _SETUP_CMDS and len(exes) > 1 else exes[0]))
+        return f"{primary}{bash_modifier(cmd or '')}"
 
     return name
 
@@ -290,7 +298,7 @@ def _shell_subcommand(exe: str, words: list[str], seg: str, cmd: str) -> str:
     if exe == "find":
         return "exec" if "-exec" in lower_seg else "list"
 
-    return _bash_modifier(cmd).lstrip("|>") or "plain"
+    return bash_modifier(cmd).lstrip("|>") or "plain"
 
 
 def subcommand_hierarchy(turn: TurnContext) -> tuple[str | None, str | None, str | None]:
@@ -315,7 +323,7 @@ def subcommand_hierarchy(turn: TurnContext) -> tuple[str | None, str | None, str
     cap = classify_output_cap(turn)
     cmd = _command_string(call)
     if cmd is not None and name in _BASH_TOOL_NAMES:
-        exe, words, seg = _primary_bash_tokens(cmd)
+        exe, words, seg = primary_bash_tokens(cmd)
         return exe, _shell_subcommand(exe, words, seg, cmd), cap
 
     args = call.get("args")
@@ -526,14 +534,14 @@ def _hash_feature(token: str, dim: int) -> int:
     return int.from_bytes(digest, "little") % dim
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    """Softmax.
+def softmax(logits: np.ndarray) -> np.ndarray:
+    """Return the numerically stable softmax of a logit vector.
 
     Args:
-        logits: Logits.
+        logits: One-dimensional logits.
 
     Returns:
-        Result of softmax.
+        Probability vector that sums to one.
     """
     shifted = logits - np.max(logits)
     exps = np.exp(shifted)
@@ -896,7 +904,7 @@ class HashedLinearArgPredictor(ProxyPredictor):
         logits = self.bias.copy()
         if indices:
             logits += self.weights[list(indices)].sum(axis=0)
-        return _softmax(logits)
+        return softmax(logits)
 
     def predict_bin_probs(self, turn: TurnContext) -> np.ndarray:
         """Return the 12-bin softmax probability vector for ``turn`` without mutation.

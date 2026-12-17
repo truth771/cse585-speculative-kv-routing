@@ -29,10 +29,10 @@ from proxy.predictors.neural import (
     DENSE_FEATURE_DIM,
     _classify_output_cap,
     _EmpiricalBinPrior,
-    _hash_idx,
     _improved_category_key,
     _validate_turn_input,
     extract_dense_features,
+    hash_idx,
 )
 
 __all__ = [
@@ -54,14 +54,14 @@ _SUBWORD_RE = re.compile(r"[a-z0-9]+")
 _WS_RE = re.compile(r"\s+")
 
 
-def _has_tool(turn: TurnContext) -> bool:
-    """Has tool.
+def has_tool(turn: TurnContext) -> bool:
+    """Report whether the turn has at least one tool category.
 
     Args:
-        turn: Turn being updated, if any.
+        turn: Pre-return turn context.
 
     Returns:
-        Result of has tool.
+        ``True`` if any category is not ``None``.
     """
     return any(cat is not None for cat in turn.categories)
 
@@ -224,7 +224,7 @@ class PrequentialFeatureTracker:
             turn: Pre-return context for the completed turn.
             append_tokens: Observed resume append length in tokens.
         """
-        if not _has_tool(turn):
+        if not has_tool(turn):
             return
 
         y_log = math.log1p(max(0, int(append_tokens)))
@@ -385,7 +385,7 @@ class NaiveBayesArgPredictor(ProxyPredictor):
             Result of indices.
         """
         raw_tokens = _arg_tokens(turn, include_char4=True, include_bigrams=False)
-        hashed = {_hash_idx(tok, self.dim) for tok in raw_tokens}
+        hashed = {hash_idx(tok, self.dim) for tok in raw_tokens}
         return np.fromiter(sorted(hashed), dtype=np.int64)
 
     def _record_tool_turn(self, turn: TurnContext, append_tokens: int) -> None:
@@ -656,7 +656,7 @@ class KnnTfidfPredictor(ProxyPredictor):
             Result of token indices.
         """
         raw_tokens = _arg_tokens(turn, include_char4=False, include_bigrams=True)
-        hashed = {_hash_idx(tok, self._vocab_dim) for tok in raw_tokens}
+        hashed = {hash_idx(tok, self._vocab_dim) for tok in raw_tokens}
         return np.fromiter(sorted(hashed), dtype=np.int64)
 
     def _embed(self, idx: np.ndarray) -> np.ndarray | None:
@@ -984,15 +984,18 @@ def _eval_tree_batch(tree: _FlatTree, x_mat: np.ndarray) -> np.ndarray:
     return out
 
 
-def _compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
-    """Compute bin edges.
+def compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
+    """Compute per-feature histogram bin edges from column quantiles.
+
+    Columns with at most ``n_bins`` distinct values use midpoints between them.
+    Unused edge slots are ``inf``.
 
     Args:
-        x: Feature matrix.
-        n_bins: N bins.
+        x: Feature matrix of shape ``(rows, features)``.
+        n_bins: Maximum bins per feature.
 
     Returns:
-        Result of compute bin edges.
+        Edge matrix of shape ``(features, n_bins - 1)``.
     """
     n_features = x.shape[1]
     n_edges = n_bins - 1
@@ -1021,15 +1024,15 @@ def _compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
     return edges
 
 
-def _bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """Bin matrix.
+def bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Map each feature value to its histogram bin index.
 
     Args:
-        x: Feature matrix.
-        edges: Bin edges.
+        x: Feature matrix of shape ``(rows, features)``.
+        edges: Edge matrix from ``compute_bin_edges``.
 
     Returns:
-        Result of bin matrix.
+        ``uint8`` bin indices with the shape of ``x``.
     """
     n_rows, n_features = x.shape
     binned = np.empty((n_rows, n_features), dtype=np.uint8)
@@ -1038,16 +1041,16 @@ def _bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
     return binned
 
 
-def _subsample_rows(n_rows: int, max_rows: int, rng: np.random.Generator) -> np.ndarray:
-    """Subsample rows.
+def subsample_rows(n_rows: int, max_rows: int, rng: np.random.Generator) -> np.ndarray:
+    """Choose up to ``max_rows`` row indices without replacement.
 
     Args:
-        n_rows: N rows.
-        max_rows: Max rows.
-        rng: Random generator.
+        n_rows: Total number of rows.
+        max_rows: Maximum rows to keep.
+        rng: Random generator used when subsampling.
 
     Returns:
-        Result of subsample rows.
+        Sorted ``int64`` row indices; all rows when ``n_rows <= max_rows``.
     """
     if n_rows <= max_rows:
         return np.arange(n_rows, dtype=np.int64)
@@ -1457,11 +1460,11 @@ class GbdtResidualPredictor(ProxyPredictor):
             val_idx = np.empty(0, dtype=np.int64)
 
         rng = np.random.default_rng(self.seed)
-        train_idx = train_idx[_subsample_rows(len(train_idx), _MAX_TRAIN_ROWS, rng)]
+        train_idx = train_idx[subsample_rows(len(train_idx), _MAX_TRAIN_ROWS, rng)]
         x_train = x_mat[train_idx]
         y_train = y_vec[train_idx]
-        edges = _compute_bin_edges(x_train, n_bins=16)
-        xb_train = _bin_matrix(x_train, edges)
+        edges = compute_bin_edges(x_train, n_bins=16)
+        xb_train = bin_matrix(x_train, edges)
 
         base_score = float(np.mean(y_train))
         pred_train = np.full(len(y_train), base_score, dtype=np.float64)
@@ -1473,7 +1476,7 @@ class GbdtResidualPredictor(ProxyPredictor):
             trees.append(self._fit_one_tree(xb_train, edges, resid, pred_train, eff_min_leaf, tree_idx))
 
         if len(val_idx) >= 20:
-            val_sub = val_idx[_subsample_rows(len(val_idx), _MAX_CALIB_RESIDUALS, rng)]
+            val_sub = val_idx[subsample_rows(len(val_idx), _MAX_CALIB_RESIDUALS, rng)]
             x_cal = x_mat[val_sub]
             y_cal = y_vec[val_sub]
             pred_cal = np.full(len(y_cal), base_score, dtype=np.float64)
@@ -1482,7 +1485,7 @@ class GbdtResidualPredictor(ProxyPredictor):
 
             cal_res = y_cal - pred_cal
         else:
-            cal_sub = _subsample_rows(len(y_train), _MAX_CALIB_RESIDUALS, rng)
+            cal_sub = subsample_rows(len(y_train), _MAX_CALIB_RESIDUALS, rng)
             cal_res = y_train[cal_sub] - pred_train[cal_sub]
 
         self._trees = trees
