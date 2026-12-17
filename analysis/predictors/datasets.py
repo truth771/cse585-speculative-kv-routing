@@ -21,15 +21,19 @@ from typing import Any
 import httpx
 import numpy as np
 
-from analysis.predictors.base import (
-    SessionRecord,
-    load_sessions_jsonl,
-    save_sessions_jsonl,
-)
+from analysis.model.tracelab import nonneg_int
+from analysis.predictors.scoring import command_signature
 from common.config import read_model_pin
 from proxy.category import category_key
 from proxy.predictor import TurnContext
 from proxy.predictors.base import LabeledTurn
+from proxy.predictors.turns import (
+    CAPTURE_SETTINGS,
+    SessionRecord,
+    load_sessions_jsonl,
+    plan_sessions,
+    save_sessions_jsonl,
+)
 
 EXTERNAL_DIR = Path("data/external")
 
@@ -951,18 +955,6 @@ def _pearson(xs: list[float], ys: list[float]) -> float:
     return float(np.corrcoef(ax, ay)[0, 1])
 
 
-def _as_nonneg_int(value: object) -> int | None:
-    """Compute the as nonneg int.
-
-    Args:
-        value: Value used by this function.
-
-    Returns:
-        The as nonneg int.
-    """
-    return value if type(value) is int and value >= 0 else None
-
-
 def _normalize_tracelab_calls(
     raw_calls: list[dict[str, Any]],
 ) -> tuple[tuple[str | None, ...], tuple[dict[str, Any], ...], float | None, float]:
@@ -1038,11 +1030,11 @@ def _build_tracelab_turn(
     if (cur.get("current_user_message_count") or 0) != 0:
         return None
 
-    prev_in = _as_nonneg_int(prev.get("input_tokens_total"))
+    prev_in = nonneg_int(prev.get("input_tokens_total"))
 
-    prev_out = _as_nonneg_int(prev.get("output_tokens"))
+    prev_out = nonneg_int(prev.get("output_tokens"))
 
-    cur_in = _as_nonneg_int(cur.get("input_tokens_total"))
+    cur_in = nonneg_int(cur.get("input_tokens_total"))
 
     if prev_in is None or prev_out is None or cur_in is None:
         return None
@@ -1128,9 +1120,9 @@ def _tracelab_sessions(
                 log_y.append(math.log1p(turn.append_tokens))
 
         if len(turns) >= 2:
-            init_tokens = max(1, _as_nonneg_int(rows[0].get("input_tokens_total")) or 1)
+            init_tokens = max(1, nonneg_int(rows[0].get("input_tokens_total")) or 1)
 
-            final_tokens = max(1, _as_nonneg_int(rows[-1].get("output_tokens")) or 32)
+            final_tokens = max(1, nonneg_int(rows[-1].get("output_tokens")) or 32)
 
             all_sessions.append(
                 SessionRecord(
@@ -1191,7 +1183,7 @@ def build_tracelab() -> dict[str, Any]:
     calls_by_pk: dict[int, list[dict[str, Any]]] = defaultdict(list)
 
     for tc in tools_table.to_pylist():
-        pk = _as_nonneg_int(tc.get("round_pk"))
+        pk = nonneg_int(tc.get("round_pk"))
 
         if pk is not None:
             calls_by_pk[pk].append(tc)
@@ -1206,8 +1198,8 @@ def build_tracelab() -> dict[str, Any]:
         if (
             prov
             and sid
-            and _as_nonneg_int(row.get("round_index")) is not None
-            and _as_nonneg_int(row.get("round_pk")) is not None
+            and nonneg_int(row.get("round_index")) is not None
+            and nonneg_int(row.get("round_pk")) is not None
         ):
             sessions_raw[(prov, sid)].append(row)
 
@@ -1342,91 +1334,21 @@ def load_local_captured_traces(traces_dir: Path = LOCAL_TRACES_DIR) -> dict[str,
     Returns:
         The loaded local captured traces.
     """
+    from traces import schema
+
     out: dict[str, list[SessionRecord]] = {}
 
     for slug in ("swebench-verified", "browsecomp-plus"):
         trace_path = traces_dir / f"{slug}.jsonl"
-
         if not trace_path.is_file():
             continue
 
-        from replayer.session import DroppedSession, plan_session
-        from replayer.tokens import ChatTokenizer
-        from traces import schema
-
-        sessions = schema.load_sessions(trace_path)
-
-        if not sessions:
-            continue
-
-        first = sessions[0]
-
-        tok = ChatTokenizer(
-            first.tokenizer,
-            revision=first.meta.get("tokenizer_revision"),
-            chat_template_kwargs=first.chat_template_kwargs,
-        )
-
         bm = f"local-{slug}"
-
-        records: list[SessionRecord] = []
-
-        for s in sessions:
-            try:
-                plan = plan_session(s, tok, 40960, 0)
-            except DroppedSession:
-                continue
-
-            prefix = len(plan.initial_ids)
-
-            labeled: list[LabeledTurn] = []
-
-            for turn_plan, raw_turn in zip(plan.turns, s.turns, strict=False):
-                prefix += turn_plan.max_tokens
-
-                cats = tuple(category_key(s.source, call) for call in turn_plan.tool_calls)
-
-                calls = tuple(
-                    {
-                        "kind": obs.kind,
-                        "name": obs.name,
-                        "args": obs.args,
-                        "args_raw": obs.args_raw or "",
-                        "input_chars": obs.input_chars or len(obs.args_raw or ""),
-                        "executables": None,
-                        "command_skeleton": None,
-                    }
-                    for obs in raw_turn.observations
-                )
-
-                feat = TurnContext(
-                    session_id=s.session_id,
-                    turn_idx=turn_plan.turn_idx,
-                    benchmark=bm,
-                    categories=cats,
-                    tool_calls=calls,
-                    prefix_tokens=prefix,
-                    assistant_tokens=turn_plan.max_tokens,
-                    assistant_text=raw_turn.assistant_text,
-                )
-
-                append_tok = len(turn_plan.segment_ids)
-
-                labeled.append(LabeledTurn(features=feat, append_tokens=append_tok, wait_s=turn_plan.wait_s))
-
-                prefix += append_tok
-
-            if labeled:
-                record = dict(session_id=s.session_id, benchmark=bm, has_real_waits=True)
-
-                record["initial_tokens"] = len(plan.initial_ids)
-
-                record["final_tokens"] = plan.final_max_tokens
-
-                record["turns"] = tuple(labeled)
-
-                records.append(SessionRecord(**record))
-
+        records = [
+            record
+            for record in plan_sessions(schema.load_sessions(trace_path), CAPTURE_SETTINGS, benchmark=bm)
+            if record.turns
+        ]
         if records:
             out[bm] = records
 
@@ -1501,8 +1423,6 @@ def summarize_benchmarks(benchmarks: dict[str, list[SessionRecord]]) -> list[dic
     Returns:
         The rows.
     """
-    from analysis.predictors.base import command_signature
-
     rows: list[dict[str, Any]] = []
 
     for bm, sessions in sorted(benchmarks.items()):

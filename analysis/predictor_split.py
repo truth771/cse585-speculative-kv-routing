@@ -15,11 +15,22 @@ import json
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from analysis import _predictor_traces
-from common import util
+from common import config, util
 from proxy import category, predictor
+from proxy.predictors import turns
+from proxy.predictors.base import LabeledTurn
 from traces import schema
 
+_CONFIG = config.load_config()
+_REPLAY_CONFIG = _CONFIG["replay"]
+
+# The planner settings of the live proxy and replayer, shared by both offline commands.
+LIVE_SETTINGS = turns.PlannerSettings(
+    max_model_len=_CONFIG["model"]["max_model_len"],
+    margin_tokens=_REPLAY_CONFIG["margin_tokens"],
+    filler_corpus=config.resolve_path(_REPLAY_CONFIG["filler_corpus"]),
+    filler_seed=_REPLAY_CONFIG["filler_seed"],
+)
 DEFAULT_SPLIT_ROOT = Path("analysis/predictor")
 DEFAULT_TRAIN_PERCENT = 25
 HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 100 < train_percent (train, else eval)'
@@ -39,7 +50,7 @@ class Partition(TypedDict):
 class Split(Partition):
     """Bind the training history and optional eval export to the partition."""
 
-    planner: _predictor_traces.PlannerProvenance
+    planner: turns.PlannerProvenance
     history_sha256: str
     eval_sha256: NotRequired[str]
 
@@ -110,21 +121,16 @@ def partition_sessions(
     }, sessions
 
 
-def _history_row(turn: _predictor_traces.ReplayTurn) -> predictor.HistoryRow:
-    """Compute the history row.
-
-    Args:
-        turn: Turn whose session identifier is read.
-
-    Returns:
-        Session id, turn idx, wait s, append tokens, and categories.
-    """
+def _history_row(turn: LabeledTurn) -> predictor.HistoryRow:
+    """Convert one planned labeled turn into a history JSONL row."""
+    if turn.wait_s is None:
+        raise ValueError("planned training turn is missing wait_s")
     return {
-        "session_id": turn.session_id,
-        "turn_idx": turn.turn_idx,
+        "session_id": turn.features.session_id,
+        "turn_idx": turn.features.turn_idx,
         "wait_s": turn.wait_s,
         "append_tokens": turn.append_tokens,
-        "categories": turn.categories,
+        "categories": list(turn.features.categories),
     }
 
 
@@ -132,7 +138,7 @@ def write_split(
     trace_path: Path,
     benchmark: str,
     output_dir: Path,
-    settings: _predictor_traces.ReplaySettings = _predictor_traces.DEFAULT_REPLAY_SETTINGS,
+    settings: turns.PlannerSettings = LIVE_SETTINGS,
     *,
     eval_jsonl: Path | None = None,
     train_percent: int = DEFAULT_TRAIN_PERCENT,
@@ -157,11 +163,11 @@ def write_split(
     split_file = output_dir / "split.json"
 
     partition, sessions = partition_sessions(trace_path, benchmark, train_percent)
-    planner = _predictor_traces.planner_provenance(sessions, settings)
+    planner = turns.planner_provenance(sessions, settings)
 
     train_ids = set(partition["train"])
     train_sessions = [session for session in sessions if session.session_id in train_ids]
-    rows = [_history_row(turn) for turn in _predictor_traces.replay_turns(train_sessions, settings)]
+    rows = [_history_row(turn) for record in turns.plan_sessions(train_sessions, settings) for turn in record.turns]
     header: predictor.HistoryHeader = {
         "benchmark": benchmark,
         "source_sha256": partition["source_sha256"],
@@ -179,6 +185,34 @@ def write_split(
 
     split_file.write_text(json.dumps(split, indent=2) + "\n", encoding="utf-8")
     return split
+
+
+def add_planner_options(parser: argparse.ArgumentParser) -> None:
+    """Add the planner settings flags shared by both offline commands.
+
+    Args:
+        parser: Parser that receives ``--max-model-len``, ``--margin-tokens``,
+            ``--filler-corpus`` and ``--filler-seed``, defaulting to ``LIVE_SETTINGS``.
+    """
+    parser.add_argument("--max-model-len", type=int, default=LIVE_SETTINGS.max_model_len)
+    parser.add_argument("--margin-tokens", type=int, default=LIVE_SETTINGS.margin_tokens)
+    parser.add_argument("--filler-corpus", type=Path, default=LIVE_SETTINGS.filler_corpus)
+    parser.add_argument("--filler-seed", type=int, default=LIVE_SETTINGS.filler_seed)
+
+
+def planner_settings(args: argparse.Namespace) -> turns.PlannerSettings:
+    """Build planner settings from arguments parsed with ``add_planner_options``.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        The settings.
+
+    Raises:
+        ValueError: If the context limit or margin is invalid.
+    """
+    return turns.PlannerSettings(args.max_model_len, args.margin_tokens, args.filler_corpus, args.filler_seed)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -200,12 +234,12 @@ def main(argv: list[str] | None = None) -> int:
         "--train-percent", type=int, default=DEFAULT_TRAIN_PERCENT, help="Share of sessions in the training split."
     )
 
-    _predictor_traces.add_replay_options(parser)
+    add_planner_options(parser)
     args = parser.parse_args(argv)
     output_dir = args.output_dir or DEFAULT_SPLIT_ROOT / args.benchmark
 
     try:
-        settings = _predictor_traces.replay_settings(args)
+        settings = planner_settings(args)
 
         write_split(
             args.traces,

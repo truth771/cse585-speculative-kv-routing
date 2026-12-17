@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 
 from analysis.predictors import benchmark as benchmark_mod
-from analysis.predictors.base import SessionRecord
+from analysis.predictors import scoring
 from proxy.predictors import make_predictor
 from proxy.predictors.base import LabeledTurn
+from proxy.predictors.turns import SessionRecord
 from tests.analysis.predictor_helpers import make_turn
 
 DESIGNS = {source.design for source in benchmark_mod.PRETRAINED_SOURCES}
@@ -118,7 +119,7 @@ def test_pretrained_regime_requires_a_source_and_checkpoint(artifacts: dict[str,
 
 @pytest.mark.parametrize("design", sorted(DESIGNS))
 def test_scoring_a_pretrained_design_reports_the_pretrain_family(design: str, artifacts: dict[str, str]) -> None:
-    points = [benchmark_mod.OperatingPoint(8, "pull", 8192, 0, 1000.0, 0.2, 0.1, 0.5, 0.3)]
+    points = [scoring.OperatingPoint(8, "pull", 8192, 0, "pull", 1000.0, 0.2, 0.1, 0.5, 0.3)]
     sessions = [_session("eval", i, "openhands") for i in range(3)]
 
     rows = benchmark_mod.evaluate_predictor_on_benchmark(

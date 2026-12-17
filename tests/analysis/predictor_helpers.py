@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from analysis import _predictor_traces, predictor_split
+from analysis import predictor_split
 from proxy.predictor import TurnContext
+from proxy.predictors import turns
 from replayer import tokens
 from traces import schema
 
@@ -26,10 +27,10 @@ class SyntheticTokenizer:
         return [1] * (sum(lengths) + 5)
 
 
-def synthetic_settings(monkeypatch: pytest.MonkeyPatch, max_model_len: int = 1024) -> _predictor_traces.ReplaySettings:
+def synthetic_settings(monkeypatch: pytest.MonkeyPatch, max_model_len: int = 1024) -> turns.PlannerSettings:
     """Use a download-free tokenizer and a fixed context budget."""
     monkeypatch.setattr(tokens, "ChatTokenizer", SyntheticTokenizer)
-    return _predictor_traces.ReplaySettings(max_model_len=max_model_len, margin_tokens=0)
+    return turns.PlannerSettings(max_model_len=max_model_len, margin_tokens=0, filler_corpus=None, filler_seed=0)
 
 
 def synthetic_session(benchmark: str, training: bool, turns: list[schema.Turn]) -> schema.Session:

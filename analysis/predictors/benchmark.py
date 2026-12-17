@@ -20,17 +20,12 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from statistics import median
-from typing import Any
+from typing import Any, Literal
 
 import matplotlib
 import numpy as np
 
-from analysis.predictors.base import (
-    SessionRecord,
-    command_signature,
-    split_sessions,
-)
+from analysis.predictors import scoring
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
 from analysis.predictors.datasets import (
     NORMALIZED_DIR,
@@ -41,6 +36,7 @@ from proxy.cost import CostModel
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import LabeledTurn, ProxyPredictor
 from proxy.predictors.models import evenly_sampled
+from proxy.predictors.turns import SessionRecord
 
 matplotlib.use("Agg")
 
@@ -51,263 +47,24 @@ DEFAULT_THRESHOLDS_PATH = Path("results/measure-first-2026-12-05/model/threshold
 DEFAULT_OUT_DIR = Path("runs/predictor_lab")
 
 
-@dataclass(frozen=True)
-class OperatingPoint:
-    """Represent one calibrated staging operating point from ``thresholds_a100.yaml``."""
-
-    b: int
-
-    mode: str
-
-    m_h: int
-
-    m_r: int
-
-    l_star_0: float
-
-    t_stage_s: float
-
-    c_waste_s: float
-
-    t_miss_s: float
-
-    p_threshold: float
-
-
-def load_operating_points(thresholds_path: Path = DEFAULT_THRESHOLDS_PATH) -> list[OperatingPoint]:
+def load_operating_points(thresholds_path: Path = DEFAULT_THRESHOLDS_PATH) -> list[scoring.OperatingPoint]:
     """Load the A100 pull and recompute operating points used in benchmarking.
 
     Args:
-        thresholds_path: Thresholds path passed to load.
+        thresholds_path: Path to the calibrated thresholds YAML file.
 
     Returns:
-        The points.
+        The five A100 pull and recompute operating points.
     """
     model = CostModel.load(thresholds_path)
-
-    specs = [
+    specs: tuple[tuple[int, Literal["pull", "recompute"], int, int], ...] = (
         (4, "pull", 8192, 0),
         (8, "pull", 8192, 0),
         (16, "pull", 8192, 0),
         (8, "recompute", 0, 8192),
         (16, "recompute", 0, 8192),
-    ]
-
-    points: list[OperatingPoint] = []
-
-    for b, mode, m_h, m_r in specs:
-        l_star_0, _ = model.final_thresholds(b, m_h, m_r)
-
-        t_stage_s, c_waste_s = model.staging_cost(b, m_h, m_r, mode=mode)
-
-        t_miss_s, p_threshold = model.full_wait_bound(m_h, m_r, c_waste_s)
-
-        points.append(
-            OperatingPoint(
-                b=b,
-                mode=mode,
-                m_h=m_h,
-                m_r=m_r,
-                l_star_0=float(l_star_0),
-                t_stage_s=t_stage_s,
-                c_waste_s=c_waste_s,
-                t_miss_s=t_miss_s,
-                p_threshold=p_threshold,
-            )
-        )
-
-    return points
-
-
-def average_precision(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Compute exact step-wise Average Precision (PR-AUC).
-
-    Args:
-        y_true: Numeric y true.
-        y_score: Numeric y score.
-
-    Returns:
-        Zero.
-    """
-    n_pos = int(np.sum(y_true))
-
-    if n_pos == 0:
-        return 0.0
-
-    order = np.argsort(-y_score, kind="mergesort")
-
-    sorted_y = y_true[order]
-
-    tp = np.cumsum(sorted_y)
-
-    ranks = np.arange(1, len(sorted_y) + 1, dtype=np.float64)
-
-    precisions = tp / ranks
-
-    return float(np.sum(precisions * sorted_y) / n_pos)
-
-
-def roc_auc_score_binary(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """Compute exact Mann-Whitney ROC-AUC handling score ties cleanly.
-
-    Args:
-        y_true: Numeric y true.
-        y_score: Y score passed to argsort.
-
-    Returns:
-        The number 0.5.
-    """
-    pos = y_score[y_true == 1]
-
-    neg = y_score[y_true == 0]
-
-    if len(pos) == 0 or len(neg) == 0:
-        return 0.5
-
-    order = np.argsort(y_score, kind="mergesort")
-
-    sorted_scores = y_score[order]
-
-    sorted_labels = y_true[order]
-
-    n = len(sorted_scores)
-
-    ranks = np.empty(n, dtype=np.float64)
-
-    idx = 0
-
-    while idx < n:
-        end = idx + 1
-
-        while end < n and sorted_scores[end] == sorted_scores[idx]:
-            end += 1
-
-        avg_rank = 0.5 * (idx + 1 + end)
-
-        ranks[idx:end] = avg_rank
-
-        idx = end
-
-    n_pos = float(len(pos))
-
-    n_neg = float(len(neg))
-
-    sum_pos_ranks = float(np.sum(ranks[sorted_labels == 1]))
-
-    return float((sum_pos_ranks - n_pos * (n_pos + 1.0) / 2.0) / (n_pos * n_neg))
-
-
-def compute_binary_metrics(
-    y_true: Sequence[bool],
-    p_scores: Sequence[float],
-    point: OperatingPoint,
-    waits_list: Sequence[tuple[float, ...]],
-    has_real_waits: bool,
-    *,
-    wait_med_flags: Sequence[bool] | None = None,
-    wait_probs: Sequence[float] | None = None,
-) -> dict[str, Any]:
-    """Compute thresholded and threshold-free classification and utility metrics.
-
-    Args:
-        y_true: Y true used by this function.
-        p_scores: P scores used by this function.
-        point: Point whose p threshold is read.
-        waits_list: Waits list used by this function.
-        has_real_waits: When true, override the following value.
-        wait_med_flags: Wait med flags used by this function.
-        wait_probs: Wait probs used by this function.
-
-    Returns:
-        The compute binary metrics.
-    """
-    n = len(y_true)
-
-    if n == 0:
-        _result = {"n_turns": 0, "n_long": 0, "base_rate": 0.0, "precision": 0.0, "recall": 0.0}
-
-        _result.update({"f1": 0.0, "pr_auc": 0.0, "roc_auc": 0.5, "brier": 0.0, "net_gain_s": 0.0})
-
-        _result.update({"oracle_gain_capture_pct": 0.0, "wait_cover_rate_true_long": None})
-
-        _result.update({"wait_cover_prob_true_long": None})
-
-        return _result
-
-    yt = np.asarray(y_true, dtype=np.int64)
-
-    ps = np.asarray(p_scores, dtype=np.float64)
-
-    pred = ps > point.p_threshold
-
-    tp = int(np.sum((yt == 1) & pred))
-
-    fp = int(np.sum((yt == 0) & pred))
-
-    n_long = int(np.sum(yt))
-
-    n_pred = int(np.sum(pred))
-
-    precision = tp / n_pred if n_pred > 0 else 0.0
-
-    recall = tp / n_long if n_long > 0 else 0.0
-
-    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-
-    brier = float(np.mean((ps - yt) ** 2))
-
-    net_gain_s = tp * point.t_miss_s - fp * point.c_waste_s
-
-    oracle_gain_s = n_long * point.t_miss_s
-
-    capture_pct = (100.0 * net_gain_s / oracle_gain_s) if oracle_gain_s > 0 else 0.0
-
-    wait_cover_rate = None
-
-    wait_cover_prob = None
-
-    if has_real_waits and n_long > 0:
-        if wait_med_flags is not None:
-            cover_med = sum(1 for is_long, ok in zip(y_true, wait_med_flags, strict=True) if is_long and ok)
-
-        else:
-            cover_med = sum(
-                int(median(ws) >= point.t_stage_s)
-                for is_long, ws in zip(y_true, waits_list, strict=True)
-                if is_long and ws
-            )
-
-        if wait_probs is not None:
-            cover_prob = float(sum(prob for is_long, prob in zip(y_true, wait_probs, strict=True) if is_long))
-
-        else:
-            cover_prob = float(
-                sum(
-                    sum(w >= point.t_stage_s for w in ws) / len(ws)
-                    for is_long, ws in zip(y_true, waits_list, strict=True)
-                    if is_long and ws
-                )
-            )
-
-        wait_cover_rate = cover_med / n_long
-
-        wait_cover_prob = cover_prob / n_long
-
-    return {
-        "n_turns": n,
-        "n_long": n_long,
-        "base_rate": n_long / n,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "pr_auc": average_precision(yt, ps),
-        "roc_auc": roc_auc_score_binary(yt, ps),
-        "brier": brier,
-        "net_gain_s": net_gain_s,
-        "oracle_gain_capture_pct": capture_pct,
-        "wait_cover_rate_true_long": wait_cover_rate,
-        "wait_cover_prob_true_long": wait_cover_prob,
-    }
+    )
+    return [scoring.operating_point(model, b, mode, m_h, m_r) for b, mode, m_h, m_r in specs]
 
 
 PRETRAINED_REGIMES = ("pretrained_zero_shot", "pretrained_online")
@@ -442,17 +199,41 @@ def _row_family(family: str, regime: str) -> str:
     return "pretrain" if regime in PRETRAINED_REGIMES else family
 
 
+def _point_summary(
+    scores: Sequence[scoring.PointScore], point: scoring.OperatingPoint, *, has_real_waits: bool
+) -> dict[str, Any]:
+    """Combine thresholded, ranking, utility, and wait-cover metrics for one slice."""
+    summary = scoring.metrics(scores, point.p_threshold)
+    utility = scoring.utility_metrics(scores, point)
+    base_rate = summary["base_rate"]
+    precision = summary["precision"]
+    recall = summary["recall"]
+    capture_pct = utility["oracle_gain_capture_pct"]
+
+    return {
+        "n_turns": summary["n_turns"],
+        "n_long": summary["n_long"],
+        "base_rate": 0.0 if base_rate is None else base_rate,
+        "precision": 0.0 if precision is None else precision,
+        "recall": 0.0 if recall is None else recall,
+        "f1": utility["f1"],
+        "pr_auc": utility["pr_auc"],
+        "roc_auc": utility["roc_auc"],
+        "brier": utility["brier"],
+        "net_gain_s": utility["net_gain_s"],
+        "oracle_gain_capture_pct": 0.0 if capture_pct is None else capture_pct,
+        "wait_cover_rate_true_long": summary["wait_cover_rate_true_long"] if has_real_waits else None,
+        "wait_cover_prob_true_long": summary["wait_cover_probability_true_long"] if has_real_waits else None,
+    }
+
+
 def _metric_rows(
     estimator: ProxyPredictor,
     benchmark: str,
     regime: str,
-    points: Sequence[OperatingPoint],
-    probs_by_cutoff: dict[float, list[float]],
-    truth_by_cutoff: dict[float, list[bool]],
-    wait_med_by_ts: dict[float, list[bool]],
-    wait_prob_by_ts: dict[float, list[float]],
+    points: Sequence[scoring.OperatingPoint],
+    run: scoring.ScoredRun,
     has_real_waits: bool,
-    first_idx: np.ndarray,
     p50_us: float,
     p99_us: float,
 ) -> list[dict[str, Any]]:
@@ -463,12 +244,8 @@ def _metric_rows(
         benchmark: Benchmark name stored on each row.
         regime: Training regime stored on each row.
         points: Operating points to score.
-        probs_by_cutoff: Predicted probabilities keyed by the long-turn cutoff.
-        truth_by_cutoff: Long-turn labels keyed by the same cutoff.
-        wait_med_by_ts: Median-wait coverage flags keyed by staging time.
-        wait_prob_by_ts: Wait-coverage probabilities keyed by staging time.
+        run: Prequential scored run covering every operating point's cutoff.
         has_real_waits: Whether the sessions record tool waits.
-        first_idx: Indexes of the first time each command signature was seen.
         p50_us: Median inference time in microseconds.
         p99_us: 99th percentile inference time in microseconds.
 
@@ -478,44 +255,22 @@ def _metric_rows(
     rows: list[dict[str, Any]] = []
 
     for pt in points:
-        yt_all = truth_by_cutoff[pt.l_star_0]
+        m_all = _point_summary(run.point_scores(pt), pt, has_real_waits=has_real_waits)
+        m_first = _point_summary(run.point_scores(pt, first_seen_only=True), pt, has_real_waits=has_real_waits)
 
-        ps_all = probs_by_cutoff[pt.l_star_0]
-
-        wm_all = wait_med_by_ts[pt.t_stage_s] if has_real_waits else None
-
-        wp_all = wait_prob_by_ts[pt.t_stage_s] if has_real_waits else None
-
-        m_all = compute_binary_metrics(yt_all, ps_all, pt, (), has_real_waits, wait_med_flags=wm_all, wait_probs=wp_all)
-
-        yt_first = [yt_all[i] for i in first_idx]
-
-        ps_first = [ps_all[i] for i in first_idx]
-
-        wm_first = [wm_all[i] for i in first_idx] if wm_all is not None else None
-
-        wp_first = [wp_all[i] for i in first_idx] if wp_all is not None else None
-
-        m_first = compute_binary_metrics(
-            yt_first, ps_first, pt, (), has_real_waits, wait_med_flags=wm_first, wait_probs=wp_first
-        )
-
-        row = {
-            "predictor": estimator.name,
-            "family": _row_family(estimator.family, regime),
-            "benchmark": benchmark,
-            "regime": regime,
-            "b": pt.b,
-            "mode": pt.mode,
-            "l_star_0": pt.l_star_0,
-            "p_threshold": round(pt.p_threshold, 6),
-            "has_real_waits": has_real_waits,
-            "infer_p50_us": round(p50_us, 2),
-            "infer_p99_us": round(p99_us, 2),
-        }
-
-        row.update(
+        rows.append(
             {
+                "predictor": estimator.name,
+                "family": _row_family(estimator.family, regime),
+                "benchmark": benchmark,
+                "regime": regime,
+                "b": pt.b,
+                "mode": pt.mode,
+                "l_star_0": pt.l_star_0_tokens,
+                "p_threshold": round(pt.p_threshold, 6),
+                "has_real_waits": has_real_waits,
+                "infer_p50_us": round(p50_us, 2),
+                "infer_p99_us": round(p99_us, 2),
                 "n_turns": m_all["n_turns"],
                 "n_long": m_all["n_long"],
                 "base_rate": round(m_all["base_rate"], 6),
@@ -525,20 +280,10 @@ def _metric_rows(
                 "pr_auc": round(m_all["pr_auc"], 6),
                 "roc_auc": round(m_all["roc_auc"], 6),
                 "brier": round(m_all["brier"], 6),
-            }
-        )
-
-        row.update(
-            {
                 "net_gain_s": round(m_all["net_gain_s"], 4),
                 "oracle_gain_capture_pct": round(m_all["oracle_gain_capture_pct"], 4),
                 "wait_cover_rate_true_long": m_all["wait_cover_rate_true_long"],
                 "wait_cover_prob_true_long": m_all["wait_cover_prob_true_long"],
-            }
-        )
-
-        row.update(
-            {
                 "first_seen_n_turns": m_first["n_turns"],
                 "first_seen_n_long": m_first["n_long"],
                 "first_seen_precision": round(m_first["precision"], 6),
@@ -547,8 +292,6 @@ def _metric_rows(
                 "first_seen_oracle_capture_pct": round(m_first["oracle_gain_capture_pct"], 4),
             }
         )
-
-        rows.append(row)
 
     return rows
 
@@ -559,7 +302,7 @@ def evaluate_predictor_on_benchmark(
     regime: str,
     train_sessions: Sequence[SessionRecord],
     eval_sessions: Sequence[SessionRecord],
-    points: Sequence[OperatingPoint],
+    points: Sequence[scoring.OperatingPoint],
     artifacts: dict[str, str],
 ) -> list[dict[str, Any]]:
     """Run one ``(predictor, benchmark, regime)`` evaluation across all operating points.
@@ -568,110 +311,26 @@ def evaluate_predictor_on_benchmark(
         predictor_name: Predictor name passed to build predictor for task.
         benchmark: Benchmark passed to build predictor for task.
         regime: Regime passed to build predictor for task.
-        train_sessions: Train sessions used by this function.
-        eval_sessions: Eval sessions walked one sess at a time.
-        points: Points passed to metric rows.
-        artifacts: Artifacts passed to build predictor for task.
+        train_sessions: Train sessions used for offline fitting when ``regime`` is ``in_domain``.
+        eval_sessions: Held-out sessions replayed in order.
+        points: Operating points to score.
+        artifacts: Pretraining checkpoint paths from ``prepare_pretrain_artifacts``.
 
     Returns:
-        The metric rows.
+        One metrics row per operating point.
     """
+    if not points:
+        return []
+
     estimator = _build_predictor_for_task(predictor_name, benchmark, regime, artifacts)
-
     if regime == "in_domain" and train_sessions:
-        train_turns = [t for s in train_sessions for t in s.turns]
+        estimator.fit_offline([t for s in train_sessions for t in s.turns])
 
-        estimator.fit_offline(train_turns)
-
-    unique_cutoffs = sorted({pt.l_star_0 for pt in points})
-
-    unique_stage_ts = sorted({pt.t_stage_s for pt in points})
-
+    run = scoring.score_prequential(estimator, eval_sessions, [pt.l_star_0_tokens for pt in points])
     has_real_waits = bool(eval_sessions and eval_sessions[0].has_real_waits)
-
-    probs_by_cutoff: dict[float, list[float]] = {c: [] for c in unique_cutoffs}
-
-    truth_by_cutoff: dict[float, list[bool]] = {c: [] for c in unique_cutoffs}
-
-    wait_med_by_ts: dict[float, list[bool]] = {ts: [] for ts in unique_stage_ts}
-
-    wait_prob_by_ts: dict[float, list[float]] = {ts: [] for ts in unique_stage_ts}
-
-    first_seen_flags: list[bool] = []
-
-    infer_ns: list[int] = []
-
-    for sess in eval_sessions:
-        seen_sigs: set[str] = set()
-
-        for turn in sess.turns:
-            has_tool = any(c is not None for c in turn.features.categories)
-
-            if has_tool:
-                sig = command_signature(turn.features)
-
-                is_first = sig not in seen_sigs
-
-                seen_sigs.add(sig)
-
-                first_seen_flags.append(is_first)
-
-                first_wait: tuple[float, ...] = ()
-
-                for idx, cutoff in enumerate(unique_cutoffs):
-                    t0 = time.perf_counter_ns()
-
-                    est = estimator.predict_turn(turn.features, cutoff)
-
-                    t1 = time.perf_counter_ns()
-
-                    if idx == 0:
-                        infer_ns.append(t1 - t0)
-
-                        first_wait = est.waits_s
-
-                    probs_by_cutoff[cutoff].append(est.p_long)
-
-                    truth_by_cutoff[cutoff].append(turn.append_tokens >= cutoff)
-
-                if has_real_waits:
-                    med_wait = median(first_wait) if first_wait else None
-
-                    n_waits = len(first_wait)
-
-                    for ts in unique_stage_ts:
-                        med_ok = med_wait is not None and med_wait >= ts
-
-                        prob_ok = (sum(w >= ts for w in first_wait) / n_waits) if n_waits else 0.0
-
-                        wait_med_by_ts[ts].append(med_ok)
-
-                        wait_prob_by_ts[ts].append(prob_ok)
-
-            estimator.update_turn(turn.features, turn.append_tokens, turn.wait_s)
-
-    p50_us = float(np.percentile(infer_ns, 50) / 1000.0) if infer_ns else 0.0
-
-    p99_us = float(np.percentile(infer_ns, 99) / 1000.0) if infer_ns else 0.0
-
-    first_mask = np.asarray(first_seen_flags, dtype=bool)
-
-    first_idx = np.where(first_mask)[0]
-
-    return _metric_rows(
-        estimator,
-        benchmark,
-        regime,
-        points,
-        probs_by_cutoff,
-        truth_by_cutoff,
-        wait_med_by_ts,
-        wait_prob_by_ts,
-        has_real_waits,
-        first_idx,
-        p50_us,
-        p99_us,
-    )
+    p50_us = float(np.percentile(run.infer_ns, 50) / 1000.0) if run.infer_ns else 0.0
+    p99_us = float(np.percentile(run.infer_ns, 99) / 1000.0) if run.infer_ns else 0.0
+    return _metric_rows(estimator, benchmark, regime, points, run, has_real_waits, p50_us, p99_us)
 
 
 _WORKER_STATE: dict[str, Any] = {}
@@ -1346,14 +1005,14 @@ def run_benchmark(
     for bm, sessions in sorted(benchmarks.items()):
         if bm.startswith("repo-"):
             # Keep repo sessions as train/eval split and also evaluate cold-start over all eval turns.
-            train_s, eval_s = split_sessions(sessions, train_percent=25)
+            train_s, eval_s = scoring.split_sessions(sessions, train_percent=25)
 
             if not train_s or not eval_s:
                 train_s, eval_s = [], list(sessions)
 
             splits[bm] = {"train": train_s, "eval": eval_s}
         else:
-            train_s, eval_s = split_sessions(sessions, train_percent=25)
+            train_s, eval_s = scoring.split_sessions(sessions, train_percent=25)
 
             splits[bm] = {"train": train_s, "eval": eval_s}
 

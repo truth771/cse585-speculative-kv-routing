@@ -129,14 +129,10 @@ class _Round:
     last_assistant_output_us: int | None
 
 
-def _count(value: object) -> int | None:
-    """Count.
+def nonneg_int(value: object) -> int | None:
+    """Return ``value`` if it is a nonnegative integer, else ``None``.
 
-    Args:
-        value: Value used by this function.
-
-    Returns:
-        The count.
+    Booleans and floats are rejected.
     """
     return value if type(value) is int and value >= 0 else None
 
@@ -362,7 +358,7 @@ def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Rou
         row: Row used by this function.
         groups: Groups used by this function.
     """
-    index = _count(row.get("round_index"))
+    index = nonneg_int(row.get("round_index"))
     provider, session = row.get("provider"), row.get("session_id")
     if index is None or not isinstance(provider, str) or not provider or not isinstance(session, str) or not session:
         return
@@ -372,10 +368,10 @@ def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Rou
     groups[provider, session].append(
         _Round(
             index=index,
-            prompt_tokens=_count(row.get("input_tokens_total")),
-            output_tokens=_count(row.get("output_tokens")),
-            tool_results=_count(row.get("current_tool_result_count")),
-            user_messages=_count(row.get("current_user_message_count")),
+            prompt_tokens=nonneg_int(row.get("input_tokens_total")),
+            output_tokens=nonneg_int(row.get("output_tokens")),
+            tool_results=nonneg_int(row.get("current_tool_result_count")),
+            user_messages=nonneg_int(row.get("current_user_message_count")),
             calls=_calls(row.get("tools")),
             tool_result_ids=result_ids,
             last_assistant_output_us=last_output_us,
@@ -441,7 +437,7 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{line_num}: expected a JSON object")
 
-            append_tokens = _count(row.get("newly_append_tokens"))
+            append_tokens = nonneg_int(row.get("newly_append_tokens"))
             if append_tokens is not None:
                 bucket = bisect_right(APPEND_EDGES_TOKENS, append_tokens) - 1
                 if bucket < 0:

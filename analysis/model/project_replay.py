@@ -36,7 +36,6 @@ import pandas as pd
 from analysis.model import calibrate, cost, gap, spec
 from analysis.model.tracelab import ReplayWindow, ToolResume
 
-EXPORT_MAX_MODEL_LEN = 40960
 WINDOW_START_S = 1_000_000.0
 HANDLE_POLICIES = ("reactive", "predictive", "stage_always", "oracle")
 
@@ -57,78 +56,45 @@ KEY_COLUMNS = ("setup", "benchmark", "wait_scale", "b", "policy")
 def export_turns(eval_paths: Sequence[Path]) -> list[dict[str, Any]]:
     """Plan held-out sessions and return their token counts per turn.
 
-    Sessions use the trace tokenizer, the default planner settings with a
-    ``EXPORT_MAX_MODEL_LEN`` context, no margin and no filler corpus. Sessions
-    that cannot fit are skipped. This needs the tokenizer files.
+    Sessions use the trace tokenizer and ``CAPTURE_SETTINGS``: a 40960-token
+    context, no margin and no filler corpus. Sessions that cannot fit are
+    skipped. This needs the tokenizer files.
 
     Args:
         eval_paths: JSONL trace files, each with one shared tokenizer.
 
     Returns:
         One row per planned session, in the schema of the module docstring.
-
     """
-    from analysis import _predictor_traces as traces
-    from proxy import category
-    from replayer import session, tokens
+    from proxy.predictors import turns
     from traces import schema
 
-    settings = replace(
-        traces.DEFAULT_REPLAY_SETTINGS,
-        max_model_len=EXPORT_MAX_MODEL_LEN,
-        margin_tokens=0,
-        filler_corpus=None,
-        filler_seed=0,
-    )
     rows = []
 
     for path in eval_paths:
-        sessions = schema.load_sessions(path)
-        identity = traces._trace_tokenizer(sessions)
-        if identity is None:
-            continue
-
-        tokenizer = tokens.ChatTokenizer(
-            identity["name"],
-            settings.filler_corpus,
-            settings.filler_seed,
-            revision=identity["revision"],
-            chat_template_kwargs=identity["chat_template_kwargs"],
-        )
-
-        for trace_session in sessions:
-            try:
-                plan = session.plan_session(trace_session, tokenizer, settings.max_model_len, settings.margin_tokens)
-            except session.DroppedSession:
-                continue
-
-            _fields = {
-                "session_id": trace_session.session_id,
-                "benchmark": category.source_benchmark(trace_session.source),
-                "initial_tokens": len(plan.initial_ids),
-                "final_max_tokens": plan.final_max_tokens,
-                "truncated": plan.truncated,
-            }
-
-            _fields.update(
+        for record in turns.plan_sessions(schema.load_sessions(path), turns.CAPTURE_SETTINGS):
+            rows.append(
                 {
+                    "session_id": record.session_id,
+                    "benchmark": record.benchmark,
+                    "initial_tokens": record.initial_tokens,
+                    "final_max_tokens": record.final_tokens,
+                    "truncated": record.truncated,
                     "turns": [
                         {
-                            "turn_idx": turn.turn_idx,
-                            "output_tokens": turn.max_tokens,
-                            "append_tokens": len(turn.segment_ids),
+                            "turn_idx": turn.features.turn_idx,
+                            "output_tokens": turn.features.assistant_tokens,
+                            "append_tokens": turn.append_tokens,
                             "wait_s": turn.wait_s,
                             "tools": [
-                                category.category_key(trace_session.source, call) or call.get("name") or "tool"
-                                for call in turn.tool_calls
+                                key or call.get("name") or "tool"
+                                for key, call in zip(turn.features.categories, turn.features.tool_calls, strict=True)
                             ],
                         }
-                        for turn in plan.turns
-                    ]
+                        for turn in record.turns
+                    ],
                 }
             )
-
-            rows.append(_fields)
 
     return rows
 

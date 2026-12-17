@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from analysis import _predictor_traces, predictor_split
+from analysis import predictor_split
 from common import util
 from proxy import predictor
-from proxy.predictors import make_predictor
+from proxy.predictors import make_predictor, turns
 from replayer import tokens
 from tests.analysis import predictor_helpers as helpers
 from traces import schema
@@ -185,8 +185,8 @@ def test_replay_forwards_trace_tokenizer_options(monkeypatch: pytest.MonkeyPatch
     session.meta["tokenizer_revision"] = "pinned"
     session.chat_template_kwargs = {"enable_thinking": False}
 
-    provenance = _predictor_traces.planner_provenance([session], settings)
-    list(_predictor_traces.replay_turns([session], settings))
+    provenance = turns.planner_provenance([session], settings)
+    list(turns.plan_sessions([session], settings))
     assert provenance["tokenizer"] == {
         "name": "synthetic",
         "revision": "pinned",

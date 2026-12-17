@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from analysis import _predictor_traces, predictor_eval, predictor_split
+from analysis import predictor_eval, predictor_split
 from common import util
+from proxy.predictors import turns
 from tests.analysis import predictor_helpers as helpers
 from traces import schema
 
@@ -18,7 +19,7 @@ SWE = "swebench-verified"
 
 BROWSE = "browsecomp-plus"
 
-EvalInputs = tuple[dict[str, Path], Path, Path, _predictor_traces.ReplaySettings]
+EvalInputs = tuple[dict[str, Path], Path, Path, turns.PlannerSettings]
 
 
 @pytest.fixture
@@ -215,10 +216,6 @@ def test_eval_reports_both_transfers_and_all_configurations(eval_inputs: EvalInp
     assert recompute["by_benchmark"][SWE]["overall"]["wait_cover_rate_true_long"] == 0.5
 
     _assert_written_categories(output, len(points), cross, swe_cross)
-
-
-def _score(p_long: float, is_long: bool) -> predictor_eval._Score:
-    return predictor_eval._Score(p_long, is_long, True, True, True, 1.0)
 
 
 def test_recompute_uses_reactive_missing_prefix_cost_at_full_wait(eval_inputs: EvalInputs, tmp_path: Path) -> None:

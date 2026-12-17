@@ -13,11 +13,12 @@ from analysis.model import gap
 from analysis.model.tracelab import ReplayWindow, ToolResume
 from analysis.predictor_split import is_training_session
 from analysis.predictors import benchmark as benchmark_mod
-from analysis.predictors.base import SessionRecord
+from analysis.predictors import scoring
 from analysis.predictors.cost_replay import load_calibrated_setup, replay_policy_cost
 from proxy.predictor import Estimate, TurnContext
 from proxy.predictors import make_predictor
 from proxy.predictors.base import LabeledTurn, ProxyPredictor
+from proxy.predictors.turns import SessionRecord
 
 
 def _make_turn(
@@ -164,25 +165,34 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
     return [train_sess, eval_sess]
 
 
-def test_compute_binary_metrics_exact_values_and_waits() -> None:
-    point = benchmark_mod.OperatingPoint(
+def test_scoring_metrics_exact_values_and_waits() -> None:
+    point = scoring.OperatingPoint(
         b=8,
         mode="pull",
         m_h=8192,
         m_r=0,
-        l_star_0=1000.0,
+        effective_mode="pull",
+        l_star_0_tokens=1000.0,
         t_stage_s=0.5,
         c_waste_s=0.25,
         t_miss_s=1.5,
         p_threshold=0.4,
     )
 
-    y_true = [True, True, False, False]
     # Threshold comparison is strict, so 0.4 does not predict positive.
-    p_scores = [0.8, 0.4, 0.6, 0.1]
-    waits_list = [(0.4, 0.6, 0.8), (0.1, 0.2, 0.9), (2.0,), (2.0,)]
+    run = scoring.ScoredRun(
+        cutoffs=(1000.0,),
+        turns=[
+            scoring.ScoredTurn((0.8,), 1200, (0.4, 0.6, 0.8), True, ("shell",), True),
+            scoring.ScoredTurn((0.4,), 1200, (0.1, 0.2, 0.9), True, ("shell",), True),
+            scoring.ScoredTurn((0.6,), 100, (2.0,), True, ("shell",), True),
+            scoring.ScoredTurn((0.1,), 100, (2.0,), True, ("shell",), True),
+        ],
+        infer_ns=[100, 100, 100, 100],
+    )
 
-    metrics = benchmark_mod.compute_binary_metrics(y_true, p_scores, point, waits_list, has_real_waits=True)
+    scores = run.point_scores(point)
+    metrics = benchmark_mod._point_summary(scores, point, has_real_waits=True)
 
     assert metrics["n_turns"] == 4
     assert metrics["n_long"] == 2
@@ -197,11 +207,11 @@ def test_compute_binary_metrics_exact_values_and_waits() -> None:
     assert metrics["wait_cover_rate_true_long"] == pytest.approx(0.5)
     assert metrics["wait_cover_prob_true_long"] == pytest.approx(0.5)
 
-    no_waits = benchmark_mod.compute_binary_metrics(y_true, p_scores, point, waits_list, has_real_waits=False)
+    no_waits = benchmark_mod._point_summary(scores, point, has_real_waits=False)
     assert no_waits["wait_cover_rate_true_long"] is None
     assert no_waits["wait_cover_prob_true_long"] is None
 
-    empty = benchmark_mod.compute_binary_metrics([], [], point, [], has_real_waits=True)
+    empty = benchmark_mod._point_summary([], point, has_real_waits=True)
     assert empty["n_turns"] == 0
     assert empty["roc_auc"] == 0.5
     assert empty["wait_cover_rate_true_long"] is None
@@ -290,8 +300,8 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
     ]
 
     points = [
-        benchmark_mod.OperatingPoint(4, "pull", 8192, 0, 500.0, 0.2, 0.1, 0.5, 0.3),
-        benchmark_mod.OperatingPoint(8, "pull", 8192, 0, 1000.0, 0.2, 0.1, 0.5, 0.3),
+        scoring.OperatingPoint(4, "pull", 8192, 0, "pull", 500.0, 0.2, 0.1, 0.5, 0.3),
+        scoring.OperatingPoint(8, "pull", 8192, 0, "pull", 1000.0, 0.2, 0.1, 0.5, 0.3),
     ]
 
     cold_rows = benchmark_mod.evaluate_predictor_on_benchmark(

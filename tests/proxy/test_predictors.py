@@ -14,8 +14,8 @@ from proxy.predictor import Estimate, TurnContext
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import LabeledTurn
 from proxy.predictors.hybrid import OnlineHedgeEnsemblePredictor
-from proxy.predictors.pretrain import load_pretrain_turns
 from proxy.predictors.pretrain import main as pretrain_main
+from proxy.predictors.turns import load_turns
 
 ALL_PREDICTOR_NAMES = tuple(sorted(PREDICTORS.keys()))
 
@@ -424,11 +424,11 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
     }
     write_jsonl(norm_path, [session])
 
-    loaded = load_pretrain_turns([hist_path, norm_path], latency_scale=0.5)
+    loaded = load_turns([hist_path, norm_path], latency_scale=0.5)
     assert len(loaded) == 32
     assert loaded[-1].wait_s == pytest.approx(1.5)
 
-    subsampled = load_pretrain_turns([hist_path, norm_path], max_turns=10)
+    subsampled = load_turns([hist_path, norm_path], max_turns=10)
     assert len(subsampled) == 10
 
     single_ckpt = tmp_path / "single" / "arg_hashed_linear.npz"
