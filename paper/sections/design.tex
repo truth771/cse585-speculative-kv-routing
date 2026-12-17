@@ -26,25 +26,39 @@
   \label{fig:router}
 \end{figure}
 
-\Cref{fig:router} follows the introduction's 4,000-token result through the router.
+\Cref{fig:router} follows the opening example, a tool call that returns 4,000 tokens while prefill is missing 16,000 tokens of context, through the router.
 When the agent calls the tool, the router expects a long result.
-Prefill is idle and missing 16,000 tokens, so the router sends a warm-up that rebuilds them while the tool runs.
+Prefill is idle, so the router sends a warm-up that rebuilds the missing context while the tool runs.
 When the result arrives, the router counts 4,000 new tokens, finds them above the cutoff for the current decode load, and sends them to prefill, which now holds the context.
 
 The router decides whether to stage during the wait and where the result runs on return.
 The second decision always uses the actual length, so a wrong prediction wastes prefill work but never forces a bad route.
-The router estimates missing context from what it last sent to prefill and does not observe evictions.
+The router cannot see prefill's cache.
+It assumes prefill still holds everything the router last sent it, so when prefill evicts that context, the router underestimates the missing context.
 
 \subsection{Routing on Return Uses a Length Cutoff}
 
-The router offloads a result when the delay it spares other users exceeds the delay it adds to this user.
-It minimizes $J = T_{\mathrm{resume}} + V$, where $T_{\mathrm{resume}}$ is the time from tool return to this session's first token and $V$ is the delay added to other sessions' decodes.
-The solution is a cutoff $L^*(b, T_{\mathrm{miss}})$ on result length, where $b$ is the decode batch and $T_{\mathrm{miss}}$ is the time to rebuild missing context.
-The cutoff falls steeply as $b$ grows from one to 10, then levels off.
-At $b=0$ no other session waits, so the router never offloads.
-The cutoff rises with $T_{\mathrm{miss}}$, because rebuilding lengthens every offload.
-Staging therefore lowers the cutoff: once a warm-up finishes, $T_{\mathrm{miss}}$ is near zero.
-For Qwen3-8B at $b=2$, the cutoff falls from 12,983 tokens with 1.44\,s of missing context to 1,151 tokens with none.
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/cutoff}
+  \caption{Qwen3-8B offload cutoff by decode batch $b$ and time to rebuild missing context. Results longer than the cutoff go to prefill, and shorter ones stay on decode. Dashed lines: median and 90th-percentile result length in the main replay. Dotted line: mean decode batch. A missing point means the router never offloads.}
+  \label{fig:cutoff}
+\end{figure}
+
+Either choice makes someone wait.
+Keeping a result on decode starts this user's answer sooner, but it stalls the $b$ other sessions decoding on that GPU while it reads the result.
+Sending the result to prefill spares those sessions, but this user waits while prefill rebuilds the missing context and reads the result.
+The router picks the option with less total delay, $J = T_{\mathrm{resume}} + V$.
+Here $T_{\mathrm{resume}}$ is this session's wait from tool return to first token, and $V$ is the delay added to other sessions.
+
+A short result barely stalls decode, so it stays there.
+The stall grows with length until offloading costs less.
+That crossover is a length cutoff $L^*(b, T_{\mathrm{miss}})$, where $T_{\mathrm{miss}}$ is the time to rebuild missing context.
+More waiting sessions make each stall costlier, so the cutoff falls as $b$ grows (\cref{fig:cutoff}).
+It levels off near 450 tokens beyond $b=10$, because decode reads shorter results within its normal steps at almost no extra cost.
+At $b=0$ nobody waits, so the router never offloads.
+Missing context raises the cutoff, because rebuilding lengthens every offload.
+Staging removes that cost: at $b=2$, the cutoff falls from 12,983 tokens with 1.44\,s of missing context to 1,151 tokens once a warm-up has rebuilt it.
 
 A cost model in the style of NanoFlow~\cite{zhu2025nanoflow} supplies the cutoffs (\cref{app:cost}).
 We fitted its compute terms to Qwen3-1.7B microbenchmarks on two 80\,GB A100 GPUs and its transfer terms on the trial machine.
@@ -56,9 +70,10 @@ Staging sends prefill a \textit{warm-up}: a request that carries the session's c
 Prefill computes only the tokens that its cache lacks.
 The router stages when it expects a long result and the expected time saved exceeds the expected wasted work.
 Our main trial adds a conservative rule: stage a result only if route on return would offload it without staging.
+Without this rule, staging lowers the cutoff and sends prefill some results that route on return keeps on decode.
+Our first trial ran that way, so it changed both which results were offloaded and how fast (\cref{sec:aggregate}).
 The rule aims to speed up offloads without creating new ones.
 Our proxy fell short of that aim: it computed each cutoff from prefill's context including warm-ups, so a warm-up could still move a result from decode to prefill.
-We chose this rule after a first trial without it (\cref{sec:aggregate}).
 
 Further rules keep warm-ups from delaying real requests.
 A warm-up starts only when prefill is idle and the expected wait exceeds 0.15\,s.

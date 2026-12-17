@@ -74,7 +74,7 @@ We take the conditions in turn, without ranking them, because the archived logs 
 
 \textit{Result length and decode load.}
 The median result had 411 tokens, and each decoder averaged 1.9 active requests.
-At $b=2$ the cutoff is at least 1,151 tokens, and at $b=0$ the router never offloads (\cref{sec:design}).
+The median result falls below every cutoff in \cref{fig:cutoff}, even after staging, and at $b=0$ the router never offloads.
 Our microbenchmarks used a 4,096-token result and 16 concurrent decodes.
 In the replay, 90\% of results had fewer than 3,800 tokens, and the average decoder ran one-eighth of that decode batch.
 The costs of \cref{sec:motivation} are real, but this workload reaches them only in its longest results.
