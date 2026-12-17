@@ -4,15 +4,13 @@
 Consider a coding agent whose tool call returns 4,000 tokens.
 The model must read those tokens before it can answer, and in prefill-decode disaggregated serving, either of two GPUs can read them.
 If the decode GPU that holds the conversation reads the result, other users wait 20.6\,ms between tokens instead of 8.7\,ms.
-If the prefill GPU reads it while missing 16,000 tokens of context, the first token takes 969\,ms instead of 299\,ms (\cref{fig:motivation}).
-These numbers come from Qwen3-1.7B microbenchmarks on two A100 GPUs with 16 concurrent decodes.
+If the prefill GPU reads it while missing 16,000 tokens of context, the first token takes 969\,ms instead of 299\,ms (Qwen3-1.7B microbenchmarks, \cref{fig:motivation}).
 Long tool call results are common: in one weekday of GitHub Copilot traces~\cite{liu2026agentic}, 25.5\% of tool returns in 13,978 sessions added at least 1,024 tokens.
 
-Existing systems leave open where a long tool result runs.
+Existing systems bound or separate the costs of a long tool result.
 Chunked prefill~\cite{agrawal2024sarathi} bounds the interference on one GPU, disaggregation~\cite{zhong2024distserve} separates prefill from decode, and Continuum~\cite{li2025continuum} keeps the KV cache during a tool call.
-Recent routers~\cite{li2026ppd,he2026ampd} choose decode or prefill for each follow-up turn once it arrives.
-NVIDIA Dynamo~\cite{dynamo2026} can also warm the next turn's context in advance.
-However, none of these systems tells an operator when that early work pays off.
+Recent routers~\cite{li2026ppd,he2026ampd} choose decode or prefill for each follow-up turn once it arrives, and NVIDIA Dynamo~\cite{dynamo2026} can warm the next turn's context in advance.
+None of these systems measures when preparing context during the tool wait reduces latency.
 
 Our approach keeps short results on decode and sends long results to prefill.
 While the tool runs, the router sends the prefill GPU a warm-up request that rebuilds the context it is missing, so a long result can resume sooner when it arrives.
@@ -24,12 +22,12 @@ Before relying on a predictor, we measure what perfect predictions gain, using a
 \textbf{Knowing a tool result's length in advance is not enough.}
 Staging reduces latency only when the result is long enough to leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU ample time to rebuild it.
 In our main replay, 53 of 470 tool calls had a result long enough to leave decode, and 34 of those 53 were never staged (\cref{sec:rare}).
-Staging helped the turns it reached: staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}).
-In all, 16 of 454 returns used a warm-up, too few to move aggregate latency, and a learned predictor with seven used warm-ups did not move it either (\cref{sec:predictive}).
+Staging helped the turns it reached: across four other runs, staged long results started 42 to 124\,ms sooner at the median (\cref{sec:helped}).
+In all, 16 of 454 returns used a warm-up, too few to move aggregate latency, and a learned predictor did not move it either (\cref{sec:predictive}).
 Cost models and offline predictor scores did not anticipate this null result, but a simulator that models link queues and prefill scheduling reproduced it (\cref{sec:lessons}).
 
 We make four contributions.
 First, we measure both costs of a long tool result on disaggregated vLLM and show that the tool wait can hide part of the prefill cost (\cref{sec:motivation}).
 Second, we build a router on unmodified vLLM workers that picks a GPU from the result's length, decode load and missing context, and stages context during the wait (\cref{sec:design}).
 Third, we find no measurable aggregate gain from staging even with perfect length knowledge: $-0.5$\,ms median over 275 matched returns (95\% interval $-6.0$ to $+5.0$), with one seed (\cref{sec:aggregate}).
-Fourth, we count the tool calls that met each condition for staging, showing which conditions prevented it (\cref{sec:rare}).
+Fourth, we identify which conditions prevented staging (\cref{sec:rare}).
