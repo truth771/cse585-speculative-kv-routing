@@ -17,6 +17,7 @@ dependencies = [
     "jinja2>=3.1",
     # Vidur fork used by the simulator in sim/.
     "vidur",
+    "scikit-learn>=1.10.0",
 ]
 
 [dependency-groups]

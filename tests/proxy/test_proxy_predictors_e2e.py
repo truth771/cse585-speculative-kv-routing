@@ -250,7 +250,7 @@ async def test_all_predictors_run_end_to_end_through_proxy(
     assert all(u["categories"] == ["bash"] for u in updates)
 
 
-@pytest.mark.parametrize("predictor_name", ("arg_hashed_linear", "hybrid_arg_session_linear"))
+@pytest.mark.parametrize("predictor_name", ("arg_hashed_linear", "classic_gbdt"))
 async def test_checkpoint_arg_predictor_differentiates_staging_decisions(
     cfg_factory: ConfigFactory,
     tmp_path: Path,
@@ -351,7 +351,7 @@ async def test_proxy_preload_and_rich_turn_context_threading(
     cfg["cost"]["thresholds_file"] = str(thresholds_path)
 
     cfg["predictor"] = {
-        "name": "hybrid_arg_session_linear",
+        "name": "classic_gbdt",
         "min_history": 0,
         "default_p_long": 0.0,
         "history_file": str(hist_path),
@@ -453,11 +453,11 @@ def test_deploy_run_id_input_digests_and_cli_predictor_flag(cfg_factory: ConfigF
 
     named_cfg = cfg_factory("pd", {"P": 8140, "D": 8240}, policy="predictive")
     named_cfg["cost"]["thresholds_file"] = str(thresholds_path)
-    named_cfg["predictor"]["name"] = "hybrid_arg_session_linear"
+    named_cfg["predictor"]["name"] = "classic_gbdt"
     named_cfg["predictor"]["checkpoint_file"] = str(ckpt_path)
     named_cfg["predictor"]["history_file"] = str(hist_path)
     named_id = deploy_run.make_run_id(named_cfg)
-    assert "-predictive-hybrid_arg_session_linear-ls" in named_id
+    assert "-predictive-classic_gbdt-ls" in named_id
 
     digests = deploy_run.input_digests(named_cfg, "deadbeef")
     assert digests["sessions"] == "deadbeef"

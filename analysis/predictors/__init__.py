@@ -1,10 +1,9 @@
 """Offline scorer and dataset loaders for the predictor designs in ``proxy.predictors``.
 
-``datasets`` normalizes the public and repo traces into ``SessionRecord`` sessions.
+``datasets`` normalizes public and local traces into ``SessionRecord`` sessions.
 ``scoring`` defines operating points, the prequential loop, and summary metrics.
-``benchmark`` scores every design in ``proxy.predictors.PREDICTORS`` on them, in the
-in-domain, cold-start and pretrained regimes. ``cost_replay`` replays the sessions through
-the calibrated A100 cost model.
+``benchmark`` scores the designs in ``proxy.predictors.PREDICTORS`` across available
+workloads in the in-domain, cold-start, and pretrained regimes.
 """
 
 from __future__ import annotations

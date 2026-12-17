@@ -8,38 +8,11 @@ from typing import Annotated, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from common.config import resolve_path
-from proxy.predictors.argument import (
-    ArgumentCapPredictor,
-    AssistantTextLinearPredictor,
-    CompoundKeyPredictor,
-    HashedLinearArgPredictor,
-    SubcommandHierarchyPredictor,
-)
 from proxy.predictors.base import LabeledTurn, ProxyPredictor
-from proxy.predictors.classical import (
-    GbdtResidualPredictor,
-    KnnTfidfPredictor,
-    NaiveBayesArgPredictor,
-    RandomForestBinsPredictor,
-    RidgeLogLengthPredictor,
-)
-from proxy.predictors.hybrid import (
-    ArgSessionLinearPredictor,
-    GbdtTextStackPredictor,
-    LinearSessionBayesPredictor,
-    OnlineHedgeEnsemblePredictor,
-)
-from proxy.predictors.neural import (
-    CharCnnPredictor,
-    FeatureMlpPredictor,
-    SessionGruPredictor,
-    TextEmbedMlpPredictor,
-)
-from proxy.predictors.statistical import (
+from proxy.predictors.designs import (
     BaselineEmpiricalPredictor,
-    BetaShrinkagePredictor,
-    EwmaRecencyPredictor,
-    LogNormalPredictor,
+    GbdtResidualPredictor,
+    HashedLinearArgPredictor,
     SessionMarkovPredictor,
 )
 
@@ -47,59 +20,21 @@ PREDICTORS: dict[str, type[ProxyPredictor]] = {
     cls.name: cls
     for cls in (
         BaselineEmpiricalPredictor,
-        BetaShrinkagePredictor,
-        EwmaRecencyPredictor,
-        LogNormalPredictor,
         SessionMarkovPredictor,
-        CompoundKeyPredictor,
-        SubcommandHierarchyPredictor,
-        ArgumentCapPredictor,
         HashedLinearArgPredictor,
-        AssistantTextLinearPredictor,
-        FeatureMlpPredictor,
-        TextEmbedMlpPredictor,
-        CharCnnPredictor,
-        SessionGruPredictor,
-        NaiveBayesArgPredictor,
-        RidgeLogLengthPredictor,
         GbdtResidualPredictor,
-        RandomForestBinsPredictor,
-        KnnTfidfPredictor,
-        ArgSessionLinearPredictor,
-        LinearSessionBayesPredictor,
-        GbdtTextStackPredictor,
-        OnlineHedgeEnsemblePredictor,
     )
 }
 
 __all__ = [
-    "ArgSessionLinearPredictor",
-    "ArgumentCapPredictor",
-    "AssistantTextLinearPredictor",
-    "BaselineEmpiricalPredictor",
-    "BetaShrinkagePredictor",
-    "CharCnnPredictor",
-    "CompoundKeyPredictor",
-    "EwmaRecencyPredictor",
-    "FeatureMlpPredictor",
-    "GbdtResidualPredictor",
-    "GbdtTextStackPredictor",
-    "HashedLinearArgPredictor",
-    "KnnTfidfPredictor",
-    "LabeledTurn",
-    "LinearSessionBayesPredictor",
-    "LogNormalPredictor",
-    "NaiveBayesArgPredictor",
-    "OnlineHedgeEnsemblePredictor",
     "PREDICTORS",
+    "BaselineEmpiricalPredictor",
+    "GbdtResidualPredictor",
+    "HashedLinearArgPredictor",
+    "LabeledTurn",
     "PredictorSettings",
     "ProxyPredictor",
-    "RandomForestBinsPredictor",
-    "RidgeLogLengthPredictor",
-    "SessionGruPredictor",
     "SessionMarkovPredictor",
-    "SubcommandHierarchyPredictor",
-    "TextEmbedMlpPredictor",
     "build_predictor",
     "make_predictor",
 ]

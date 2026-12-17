@@ -448,9 +448,8 @@ class ProxyPredictor(ABC):
       arrays, and ``self.online_adapt`` already holds the final value.
 
     Checkpoints are written once here. The base stores ``n_seen`` and the wait
-    samples next to ``_state()``, so those key names are reserved. A composite design
-    nests a child's state with ``nest_state`` and restores it with ``_load_child`` or
-    ``unnest_state``.
+    samples next to ``_state()``, so those key names are reserved. A design can
+    namespace a sub-component's state with ``nest_state`` and ``unnest_state``.
 
     Args:
         min_history: Tool turns required before a trained-from-scratch predictor
@@ -509,22 +508,6 @@ class ProxyPredictor(ABC):
         Args:
             state: Flat dict with the keys of ``_state()``.
         """
-
-    def _load_child(self, child: ProxyPredictor, prefix: str, state: Mapping[str, Any]) -> None:
-        """Restore a nested child design inside a composite's ``_load_state``.
-
-        The child continues as part of this predictor. It takes over the adapt mode and
-        ``n_seen``, and counts as pretrained. Its wait samples are not stored.
-
-        Args:
-            child: Child design whose state was added with ``nest_state(prefix, ...)``.
-            prefix: Namespace used by ``nest_state``.
-            state: The composite's state.
-        """
-        child.online_adapt = self.online_adapt
-        child._n_seen = self._n_seen
-        child._pretrained_loaded = True
-        child._load_state(unnest_state(prefix, state))
 
     def _cold_start_estimate(self, turn: TurnContext) -> Estimate | None:
         """Return the default estimate while the predictor has too little history, else ``None``."""

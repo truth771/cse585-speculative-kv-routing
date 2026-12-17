@@ -13,21 +13,14 @@ from common.util import write_jsonl
 from proxy.predictor import Estimate, TurnContext
 from proxy.predictors import PREDICTORS, make_predictor
 from proxy.predictors.base import LabeledTurn
-from proxy.predictors.hybrid import OnlineHedgeEnsemblePredictor
 from proxy.predictors.pretrain import main as pretrain_main
 from proxy.predictors.turns import load_turns
 
 ALL_PREDICTOR_NAMES = tuple(sorted(PREDICTORS.keys()))
 
 ARG_AWARE_NAMES = (
-    "arg_subcommand_hierarchy",
     "arg_hashed_linear",
-    "classic_knn_tfidf",
     "classic_gbdt",
-    "nn_feature_mlp",
-    "hybrid_arg_session_linear",
-    "hybrid_gbdt_with_text_oof",
-    "hybrid_online_hedge_ensemble",
 )
 
 
@@ -267,24 +260,6 @@ def test_arg_aware_predictors_separate_short_vs_long_commands(name: str) -> None
     short_est = predictor.predict_turn(short_probe, 512.0)
     long_est = predictor.predict_turn(long_probe, 512.0)
     assert long_est.p_long > short_est.p_long + 0.35
-
-
-def test_hedge_ensemble_weights_stay_valid_and_adapt() -> None:
-    ensemble = OnlineHedgeEnsemblePredictor(min_history=0, min_weight=0.02)
-    turns = _make_arg_dataset(n_pairs=70)
-    ensemble.fit_offline(turns)
-
-    min_after_renorm = 0.02 / (1.0 + 4.0 * 0.02)
-    weights = ensemble.expert_weights
-    assert len(weights) == 5
-    assert sum(weights.values()) == pytest.approx(1.0)
-    assert all(w >= min_after_renorm - 1e-9 for w in weights.values())
-
-    for idx in range(15):
-        ensemble.update_turn(_bash_turn("git status", session_id="live", turn_idx=idx), 25, 1.0)
-    weights_after = ensemble.expert_weights
-    assert sum(weights_after.values()) == pytest.approx(1.0)
-    assert all(w >= min_after_renorm - 1e-9 for w in weights_after.values())
 
 
 @pytest.mark.parametrize("name", ALL_PREDICTOR_NAMES)
