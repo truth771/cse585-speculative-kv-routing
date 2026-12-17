@@ -80,9 +80,9 @@ In the replay, 90\% of results had fewer than 3,800 tokens, and the average deco
 The costs of \cref{sec:motivation} are real, but this workload reaches them only in its longest results.
 
 \textit{Missing context works both ways.}
-Staging needs missing context, but missing context also raises the cutoff that the main run used.
+Staging needs missing context, but missing context also raises the unstaged cutoff, which the main run applied to every result.
 With the lower cutoff of the first oracle run, 104 results qualified instead of 53.
-Among the scored returns that route on return offloaded, six of 24 lacked 1,000 or more context tokens.
+Among the returns in minutes 3 to 10 that route on return offloaded, six of 24 lacked 1,000 or more context tokens.
 That sample omits returns that missing context kept on decode.
 
 \textit{Wait and idle prefill.}
@@ -110,9 +110,9 @@ To force more evictions, we reran both policies with prefill's KV cache halved f
 On the 12 returns that the oracle staged and both runs offloaded, TTFT fell by 124\,ms at the median and 223\,ms (15.6\%) on average.
 The 13 offloads that the oracle did not stage also fell, by 29 and 48\,ms, so part of that gain appears without staging.
 We defined this subset after the run, by the oracle's own choices, and it has no interval.
-Across all 273 matched returns in that setup, the oracle was 2.8\,ms slower at the median ($+1.2$ to $+5.8$), a shift within the range of variation between runs.
+Across all 273 matched returns in the halved-cache runs, the oracle was 2.8\,ms slower at the median ($+1.2$ to $+5.8$), a shift within the range of variation between runs.
 
-The other Qwen3-8B staged subsets agree in direction at the median.
+Staged returns in three other Qwen3-8B runs also started sooner at the median.
 The median change was $-42$\,ms in the first oracle run at 16 sessions (11 pairs), and $-78$ and $-102$\,ms in two runs at 22 sessions (16 and 18 pairs).
 At 22 sessions the mean rose in both runs, by 399 and 159\,ms.
 
@@ -142,7 +142,7 @@ This is one run with one predictor, and it does not show that prediction can nev
 With Qwen3-1.7B at 50 sessions, each decoder averaged 7.7 active requests, against 1.9 for Qwen3-8B.
 Without rules to protect prefill, 22\% of returns used staging and the oracle was slower: median $+62$\,ms ($+14$ to $+216$) over 134 returns that both runs offloaded.
 With the rules of \cref{sec:design} except cancellation on real requests, 7\% used staging and the change was $-1$\,ms ($-17$ to $+28$, 137 pairs).
-Each comparison includes a run with decoder preemptions, so neither passes our load check.
+Each comparison includes a run with decoder preemptions, so neither load meets the no-preemption bar of \cref{sec:evaluation}.
 
 \textit{Warm-ups must yield to real requests.}
 On Qwen3-8B at 22 sessions, warm-ups started only on an idle prefill GPU, but one long warm-up held it for 3 to 5\,s.

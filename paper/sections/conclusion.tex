@@ -1,9 +1,9 @@
 \section{Conclusion and Next Steps}
 \label{sec:conclusion}
 
-Knowing a tool result's length in advance is not enough to make staging pay.
+Knowing a tool result's length in advance is not enough for staging to reduce latency.
 Staging also needs a result long enough to leave decode, missing context worth rebuilding, and a wait that gives an idle prefill GPU time to rebuild it.
-In our main run, 19 of 470 tool calls received a warm-up, and aggregate latency did not change.
+In our main run, 16 of 454 returns used a warm-up, and aggregate latency did not change.
 Busier decoders alone did not help: with Qwen3-1.7B at 50 sessions, up to 22\% of returns used staging, and the oracle changed median TTFT by $-1$ to $+62$\,ms.
 Before building a length predictor, an operator can measure the share of tool calls that meet all of these conditions in the target workload.
 
