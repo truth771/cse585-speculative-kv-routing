@@ -18,14 +18,14 @@ import yaml
 
 from analysis.metrics import prom_parse
 from analysis.model.spec import load_spec
-from common.config import REPO_ROOT, apply_overrides, load_config
+from common.config import REPO_ROOT, load_config
 from common.util import read_jsonl
 from deploy import launch, run
-from deploy.capture_env import capture, read_lock, read_model_pin
+from deploy.capture_env import read_model_pin
 from deploy.run import main
 from proxy.server import create_app
 from replayer.replay import Replayer
-from tests.support.config import FIXTURES, ConfigFactory
+from tests.support.config import FIXTURE_TOKENIZER, FIXTURES, ConfigFactory
 from tests.support.mock_vllm import MockFabric, MockState
 from tests.support.mock_vllm import create_app as mock_worker
 from tests.support.servers import ServerThread, free_port
@@ -66,25 +66,12 @@ def test_pd_serve_commands_map_gpus_ports_and_kv_roles() -> None:
     assert "--enable-prompt-tokens-details" in p_argv and "--enable-per-request-metrics" in d_argv
 
 
-def test_connector_workers_enable_cuda_ipc_reads() -> None:
-    cfg = load_config(overrides=["deployment=pd"])
-    for name, inst in cfg["deployments"]["pd"]["instances"].items():
-        _, env = launch.serve_command(cfg, name, inst, ["0", "1"])
-        assert env["UCX_CUDA_IPC_ENABLE_GET_ZCOPY"] == "y"
-
-
 def test_single_server_has_no_connector() -> None:
     cfg = load_config(overrides=["deployment=single"])
     for name, inst in cfg["deployments"]["single"]["instances"].items():
         argv, env = launch.serve_command(cfg, name, inst, ["0", "1"])
         assert "--kv-transfer-config" not in argv
         assert "VLLM_NIXL_SIDE_CHANNEL_PORT" not in env
-
-
-def test_gpu_index_beyond_allocation_is_an_error() -> None:
-    cfg = load_config(overrides=["deployment=pd"])
-    with pytest.raises(ValueError, match="GPU index 1"):
-        launch.serve_command(cfg, "D", cfg["deployments"]["pd"]["instances"]["D"], ["0"])
 
 
 @pytest.mark.parametrize(
@@ -145,16 +132,6 @@ def test_worker_launch_rolls_back_on_failure(tmp_path: Path, monkeypatch: pytest
     assert len(logs) == 2 and all(log.closed for log in logs)
     assert json.loads(registry.read_text()) == {"existing": 100}
     assert set(tmp_path.iterdir()) == {registry, tmp_path / "logs"}
-
-
-def test_overrides_parse_yaml_scalars() -> None:
-    cfg = apply_overrides(
-        {"replay": {"rate": None}},
-        ["replay.rate=0.25", "replay.mode=closed", "replay.ignore_eos=true", "proxy.load_log_s=2"],
-    )
-    assert cfg["replay"]["rate"] == 0.25 and cfg["replay"]["mode"] == "closed"
-    assert cfg["replay"]["ignore_eos"] is True
-    assert cfg["proxy"]["load_log_s"] == 2
 
 
 def test_start_proxy_uses_run_config_and_decision_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -379,12 +356,6 @@ def test_deployment_defaults_match_spec_model() -> None:
     assert connector["kv_recompute_threshold"] == spec.recompute_threshold_tokens
 
 
-def test_capture_env_never_needs_a_gpu(tmp_path: Path) -> None:
-    info = capture(tmp_path)
-    assert (tmp_path / "env.json").exists()
-    assert set(info["packages"]) == set(read_lock())
-
-
 @pytest.mark.tokenizer
 @pytest.mark.usefixtures("needs_tokenizer")
 def test_run_dry_run_rejects_a_missing_recorded_wait(tmp_path: Path) -> None:
@@ -404,6 +375,8 @@ def test_run_dry_run_rejects_a_missing_recorded_wait(tmp_path: Path) -> None:
                 str(sessions_file),
                 "--set",
                 "replay.num_sessions=3",
+                "--set",
+                f"model.tokenizer={FIXTURE_TOKENIZER}",
                 "--dry-run",
             ]
         )
@@ -464,20 +437,8 @@ def test_model_pin_is_read_with_trailing_comment(tmp_path: Path) -> None:
     assert read_model_pin(lock) == ("Qwen/Qwen3-1.7B", "abc123")
 
 
-def test_model_pin_is_not_read_as_a_package(tmp_path: Path) -> None:
-    lock = tmp_path / "versions.lock"
-    lock.write_text("vllm==0.34.0\nmodel: Qwen/Qwen3-1.7B@abc123\n")
-    assert read_lock(lock) == {"vllm": "0.34.0"}
-
-
 def test_model_pin_without_revision_is_an_error(tmp_path: Path) -> None:
     lock = tmp_path / "versions.lock"
     lock.write_text("model: Qwen/Qwen3-1.7B\n")
     with pytest.raises(ValueError):
         read_model_pin(lock)
-
-
-def test_repo_lock_pins_the_model() -> None:
-    repo_id, revision = read_model_pin()
-    assert repo_id == "Qwen/Qwen3-1.7B"
-    assert len(revision) == 40

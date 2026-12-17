@@ -12,6 +12,8 @@ from tests.support.servers import free_port
 
 FIXTURES = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
 TOKENIZER, TOKENIZER_REVISION = read_model_pin()
+# The fixture sessions were captured with this tokenizer, independent of the deployment pin.
+FIXTURE_TOKENIZER = "Qwen/Qwen3-1.7B"
 ConfigFactory = Callable[..., dict[str, Any]]
 
 
@@ -29,6 +31,7 @@ def make_cfg(
     cfg["deployment"] = deployment
     for name, port in ports.items():
         cfg["deployments"][deployment]["instances"][name]["port"] = port
+    cfg["model"]["tokenizer"] = FIXTURE_TOKENIZER
     cfg["proxy"]["port"] = proxy_port or free_port()
     if policy:
         cfg["proxy"]["policy"] = policy

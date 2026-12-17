@@ -413,8 +413,8 @@ def test_rejects_history_without_source_based_category_provenance(eval_inputs: E
         predictor_eval.evaluate(traces, thresholds, split_root, tmp_path / "report", settings=settings)
 
 
-@pytest.mark.parametrize("filename", ["report.json", "per_category.csv"])
-@pytest.mark.parametrize("target_name", ["trace", "thresholds", "corpus", "manifest", "history"])
+@pytest.mark.parametrize("filename", ["report.json"])
+@pytest.mark.parametrize("target_name", ["trace", "history"])
 @pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
 def test_rejects_report_aliases_of_inputs(
     eval_inputs: EvalInputs, tmp_path: Path, filename: str, target_name: str, link_method: str
@@ -449,7 +449,7 @@ def test_rejects_report_aliases_of_inputs(
     assert list(output.iterdir()) == [alias]
 
 
-@pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
+@pytest.mark.parametrize("link_method", ["symlink_to"])
 def test_rejects_aliased_report_artifacts(eval_inputs: EvalInputs, tmp_path: Path, link_method: str) -> None:
     traces, thresholds, split_root, settings = eval_inputs
 

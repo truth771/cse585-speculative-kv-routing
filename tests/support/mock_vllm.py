@@ -229,12 +229,10 @@ class MockState:
     @property
     def block_size(self) -> int:
         """Return the cache block size in tokens."""
-
         return self.fabric.cache_align_tokens if self.fabric is not None else BLOCK
 
     def cached_prefix(self, prompt: list[int], namespace: bytes = b"") -> int:
         """Count cached prefix tokens in the namespace, excluding the last token."""
-
         if not self.cache_enabled:
             return 0
         h = namespace
@@ -251,7 +249,6 @@ class MockState:
 
     def insert(self, tokens: list[int], namespace: bytes = b"") -> None:
         """Cache complete token blocks in the namespace when caching is enabled."""
-
         if not self.cache_enabled:
             return
         h = namespace
@@ -263,7 +260,6 @@ class MockState:
 
 def gen_tokens(prompt: list[int], n: int) -> list[int]:
     """Generate ``n`` deterministic token IDs using only the prompt length."""
-
     base = len(prompt)
     return [1000 + (base + i) % 5000 for i in range(n)]
 
@@ -524,7 +520,6 @@ def create_app(state: MockState) -> FastAPI:
 
 def main() -> None:
     """Run one mock worker with the requested connector role."""
-
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--host", default="127.0.0.1")

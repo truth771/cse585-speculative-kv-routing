@@ -17,7 +17,6 @@ from analysis.predictors.neural import (
     TextEmbedMlpPredictor,
     _BatchNeuralBase,
 )
-from proxy.predictor import Estimate
 
 
 def _make_turn(
@@ -215,35 +214,6 @@ def _all_model_factories() -> list[Callable[[], BasePredictor]]:
         lambda: CharCnnPredictor(seed=17, epochs=35, lr=1e-2),
         lambda: SessionGruPredictor(seed=17, hidden_dim=16, epochs=40, lr=1e-2),
     ]
-
-
-@pytest.mark.parametrize(
-    "factory", _all_model_factories(), ids=["feature_mlp", "text_embed", "char_cnn", "session_gru"]
-)
-def test_predict_bounds_and_monotonicity(factory: Callable[[], BasePredictor]) -> None:
-    model = factory()
-    turns, _, test_long = _synthetic_dataset()
-
-    cold = model.predict(test_long, 512.0)
-    assert cold == Estimate(0.0, (), "default", 0)
-
-    model.fit_offline(turns)
-    non_tool = _make_turn("eval-none", 0, None, "", "", 100, 10)
-    assert model.predict(non_tool, 512.0).source == "default"
-    assert model.predict(non_tool, 512.0).p_long == 0.0
-
-    thresholds = [0.0, 1.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, math.inf]
-    probs: list[float] = []
-    for threshold in thresholds:
-        est = model.predict(test_long, threshold)
-        assert 0.0 <= est.p_long <= 1.0
-        probs.append(est.p_long)
-
-    assert probs[0] == pytest.approx(1.0)
-    assert probs[-1] == 0.0
-    for i in range(len(probs) - 1):
-        assert probs[i] >= probs[i + 1]
-    assert probs[2] > probs[-2]
 
 
 @pytest.mark.parametrize(

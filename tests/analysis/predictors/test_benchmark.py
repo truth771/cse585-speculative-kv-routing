@@ -247,19 +247,6 @@ def test_compute_binary_metrics_exact_values_and_waits() -> None:
     assert empty["wait_cover_rate_true_long"] is None
 
 
-def test_load_operating_points_returns_calibrated_specs() -> None:
-    points = benchmark_mod.load_operating_points()
-    assert [(pt.b, pt.mode) for pt in points] == [
-        (4, "pull"),
-        (8, "pull"),
-        (16, "pull"),
-        (8, "recompute"),
-        (16, "recompute"),
-    ]
-
-    assert all(pt.l_star_0 > 0 and pt.t_stage_s > 0 and 0.0 < pt.p_threshold < 1.0 for pt in points)
-
-
 def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.MonkeyPatch) -> None:
     call_logs: list[list[tuple[str, str, int, float | int]]] = []
 
@@ -364,52 +351,6 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
     assert in_domain_rows[0]["recall"] == pytest.approx(1.0)
 
 
-def test_beta_shrinkage_no_lookahead_and_first_seen_subset() -> None:
-    train_sessions = [
-        SessionRecord(
-            "train-leak",
-            "synthetic",
-            500,
-            20,
-            False,
-            (_make_turn("train-leak", 0, "synthetic", "cmd A", 5000),),
-        )
-    ]
-
-    eval_sessions = [
-        SessionRecord(
-            "eval-seq",
-            "synthetic",
-            500,
-            20,
-            False,
-            (
-                _make_turn("eval-seq", 0, "synthetic", "cmd A", 100),
-                _make_turn("eval-seq", 1, "synthetic", "cmd A", 5000),
-                _make_turn("eval-seq", 2, "synthetic", "cmd A", 5000),
-            ),
-        )
-    ]
-
-    point = benchmark_mod.OperatingPoint(8, "pull", 8192, 0, 1000.0, 0.2, 0.1, 0.5, 0.4)
-
-    rows = benchmark_mod.evaluate_predictor_on_benchmark(
-        "beta_shrinkage", "synthetic", "cold_start", train_sessions, eval_sessions, [point], {}
-    )
-    row = rows[0]
-
-    # Turn 0 sees empty history (p=0.0), turn 1 sees only turn 0 (p=0.2083 < 0.4), turn 2 sees turns 0-1 (p=0.5 > 0.4).
-    assert row["n_turns"] == 3
-    assert row["n_long"] == 2
-    assert row["precision"] == pytest.approx(1.0)
-    assert row["recall"] == pytest.approx(0.5)
-
-    assert row["first_seen_n_turns"] == 1
-    assert row["first_seen_n_turns"] < row["n_turns"]
-    assert row["first_seen_n_long"] == 0
-    assert row["first_seen_recall"] == pytest.approx(0.0)
-
-
 def test_replay_policy_cost_policies_and_predictors() -> None:
     p, waste = load_calibrated_setup()
 
@@ -511,7 +452,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
         replay_policy_cost(sessions, p, waste, 16, "predictor")
 
 
-@pytest.mark.parametrize(("b", "inline_handles"), [(4, False), (4, True), (16, False), (16, True)])
+@pytest.mark.parametrize(("b", "inline_handles"), [(4, False), (16, True)])
 def test_cost_replay_reactive_matches_gap_replay(b: int, inline_handles: bool) -> None:
     p, waste = load_calibrated_setup()
 

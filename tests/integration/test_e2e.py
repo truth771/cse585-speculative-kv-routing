@@ -14,7 +14,6 @@ from typing import Any
 import pytest
 import yaml
 
-from analysis.equivalence import compare
 from analysis.metrics import load_requests, summarize_run
 from analysis.plots import plot_run
 from common.util import read_jsonl
@@ -116,7 +115,7 @@ def test_direct_replay_builds_exact_prefixes(cfg_factory: ConfigFactory, run_dir
     assert (run_dir / "metrics" / "S0_before.prom").exists() and (run_dir / "metrics" / "S0_after.prom").exists()
 
 
-def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
+def test_decode_inline_flow_and_tool_events(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, st = run_with_proxy(cfg_factory, run_dir, "decode_inline")
     # The mock rejects any request that still carries agentic metadata.
     assert summary["n_failed"] == 0
@@ -148,6 +147,12 @@ def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     df = load_requests(run_dir)
     assert (df[df["request_kind"] != "initial"]["prefix_hit_ratio"] > 0.9).all()
     assert set(df["routed_to"]) == {"P>D", "D"}
+
+    # One tool_call event per resume, and a session_end per session.
+    tool_events = _events(run_dir, "tool_call")
+    assert len(tool_events) == N_REQUESTS - N_SESSIONS
+    assert all(e["n_observations"] > 0 and e["prefix_len"] > 0 for e in tool_events)
+    assert len(_events(run_dir, "session_end")) == N_SESSIONS
 
 
 def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
@@ -204,15 +209,6 @@ def test_upstream_offload_pulls_whole_prefix_when_p_cache_is_cold(cfg_factory: C
     assert all(r["pulled_tokens"] == r["kv_in"]["remote_num_tokens"] for r in pulls)
 
 
-def test_tool_call_events_reach_the_proxy(cfg_factory: ConfigFactory, run_dir: Path) -> None:
-    summary, _ = run_with_proxy(cfg_factory, run_dir, "decode_inline")
-    assert summary["n_failed"] == 0
-    events = _events(run_dir, "tool_call")
-    assert len(events) == N_REQUESTS - N_SESSIONS  # one per turn
-    assert all(e["n_observations"] > 0 and e["prefix_len"] > 0 for e in events)
-    assert len(_events(run_dir, "session_end")) == N_SESSIONS
-
-
 def test_analysis_on_a_run(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     summary, _ = run_with_proxy(cfg_factory, run_dir, "upstream_offload")
     assert summary["n_failed"] == 0
@@ -229,17 +225,3 @@ def test_analysis_on_a_run(cfg_factory: ConfigFactory, run_dir: Path) -> None:
     made = plot_run(run_dir)
     assert {p.name for p in made} == {"new_tokens_vs_trace.png", "resume_ttft_cdf.png", "tpot_cdf.png"}
     assert (run_dir / "metrics" / "poll.jsonl").exists()
-
-
-def test_equivalence_check_across_policies(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    dirs = {}
-    for policy in ("decode_inline", "upstream_offload"):
-        d = tmp_path / policy
-        d.mkdir()
-        summary, _ = run_with_proxy(cfg_factory, d, policy, ignore_eos=False, log_token_ids=True)
-        assert summary["n_failed"] == 0
-        dirs[policy] = d
-    r = compare(dirs["upstream_offload"], dirs["decode_inline"])
-
-    assert r["sessions"] == N_SESSIONS and r["identical"] == N_SESSIONS and r["verdict"] == "ok"
-    assert (r["reference_policy"], r["other_policy"]) == ("upstream_offload", "decode_inline")

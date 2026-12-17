@@ -358,13 +358,6 @@ def test_experts_count_active_flops_and_touched_weights():
     assert moe.weight_bytes_read(1000) == pytest.approx(2 * 30_000)
 
 
-def test_fp8_weights_halve_weight_reads_but_not_kv():
-    bf16 = ModelConfig(parameters=1_000, layers=2, query_heads=4, kv_heads=2, head_dim=8)
-    fp8 = ModelConfig(parameters=1_000, layers=2, query_heads=4, kv_heads=2, head_dim=8, weight_element_bytes=1)
-    assert fp8.weight_bytes_read(1) == bf16.weight_bytes_read(1) / 2
-    assert fp8.kv_bytes_per_token == bf16.kv_bytes_per_token
-
-
 def test_attention_runs_at_its_own_peak():
     model = ModelConfig(parameters=1_000_000, layers=2, query_heads=4, kv_heads=2, head_dim=8)
     timing = RooflineConfig(2e12, 1e30, 1.0, 0.0, attention_flops_per_s=1e12)

@@ -146,11 +146,10 @@ Real-worker validation belongs to [benchmarking](04_benchmarking.md).
 ### Local smoke test
 
 From the repository root, run `uv run --locked pytest -q tests/integration/test_parity.py tests/integration/test_policies_e2e.py`.
-These tests use mock P and D workers and checked-in fixtures. They do not need GPUs, captured traces, or calibrated thresholds.
+These tests use mock P and D workers and checked-in fixtures. They do not need GPUs, recorded traces, or calibrated thresholds.
 
-Workload evaluation needs the verified accepted traces from [capture](02_agent_traces.md) and a thresholds table from the [cost model](01_math_model.md).
+Workload evaluation needs a converted trace ([plan 06](06_measure_first.md#quick-copilot-test)) and a thresholds table from the [cost model](01_math_model.md).
 Use the same tokenizer, context budget, and replay settings for the split, offline evaluation, and benchmark replay.
-Keep restricted captures in the private storage described by the capture guide.
 
 ## Policies
 
@@ -217,7 +216,7 @@ The predictor applies Continuum's (arXiv 2511.02230) per-tool online history, ca
 
 `proxy/category.py` maps one observation to a key. The proxy, the split tool and the offline evaluation share it.
 
-- **SWE-bench.** Start from the observation's `args.command` ([02_agent_traces.md](02_agent_traces.md)).
+- **SWE-bench.** Start from the observation's `args.command`.
   1. Repeatedly strip a leading `cd <path> &&` or `cd <path>;`.
   2. Strip leading `NAME=value` environment assignments.
   3. Take the first whitespace-separated word.
@@ -250,7 +249,7 @@ A turn with several tool observations uses the largest `p_long` and the wait CDF
 
 - **Length.** Updated when a matching resume arrives, with its validated `n`. The tool event must identify the committed prefix. Match observation kinds and names by position before asking the predictor to update.
 - **Wait.** Use `t_recv(resume) - t_recv(tool_call event)` on the proxy clock.
-- **Histories.** Each matched turn updates `W[*]`. Each matched tool turn also updates `L[*]`. If the turn contains one observation and it is a tool, the turn also updates that tool's `L[f]` and `W[f]`. With several observations, the turn updates only the global histories because its append length and wait cannot be attributed to one tool. Each mini-SWE-agent turn has one observation, so every tool turn in both captured workloads updates its category. [Agent traces](02_agent_traces.md)
+- **Histories.** Each matched turn updates `W[*]`. Each matched tool turn also updates `L[*]`. If the turn contains one observation and it is a tool, the turn also updates that tool's `L[f]` and `W[f]`. With several observations, the turn updates only the global histories because its append length and wait cannot be attributed to one tool.
 - **Ordering.** Updates happen after the resume's route decision, so a turn never sees its own outcome.
 
 ### Train/eval split
@@ -259,9 +258,9 @@ A turn with several tool observations uses the largest `p_long` and the wait CDF
 It builds history only from replayable training turns, using the [predictor's history format](../proxy/predictor.py).
 The manifest records the training share and binds both sets to the source trace, planner inputs, training history, and any held-out export. The offline evaluation re-derives the split with the recorded share.
 
-Contract for project workload runs with [hardware benchmarking](04_benchmarking.md#replay):
+Contract for workload runs with [hardware benchmarking](04_benchmarking.md):
 
-- Generate the held-out export with `--eval-jsonl`. The split tool requires unique session IDs in the accepted source. The manifest binds the export and training history to the same source and planner settings.
+- Generate the held-out export with `--eval-jsonl`. The split tool requires unique session IDs in the source. The manifest binds the export and training history to the same source and planner settings.
 - Every policy replays the `eval` set from `split.json`. A preloaded `predictive` run uses the same manifest's `history.jsonl`. Plan 04 owns verification and run provenance.
 - Preloaded waits are multiplied by `replay.latency_scale`, matching the replayer's wait scaling.
 - With `predictor.history_file` unset, the predictor starts empty and learns online.

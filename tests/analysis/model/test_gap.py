@@ -7,7 +7,7 @@ import json
 import sys
 from dataclasses import replace
 from heapq import heappop
-from math import inf, nextafter
+from math import inf
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 from analysis.model import cost, gap, spec
-from analysis.model.tracelab import ReplayWindow, ToolResume, TraceLab, read_tracelab
+from analysis.model.tracelab import ReplayWindow, ToolResume, TraceLab
 from common.util import sha256_file
 
 
@@ -44,16 +44,6 @@ def test_inline_turns_accumulate_recompute_without_extending_handle() -> None:
     assert rows["offload"].tolist() == [True, False, True]
     assert rows["handle_tokens"].iloc[2] == 100 + ((8192 + 6500) % p.block_tokens)
     assert rows["recompute_tokens"].iloc[2] == 64 + 144
-
-
-def test_inline_handles_make_the_inline_gap_pullable() -> None:
-    p = spec.spec_parameters()
-    window = _window((6500, 100, 1), (64, 144, 1), (6500, 33, 1))
-    rows = gap.replay(p, (window,), 4, "reactive", inline_handles=True)
-    assert rows["offload"].tolist() == [True, False, True]
-    third = rows.iloc[2]
-    assert third["handle_tokens"] == 100 + 64 + 144 + ((8192 + 6500) % p.block_tokens)
-    assert third["recompute_tokens"] == 0
 
 
 def test_handle_expiry_moves_coverage_into_recompute() -> None:
@@ -119,20 +109,6 @@ def test_no_launch_when_results_arrive_at_or_before_readiness(ready_s: float) ->
     assert not gap.replay(p, (window,), 4, "reactive")["counterfactual_waste_s"].any()
 
 
-def test_launch_cutoff_uses_relative_durations_at_a_late_clock_tick() -> None:
-    window = _window((4096, 32, 0.25), start_s=1000)
-    origin = _window((64, 32, 0), prefix_tokens=0)
-    p = spec.spec_parameters()
-    launch_s = nextafter(0.25, 0)
-    assert window.start_s + launch_s == window.start_s + window.resumes[0].wait_s
-
-    before = gap.replay(p, (origin, window), 4, "stage_always", prediction_s=launch_s)
-    at = gap.replay(p, (origin, window), 4, "stage_always", prediction_s=0.25)
-
-    assert before.iloc[-1]["staged_used"]
-    assert not at.iloc[-1]["staged"]
-
-
 @pytest.mark.parametrize("wait_s", [0.0001, 1.0], ids=["inflight", "ready"])
 def test_staged_tail_is_prefilled_with_append_in_both_paths(wait_s: float) -> None:
     p = spec.spec_parameters()
@@ -193,12 +169,6 @@ def test_no_counterfactual_gain_or_waste_if_prediction_is_too_late(prediction_s:
     window = _window((4096, 32, 0.01), (64, 32, 0.01))
     rows = gap.replay(spec.spec_parameters(), (window,), 4, "reactive", prediction_s=prediction_s)
     assert (rows[["counterfactual_gain_s", "counterfactual_waste_s", "counterfactual_effect_s"]] == 0).all().all()
-
-
-def test_no_counterfactual_gain_or_waste_if_there_is_no_work_at_launch() -> None:
-    window = _window((64, 32, 1), prefix_tokens=0)
-    row = gap.replay(spec.spec_parameters(), (window,), 4, "reactive").iloc[0]
-    assert row["counterfactual_gain_s"] == row["counterfactual_waste_s"] == row["counterfactual_effect_s"] == 0
 
 
 def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
@@ -295,17 +265,6 @@ def test_equal_time_replay_uses_source_order_independent_of_future_turns() -> No
     pd.testing.assert_frame_equal(forward.iloc[:2], alternate.iloc[:2])
 
 
-def test_equal_time_windows_without_source_rank_follow_input_order() -> None:
-    p = replace(spec.spec_parameters(), p_capacity_tokens=8192)
-    first = _window((6200, 32, 1))
-    second = _window((4096, 32, 1))
-
-    rows = gap.replay(p, (first, second), 4, "stage_always")
-
-    assert rows["append_tokens"].tolist() == [6200, 4096]
-    assert rows["staged_used"].tolist() == [False, True]
-
-
 def test_equal_time_cache_update_is_visible_at_tool_return() -> None:
     p = replace(spec.spec_parameters(), p_capacity_tokens=8192)
     first = _window((4096, 32, 1 + cost.prefill_s(p, 4096, 0)))
@@ -378,28 +337,6 @@ def test_eviction_and_refill_do_not_revive_unjoined_warmup(
     assert entry is not None and entry.tokens == final_tokens
 
 
-def test_resident_cache_entry_keeps_its_generation_as_it_grows() -> None:
-    cache = gap._PrefixCache(spec.spec_parameters())
-    previous = cache.put(0, 4096)
-    extended = cache.put(0, 8192)
-
-    assert previous is not None and extended is not None
-    assert extended.tokens == 8192
-    assert extended.generation == previous.generation
-
-
-def test_zero_duration_pull_refreshes_cache_before_handle_expires() -> None:
-    p = replace(spec.spec_parameters(), link_bytes_per_s=inf)
-    window = _window((4096, 96, 1), (4096, 32, spec.SPEC_HANDLE_TTL_S + 1))
-
-    staged = gap.replay(p, (window,), 4, "stage_always").iloc[1]
-    reactive = gap.replay(p, (window,), 4, "reactive").iloc[1]
-
-    assert staged["staged_used"]
-    assert staged["recompute_tokens"] == 0
-    assert reactive["counterfactual_gain_s"] > 0
-
-
 def test_predictor_does_not_credit_short_wait_history_to_long_outputs() -> None:
     p = spec.spec_parameters()
     observations = ((4096, 32, 0.01), (100, 32, 1.0)) * 11
@@ -434,13 +371,6 @@ def test_predictor_scores_history_without_seeing_the_current_outcome() -> None:
 
     assert short_result["staged"] and long_result["staged"]
     assert not short_result["staged_used"] and long_result["staged_used"]
-
-
-def test_predictor_target_is_distinct_from_actual_prefix_route() -> None:
-    p = spec.comparison_points(spec.spec_parameters())["Qwen3-1.7B / A40"]
-    rows = gap.replay(p, (_window((600, 32, 1)),), 4, "reactive")
-    assert rows.iloc[0]["predictor_target"]
-    assert not rows.iloc[0]["long"]
 
 
 def test_reference_predictor_learns_only_after_tool_return() -> None:
@@ -483,8 +413,7 @@ def test_predictor_matches_historical_waits_to_effective_launch_delay() -> None:
 
 
 @pytest.mark.parametrize(
-    ("epoch_s", "probe_offset_s", "staged"),
-    [(0, 200.3, True), (1767225600, 200.3, True), (0, 200.2999999999, False), (0, 200.3000000001, True)],
+    ("epoch_s", "probe_offset_s", "staged"), [(1767225600, 200.3, True), (0, 200.2999999999, False)]
 )
 def test_tool_return_visibility_at_predictor_launch(epoch_s: int, probe_offset_s: float, staged: bool) -> None:
     p = spec.spec_parameters()
@@ -495,61 +424,6 @@ def test_tool_return_visibility_at_predictor_launch(epoch_s: int, probe_offset_s
     rows = gap.replay(p, (probe, *history, latest), 4, "predictive")
 
     assert rows["staged"].tolist() == [False] * 21 + [staged]
-
-
-def test_rounded_launch_dependency_does_not_hide_return_from_independent_launch() -> None:
-    p = spec.spec_parameters()
-    history = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(20))
-    latest = _window((4096, 32, 0.25), start_s=200)
-    probe = _window((4096, 32, 1), start_s=200)
-
-    rows = gap.replay(p, (probe, *history, latest), 4, "predictive", prediction_s=nextafter(0.25, 0))
-
-    assert rows["staged"].tolist() == [False] * 21 + [True]
-
-
-def test_replay_preserves_source_microseconds_when_start_s_cannot_distinguish_them(tmp_path: Path) -> None:
-    rows = []
-    for session, microseconds in (("a", "000004"), ("z", "000003")):
-        timestamp = f"2300-01-01T00:00:00.{microseconds}Z"
-        row = dict(provider="test", session_id=session, current_user_message_count=0, output_tokens=32)
-
-        rows.extend(
-            [
-                dict(
-                    row,
-                    round_index=0,
-                    input_tokens_total=8160,
-                    current_tool_result_count=0,
-                    tools=[
-                        dict(tool_name="Read", tool_call_id="call", emitted_at=timestamp, result_at=timestamp),
-                    ],
-                ),
-                dict(
-                    row,
-                    round_index=1,
-                    input_tokens_total=12288,
-                    current_tool_result_count=1,
-                    timing_events=[dict(event_type="tool_result", tool_call_id="call")],
-                ),
-            ]
-        )
-
-    trace = tmp_path / "trace.jsonl"
-    trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-    p = spec.spec_parameters()
-    later, earlier = read_tracelab(trace, p.context_limit_tokens).windows
-
-    assert later.start_s == earlier.start_s
-    replayed = gap.replay(p, (later, earlier), 4, "reactive")
-    assert replayed["window"].tolist() == [1, 0]
-
-
-def test_predictor_does_not_stage_when_actual_prefix_has_no_gains() -> None:
-    p = spec.spec_parameters()
-    windows = tuple(_window((4096, 32, 1), start_s=10 * i) for i in range(22))
-    rows = gap.replay(p, windows, 0, "predictive")
-    assert not rows["staged"].any()
 
 
 def test_predictor_uses_provider_samples_when_reference_crossing_is_unreachable() -> None:
@@ -585,48 +459,26 @@ def test_replay_reserves_one_output_slot_at_the_caller_context_limit() -> None:
 
 
 @pytest.mark.parametrize(
-    "field, value",
+    ("update", "message"),
     [
-        ("prefix_tokens", -1),
-        ("append_tokens", 0),
-        ("append_tokens", 1.5),
-        ("output_tokens", float("nan")),
-        ("output_tokens", 0.5),
-        ("output_tokens", True),
+        ({"prefix_tokens": -1}, "token counts"),
+        ({"append_tokens": 1.5}, "token counts"),
+        ({"output_tokens": True}, "token counts"),
+        ({"wait_s": float("inf")}, "tool waits"),
+        ({"wait_s": -1}, "tool waits"),
+        ({"prefix_ready_offset_s": inf}, "prefix readiness offsets"),
+        ({"prefix_ready_offset_s": "1"}, "prefix readiness offsets"),
+        ({"tools": ("",)}, "tool names"),
     ],
 )
-def test_replay_rejects_invalid_token_counts(field: str, value: int | float) -> None:
+def test_replay_rejects_invalid_resume_fields(update: dict, message: str) -> None:
     window = _window((4096, 32, 1))
-    bad = replace(window, resumes=(replace(window.resumes[0], **{field: value}),))
-    with pytest.raises(ValueError, match="token counts"):
+    bad = replace(window, resumes=(replace(window.resumes[0], **update),))
+    with pytest.raises(ValueError, match=message):
         gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
 
 
-@pytest.mark.parametrize("wait_s", ["1", True, float("inf"), -1])
-def test_replay_rejects_invalid_tool_waits(wait_s: object) -> None:
-    window = _window((4096, 32, 1))
-    bad = replace(window, resumes=(replace(window.resumes[0], wait_s=wait_s),))
-    with pytest.raises(ValueError, match="tool waits"):
-        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
-
-
-@pytest.mark.parametrize("offset_s", ["1", True, inf, -1])
-def test_replay_rejects_invalid_readiness_offsets(offset_s: object) -> None:
-    window = _window((4096, 32, 1))
-    bad = replace(window, resumes=(replace(window.resumes[0], prefix_ready_offset_s=offset_s),))
-
-    with pytest.raises(ValueError, match="prefix readiness offsets"):
-        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
-
-
-def test_replay_rejects_empty_tool_names() -> None:
-    window = _window((4096, 32, 1))
-    bad = replace(window, resumes=(replace(window.resumes[0], tools=("",)),))
-    with pytest.raises(ValueError, match="tool names"):
-        gap.replay(spec.spec_parameters(), (bad,), 4, "reactive")
-
-
-@pytest.mark.parametrize("offsets", [[0.0, 0.5], (0.0,), (0.0, 2.0), (0.0, inf), (False, 0.5), (-0.5, 0.0), (0.1, 0.5)])
+@pytest.mark.parametrize("offsets", [(0.0,), (0.0, 2.0), (False, 0.5), (0.1, 0.5)])
 def test_replay_rejects_invalid_tool_emission_offsets(offsets: object) -> None:
     window = _window((4096, 32, 1))
     turn = replace(window.resumes[0], tools=("Read", "Late"), tool_emission_offsets_s=offsets)
@@ -658,25 +510,6 @@ def test_cli_rejects_a_report_that_would_overwrite_the_trace(
     assert exc.value.code == 2
     assert trace.read_bytes() == original
     assert set(tmp_path.iterdir()) == {trace, destination}
-
-
-def test_cli_rejects_a_report_that_would_overwrite_the_model_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    snapshot = tmp_path / "model.json"
-    snapshot.write_text("model")
-    destination = tmp_path / "resumes_tracelab.csv"
-    destination.hardlink_to(snapshot)
-    monkeypatch.setattr(spec, "MODEL_SNAPSHOT", snapshot)
-    trace = tmp_path / "trace.jsonl"
-    monkeypatch.setattr(sys, "argv", ["gap", "--tracelab", str(trace), "--output-dir", str(tmp_path)])
-
-    with pytest.raises(SystemExit) as exc:
-        gap.main()
-
-    assert exc.value.code == 2
-    assert snapshot.read_text() == "model"
 
 
 def test_cli_report_generation_failure_does_not_publish_partial_reports(

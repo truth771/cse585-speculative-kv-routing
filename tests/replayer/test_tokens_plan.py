@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.config import load_config
-from replayer import planning, replay
+from replayer import planning
 from replayer.options import ReplayOptions
 from replayer.session import DroppedSession, plan_session
 from replayer.tokens import ChatTokenizer
@@ -334,8 +334,3 @@ def test_build_plans_checks_tokenizer_agreement_only_for_eligible_rows(
     [plan], report = planning.build_plans(opts, session_ids={eligible.session_id})
     assert plan.session_id == eligible.session_id
     assert (report["n_in_file"], report["n_eligible"], report["n_planned"]) == (2, 1, 1)
-
-
-def test_replay_preserves_deployment_planning_imports() -> None:
-    assert replay.ReplayOptions is ReplayOptions
-    assert replay.build_plans is planning.build_plans

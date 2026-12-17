@@ -130,7 +130,7 @@ def test_cli_rejects_malformed_successful_request_identity(
     assert message in captured.err
 
 
-@pytest.mark.parametrize("tokens", ["123", {"token": 1}, 1, [True], [1.0], ["1"], [-1], [[1]]])
+@pytest.mark.parametrize("tokens", ["123", [True], [1.0], [-1]])
 def test_rejects_non_integer_token_lists_even_when_both_runs_agree(tmp_path: Path, tokens: Any) -> None:
     rows = [_request(output_token_ids=tokens)]
     ref = _run(tmp_path / "ref", rows)

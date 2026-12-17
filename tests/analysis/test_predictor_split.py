@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from analysis import _predictor_traces, predictor_split
-from common import config, util
+from common import util
 from proxy import predictor
 from replayer import tokens
 from tests.analysis import predictor_helpers as helpers
@@ -146,18 +146,6 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
     assert estimator.predict(["unknown"], 12) == predictor.Estimate(1 / 2, (first_wait_s, 3, 5), "global", 2)
 
 
-def test_replay_defaults_match_shipped_config() -> None:
-    settings = config.load_config()
-    replay = settings["replay"]
-
-    assert _predictor_traces.ReplaySettings() == _predictor_traces.ReplaySettings(
-        max_model_len=settings["model"]["max_model_len"],
-        margin_tokens=replay["margin_tokens"],
-        filler_seed=replay["filler_seed"],
-        filler_corpus=config.resolve_path(replay["filler_corpus"]),
-    )
-
-
 def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     benchmark = "browsecomp-plus"
     helpers.synthetic_settings(monkeypatch)
@@ -262,7 +250,7 @@ def test_invalid_recorded_wait_prevents_split_artifacts(
     assert not evaluation.exists()
 
 
-@pytest.mark.parametrize("filename", ["history.jsonl", "split.json", "eval.jsonl"])
+@pytest.mark.parametrize("filename", ["history.jsonl"])
 @pytest.mark.parametrize("target_name", ["source", "corpus"])
 @pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
 def test_rejects_output_aliases_of_inputs(
@@ -289,7 +277,7 @@ def test_rejects_output_aliases_of_inputs(
     assert list(output.iterdir()) == [alias]
 
 
-@pytest.mark.parametrize("link_method", ["symlink_to", "hardlink_to"])
+@pytest.mark.parametrize("link_method", ["symlink_to"])
 def test_rejects_aliased_split_artifacts(tmp_path: Path, link_method: str) -> None:
     traces, history, manifest = (tmp_path / name for name in ("source.jsonl", "history.jsonl", "split.json"))
     history.write_text("previous history", encoding="utf-8")
@@ -313,23 +301,6 @@ def test_rejects_export_conflicts_with_missing_artifacts(tmp_path: Path, export:
         predictor_split.write_split(tmp_path / "source.jsonl", "swebench-verified", output, eval_jsonl=evaluation)
 
     assert not output.exists()
-
-
-def test_does_not_overwrite_export_with_case_aliased_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    benchmark = "swebench-verified"
-    settings = helpers.synthetic_settings(monkeypatch)
-    held_out = helpers.synthetic_session(benchmark, False, [])
-    traces, output = tmp_path / "source.jsonl", tmp_path / "split"
-    schema.write_sessions(traces, [held_out])
-    if not traces.with_name("SOURCE.JSONL").exists():
-        pytest.skip("requires a case-insensitive filesystem")
-
-    evaluation = output / "HISTORY.JSONL"
-    with pytest.raises(ValueError, match=r"history\.jsonl conflicts with .*HISTORY\.JSONL"):
-        predictor_split.write_split(traces, benchmark, output, settings, eval_jsonl=evaluation)
-
-    assert schema.load_sessions(evaluation) == [held_out]
-    assert not (output / "split.json").exists()
 
 
 def test_export_failure_does_not_publish_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

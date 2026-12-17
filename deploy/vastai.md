@@ -20,31 +20,19 @@ The four-GPU profile needs NVLink between every GPU pair, so that each decoder p
 
 ## Inspect and rent
 
-Register your SSH public key in the Vast.ai console and configure the SDK with `VAST_API_KEY` or its saved CLI credentials. The command checks for a verified on-demand offer with the requested number of GPUs, CUDA 13.0 or better, SSH port capacity and enough disk. It runs in an isolated Python environment to protect the serving dependencies. [Vast.ai CLI and SDK](https://cloud.vast.ai/cli/)
+Register your SSH public key in the Vast.ai console and configure the [Vast.ai CLI](https://cloud.vast.ai/cli/) with `VAST_API_KEY` or its saved credentials. The examples run it through `uvx`, which keeps it out of the serving environment.
 
-Set the GPU count and offer ID from the table. The example uses the first two-GPU offer.
+Check the offer before renting. It needs the requested number of GPUs, CUDA 13.0 or better, SSH port capacity and enough disk. Set the offer ID from the table. The example uses the first two-GPU offer.
 
 ```bash
-GPU_COUNT=2
 OFFER_ID=63442037
-uv run --no-project --isolated --with vastai==1.14.0 \
-    python -m deploy.vastai inspect --gpus "$GPU_COUNT" --offer-id "$OFFER_ID"
+uvx --from vastai==1.14.0 vastai search offers "machine_id=MACHINE_ID verified=any rentable=any" --storage 80
 ```
 
-Choose a digest-pinned, SSH-compatible Linux image for x86-64 with Bash, Git, curl and a CUDA 13-capable base. Set your hourly limit after checking the live `dph_total` quote, which includes storage for the requested disk. The example allocates 80 GiB.
+Choose a digest-pinned, SSH-compatible Linux image for x86-64 with Bash, Git, curl and a CUDA 13-capable base. Pick an image whose CUDA version does not exceed the offer's `cuda_max_good`. For example, `vastai/base-image:cuda-13.0.3-cudnn-devel-ubuntu24.04-py312-2026-11-20` has digest `sha256:16467fe13178efe3f17b0925a1e0f31afdfda572da8d6ce5d9d7f4602b27578e` and runs on hosts limited to CUDA 13.0. Check the live `dph_total` quote, which includes storage for the requested disk, before you rent. The example allocates 80 GiB.
 
 ```bash
 export BENCH_IMAGE='<image@sha256:...>'
-MAX_HOURLY='<maximum USD/hour before bandwidth>'
-uv run --no-project --isolated --with vastai==1.14.0 \
-    python -m deploy.vastai rent --gpus "$GPU_COUNT" --offer-id "$OFFER_ID" --disk-gib 80 \
-    --image "$BENCH_IMAGE" --max-hourly "$MAX_HOURLY" --yes
-```
-
-`deploy.vastai` searches only verified offers, so it reports an unverified offer as unavailable. To rent an unverified offer, check it with the CLI and rent it directly with the same settings. Pick an image whose CUDA version does not exceed the offer's `cuda_max_good`. For example, `vastai/base-image:cuda-13.0.3-cudnn-devel-ubuntu24.04-py312-2026-11-20` has digest `sha256:16467fe13178efe3f17b0925a1e0f31afdfda572da8d6ce5d9d7f4602b27578e` and runs on hosts limited to CUDA 13.0.
-
-```bash
-uvx --from vastai==1.14.0 vastai search offers "machine_id=MACHINE_ID verified=any rentable=any" --storage 80
 uvx --from vastai==1.14.0 vastai create instance "$OFFER_ID" --image "$BENCH_IMAGE" --disk 80 --ssh --direct \
     --label "kv-routing-$OFFER_ID" --env "-e BENCH_IMAGE=$BENCH_IMAGE -e BENCH_VAST_OFFER_ID=$OFFER_ID" --cancel-unavail
 ```
@@ -108,22 +96,20 @@ To reorder the devices, set `CUDA_VISIBLE_DEVICES` to the allocated GPU UUIDs in
 
 ## Measure and calibrate
 
-Calibration microbenchmarks run P and the first decoder in isolation. The transfer and resume sweeps enable reverse KV transfer, as do the reverse-transfer correctness checks. Microbenchmarks read KV capacity from worker logs and report excluded grid points. Dry runs estimate 250,000 KV tokens per worker. Set `--assume-capacity` to use a measured capacity in a dry run. [Benchmarking sequence](../plan/04_benchmarking.md#ordered-steps)
+Calibration microbenchmarks run P and the first decoder in isolation. The transfer and resume sweeps enable reverse KV transfer, as do the reverse-transfer correctness checks. Microbenchmarks read KV capacity from worker logs and report excluded grid points. Dry runs estimate 250,000 KV tokens per worker. Set `--assume-capacity` to use a measured capacity in a dry run. [Microbenchmarks](../plan/04_benchmarking.md#microbenchmarks)
 
 ```bash
 uv run --frozen python -m bench.micro transfer --env "$BENCH_ENV"
 uv run --frozen python -m bench.gates link --env "$BENCH_ENV"
 ```
 
-On 80 GB GPUs, or on any instance other than the one a directory was measured on, pass `--out` to the microbenchmark and the same directory to the link gate with `--micro-dir`, for example `runs/micro/INSTANCE_ID-a100-80gb/transfer`. After completing the calibration sweeps, publish thresholds from the Vast.ai measurements. By default microbenchmarks use `runs/micro/$BENCH_ENV-a100-40gb/`, and each profile keeps thresholds, pilot rates and matrix attempts under its own `runs/$BENCH_ENV/` directory. Use fresh output directories for different instances or GPU assignments. The pilot and matrix use the whole deployment and target mean load per decoder. The matrix also needs the shared workload bundles. [Trace bundle preparation](../README.md#6-trace-bundles-and-dry-plan)
+On 80 GB GPUs, or on any instance other than the one a directory was measured on, pass `--out` to the microbenchmark and the same directory to the link gate with `--micro-dir`, for example `runs/micro/INSTANCE_ID-a100-80gb/transfer`. After completing the calibration sweeps, publish thresholds from the Vast.ai measurements. By default microbenchmarks use `runs/micro/$BENCH_ENV-a100-40gb/`, and each profile keeps thresholds and trial runs under its own `runs/$BENCH_ENV/` directory. Use fresh output directories for different instances or GPU assignments. Replay trials use the whole deployment.
 
 ```bash
 uv run --frozen python -m analysis.model.calibrate "runs/micro/$BENCH_ENV-a100-40gb" \
     --out "runs/$BENCH_ENV/model/calibration.json"
 uv run --frozen python -m analysis.model.thresholds \
     --calibration "runs/$BENCH_ENV/model/calibration.json" --thresholds "runs/$BENCH_ENV/model/thresholds.yaml"
-uv run --frozen python -m bench.matrix pilot pilot --env "$BENCH_ENV"
-uv run --frozen python -m bench.matrix plan core --env "$BENCH_ENV"
 ```
 
 ## Quick Copilot test

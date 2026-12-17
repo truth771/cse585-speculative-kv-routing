@@ -49,8 +49,6 @@ def run_dir(tmp_path: Path) -> Iterator[Path]:
 @pytest.fixture(scope="module")
 def qwen3_tokenizer() -> ChatTokenizer:
     """Load the real capture tokenizer; a missing pin or snapshot fails the tests."""
-    from deploy.capture_env import read_model_pin
     from replayer.tokens import ChatTokenizer
 
-    model, revision = read_model_pin()
-    return ChatTokenizer(model, revision=revision, chat_template_kwargs={"enable_thinking": False})
+    return ChatTokenizer(TOKENIZER, revision=TOKENIZER_REVISION, chat_template_kwargs={"enable_thinking": False})

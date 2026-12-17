@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from analysis.model.tracelab import ReplayWindow, ToolResume, read_tracelab
+from analysis.model.tracelab import read_tracelab
 
 
 def _round(
@@ -77,17 +77,6 @@ def test_adapter_uses_adjacent_net_growth_and_wall_span(tmp_path: Path) -> None:
         assert resume.prefix_ready_offset_s == 1.0
         assert resume.tools_at(0.0) == resume.tools_at(0.99) == ("Search",)
         assert resume.tools_at(1.0) == resume.tools_at(3.0) == ("Read", "Search")
-
-
-def test_manually_constructed_replay_inputs_keep_their_defaults() -> None:
-    resume = ToolResume(1050, 450, 10, 3.0, ("Read", "Read"))
-
-    assert resume.tool_emission_offsets_s == ()
-    assert resume.prefix_ready_offset_s == 0.0
-    assert resume.tools_at(0.0) == resume.tools_at(3.0) == ("Read", "Read")
-    window = ReplayWindow("claude", 0.0, (resume,))
-    assert window.source_order is None
-    assert window.start_us is None
 
 
 def test_adapter_subtracts_integer_microseconds_before_converting_to_seconds(tmp_path: Path) -> None:

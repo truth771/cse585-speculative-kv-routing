@@ -136,7 +136,7 @@ def run_nixl_same_gpu(env: str | None, run_root: Path, overrides: list[str]) -> 
     }
 
     verdict = "pass" if ok else "fail"
-    note = None if ok else "P/D correctness checks and functional P/D runs move to RunPod"
+    note = None if ok else "P/D correctness checks need a host where bring-up passes"
     return verdict, {"attempts": [attempt], "note": note}
 
 

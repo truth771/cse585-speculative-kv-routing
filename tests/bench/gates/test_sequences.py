@@ -1,3 +1,5 @@
+"""Verify gate request sequences."""
+
 from __future__ import annotations
 
 from bench.gates import sequences

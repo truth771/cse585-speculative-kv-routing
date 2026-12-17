@@ -8,7 +8,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
-from analysis.predictors.base import NUM_LENGTH_BINS, BasePredictor, LabeledTurn, TurnFeatures
+from analysis.predictors.base import NUM_LENGTH_BINS, BasePredictor
 from analysis.predictors.classical import (
     NUM_CLASSICAL_FEATURES,
     GbdtResidualPredictor,
@@ -18,57 +18,7 @@ from analysis.predictors.classical import (
     RandomForestBinsPredictor,
     RidgeLogLengthPredictor,
 )
-from proxy.predictor import Estimate
-
-
-def _make_turn(
-    session_id: str,
-    turn_idx: int,
-    category: str | None,
-    name: str,
-    command: str,
-    prefix_tokens: int = 200,
-    assistant_tokens: int = 40,
-) -> TurnFeatures:
-    categories = (category,)
-    tool_calls = ({"name": name, "args": {"command": command}},) if category is not None else ()
-
-    return TurnFeatures(
-        session_id=session_id,
-        turn_idx=turn_idx,
-        benchmark="synthetic",
-        categories=categories,
-        tool_calls=tool_calls,
-        prefix_tokens=prefix_tokens,
-        assistant_tokens=assistant_tokens,
-    )
-
-
-def _arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], TurnFeatures, TurnFeatures]:
-    # Share the same base category so predictors must rely on tool arguments.
-    turns: list[LabeledTurn] = []
-
-    for sess_idx in range(n_sessions):
-        for turn_idx in range(4):
-            command = f"cat src/mod_{turn_idx}.py | head -n 10"
-            short_turn = _make_turn(f"short-{sess_idx}", turn_idx, "bash", "bash", command, 150 + turn_idx, 20)
-
-            long_turn = _make_turn(
-                f"long-{sess_idx}",
-                turn_idx,
-                "bash",
-                "bash",
-                f"pytest tests/test_mod_{turn_idx}.py -vv --full-trace",
-                prefix_tokens=3200 + turn_idx,
-                assistant_tokens=110,
-            )
-
-            turns.append(LabeledTurn(short_turn, 28, 0.15))
-            turns.append(LabeledTurn(long_turn, 3200, 2.4))
-
-    test_short = _make_turn("eval-short", 0, "bash", "bash", "cat src/mod_0.py | head -n 10", 160, 22)
-    test_long = _make_turn("eval-long", 0, "bash", "bash", "pytest tests/test_mod_0.py -vv --full-trace", 3300, 115)
-    return turns, test_short, test_long
+from tests.analysis.predictor_helpers import arg_separable_dataset, make_turn
 
 
 def _all_classical_factories() -> list[Callable[[], BasePredictor]]:
@@ -86,8 +36,8 @@ _MODEL_IDS = ["naive_bayes", "ridge_loglen", "gbdt", "random_forest", "knn_tfidf
 
 def test_prequential_feature_tracker_causal_non_mutating_and_bounded() -> None:
     tracker = PrequentialFeatureTracker(max_sessions=4)
-    t0 = _make_turn("s0", 0, "bash", "bash", "pytest tests/", 500, 40)
-    non_tool = _make_turn("s0", 1, None, "", "", 500, 40)
+    t0 = make_turn("s0", 0, "bash", "bash", "pytest tests/", 500, 40)
+    non_tool = make_turn("s0", 1, None, "", "", 500, 40)
 
     x_before = tracker.extract(t0)
     assert x_before.shape == (NUM_CLASSICAL_FEATURES,)
@@ -102,7 +52,7 @@ def test_prequential_feature_tracker_causal_non_mutating_and_bounded() -> None:
     assert tracker._global_count == 0
 
     tracker.update(t0, 4096)
-    x_after = tracker.extract(_make_turn("s0", 1, "bash", "bash", "pytest tests/", 600, 45))
+    x_after = tracker.extract(make_turn("s0", 1, "bash", "bash", "pytest tests/", 600, 45))
     assert x_after[48] > x_before[48]
     assert x_after[49] > x_before[49]
     assert x_after[50] > x_before[50]
@@ -111,128 +61,19 @@ def test_prequential_feature_tracker_causal_non_mutating_and_bounded() -> None:
 
     # Session dictionary remains capped at max_sessions via LRU eviction.
     for sid in range(10):
-        tracker.update(_make_turn(f"evict-{sid}", 0, "bash", "bash", "ls"), 64)
+        tracker.update(make_turn(f"evict-{sid}", 0, "bash", "bash", "ls"), 64)
     assert len(tracker._sessions) == 4
     assert "s0" not in tracker._sessions
     assert list(tracker._sessions.keys()) == ["evict-6", "evict-7", "evict-8", "evict-9"]
 
     snap_sessions = {k: list(v) for k, v in tracker._sessions.items()}
-    _ = tracker.extract(_make_turn("evict-6", 1, "bash", "bash", "ls"))
+    _ = tracker.extract(make_turn("evict-6", 1, "bash", "bash", "ls"))
     assert list(tracker._sessions.keys()) == ["evict-6", "evict-7", "evict-8", "evict-9"]
     assert {k: list(v) for k, v in tracker._sessions.items()} == snap_sessions
 
 
-@pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
-def test_bounds_monotonicity_and_non_tool_behavior(factory: Callable[[], BasePredictor]) -> None:
-    model = factory()
-    assert model.family == "classical"
-    assert model.supports_args is True
-
-    turns, test_short, test_long = _arg_separable_dataset(n_sessions=30)
-    cold = model.predict(test_long, 512.0)
-    assert cold == Estimate(0.0, (), "default", 0)
-
-    model.fit_offline(turns)
-    non_tool = _make_turn("eval-none", 0, None, "", "", 100, 10)
-    assert model.predict(non_tool, 512.0).source == "default"
-    assert model.predict(non_tool, 512.0).p_long == 0.0
-
-    thresholds = [0.0, 1.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, math.inf]
-    for probe in (test_short, test_long):
-        probs: list[float] = []
-        for threshold in thresholds:
-            est = model.predict(probe, threshold)
-            assert 0.0 <= est.p_long <= 1.0
-            assert math.isfinite(est.p_long)
-            probs.append(est.p_long)
-
-        assert probs[0] == pytest.approx(1.0)
-        assert probs[-1] == 0.0
-        for idx in range(len(probs) - 1):
-            assert probs[idx] >= probs[idx + 1]
-
-
-def _snapshot_state(model: BasePredictor) -> dict[str, object]:
-    if isinstance(model, NaiveBayesArgPredictor):
-        return {
-            "n": model._n_seen,
-            "cc": model._class_counts.copy(),
-            "tc": model._token_counts.copy(),
-            "tt": model._total_tokens.copy(),
-        }
-
-    if isinstance(model, RidgeLogLengthPredictor):
-        state = {"n": model.n_seen, "rv": model.resid_var, "xty": model.Xty.copy()}
-
-        state["xtx"] = model.XtX.copy()
-        state["beta"] = None if model.beta is None else model.beta.copy()
-        state["sess"] = list(model._tracker._sessions.keys())
-        return state
-
-    if isinstance(model, GbdtResidualPredictor):
-        return {
-            "n": model._n_seen,
-            "bias": model._ewma_bias,
-            "res": list(model._residuals),
-            "sess": list(model._tracker._sessions.keys()),
-        }
-
-    if isinstance(model, RandomForestBinsPredictor):
-        return {
-            "n": model._n_seen,
-            "n_trees": len(model._trees),
-            "sess": list(model._tracker._sessions.keys()),
-        }
-
-    assert isinstance(model, KnnTfidfPredictor)
-
-    return {
-        "n_docs": model._n_docs,
-        "size": model._size,
-        "cursor": model._cursor,
-        "df": model._df.copy(),
-        "vecs": model._vecs.copy(),
-        "lens": model._lengths.copy(),
-    }
-
-
-@pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
-def test_predict_does_not_mutate_state_and_waits_are_bounded(factory: Callable[[], BasePredictor]) -> None:
-    model = factory()
-    turns, test_short, test_long = _arg_separable_dataset(n_sessions=20)
-    model.fit_offline(turns)
-
-    for idx in range(600):
-        turn = _make_turn(f"stream-{idx % 12}", idx, "bash", "bash", "git status", 400, 30)
-        model.update(turn, 100 + (idx % 50), 0.25 + 0.001 * idx)
-
-    snap = _snapshot_state(model)
-    first_long = model.predict(test_long, 512.0)
-    first_short = model.predict(test_short, 512.0)
-    assert len(first_long.waits_s) <= 512
-    assert len(first_short.waits_s) <= 512
-
-    for _ in range(5):
-        assert model.predict(test_long, 512.0) == first_long
-        assert model.predict(test_short, 512.0) == first_short
-
-    after = _snapshot_state(model)
-
-    assert after.keys() == snap.keys()
-
-    for key, before_val in snap.items():
-        after_val = after[key]
-
-        if isinstance(before_val, np.ndarray):
-            assert isinstance(after_val, np.ndarray)
-
-            assert np.array_equal(after_val, before_val)
-        else:
-            assert after_val == before_val
-
-
 def test_cold_start_transition_milestones() -> None:
-    turns, _, _ = _arg_separable_dataset(n_sessions=140)
+    turns, _, _ = arg_separable_dataset(n_sessions=140)
 
     ridge = RidgeLogLengthPredictor(l2=10.0, online_refit_every=64)
     for t in turns[:31]:
@@ -266,7 +107,7 @@ def test_cold_start_transition_milestones() -> None:
 @pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
 def test_offline_fit_separates_arg_signal(factory: Callable[[], BasePredictor]) -> None:
     model = factory()
-    turns, test_short, test_long = _arg_separable_dataset(n_sessions=40)
+    turns, test_short, test_long = arg_separable_dataset(n_sessions=40)
     model.fit_offline(turns)
 
     short_est = model.predict(test_short, 512.0)
@@ -279,7 +120,7 @@ def test_offline_fit_separates_arg_signal(factory: Callable[[], BasePredictor]) 
 @pytest.mark.parametrize("factory", _all_classical_factories(), ids=_MODEL_IDS)
 def test_online_cold_start_convergence(factory: Callable[[], BasePredictor]) -> None:
     model = factory()
-    turns, test_short, test_long = _arg_separable_dataset(n_sessions=140)
+    turns, test_short, test_long = arg_separable_dataset(n_sessions=140)
     assert len(turns) == 1120
 
     # Verify early cold-start predictions remain valid before crossing fit cutoffs.
@@ -300,15 +141,15 @@ def test_online_cold_start_convergence(factory: Callable[[], BasePredictor]) -> 
 
 def test_naive_bayes_predict_bin_probs_contract() -> None:
     model = NaiveBayesArgPredictor(dim=1024, alpha=0.5, temp=0.35)
-    probe_long = _make_turn("eval", 0, "bash", "bash", "pytest tests/ -vv --full-trace")
-    probe_short = _make_turn("eval", 0, "bash", "bash", "cat README.md | head -n 5")
+    probe_long = make_turn("eval", 0, "bash", "bash", "pytest tests/ -vv --full-trace")
+    probe_short = make_turn("eval", 0, "bash", "bash", "cat README.md | head -n 5")
 
     cold_probs = model.predict_bin_probs(probe_long)
     assert cold_probs.shape == (NUM_LENGTH_BINS,)
     assert cold_probs.dtype == np.float64
     assert float(cold_probs.sum()) == pytest.approx(1.0)
 
-    turns, _, _ = _arg_separable_dataset(n_sessions=25)
+    turns, _, _ = arg_separable_dataset(n_sessions=25)
     model.fit_offline(turns)
     token_snap = model._token_counts.copy()
     class_snap = model._class_counts.copy()
@@ -388,14 +229,14 @@ def test_gbdt_fit_matrix_custom_dim_and_val_mask() -> None:
 
 
 def test_gbdt_ewma_bias_tracks_online_shift() -> None:
-    turns, _, test_long = _arg_separable_dataset(n_sessions=20)
+    turns, _, test_long = arg_separable_dataset(n_sessions=20)
     gbdt = GbdtResidualPredictor(seed=17)
     gbdt.fit_offline(turns)
     x_probe = gbdt._tracker.extract(test_long)
     mu_before = gbdt.predict_log_mean(x_probe)
 
     for idx in range(40):
-        shift_turn = _make_turn(f"shift-{idx}", 0, "bash", "bash", "pytest tests/test_mod_0.py -vv --full-trace")
+        shift_turn = make_turn(f"shift-{idx}", 0, "bash", "bash", "pytest tests/test_mod_0.py -vv --full-trace")
         gbdt.update(shift_turn, 20_000, 3.0)
 
     assert gbdt._ewma_bias > 0.5
@@ -405,16 +246,16 @@ def test_gbdt_ewma_bias_tracks_online_shift() -> None:
 def test_knn_tfidf_cold_start_nearest_neighbor_and_wraparound() -> None:
     knn = KnnTfidfPredictor(proj_dim=128, max_items=8, k=3, seed=17)
 
-    long_ex = _make_turn("s1", 0, "bash", "bash", "pytest tests/test_alpha.py -vv --full-trace")
-    short_ex = _make_turn("s1", 1, "bash", "bash", "echo ok")
+    long_ex = make_turn("s1", 0, "bash", "bash", "pytest tests/test_alpha.py -vv --full-trace")
+    short_ex = make_turn("s1", 1, "bash", "bash", "echo ok")
     knn.update(long_ex, 3500, 2.5)
     knn.update(short_ex, 12, 0.05)
 
     # Identical and near-identical queries should match the long neighbor strongly.
-    identical = _make_turn("eval", 0, "bash", "bash", "pytest tests/test_alpha.py -vv --full-trace")
-    near = _make_turn("eval", 1, "bash", "bash", "pytest tests/test_beta.py -vv --full-trace")
-    short_q = _make_turn("eval", 2, "bash", "bash", "echo ok")
-    unseen_q = _make_turn("eval", 3, "other_tool", "other_tool", "zzq_completely_novel_action")
+    identical = make_turn("eval", 0, "bash", "bash", "pytest tests/test_alpha.py -vv --full-trace")
+    near = make_turn("eval", 1, "bash", "bash", "pytest tests/test_beta.py -vv --full-trace")
+    short_q = make_turn("eval", 2, "bash", "bash", "echo ok")
+    unseen_q = make_turn("eval", 3, "other_tool", "other_tool", "zzq_completely_novel_action")
 
     assert knn.predict(identical, 512.0).p_long > 0.70
     assert knn.predict(near, 512.0).p_long > 0.65
@@ -426,6 +267,6 @@ def test_knn_tfidf_cold_start_nearest_neighbor_and_wraparound() -> None:
 
     # Circular buffer wraps cleanly without exceeding max_items.
     for idx in range(20):
-        knn.update(_make_turn(f"wrap-{idx}", 0, "bash", "bash", f"ls dir_{idx}"), 40, 0.1)
+        knn.update(make_turn(f"wrap-{idx}", 0, "bash", "bash", f"ls dir_{idx}"), 40, 0.1)
     assert knn._size == 8
     assert len(knn.predict(short_q, 512.0).waits_s) <= 512

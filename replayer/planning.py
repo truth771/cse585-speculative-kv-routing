@@ -2,7 +2,7 @@
 
 The planner validates trace-wide tokenizer settings, selects eligible
 sessions, and delegates per-session token budgeting to ``plan_session``.
-Capture validation and live replay use the same plans and report format.
+The simulator and live replay use the same plans and report format.
 """
 
 from __future__ import annotations
@@ -133,7 +133,7 @@ def build_plans(
 
     Args:
         opts: Replay options, including the input file, tokenizer and budget.
-        session_ids: IDs that passed capture validation, or None to plan the full file.
+        session_ids: IDs to keep, or None to plan the full file.
 
     Returns:
         The retained plans and a report that counts drops and truncation.

@@ -15,30 +15,12 @@ This document covers project conventions, the `uv` Python runtime, and access ru
   - `D105` and `D107` are ignored, because constructor arguments are documented on the class;
   - `[tool.ruff.lint.pydocstyle] convention = "google"`.
 - Tests ignore `D103` only. A test name states the behavior, so the function docstring is optional. Module and class docstrings still apply.
-- `pydoclint` checks Google docstrings on maintained code outside `tests/`. Argument types stay in the signature, and class attributes are documented under `Attributes:`.
-- `interrogate` requires a docstring on every definition outside `tests/`, including private and nested functions. `__init__`, other magic methods, overloaded functions and setters are exempt. The fail-under is 100.
-- Run `uv run --locked python -m scripts.check_density PATH ...` to flag code blocks that run for more than 8 lines or 400 non-whitespace characters without a blank line. Import-only blocks are exempt, and a single statement is limited only by the character count.
-- Run `uv run --locked --group capture ty check` from the repository root to type-check the project, including the optional capture modules. [ty](https://docs.astral.sh/ty/) uses the project `.venv` and is in the `dev` dependency group.
+- Run `uv run --locked ty check` from the repository root to type-check the project. [ty](https://docs.astral.sh/ty/) uses the project `.venv` and is in the `dev` dependency group.
 - Every module starts with `from __future__ import annotations`.
 - Every public function, method and dataclass field has a type hint. Use built-in generics and unions: `list[int]`, `dict[str, Any]`, `X | None`.
 - Names carry their unit as a suffix: `_s`, `_ms`, `_tokens`, `_bytes`. Examples are `wait_s` and `prefix_tokens`.
 
-### Repository style review
-
-Run `uv run --locked python -m scripts.check_style` from the repository root.
-The command checks tracked and non-ignored new files. It skips vendored upstream code, extracted reference papers, binary assets, and the generated `uv.lock`.
-Pass repository-relative paths to narrow the review. Repeat `--only` to select multiple checks.
-
-| Check | What it reports |
-|---|---|
-| `--only format` | Ruff lint and formatting diagnostics for Python, including the sandbox's extensionless Python tools. Trailing whitespace and missing final newlines in other maintained text files. |
-| `--only layout` | Dense blocks in Python, configuration and shell files, including the character and line limits from `scripts.check_density`. Also checks for top-level Python test functions outside `tests/`. |
-| `--only writing` | Comment conventions, Google docstring section order, decorative Markdown list markers, and long paragraphs and sentences. |
-| `--only code` | Missing annotations on public Python functions and methods, and literal paths inside specific home directories. |
-
-The command exits with status 1 when it reports findings. Review layout, readability, and path findings in context. A threshold marks a place to review.
-
-Use the full guide during code review. Check that components have clear responsibilities, validation lives at the boundary, and resources are available in each supported environment. Check that docs describe current contracts in one place and comments explain reasons or constraints. [Development and documentation guide](../AGENTS.md)
+Review code against the full guide. Check that components have clear responsibilities, validation lives at the boundary, and resources are available in each supported environment. Check that docs describe current contracts in one place and comments explain reasons or constraints. [Development and documentation guide](../AGENTS.md)
 
 ### Docstrings
 
@@ -88,8 +70,7 @@ The proxy cost module's `CostModel.final_thresholds` documents units, return val
 | Use case | Command | Packages |
 |---|---|---|
 | Local development and unit/mock tests | `uv sync` then `uv run pytest` | Default `dev` group (no `torch` or GPU wheels) |
-| Serving and benchmarking (`agent-box`, RunPod) | `uv sync --group serve --frozen` | Serving stack and model revision pinned in `deploy/versions.lock` |
-| Trace capture (`agent-box`) | `uv sync --group serve --group capture --frozen` | Serving stack plus `mini-swe-agent==2.4.6` and `datasets` |
+| Serving and benchmarking (`agent-box`, A100 hosts) | `uv sync --group serve --frozen` | Serving stack and model revision pinned in `deploy/versions.lock` |
 
 Use `--frozen` on GPU hosts so installed packages stay locked to `uv.lock`.
 
@@ -100,7 +81,6 @@ Use `--frozen` on GPU hosts so installed packages stay locked to `uv.lock`.
 `agent-box` is an unprivileged Linux `x86_64` Incus container with one RTX 4090 (`24,564 MiB`, Compute Mode `Default`), 12 vCPUs, 64 GiB RAM, and a `250 GiB` idmapped Btrfs root filesystem.
 
 - **Compiler headers:** `gcc` and `python3.12-dev` (`Python.h`). Triton compiles its `CudaUtils` module when `vllm serve` starts. `nvcc` and `ninja` are not required.
-- **Docker:** trace capture ([02_agent_traces.md](02_agent_traces.md)) needs Docker Engine inside the container, with `security.nesting=true` set on the Incus container.
 
 ### Connection and paths
 
@@ -114,7 +94,7 @@ Keep `HF_HOME`, `UV_CACHE_DIR`, and `VLLM_CACHE_ROOT` on the root filesystem, no
 
 ### Exclusive single-task rule
 
-**Only one task, agent, or session may use `agent-box` at a time.** Trace capture, gates, functional runs, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state. They must never run concurrently.
+**Only one task, agent, or session may use `agent-box` at a time.** Gates, functional runs, and ad-hoc probes share one 24 GB GPU, local ports (`8000`, `8100`, `8200`, `5600`, `5601`), and Docker state. They must never run concurrently.
 
 1. **Acquire the lock** before any GPU or Docker command:
 

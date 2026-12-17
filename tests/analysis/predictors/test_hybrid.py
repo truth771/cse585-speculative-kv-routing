@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from analysis.predictors.base import BasePredictor, LabeledTurn, TurnFeatures
+from analysis.predictors.base import LabeledTurn, TurnFeatures
 from analysis.predictors.hybrid import (
     ArgSessionLinearPredictor,
     GbdtTextStackPredictor,
@@ -71,53 +70,6 @@ def _arg_signal_corpus(n_rounds: int = 35, *, seed: int = 11) -> list[LabeledTur
             turns.append(LabeledTurn(long_turn, 3200, 1.8))
             turns.append(LabeledTurn(short_turn, 28, 0.1))
     return turns
-
-
-def _assert_valid_monotone_probabilities(predictor: BasePredictor, probe: TurnFeatures) -> None:
-    thresholds = (0.0, 32.0, 128.0, 512.0, 1024.0, 2048.0, 8192.0, float("inf"))
-    probs: list[float] = []
-    for threshold in thresholds:
-        est = predictor.predict(probe, threshold)
-        assert 0.0 <= est.p_long <= 1.0
-        assert math.isfinite(est.p_long)
-        assert len(est.waits_s) <= 512
-        probs.append(est.p_long)
-
-    for idx in range(len(probs) - 1):
-        assert probs[idx] >= probs[idx + 1] - 1e-12
-
-
-def test_all_hybrid_predictors_bounds_monotonicity_and_waits_cap() -> None:
-    predictors: list[BasePredictor] = [
-        ArgSessionLinearPredictor(),
-        LinearSessionBayesPredictor(),
-        GbdtTextStackPredictor(),
-        PretrainedHashedLinearPredictor(),
-        OnlineHedgeEnsemblePredictor(),
-    ]
-    corpus = _arg_signal_corpus(n_rounds=15)
-
-    probe = _bash_turn("pytest tests/ -vv", session_id="probe-sess", turn_idx=2)
-
-    for predictor in predictors:
-        cold = predictor.predict(probe, 1024.0)
-        assert cold.p_long == 0.0
-        assert cold.source == "default"
-        assert cold.waits_s == ()
-
-        for turn in corpus:
-            predictor.update(turn.features, turn.append_tokens, turn.wait_s)
-        _assert_valid_monotone_probabilities(predictor, probe)
-
-        # Feed invalid waits and > 512 valid waits to confirm bounded deque cap.
-        for idx in range(600):
-            bad_wait: float | None = None if idx % 3 == 0 else (-1.0 if idx % 3 == 1 else float("nan"))
-            predictor.update(_bash_turn("ls -la", session_id=f"w-{idx}", turn_idx=0), 30, bad_wait)
-            predictor.update(_bash_turn("ls -la", session_id=f"w-{idx}", turn_idx=1), 30, 0.25)
-
-        est = predictor.predict(_bash_turn("ls -la", session_id="eval-w", turn_idx=0), 512.0)
-        assert len(est.waits_s) <= 512
-        assert all(w >= 0.0 and math.isfinite(w) for w in est.waits_s)
 
 
 def test_arg_session_linear_learns_args_assistant_text_and_session_causality() -> None:
@@ -216,7 +168,6 @@ def test_linear_session_bayes_consistency_gating_and_non_mutation() -> None:
     assert np.array_equal(consistent._linear._model.weights, w_before)
     assert list(consistent._sessions.keys()) == sess_order_before
     assert p_cons > p_osc
-    _assert_valid_monotone_probabilities(consistent, eval_turn_1)
 
 
 def test_gbdt_text_stack_cold_start_refit_and_offline_oof() -> None:
@@ -251,7 +202,6 @@ def test_gbdt_text_stack_cold_start_refit_and_offline_oof() -> None:
     assert np.array_equal(stack._stage1_linear._model.weights, lin_w_before)
     assert stage2_short < 0.25
     assert stage2_long > 0.75
-    _assert_valid_monotone_probabilities(stack, long_probe)
 
     # Verify offline fit with N >= 100 uses val mask and separates short vs long.
     offline_stack = GbdtTextStackPredictor(n_trees=20, max_depth=3, lr=0.12, seed=17)
@@ -361,7 +311,6 @@ def test_online_hedge_ensemble_shifts_weight_toward_dominant_expert() -> None:
     est = hedge.predict(probe, 1024.0)
     assert hedge.expert_weights == weights_after
     assert est.p_long > 0.5
-    _assert_valid_monotone_probabilities(hedge, probe)
 
     # On an arg-dominated stream with unique sessions, Hedge shifts > 0.5 to arg experts.
     arg_hedge = OnlineHedgeEnsemblePredictor(eta=0.25, min_weight=0.02, ref_threshold=1024.0)

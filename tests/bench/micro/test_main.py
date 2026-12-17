@@ -1,3 +1,5 @@
+"""Verify the microbenchmark runner."""
+
 from __future__ import annotations
 
 import asyncio
@@ -113,7 +115,10 @@ def test_microbenchmarks_refuse_hosts_without_timing(env: str | None) -> None:
         main(args)
 
 
-def test_dry_run_reports_exclusions_without_workers(capsys: pytest.CaptureFixture[str]) -> None:
+def test_dry_run_reports_exclusions_without_workers(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("deploy.launch.allocated_gpus", lambda: [])
     assert main(["decode", "--env", "runpod", "--dry-run"]) == 0
 
     text = capsys.readouterr().out

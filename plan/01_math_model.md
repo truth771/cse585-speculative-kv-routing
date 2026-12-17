@@ -1,6 +1,6 @@
 # 01 Math model: when tool-output routing pays
 
-This plan defines the per-resume cost model for resuming an agent session after a tool call on a disaggregated P/D deployment. Its outputs and consumers are listed in the interface table of [00_master_plan.md](00_master_plan.md). The sections follow NanoFlow section 3 ([nanoflow/nanoflow.md](nanoflow/nanoflow.md)).
+This plan defines the per-resume cost model for resuming an agent session after a tool call on a disaggregated P/D deployment. Its outputs and consumers are listed in the interface table of [00_master_plan.md](00_master_plan.md). The sections follow section 3 of Zhu et al., "NanoFlow: Towards Optimal Large Language Model Serving Throughput" ([arXiv 2408.12757](https://arxiv.org/abs/2408.12757)).
 
 ## Components
 
@@ -385,7 +385,7 @@ The validation table follows NanoFlow Table 2:
 
 **Acceptance.** Report median absolute percentage error on positive held-out measurements. The targets are at most 15% for decode, mixed and P-prefill iteration times and for each transfer direction, and at most 20% for resume TTFT. If a target is missed, report the affected range and diagnose the cause before publishing the E1 table. Any change to the model or serving table needs its own validation on points withheld from the revised fit.
 
-**End-to-end check.** Use `gap.py` for modeled policy gaps to the free-staging bound. Use plan 04's [model comparison](04_benchmarking.md#comparison-with-the-cost-model) for predictions evaluated against E1 measurements.
+**End-to-end check.** Use `gap.py` for modeled policy gaps to the free-staging bound. Compare predictions with measured runs using `analysis.compare` and the [simulator](07_simulator.md).
 
 ## 5 Optimal bound
 
@@ -403,7 +403,7 @@ state update in section 2.3 so $M_h$ and $M_r$ reflect each policy's routing.
 
 - Eviction uses an LRU model of P's cache with capacity $K_P$.
 - Sessions are interleaved by timestamps built from $W$ and the modeled turn times.
-- The project evaluation uses the held-out workloads and the load points in the [E1 scope](00_master_plan.md#priorities).
+- The project evaluation uses the Copilot workload and the load points in [plan 06](06_measure_first.md).
 
 Each policy's gap $J^{\pi} - J^{opt}$ splits into four loss terms:
 
@@ -574,12 +574,12 @@ Workload data enters aggregates as weights and figures as overlays.
 
 ### 8.1 Project traces
 
-Use [plan 04's verified held-out replay inputs](04_benchmarking.md#replay) for the project workloads.
+Use the converted Azure GitHub Copilot trace ([plan 06](06_measure_first.md#quick-copilot-test)) for the project workload.
 
 | Quantity | Source |
 |---|---|
 | $L$ | The turn's appended segment from `replayer.session.plan_session`, the same value plan 03 uses as `n` |
-| $W$ | Recorded between-call wait from the accepted trace, applied at the experiment's replay scale |
+| $W$ | Recorded between-call wait from the trace, applied at the experiment's replay scale |
 | $d$ | The next request's generation length in the replay plan, including the final request when applicable |
 | $X$ | The planned prompt length before the observation segment, including the assistant generation that caused the tool call |
 | $M_h$, $M_r$ | `gap.py`'s replay through each policy's routing (section 6) |
@@ -589,7 +589,7 @@ SWE-bench Verified and BrowseComp-Plus are analysed separately, on the evaluatio
 
 ### 8.2 TraceLab
 
-The [TraceLab release](tracelab/tracelab.md) supplies the raw append
+The release of Zhu et al., "TraceLab: Characterizing Coding Agent Workloads for LLM Serving" ([arXiv 2606.30560](https://arxiv.org/abs/2606.30560)), supplies the raw append
 distribution and a reference replay. Many contexts exceed 40,960 tokens.
 Tool wall waits can include approval and network time. Neither input
 represents the experiment workload.
@@ -688,7 +688,7 @@ later prefix costs without a separate retention penalty.
 | F-M4 | Win region over $W$ x $L$ (section 7.4) | `gap.py` |
 | F-M5 | Gap to optimal for each policy, stacked by loss term (section 6) | `gap.py` |
 | F-M6 | Fixed-state gain over precision and recall, with the always-positive classifier and executed stages (section 8) | `gap.py` |
-| T-M5 | Predicted versus measured results from E1 | [Plan 04 model comparison](04_benchmarking.md#comparison-with-the-cost-model) |
+| T-M5 | Predicted versus measured results from replay trials | [Plan 06](06_measure_first.md) |
 
 ## 10 Verification and remaining work
 
@@ -705,11 +705,11 @@ The project evaluation still needs:
 
 1. Fit `runs/model/params_a100.yaml` using the A100 microbenchmarks. Check the
    fit against section 4.2 and document any interpolation used.
-2. Use the confirmed baseline pilot rates to replay the training traces under
+2. Use the in-flight session counts that plan 06 sets to replay the training traces under
    `reactive` and publish the calibrated routing table. Record its parameter
    and measurement digests, serving settings and modeled load range. Evaluate
    the predictor against that table and score G5 from the recorded sweep.
-3. Use E1 results to compare predicted and measured policy costs and rankings.
+3. Use the replay trial results to compare predicted and measured policy costs and rankings.
 
 ## Open questions
 

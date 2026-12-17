@@ -1,3 +1,5 @@
+"""Verify the microbenchmark grids."""
+
 from __future__ import annotations
 
 from bench.micro import grids
