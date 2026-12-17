@@ -305,7 +305,15 @@ def main() -> None:
     parser.add_argument(
         "--calibration", type=Path, help="Publish the table from a calibrate.py result instead of the spec point"
     )
+    parser.add_argument(
+        "--max-load",
+        type=int,
+        default=routing_table.ROUTING_LOADS[-1],
+        help="Largest decode batch row to publish with --calibration",
+    )
     args = parser.parse_args()
+    if args.calibration is None and args.max_load != routing_table.ROUTING_LOADS[-1]:
+        parser.error("--max-load applies only with --calibration")
 
     if args.calibration is not None:
         if args.tracelab is not None:
@@ -319,6 +327,7 @@ def main() -> None:
                 revision,
                 params=result["label"],
                 waste=calibrate.waste_from(result),
+                max_load=args.max_load,
             )
         except (OSError, ValueError, KeyError) as exc:
             parser.error(str(exc))

@@ -1,0 +1,15 @@
+[project]
+name = "vidur"
+version = "0.1.0+cse585"
+description = "Fork of Microsoft Vidur for disaggregated agent serving with prefix caching and KV transfer"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vidur"]

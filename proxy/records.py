@@ -6,6 +6,7 @@ producer. Infinite routing cutoffs are written as JSON null.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from math import isinf
@@ -363,11 +364,19 @@ _EVENTS: dict[type[_Record], str] = {
 class DecisionLog:
     """Write typed records with common run and session metadata."""
 
-    def __init__(self, path: str | Path | None, run_id: str, policy: str) -> None:
-        """Open an optional append-only log for one run and policy."""
+    def __init__(self, path: str | Path | None, run_id: str, policy: str, clock: Callable[[], float] = now) -> None:
+        """Open an optional append-only log for one run and policy.
+
+        Args:
+            path: Log file, or None to discard records.
+            run_id: Run correlation ID.
+            policy: Policy name written with each record.
+            clock: Source of the ``t`` timestamp; the simulator passes its simulated clock.
+        """
         self._writer = JsonlWriter(path)
         self._run_id = run_id
         self._policy = policy
+        self._clock = clock
 
     def write(self, record: _Record, session_id: str | None = None) -> None:
         """Append one JSON object; represent an infinite threshold as null.
@@ -383,7 +392,7 @@ class DecisionLog:
         self._writer.write(
             {
                 "event": _EVENTS[type(record)],
-                "t": now(),
+                "t": self._clock(),
                 "run_id": self._run_id,
                 "policy": self._policy,
                 "session_id": session_id,

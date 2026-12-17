@@ -11,6 +11,7 @@ This repository replays captured agent sessions against one vLLM prefill server 
 | `bench/micro` | Microbenchmark sweeps that feed the cost-model calibration |
 | `bench/matrix` | Input bundles, dry plans, the rate pilot and the experiment matrix |
 | `analysis/` | Per-run metrics, paired comparisons, the cost-model comparison and report figures |
+| `sim/` | Vidur-based simulator that replays sessions through the proxy logic without GPUs. [sim/README.md](sim/README.md) |
 
 Environment overlays live in `deploy/env/`. Use `--env 4090` on the RTX 4090 host, `--env runpod` on the RunPod A100 pair, `--env vastai` for four 40 GB A100s or `--env vastai-2gpu` for two, and `--env mock` for local smoke runs. [Vast.ai runbook](deploy/vastai.md)
 

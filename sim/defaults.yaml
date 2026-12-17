@@ -1,0 +1,27 @@
+# Simulator settings merged under the run configuration's `sim` section.
+# A run's own `sim` keys, or `--set sim.KEY=VALUE`, override these.
+sim:
+  # Cost-model fit from analysis.model.calibrate: model shape, rates, transfer fit and offload round trip.
+  calibration: results/copilot-vastai-8b-2026-12-05/model/calibration.json
+  # KV capacity per worker in tokens, from each vLLM worker's startup log.
+  # `default` applies to workers without their own entry. A tensor-parallel
+  # worker's capacity is that of its whole group.
+  kv_capacity_tokens:
+    default: 134448
+  # vLLM's running-request limit.
+  max_num_seqs: 256
+  # Fixed cost per iteration. Null uses the calibration's overhead_s.
+  prefill_overhead_s: null
+  # Fitted by sim.calibrate to the Qwen3-8B reactive trial at 16 sessions (sim/README.md#calibration).
+  decode_overhead_s: 0.0075
+  # Delay from the proxy sending a worker request to the worker scheduling it: proxy and
+  # vLLM frontend handling of the token-ID prompt and HTTP. It is request_overhead_s plus
+  # request_overhead_s_per_token for each prompt token. The fixed part fits client minus
+  # server TTFT in results/measure-first-2026-12-05/a100/prefill/prefill.csv; the
+  # per-token part is fitted with decode_overhead_s.
+  request_overhead_s: 0.0046
+  request_overhead_s_per_token: 6.0e-6
+  # All-reduce cost within a tensor-parallel worker (vLLM's tensor-parallel-size).
+  # Assumed values for A100 SXM GPUs on NVSwitch; not fitted to a live run.
+  allreduce_bytes_per_s: 2.0e+11
+  allreduce_latency_s: 1.0e-5

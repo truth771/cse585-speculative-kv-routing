@@ -1,0 +1,22 @@
+{
+ "a100-qwen3-8b-1p1-3d1:16": {
+  "base_verdict": "gain",
+  "sign_flips": []
+ },
+ "llama-3.3-70b-fp8-1p4-1d4:48": {
+  "base_verdict": "gain",
+  "sign_flips": []
+ },
+ "llama-3.3-70b-fp8-2p2-1d4:32": {
+  "base_verdict": "gain",
+  "sign_flips": []
+ },
+ "qwen3-235b-a22b-fp8-1p4-1d4:48": {
+  "base_verdict": "gain",
+  "sign_flips": []
+ },
+ "qwen3-32b-2p2-1d4:32": {
+  "base_verdict": "gain",
+  "sign_flips": []
+ }
+}

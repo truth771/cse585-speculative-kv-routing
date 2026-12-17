@@ -53,6 +53,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "transformers" },
     { name = "uvicorn" },
+    { name = "vidur" },
 ]
 
 [package.dev-dependencies]
@@ -82,6 +83,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "transformers", specifier = ">=4.57" },
     { name = "uvicorn", specifier = ">=0.32" },
+    { name = "vidur", editable = "sim/vidur" },
 ]
 
 [package.metadata.requires-dev]
@@ -4739,6 +4741,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f7/8e/da6de68c31549a052a105fc76f5a9a204f6df22cb0909440aa4dbb06f9a2/uvloop-0.23.0-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:dc61e4f9e37b507069dc7e659ae28bca7adcb04c993c3508214315d12c63f848", size = 4219177, upload-time = "2026-10-01T03:15:59.351Z" },
     { url = "https://files.pythonhosted.org/packages/a1/c3/1b53c6a89dc9c9d5cb75eb9a0b891ad69b32e1421ad3aa01617a9cbdcc78/uvloop-0.23.0-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:7337b06a9f9ed9ea3049f04b76f65819db9b19bb832ee598e97b388eadf25e5f", size = 4346132, upload-time = "2026-10-01T03:16:01.064Z" },
 ]
+
+[[package]]
+name = "vidur"
+version = "0.1.0+cse585"
+source = { editable = "sim/vidur" }
 
 [[package]]
 name = "vllm"

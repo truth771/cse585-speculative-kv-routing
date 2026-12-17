@@ -105,6 +105,26 @@ def test_routing_table_encodes_unreachable_as_infinity(monkeypatch: pytest.Monke
     assert ".inf" in routing_table.table_yaml(table)
 
 
+def test_routing_table_max_load_extends_rows_without_changing_modeled_ones(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Fake crossings that depend on b keep the test fast and show which row came from which load.
+    monkeypatch.setattr(routing_table, "exact_thresholds", lambda p, b, x, y, grid: [100 + b] * len(grid))
+    p, revision = spec.load_spec()
+    default = routing_table.build_routing_table(p, revision)
+    extended = routing_table.build_routing_table(p, revision, max_load=40)
+
+    assert [row["b"] for row in extended["by_b"]] == list(range(41))
+    assert extended["by_b"][: len(default["by_b"])] == default["by_b"]
+    assert extended["by_b"][40]["l_star_tokens"][0] == 140
+    path = tmp_path / "thresholds.yaml"
+    routing_table.publish_table(path, extended)
+    assert CostModel.load(path).batch_sizes[-1] == 40
+
+    with pytest.raises(ValueError, match="max_load"):
+        routing_table.build_routing_table(p, revision, max_load=-1)
+
+
 def test_routing_table_rejects_nonzero_transfer_slowdown() -> None:
     p, revision = spec.load_spec()
     with pytest.raises(ValueError, match="zero transfer slowdown"):

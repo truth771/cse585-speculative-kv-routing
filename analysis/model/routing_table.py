@@ -100,6 +100,7 @@ def build_routing_table(
     *,
     params: str = "spec",
     waste: spec.WasteAssumptions = spec.SPEC_WASTE,
+    max_load: int = ROUTING_LOADS[-1],
 ) -> RoutingTable:
     """Build the routing table for the pinned serving setup.
 
@@ -112,11 +113,14 @@ def build_routing_table(
         model_revision: Revision from the same model snapshot.
         params: Source label of ``p``, such as ``spec`` or a calibrated machine label.
         waste: Load assumptions that price wasted staging.
+        max_load: Largest decode batch to publish. The proxy clamps larger
+            batches to this row, so deployments whose decoders run more
+            requests than the modeled loads need a larger value.
 
     Returns:
         The proxy table with thresholds in tokens aligned to the sorted exposure
-        grid in seconds. Rows cover every integer decode batch from zero to the
-        largest modeled load. Infinity encodes an unreachable crossing.
+        grid in seconds. Rows cover every integer decode batch from zero to
+        ``max_load``. Infinity encodes an unreachable crossing.
 
     Raises:
         ValueError: If the pinned inputs are invalid.
@@ -127,6 +131,8 @@ def build_routing_table(
         raise ValueError("the spec evaluation prefix must leave room for an append and its first output token")
     if p.transfer_slowdown != 0:
         raise ValueError("the routing grid requires zero transfer slowdown")
+    if max_load < 0:
+        raise ValueError("max_load must be nonnegative")
 
     rc0, rc1 = cost.recompute_fit(p)
     # The proxy prices each missing token as a transfer or a linear-fit
@@ -145,7 +151,7 @@ def build_routing_table(
     )
 
     by_b: list[LoadRow] = []
-    for victims in ROUTING_LOADS:
+    for victims in range(max_load + 1):
         cw_x, cw_rc = spec.staging_waste_coefficients(victims, waste)
         crossings = exact_thresholds(p, victims, x, x, grid)
         by_b.append(

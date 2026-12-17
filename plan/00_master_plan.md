@@ -10,6 +10,7 @@ This plan states the problem, the global decisions, and how the workstreams fit 
 | [04_benchmarking.md](04_benchmarking.md) | Benchmarking |
 | [05_tools_and_conventions.md](05_tools_and_conventions.md) | Tools and conventions |
 | [06_measure_first.md](06_measure_first.md) | Current order of work: calibration before the end-to-end matrix |
+| [07_simulator.md](07_simulator.md) | Vidur-based simulator of the proxy and workers |
 
 The [original proposal](proposal/proposal.md) records the initial scope. The workstream plans define the current scope.
 
