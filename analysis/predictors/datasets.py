@@ -4,7 +4,7 @@ Public Hugging Face traces are stored under ``data/external/raw/`` and
 normalized into ``data/external/normalized/*.jsonl`` as ``SessionRecord`` rows.
 Reading parquet shards during ``download`` requires ``pyarrow`` (for example,
 ``uv run --with pyarrow python -m analysis.predictors.datasets download``).
-Loading already-normalized JSONL files, checked-in ``eval_turns.json``, and
+Loading already-normalized JSONL files, optional ``eval_turns.json`` files, and
 local ``data/traces/*.jsonl`` files needs only the default environment.
 """
 
@@ -46,7 +46,6 @@ EXTERNAL_DIR = Path("data/external")
 RAW_DIR = EXTERNAL_DIR / "raw"
 NORMALIZED_DIR = EXTERNAL_DIR / "normalized"
 HF_CACHE_DIR = Path("data/hf_cache")
-REPO_EVAL_TURNS = Path("results/measure-first-2026-12-05/model/eval_turns.json")
 LOCAL_TRACES_DIR = Path("data/traces")
 
 _BASH_BLOCK = re.compile(r"```(?:mswea_bash_command|bash|sh)?\s*\n(.*?)```", re.DOTALL)
@@ -602,9 +601,9 @@ def build_tracelab() -> dict[str, Any]:
     }
 
 
-def load_repo_eval_turns(path: Path = REPO_EVAL_TURNS) -> dict[str, list[SessionRecord]]:
-    """Load the repository's checked-in ``eval_turns.json`` sessions keyed by benchmark."""
-    if not path.is_file():
+def load_repo_eval_turns(path: Path | None = None) -> dict[str, list[SessionRecord]]:
+    """Load an ``eval_turns.json`` file into sessions keyed by benchmark."""
+    if path is None or not path.is_file():
         return {}
     by_bm: dict[str, list[SessionRecord]] = defaultdict(list)
     for row in json.loads(path.read_text(encoding="utf-8")):
@@ -660,7 +659,7 @@ def load_local_captured_traces(traces_dir: Path = LOCAL_TRACES_DIR) -> dict[str,
 def load_all_eval_benchmarks(
     normalized_dir: Path = NORMALIZED_DIR,
     *,
-    repo_eval_turns: Path = REPO_EVAL_TURNS,
+    repo_eval_turns: Path | None = None,
     traces_dir: Path = LOCAL_TRACES_DIR,
 ) -> dict[str, list[SessionRecord]]:
     """Load all available normalized public datasets, repo eval turns, and local captures."""

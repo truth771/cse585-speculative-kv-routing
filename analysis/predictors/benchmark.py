@@ -1,9 +1,9 @@
 """Offline predictor benchmarking harness built on ``scoring`` and ``datasets``.
 
 Scores the registered predictor designs in ``proxy.predictors.PREDICTORS`` across
-available normalized public datasets, checked-in repo turns, and optional explicit
-trace/normalized JSONL files under ``in_domain``, ``cold_start``, and optional
-pretrained checkpoint regimes (``pretrained_zero_shot`` and ``pretrained_online``).
+available normalized public datasets and optional explicit trace/normalized JSONL
+files under ``in_domain``, ``cold_start``, and optional pretrained checkpoint
+regimes (``pretrained_zero_shot`` and ``pretrained_online``).
 """
 
 from __future__ import annotations
