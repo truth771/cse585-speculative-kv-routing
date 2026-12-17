@@ -42,7 +42,7 @@ uv run python -m bench.micro resume --env runpod --dry-run
 
 ## Reproducing the experiments
 
-Renting, bootstrapping and tearing down the A100 instances is in [deploy/vastai.md](deploy/vastai.md). The simulator reference inputs live in `sim/reference/` and its workflow is documented in [sim/README.md](sim/README.md).
+The simulator reference inputs live in `sim/reference/` and its workflow is documented in [sim/README.md](sim/README.md).
 
 ### Microbenchmarks
 
@@ -82,4 +82,4 @@ On the prepared instance, omit the local override and `--dry-run`. Run the polic
 uv run --frozen python -m analysis.compare runs/reactive-oracle/copilot/vastai-c36  # vastai-c90 on 80 GB GPUs
 ```
 
-The same-GPU probe, the reverse-transfer P/D correctness checks, and the `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, set `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.
+The `transfer` and `resume` microbenchmarks enable D-to-P transfer automatically. For other handle-specific diagnostics, set `--set vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true`.

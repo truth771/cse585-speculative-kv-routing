@@ -4,8 +4,8 @@
 count as long. ``score_prequential`` replays sessions in order, predicts each tool
 turn at every requested cutoff before the predictor learns it, and then updates the
 predictor with every turn. ``ScoredRun.point_scores`` selects what one operating
-point needs, and ``metrics`` summarizes it. ``analysis.predictor_eval`` and
-``analysis.predictors.benchmark`` both report from these definitions.
+point needs, and ``metrics`` summarizes it. ``analysis.predictors.benchmark``
+reports from these definitions.
 
 A ratio whose denominator is zero is ``None``. A turn is predicted long when its
 probability is above the operating point's ``p_threshold``, as in the proxy's
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import time
-from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from statistics import median
@@ -304,45 +303,6 @@ def metrics(scores: Sequence[PointScore], p_threshold: float) -> dict[str, Any]:
         "wait_cover_rate_true_long": _ratio(sum(score.wait_covers for score in long), len(long)),
         "wait_cover_probability_true_long": _ratio(sum(score.wait_cover_probability for score in long), len(long)),
     }
-
-
-def precision_recall_curve(scores: Sequence[PointScore], p_threshold: float) -> list[dict[str, Any]]:
-    """Compute precision and recall at every distinct probability.
-
-    Each point counts only the probabilities above its threshold. The curve also
-    has points at 0, 1 and ``p_threshold``.
-
-    Args:
-        scores: Scores of one operating point.
-        p_threshold: Probability that must appear as a curve point.
-
-    Returns:
-        Points from the highest threshold to the lowest.
-    """
-    bins: dict[float, list[int]] = defaultdict(lambda: [0, 0])
-    for score in scores:
-        bins[score.p_long][0] += 1
-        bins[score.p_long][1] += score.is_long
-
-    n_long = sum(score.is_long for score in scores)
-    n_positive = 0
-    n_true_positive = 0
-    points = []
-
-    for threshold in sorted(bins.keys() | {0.0, 1.0, p_threshold}, reverse=True):
-        points.append(
-            {
-                "threshold": threshold,
-                "precision": _ratio(n_true_positive, n_positive),
-                "recall": _ratio(n_true_positive, n_long),
-                "n_predicted_long": n_positive,
-            }
-        )
-
-        n_at_threshold, n_long_at_threshold = bins[threshold]
-        n_positive += n_at_threshold
-        n_true_positive += n_long_at_threshold
-    return points
 
 
 def average_precision(y_true: np.ndarray, y_score: np.ndarray) -> float:

@@ -9,7 +9,7 @@ iteration still has a baseline cost.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import inf, isclose, isfinite
+from math import inf, isfinite
 from numbers import Real
 
 
@@ -681,26 +681,6 @@ def offload_cost(
     return Cost(ttft_s, victim_delay_s)
 
 
-def staging_exposure_s(work: PrefixWork, wait_s: float, prediction_s: float = 0.0) -> float:
-    """Return how much warm-up remains exposed after tool return.
-
-    Args:
-        work: Prefix transfer and recompute for the warm-up.
-        wait_s: Finite nonnegative tool wait in seconds.
-        prediction_s: Finite nonnegative delay before the warm-up can start, in seconds.
-
-    Returns:
-        Nonnegative exposed time in seconds, zero when there is no prefix work.
-
-    Raises:
-        ValueError: If the wait or prediction delay is negative or nonfinite.
-    """
-    # With no staging work, prediction cannot delay the resume.
-    if not (is_nonnegative_seconds(wait_s) and is_nonnegative_seconds(prediction_s)):
-        raise ValueError("wait and prediction time must be finite and nonnegative")
-    return max(0.0, prediction_s + work.total_s - wait_s) if work.total_s else 0.0
-
-
 def waste_coefficients(
     victims: int, transfer_slowdown: float, link_utilization: float, utilization: float, service_cv: float
 ) -> tuple[float, float]:
@@ -734,58 +714,6 @@ def waste_coefficients(
     return victims * transfer_slowdown + link_utilization, utilization * (1 + service_cv**2) / (
         2 * (1 - utilization) ** 2
     )
-
-
-def staging_waste_s(work: PrefixWork, transfer_weight: float, recompute_weight: float) -> float:
-    """Return the priced transfer and recompute costs of unused staging.
-
-    Args:
-        work: Transfer and recompute spent on an unnecessary warm-up.
-        transfer_weight: Finite nonnegative objective seconds per transfer second.
-        recompute_weight: Finite nonnegative objective seconds per recompute second.
-
-    Returns:
-        Expected waste in seconds of completion-time cost.
-
-    Raises:
-        ValueError: If a weight is outside its stated range.
-    """
-    if any(not _is_real_number(weight) or weight < 0 for weight in (transfer_weight, recompute_weight)):
-        raise ValueError("invalid staging waste coefficients")
-    return transfer_weight * work.transfer_s + recompute_weight * work.recompute_s
-
-
-def queue_delay_s(arrival_per_s: float, mean_service_s: float, mean_service_squared_s2: float) -> float:
-    """Return the M/G/1 mean delay spent waiting for service.
-
-    Args:
-        arrival_per_s: Finite nonnegative arrival rate per second.
-        mean_service_s: Finite nonnegative mean service duration in seconds.
-        mean_service_squared_s2: Finite nonnegative second raw moment in
-            seconds squared, at least the squared mean up to roundoff and
-            zero if the mean is zero.
-
-    Returns:
-        Mean waiting time in seconds, or infinity if utilization is at least one.
-
-    Raises:
-        ValueError: If a rate or moment is outside its stated range.
-    """
-    if any(
-        not _is_real_number(value) or value < 0 for value in (arrival_per_s, mean_service_s, mean_service_squared_s2)
-    ):
-        raise ValueError("arrival rate and service moments must be finite and nonnegative")
-    if mean_service_s == 0 and mean_service_squared_s2 != 0:
-        raise ValueError("zero mean service requires a zero second moment")
-
-    squared_mean_s2 = mean_service_s * mean_service_s
-    if mean_service_squared_s2 < squared_mean_s2 and not isclose(
-        mean_service_squared_s2, squared_mean_s2, rel_tol=1e-15
-    ):
-        raise ValueError("invalid arrival rate or service moments")
-
-    utilization = arrival_per_s * mean_service_s
-    return arrival_per_s * mean_service_squared_s2 / (2 * (1 - utilization)) if utilization < 1 else inf
 
 
 def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_context_tokens: float) -> list[float]:

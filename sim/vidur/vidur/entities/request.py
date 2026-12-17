@@ -121,11 +121,6 @@ class Request(BaseEntity):
         return self.num_tokens - self.num_computed_tokens
 
     @property
-    def first_token_at(self) -> float | None:
-        """Return the time of the first output token, if sampled."""
-        return self.token_times[0] if self.token_times else None
-
-    @property
     def is_done(self) -> bool:
         """Return whether the request finished or was aborted."""
         return self.state in (RequestState.FINISHED, RequestState.ABORTED)

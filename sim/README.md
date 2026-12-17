@@ -57,31 +57,27 @@ Two settings are fitted to live runs:
 - `decode_overhead_s` is the fixed cost of each decode iteration.
 - `request_overhead_s_per_token` is the part of a worker request's arrival delay that grows with prompt length.
 
-`request_overhead_s` (4.6 ms) is the intercept of the client-minus-server TTFT gap in `results/measure-first-2026-12-05/a100/prefill/prefill.csv`.
+`request_overhead_s` (4.6 ms) is the intercept of the client-minus-server TTFT gap from the A100 prefill microbenchmark.
 
-`sim.calibrate` simulates a reference run over a grid and scores each point by the mean absolute relative error of the resume TTFT and TPOT medians and means. The current values come from the Qwen3-8B reactive trial at 16 sessions in flight:
+`sim.calibrate` simulates a reference live run over a grid and scores each point by the mean absolute relative error of the resume TTFT and TPOT medians and means:
 
 ```bash
-uv run python -m sim.calibrate results/copilot-vastai-8b-2026-12-05/trials-c16/20261206-034956-pd-reactive-ls1-s0 \
+uv run python -m sim.calibrate LIVE_RUN_DIR \
     --decode-overhead-s 0.0075 0.008 0.0085 --request-overhead-s-per-token 5.5e-6 6e-6 6.5e-6 7e-6 \
     --set paths.hf_home=null
 ```
 
-The best point, 7.5 ms and 6 µs per token, has a score of 0.004. Refit after changing the calibration JSON, the model or the hardware.
+The current values in `sim/defaults.yaml` (7.5 ms and 6 µs per token, score 0.004) were fitted to the Qwen3-8B reactive trial at 16 sessions in flight. Refit after changing the calibration JSON, the model or the hardware.
 
 ## Validation
 
-`sim.validate` simulates archived runs with their own configurations and prints a Markdown comparison per run. It writes the simulated runs under `--out` and the comparison data to `validation.json`.
+`sim.validate` simulates live run directories with their own configurations and prints a Markdown comparison per run (writing simulated runs under `--out` and comparison data to `validation.json`):
 
 ```bash
-B=results/copilot-vastai-8b-2026-12-05
-uv run python -m sim.validate $B/trials-c16/*-pd-{reactive,oracle,upstream_offload}-* $B/trials-c16-same-route/*-pd-* \
-    $B/trials-c22/*-pd-* $B/trials-c22-preempt/*-pd-* --set paths.hf_home=null
-uv run python -m sim.validate $B/trials-c16-1p7d/*-pd-* --set paths.hf_home=null --set sim.kv_capacity_tokens.P=67344 \
-    --out runs/sim/validate-1p7d
+uv run python -m sim.validate LIVE_RUN_DIR ... --set paths.hf_home=null --out runs/sim/validate
 ```
 
-The c16 `predictive` trial is left out because its predictor checkpoint is not in the repository. Results with the fitted settings above. Errors are simulated relative to live. Only the c16 reactive run was used for fitting.
+Results with the fitted settings above against the live Qwen3-8B trials. Errors are simulated relative to live. Only the c16 reactive run was used for fitting.
 
 | Trial | Policy | Resume TTFT p50 | Resume TTFT mean | Resume TTFT p90 | TPOT p50 | Output tok/s | Routes, live / simulated |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -110,18 +106,7 @@ Use the simulator to compare policies and settings near the calibrated load. Rep
 
 ### Paired policy effect on P-routed resumes
 
-Every live trial pair was scored by the paired TTFT difference of resumes that both runs sent through P, in minutes 3 to 10, with session-bootstrap intervals. Running the same comparison on the simulated pair gives the table below. The Qwen3-1.7B trials use their own calibration and routing table, unchanged decode and request overheads, and the Qwen3-8B trace file. Both models share a tokenizer, so the trace has the same token counts. The model pin is overridden because the simulator takes the model shape from the calibration.
-
-```bash
-B=results/copilot-vastai-2026-12-05
-uv run python -m sim.validate $B/trials-c*/*-pd-* --set paths.hf_home=null \
-    --set model.name=Qwen/Qwen3-8B --set model.revision=b968826d9c46dd6066d109eabc6255188de91218 \
-    --set replay.sessions_file=data/traces/copilot-2026-06-02-qwen3-8b.jsonl \
-    --set sim.calibration=$B/vastai/model/calibration.json --set cost.thresholds_file=$B/vastai/model/thresholds.yaml \
-    --set sim.kv_capacity_tokens.default=292304 --out runs/sim/validate-1p7b
-uv run python $B/scripts/paired.py runs/sim/validate-1p7b/trials-c50-balanced/*-reactive-* \
-    runs/sim/validate-1p7b/trials-c50-balanced/*-oracle-*
-```
+Every live trial pair was scored by the paired TTFT difference of resumes that both runs sent through P, in minutes 3 to 10, with session-bootstrap intervals. Running the same comparison on the simulated pair gives the table below. The Qwen3-1.7B trials use their own calibration and routing table, unchanged decode and request overheads, and the Qwen3-8B trace file. Both models share a tokenizer, so the trace has the same token counts.
 
 | Model | Trial | Live median, ms [95% CI] | Simulated median, ms | Live mean, ms [95% CI] | Simulated mean, ms |
 |---|---|---:|---:|---:|---:|

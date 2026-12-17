@@ -9,7 +9,6 @@ Run these commands from `paper/`. They need a TeX Live installation with `latexm
 | Command | Result |
 |---|---|
 | `make pdf` | Builds `main.pdf` |
-| `make figures` | Regenerates `figures/` (requires local archived results under `results/`; pre-built figures are checked in) |
 | `make pages` | Builds the paper and fails if the main body passes page 8 |
 | `make check` | Runs `make pages`, then fails on leftover outline markup, `TK` placeholders or undefined references |
 
@@ -18,11 +17,9 @@ Run these commands from `paper/`. They need a TeX Live installation with `latexm
 | Path | Contents |
 |---|---|
 | `main.tex` | Preamble, authors and section order |
-| `macros.tex` | Outline markup |
 | `sections/` | One file per section |
 | `references.bib` | Bibliography |
-| `make_figures.py` | Figure code |
-| `figures/` | Generated figures, checked in so that the paper builds without Python. `timeline.png` is cropped from the poster, because its per-request timings are not archived. |
+| `figures/` | Pre-built figures, checked in so that the paper builds without Python. |
 | `icml2026.sty`, `icml2026.bst`, `fancyhdr.sty`, `algorithm.sty`, `algorithmic.sty` | Unmodified [ICML 2026 style files](https://media.icml.cc/Conferences/ICML2026/Styles/icml2026.zip) |
 
 ## Writing conventions

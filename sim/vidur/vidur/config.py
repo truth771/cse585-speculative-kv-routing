@@ -266,11 +266,6 @@ class ReplicaConfig:
         if not isinstance(self.scheduling_policy, SchedulingPolicy):
             raise ValueError("scheduling_policy must be a SchedulingPolicy")
 
-    @property
-    def kv_capacity_tokens(self) -> int:
-        """Return the KV capacity in tokens."""
-        return self.num_blocks * self.block_size
-
 
 @dataclass(frozen=True)
 class LinkConfig:

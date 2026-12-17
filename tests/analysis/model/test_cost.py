@@ -12,7 +12,13 @@ from analysis.model import cost, spec
 
 @pytest.fixture(scope="module")
 def p() -> cost.Parameters:
-    return spec.comparison_points(spec.spec_parameters())["Qwen3-1.7B / A40"]
+    return replace(
+        spec.spec_parameters(),
+        peak_flops_per_s=149.7e12,
+        memory_bytes_per_s=696e9,
+        link_bytes_per_s=32e9,
+        p_capacity_tokens=350_000,
+    )
 
 
 def _at_spec_context(append_tokens: int, victims: int) -> cost.Resume:
@@ -77,18 +83,6 @@ def test_stage_waste_worked_values() -> None:
     assert cost.waste_coefficients(16, 0.046, 0.02, 0.5, 1)[1] == pytest.approx(2)
 
 
-def test_stable_queue_worked_value() -> None:
-    assert cost.queue_delay_s(2, 0.2, 0.04 + 0.01) == pytest.approx(1 / 12)
-
-
-def test_unstable_queue_has_infinite_delay() -> None:
-    assert cost.queue_delay_s(5, 0.2, 0.041) == inf
-
-
-def test_deterministic_queue_accepts_roundoff_in_second_moment() -> None:
-    assert cost.queue_delay_s(2, 0.2, 0.04) == pytest.approx(1 / 15)
-
-
 def test_free_link_makes_reactive_equal_bound(p: cost.Parameters) -> None:
     p = replace(p, link_bytes_per_s=inf, transfer_overhead_s=0, transfer_slowdown=0.05)
     for append_tokens in (128, 4096):
@@ -123,12 +117,6 @@ def test_prefix_refresh_splits_pull_and_recompute(
     assert work.pulled_tokens == expected_pulled_tokens
     assert work.transfer_s == cost.transfer_s(p, expected_pulled_tokens)
     assert work.recompute_s == cost.prefill_s(p, expected_recompute_tokens, 8192 - expected_recompute_tokens)
-
-
-def test_staging_exposure_hides_only_time_available_after_prediction(p: cost.Parameters) -> None:
-    work = cost.prefix_work(p, 16384, 0, 8192)
-    assert cost.staging_exposure_s(work, 0.3, 0.1) == pytest.approx(work.total_s - 0.2)
-    assert cost.staging_exposure_s(work, 1, 0.1) == 0
 
 
 def test_prefix_transfers_charge_victim_delay_even_when_hidden(p: cost.Parameters) -> None:

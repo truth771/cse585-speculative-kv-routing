@@ -105,19 +105,6 @@ class VictimPool:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    async def resize(self, count: int) -> None:
-        """Adjust the number of background slots without disturbing retained streams.
-
-        Args:
-            count: Count.
-        """
-        removed = self._tasks[count:]
-        for task in removed:
-            task.cancel()
-        await asyncio.gather(*removed, return_exceptions=True)
-        del self._tasks[count:]
-        self._tasks.extend(asyncio.create_task(self._slot(i)) for i in range(len(self._tasks), count))
-
     def gaps(self, start: float, end: float) -> list[float]:
         """Return inter-chunk gaps of any stream that overlap ``[start, end]``.
 

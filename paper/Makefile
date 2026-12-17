@@ -1,12 +1,9 @@
 MAX_BODY_PAGES := 8
 
-.PHONY: pdf figures pages check
+.PHONY: pdf pages check
 
 pdf:
 	latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex
-
-figures:
-	cd .. && uv run --locked python -m paper.make_figures
 
 pages: pdf
 	@page=$$(sed -n 's/^\\newlabel{endofbody}{{[^}]*}{\([0-9]*\)}.*/\1/p' main.aux); \

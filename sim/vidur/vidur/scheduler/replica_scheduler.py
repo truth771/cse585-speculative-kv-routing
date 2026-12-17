@@ -85,11 +85,6 @@ class ReplicaScheduler:
         return self.config.name
 
     @property
-    def is_busy(self) -> bool:
-        """Return whether an iteration is in progress."""
-        return self._current is not None
-
-    @property
     def num_running(self) -> int:
         """Return running requests, as ``vllm:num_requests_running`` counts them."""
         return len(self._running)

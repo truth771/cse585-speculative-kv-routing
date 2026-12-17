@@ -27,7 +27,6 @@ from typing import Any
 import httpx
 import numpy as np
 
-from analysis.model.tracelab import nonneg_int
 from analysis.predictors.scoring import command_signature
 from common import util
 from common.config import read_model_pin
@@ -47,6 +46,12 @@ RAW_DIR = EXTERNAL_DIR / "raw"
 NORMALIZED_DIR = EXTERNAL_DIR / "normalized"
 HF_CACHE_DIR = Path("data/hf_cache")
 LOCAL_TRACES_DIR = Path("data/traces")
+
+
+def nonneg_int(value: object) -> int | None:
+    """Return ``value`` if it is a nonnegative integer, else ``None`` (rejecting booleans and floats)."""
+    return value if type(value) is int and value >= 0 else None
+
 
 _BASH_BLOCK = re.compile(r"```(?:mswea_bash_command|bash|sh)?\s*\n(.*?)```", re.DOTALL)
 _OH_FUNC = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
@@ -680,20 +685,6 @@ def load_all_eval_benchmarks(
     benchmarks.update(load_repo_eval_turns(repo_eval_turns))
     benchmarks.update(load_local_captured_traces(traces_dir))
     return benchmarks
-
-
-def load_pretrain_corpora(normalized_dir: Path = NORMALIZED_DIR) -> dict[str, list[SessionRecord]]:
-    """Load normalized pretraining corpora keyed by source name."""
-    corpora: dict[str, list[SessionRecord]] = {}
-    for key, filename in (
-        ("tracelab", "tracelab_pretrain.jsonl"),
-        ("swesmith", "swesmith_pretrain.jsonl"),
-        ("openhands", "openhands.jsonl"),
-        ("taubench", "taubench.jsonl"),
-    ):
-        if (fpath := normalized_dir / filename).is_file():
-            corpora[key] = load_sessions_jsonl(fpath)
-    return corpora
 
 
 def summarize_benchmarks(benchmarks: dict[str, list[SessionRecord]]) -> list[dict[str, Any]]:

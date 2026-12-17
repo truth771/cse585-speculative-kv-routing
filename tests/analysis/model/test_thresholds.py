@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import math
 import sys
 from dataclasses import replace
@@ -16,19 +15,6 @@ from common.config import REPO_ROOT
 from proxy.cost import CostModel
 
 PUBLISHED_TABLE = REPO_ROOT / "analysis/model/thresholds.yaml"
-
-REPORT_NAMES = (
-    "F-M2_phi.png",
-    "F-M3_exposure.png",
-    "tracelab_append_buckets.csv",
-    "T-M2_constants.csv",
-    "T-M4_thresholds.csv",
-    "projected_decode.csv",
-    "projected_staging.csv",
-    "T-M4_grid.yaml",
-)
-
-TRACE = b'{"newly_append_tokens": 128}\n'
 
 
 @pytest.fixture(scope="module")
@@ -109,128 +95,10 @@ def test_routing_table_max_load_extends_rows_without_changing_modeled_ones(
         routing_table.build_routing_table(p, revision, max_load=-1)
 
 
-@pytest.mark.parametrize("with_trace", [False, True])
-def test_cli_publishes_identical_yaml_with_or_without_reports(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_trace: bool
-) -> None:
-    out = tmp_path / "reports"
+def test_cli_publishes_identical_spec_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     destination = tmp_path / "routing" / "thresholds.yaml"
-    argv = ["thresholds", "--thresholds", str(destination), "--output-dir", str(out)]
-    if with_trace:
-        trace = tmp_path / "reference.jsonl"
-        trace.write_text('{"newly_append_tokens": 128}\n', encoding="utf-8")
-        argv.extend(("--tracelab", str(trace)))
-    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "argv", ["thresholds", "--thresholds", str(destination)])
 
     thresholds.main()
 
     assert destination.read_bytes() == PUBLISHED_TABLE.read_bytes()
-    if with_trace:
-        assert {file.name for file in out.iterdir()} == set(REPORT_NAMES)
-        assert (out / "T-M4_grid.yaml").read_bytes() == PUBLISHED_TABLE.read_bytes()
-    else:
-        assert not out.exists()
-
-
-def _set_cli(monkeypatch: pytest.MonkeyPatch, source: Path | None, destination: Path, out: Path) -> None:
-    argv = ["thresholds", "--thresholds", str(destination), "--output-dir", str(out)]
-    if source is not None:
-        argv.extend(("--tracelab", str(source)))
-    monkeypatch.setattr(sys, "argv", argv)
-
-
-def _run_cli(monkeypatch: pytest.MonkeyPatch, source: Path | None, destination: Path, out: Path) -> None:
-    _set_cli(monkeypatch, source, destination, out)
-    with pytest.raises(SystemExit) as exc_info:
-        thresholds.main()
-    assert exc_info.value.code == 2
-
-
-@pytest.fixture
-def worked_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    source = tmp_path / "trace.jsonl"
-    source.write_bytes(TRACE + b'{"newly_append_tokens": 0}\n{"newly_append_tokens": 50000}\n')
-    out = tmp_path / "reports"
-    _set_cli(monkeypatch, source, tmp_path / "thresholds.yaml", out)
-
-    thresholds.main()
-    return out
-
-
-def test_cli_worked_report_values(worked_reports: Path) -> None:
-    with (worked_reports / "T-M4_thresholds.csv").open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-
-    assert [
-        tuple(int(row[key]) for key in ("b", "handle_tokens", "recompute_tokens", "l_star_tokens")) for row in rows
-    ] == [
-        (4, 0, 0, 452),
-        (4, 8192, 0, 485),
-        (4, 0, 8192, 2542),
-        (16, 0, 0, 810),
-        (16, 8192, 0, 819),
-        (16, 0, 8192, 1273),
-    ]
-
-    assert {row["calculation_scope"] for row in rows} == {"Exact model exposure and crossing; not proxy routing"}
-
-    assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.0031317469866666667, 0.1763578352246154] * 2)
-    assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
-    assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
-    assert [float(row["p_min_pull"]) for row in rows] == pytest.approx([0.16943521595] * 3 + [0.4305239180] * 3)
-
-    assert [float(row["p_min_recompute"]) for row in rows] == pytest.approx([0.2380952381] * 6)
-
-
-def test_ttft_projection_distinguishes_forced_offload_from_reactive_choice(worked_reports: Path) -> None:
-    with (worked_reports / "projected_staging.csv").open(newline="", encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-    assert len(rows) == 8
-    by_case = {(int(row["b"]), int(row["handle_tokens"]), int(row["recompute_tokens"])): row for row in rows}
-
-    recompute = by_case[4, 0, 32768]
-    assert recompute["reactive_route"] == "inline"
-    assert float(recompute["reactive_offload_ttft_s"]) == pytest.approx(0.979, abs=0.0005)
-    assert float(recompute["ttft_share_hidden_if_offloaded"]) == pytest.approx(0.8210, abs=0.0001)
-    assert float(recompute["reactive_ttft_s"]) == pytest.approx(0.166, abs=0.0005)
-    assert float(recompute["staged_ttft_s"]) == pytest.approx(0.175, abs=0.0005)
-
-    assert float(recompute["staged_minus_reactive_ttft_s"]) == pytest.approx(0.009, abs=0.0005)
-
-    pull = by_case[4, 8192, 0]
-    assert pull["reactive_route"] == "offload"
-    assert pull["reactive_ttft_s"] == pull["reactive_offload_ttft_s"]
-    assert float(pull["staged_minus_reactive_ttft_s"]) == pytest.approx(-0.0031317469866666667)
-
-
-def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    p, revision = spec.load_spec()
-    table = routing_table.build_routing_table(p, revision)
-    rows = {row["b"]: row for row in table["by_b"]}
-
-    first, last = spec.LOADS[0], spec.LOADS[-1]
-    rows[first]["l_star_tokens"][0] = 1234
-    rows[last]["l_star_tokens"] = [math.inf] * len(rows[last]["l_star_tokens"])
-
-    reports = {name: tmp_path / name for name in ("constants", "thresholds", "decode", "staging", "grid")}
-    monkeypatch.setattr(thresholds, "exact_thresholds", lambda *_: pytest.fail("reference crossing already solved"))
-
-    thresholds._write_projections(reports, p, {"reference": p}, table)
-
-    for name in ("constants", "thresholds", "decode"):
-        with reports[name].open(newline="", encoding="utf-8") as file:
-            report = list(csv.DictReader(file))
-
-        assert {int(row["b"]) for row in report} == set(spec.LOADS)
-
-        if name != "decode":
-            # The first row for each load is the ready prefix, the edited entry.
-
-            by_b: dict[int, str] = {}
-
-            for row in report:
-                by_b.setdefault(int(row["b"]), row["l_star_tokens"])
-
-            assert by_b[first] == "1234"
-
-            assert by_b[last] == ""
