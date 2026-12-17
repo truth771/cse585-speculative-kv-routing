@@ -117,7 +117,8 @@ class RequestRecord:
         decode_worker: Decoder selected for the completion.
         b: Load on the selected decoder at the routing decision.
         l_star_0: Staged threshold in tokens.
-        l_star_m: Unstaged threshold in tokens.
+        l_star_m: Unstaged threshold in tokens. With ``preserve_reactive_routing`` it is taken at the miss without
+            warm-up coverage, as applied.
         handle_state: Handle state at dispatch.
         handle_covered_tokens: Token count reported by D.
         staging_state: Warm-up disposition.

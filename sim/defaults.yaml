@@ -25,3 +25,6 @@ sim:
   # Assumed values for A100 SXM GPUs on NVSwitch; not fitted to a live run.
   allreduce_bytes_per_s: 2.0e+11
   allreduce_latency_s: 1.0e-5
+  # Run directory whose session-to-worker placement this run replays, for paired comparisons.
+  # Null places each new session on the least-loaded workers, as the live proxy does.
+  placement_from: null

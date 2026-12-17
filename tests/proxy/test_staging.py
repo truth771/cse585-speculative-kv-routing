@@ -507,7 +507,7 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     turn = Turn(0)
     session = SessionState("s", "qwen", None, turn, decode_worker="D", prefix=list(range(128)))
     try:
-        warmup = manager.start(session, turn, "pull")
+        warmup = manager.start(session, turn, "pull", (0, 0))
         manager.close(warmup, StageState.ABANDONED)
         await manager.aclose()
         assert warmup.dispatched.is_set() and warmup.progress == StageState.SKIPPED

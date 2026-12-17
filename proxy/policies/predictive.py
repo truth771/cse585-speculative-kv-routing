@@ -24,7 +24,7 @@ class Predictive(StagingPolicy):
         """Return the staging decision without learning this turn's outcome."""
         if not any(event.categories):
             return StageDecision.no(Reason.NON_TOOL)
-        threshold = self.staging_threshold(event.b, event.m_h, event.m_r)
+        threshold = self.staging_threshold(event)
         turn = TurnContext(
             session_id=event.session_id,
             turn_idx=event.turn_idx,

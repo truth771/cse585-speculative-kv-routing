@@ -97,7 +97,9 @@ class SessionState:
         decode_worker: Decode endpoint that owns this session's cache.
         context_tokens: Prompt length of the most recent request, counted before its prefix commits.
         prefix: Most recent committed prompt plus generated tokens.
-        p_len: Prefix length most recently materialized on P.
+        p_len: Prefix length most recently materialized on P, by a prefill or a warm-up.
+        prefill_len: Prefix length most recently materialized on P by a prefill, ignoring warm-ups. It gives the
+            miss an unstaged policy would see.
         cache_epoch: Generation of the current prefix and cache namespace.
         d_handle: Latest unconsumed D handle, possibly expired.
         resuming_warmup: Previous turn's warm-up that a resume is waiting for.
@@ -114,6 +116,7 @@ class SessionState:
 
     prefix: list[int] = field(default_factory=list)
     p_len: int = 0
+    prefill_len: int = 0
     cache_epoch: int = 0
     d_handle: DHandle | None = None
 
@@ -142,6 +145,7 @@ class SessionState:
         """Drop prefix coverage and prevent older warm-ups from restoring it."""
         self.d_handle = None
         self.p_len = 0
+        self.prefill_len = 0
         self.cache_epoch += 1
 
     def record_warmed_prefix(self, prefix: list[int], cache_epoch: int) -> None:
@@ -154,10 +158,16 @@ class SessionState:
         if not self.ended and cache_epoch == self.cache_epoch and self.prefix[: len(prefix)] == prefix:
             self.p_len = max(self.p_len, len(prefix))
 
-    def missing(self, now_s: float, ttl_s: float) -> tuple[int, int]:
-        """Return missing prefix tokens split into handle and recompute shares."""
+    def missing(self, now_s: float, ttl_s: float, *, warmups: bool = True) -> tuple[int, int]:
+        """Return missing prefix tokens split into handle and recompute shares.
+
+        Args:
+            now_s: Current monotonic time, for handle validity.
+            ttl_s: Handle lifetime.
+            warmups: Count P coverage added by warm-ups. False gives the miss an unstaged policy would see.
+        """
         h = 0
         if self.d_handle is not None and self.handle_state(now_s, ttl_s) == HandleState.VALID:
             h = min(len(self.prefix), self.d_handle.covered_tokens)
-        p_len = min(len(self.prefix), self.p_len)
+        p_len = min(len(self.prefix), self.p_len if warmups else self.prefill_len)
         return max(0, h - p_len), len(self.prefix) - max(p_len, h)

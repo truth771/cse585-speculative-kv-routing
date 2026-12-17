@@ -127,6 +127,7 @@ class _Warmup:
     prefix_tokens: int = 0
     cache_epoch: int = 0
     request: Request | None = None
+    unstaged_miss: tuple[int, int] | None = None
     logged: bool = False
     waiter: Callable[[float], Events] | None = None
 
@@ -169,12 +170,17 @@ class _Session:
     context_tokens: int
     prefix_tokens: int = 0
     p_len: int = 0
+    prefill_len: int = 0
     cache_epoch: int = 0
     ended: bool = False
 
-    def missing(self) -> tuple[int, int]:
-        """Return missing prefix tokens; without handles all of them are recomputed."""
-        return 0, self.prefix_tokens - min(self.prefix_tokens, self.p_len)
+    def missing(self, *, warmups: bool = True) -> tuple[int, int]:
+        """Return missing prefix tokens; without handles all of them are recomputed.
+
+        ``warmups=False`` ignores P coverage added by warm-ups, giving the miss an unstaged policy would see.
+        """
+        covered = self.p_len if warmups else self.prefill_len
+        return 0, self.prefix_tokens - min(self.prefix_tokens, covered)
 
 
 @dataclass
@@ -265,11 +271,13 @@ class SimProxy(BaseGlobalScheduler):
         if meta.request_kind != "initial" and (session is None or previous is None or not previous.succeeded):
             raise ValueError(f"{meta.session_id} turn {meta.turn_idx} does not follow a committed turn")
 
-        decoder = (
-            session.decode_worker
-            if session is not None
-            else self._least_loaded(self.settings.decoders, "decode_worker")
-        )
+        replayed = self.settings.placement.get(meta.session_id) if self.settings.placement else None
+        if session is not None:
+            decoder = session.decode_worker
+        elif replayed is not None:
+            decoder = replayed[0]
+        else:
+            decoder = self._least_loaded(self.settings.decoders, "decode_worker")
         entry = RequestRecord(
             request_id=f"sim-{next(self._ids)}",
             turn_idx=meta.turn_idx,
@@ -283,7 +291,9 @@ class SimProxy(BaseGlobalScheduler):
         turn = _Turn(meta.turn_idx)
         if session is None:
             cache_key = meta.session_id if meta.cache_salt is None else f"{meta.session_id}|{meta.cache_salt}"
-            prefill = self._least_loaded(self.settings.prefills, "prefill_worker")
+            prefill = (
+                replayed[1] if replayed is not None else self._least_loaded(self.settings.prefills, "prefill_worker")
+            )
             session = _Session(meta.session_id, meta.source, cache_key, decoder, prefill, turn, meta.prompt_len)
             self.sessions[meta.session_id] = session
         else:
@@ -297,7 +307,13 @@ class SimProxy(BaseGlobalScheduler):
             if req.matched_event is not None and meta.observations != req.matched_event.observations:
                 raise ValueError("observations must match the previous tool_call by position")
 
-        m_h, m_r = session.missing() if meta.request_kind != "initial" else (0, 0)
+        resume = meta.request_kind != "initial"
+        m_h, m_r = session.missing() if resume else (0, 0)
+        unstaged_miss = None
+        if req.warmup is not None and req.warmup.unstaged_miss is not None:
+            unstaged_miss = req.warmup.unstaged_miss
+        elif resume:
+            unstaged_miss = session.missing(warmups=False)
         req.snapshot = ValidatedRequest(
             meta.request_kind,
             meta.new_tokens,
@@ -307,6 +323,7 @@ class SimProxy(BaseGlobalScheduler):
             HandleState.ABSENT,
             req.warmup.progress if req.warmup else None,
             False,
+            unstaged_miss,
         )
         entry.b, entry.m_h, entry.m_r, entry.handle_state = req.snapshot.b, m_h, m_r, HandleState.ABSENT
 
@@ -501,7 +518,7 @@ class SimProxy(BaseGlobalScheduler):
             req.entry.reuse_expected = req.session.prefix_tokens // self.block_size * self.block_size
             req.entry.reuse_cached = prefill.num_cached_tokens
             req.entry.reuse_miss = (prefill.num_cached_tokens or 0) < req.entry.reuse_expected
-        req.session.p_len = req.meta.prompt_len
+        req.session.p_len = req.session.prefill_len = req.meta.prompt_len
 
         start = time + self.settings.round_trip_s
         return [ControllerEvent(start, lambda t: self._send_decode(t, req))]
@@ -562,6 +579,7 @@ class SimProxy(BaseGlobalScheduler):
             return []
 
         log.m_h, log.m_r = session.missing()
+        unstaged_miss = session.missing(warmups=False)
         mode = effective_stage_mode(staging.mode, log.m_h, self.settings.theta_r_tokens)
         inputs = ToolEvent(
             categories=event.categories,
@@ -577,6 +595,7 @@ class SimProxy(BaseGlobalScheduler):
             tool_calls=event.tool_calls,
             prefix_len=event.prefix_len,
             assistant_tokens=event.assistant_tokens,
+            unstaged_miss=unstaged_miss,
         )
         decision = self.policy.decide_staging(inputs)
 
@@ -596,7 +615,7 @@ class SimProxy(BaseGlobalScheduler):
         if not log.decision:
             self._skip(time, session, turn, mode)
             return []
-        return self._start_warmup(time, session, turn, decision.mode or mode)
+        return self._start_warmup(time, session, turn, decision.mode or mode, unstaged_miss)
 
     def _record(self, time: float, session: _Session, turn: _Turn, mode: str) -> _Warmup:
         log = StagingLog(f"stage-sim-{next(self._ids)}", turn.idx, mode, time)
@@ -609,11 +628,14 @@ class SimProxy(BaseGlobalScheduler):
         warmup.fields.status = "skipped"
         self._close(time, warmup, StageState.SKIPPED)
 
-    def _start_warmup(self, time: float, session: _Session, turn: _Turn, mode: str) -> Events:
+    def _start_warmup(
+        self, time: float, session: _Session, turn: _Turn, mode: str, unstaged_miss: tuple[int, int]
+    ) -> Events:
         staging = self.settings.staging
         assert staging is not None
         warmup = self._record(time, session, turn, mode)
         warmup.prefix_tokens, warmup.cache_epoch = session.prefix_tokens, session.cache_epoch
+        warmup.unstaged_miss = unstaged_miss
         warmup.fields.t_send = time
 
         request = Request(

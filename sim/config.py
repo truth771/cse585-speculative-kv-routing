@@ -68,6 +68,8 @@ class SimSettings:
         round_trip_s: Extra proxy time between P's response and D's request.
         load_log_s: Interval of the proxy's load records.
         poll_s: Interval of worker gauge samples.
+        placement: Decoder and prefill worker per session, replayed from an earlier run (``sim.placement_from``).
+            Sessions it does not name get the least-loaded workers, as in the live proxy.
     """
 
     cfg: dict[str, Any]
@@ -83,6 +85,7 @@ class SimSettings:
     round_trip_s: float
     load_log_s: float
     poll_s: float
+    placement: dict[str, tuple[str, str]] | None = None
 
 
 def load_run_config(
@@ -147,6 +150,36 @@ def _kv_capacity(sim: dict[str, Any], name: str) -> int:
     if type(value) is not int or value <= 0:
         raise ValueError(f"sim.kv_capacity_tokens needs a positive integer for {name} or a default")
     return value
+
+
+def _placement(
+    sim: dict[str, Any], prefills: tuple[str, ...], decoders: tuple[str, ...]
+) -> dict[str, tuple[str, str]] | None:
+    """Read each session's workers from the first request of each session in an earlier run's decision log.
+
+    Replaying another policy's placement removes placement differences from a paired comparison. Least-loaded
+    placement depends on when sessions grow, which staging shifts.
+    """
+    run = resolve_path(sim.get("placement_from"))
+    if run is None:
+        return None
+    log = run / "proxy.jsonl"
+    if not log.is_file():
+        raise ValueError(f"sim.placement_from must name a run directory with proxy.jsonl: {run}")
+
+    placement: dict[str, tuple[str, str]] = {}
+    with log.open(encoding="utf-8") as file:
+        for line in file:
+            record = json.loads(line)
+            if record["event"] != "request" or record["request_kind"] != "initial" or record["session_id"] in placement:
+                continue
+            prefill = next(phase["instance"] for phase in record["phases"] if phase["role"] == "prefill")
+            placement[record["session_id"]] = (record["decode_worker"], prefill)
+
+    workers = {worker for pair in placement.values() for worker in pair}
+    if unknown := workers - set(prefills) - set(decoders):
+        raise ValueError(f"sim.placement_from names workers this deployment lacks: {sorted(unknown)}")
+    return placement
 
 
 def _staging(cfg: dict[str, Any], policy: str) -> StagingSettings | None:
@@ -281,6 +314,7 @@ def build_settings(cfg: dict[str, Any]) -> SimSettings:
         round_trip_s=_number(params.get("round_trip_s", 0.0), "round_trip_s"),
         load_log_s=_number((cfg.get("proxy") or {}).get("load_log_s", 1.0), "proxy.load_log_s", positive=True),
         poll_s=_number(replay.get("metrics_poll_s", 2.0), "replay.metrics_poll_s", positive=True),
+        placement=_placement(sim, prefills, decoders),
     )
 
 

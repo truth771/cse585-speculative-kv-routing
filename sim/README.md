@@ -43,6 +43,12 @@ A layout is the set of workers under `deployments.pd.instances`: `kv_role: kv_pr
 
 The simulator rejects configurations that use features it does not model, such as decode-to-prefill KV handles, admission control or background decodes.
 
+Like the live proxy, the simulator puts each new session on the decoder and prefill worker holding the least open context. That depends on when sessions grow, so two policies on the same sessions place some of them differently, which adds noise to their paired comparison. To pair a run with an earlier one on the same placement, set `sim.placement_from` to the earlier run's directory:
+
+```bash
+--set sim.placement_from=runs/sim/c16-reactive
+```
+
 ## Calibration
 
 Model shape, compute and memory rates, the transfer fit and the offload round trip come from the calibration JSON named by `sim.calibration`. KV capacity, block size, token budget and scheduling policy come from the run configuration.

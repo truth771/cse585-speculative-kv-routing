@@ -130,3 +130,35 @@ def test_tensor_parallel_workers_scale_their_kv_links():
     single = build_settings(load_run_config(archived_config("reactive"), ["paths.hf_home=null"]))
     assert all(r.timing.tensor_parallel == 2 for r in settings.cluster.replicas)
     assert settings.cluster.links[0].bytes_per_s == 2 * single.cluster.links[0].bytes_per_s
+
+
+def placement_log(run_dir: Path, decoder: str) -> Path:
+    run_dir.mkdir()
+    records = [
+        {
+            "event": "request",
+            "request_kind": "initial",
+            "session_id": f"r{i}",
+            "decode_worker": decoder,
+            "phases": [{"instance": "P", "role": "prefill"}, {"instance": decoder, "role": "decode"}],
+        }
+        for i in range(6)
+    ]
+    (run_dir / "proxy.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    return run_dir
+
+
+def test_a_run_can_replay_another_runs_placement(tmp_path):
+    # Least-loaded placement would spread these sessions over all three decoders.
+    source = placement_log(tmp_path / "source", "D2")
+    run(tmp_path / "run", "oracle", f"sim.placement_from={source}")
+
+    requests = [r for r in rows(tmp_path / "run" / "proxy.jsonl") if r["event"] == "request"]
+    assert {r["decode_worker"] for r in requests} == {"D2"}
+
+
+def test_replayed_placement_must_name_deployed_workers(tmp_path):
+    source = placement_log(tmp_path / "source", "D9")
+    cfg = load_run_config(archived_config("oracle"), ["paths.hf_home=null", f"sim.placement_from={source}"])
+    with pytest.raises(ValueError, match="D9"):
+        build_settings(cfg)

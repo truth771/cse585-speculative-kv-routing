@@ -62,6 +62,8 @@ class ValidatedRequest:
         handle_state: D handle state.
         staging_state: Worker progress for the previous turn's warm-up, if any.
         prefix_mismatch: Whether reuse was invalidated.
+        unstaged_miss: ``(m_h, m_r)`` without the P coverage that warm-ups added, the miss reactive would see.
+            None means the same as ``(m_h, m_r)``.
     """
 
     kind: str
@@ -73,6 +75,7 @@ class ValidatedRequest:
     handle_state: HandleState = HandleState.ABSENT
     staging_state: StageState | None = None
     prefix_mismatch: bool = False
+    unstaged_miss: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,7 @@ class ToolEvent:
         tool_calls: Normalized tool metadata dictionaries in observation order.
         prefix_len: Accumulated prompt token length at tool-call time.
         assistant_tokens: Assistant generation length for this turn, if known.
+        unstaged_miss: ``(m_h, m_r)`` without the P coverage that earlier warm-ups added, or None if the same.
     """
 
     categories: tuple[str | None, ...]
@@ -122,6 +126,7 @@ class ToolEvent:
     tool_calls: tuple[dict[str, Any], ...] = ()
     prefix_len: int | None = None
     assistant_tokens: int | None = None
+    unstaged_miss: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -179,10 +184,11 @@ class StagingPolicy(Policy):
         self.cost = cost
         self.preserve_reactive_routing = preserve_reactive_routing
 
-    def staging_threshold(self, b: float, m_h: int, m_r: int) -> float:
-        """Return the append cutoff used to decide staging and staged offload."""
-        l_star_0, l_star_m = self.cost.final_thresholds(b, m_h, m_r)
-        return l_star_m if self.preserve_reactive_routing else l_star_0
+    def staging_threshold(self, event: ToolEvent) -> float:
+        """Return the append cutoff used to decide staging, which matches the staged route's cutoff."""
+        if self.preserve_reactive_routing:
+            return self.cost.final_thresholds(event.b, *(event.unstaged_miss or (event.m_h, event.m_r)))[1]
+        return self.cost.final_thresholds(event.b, event.m_h, event.m_r)[0]
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
         """Return the route given the actual append and staging state."""
@@ -240,12 +246,19 @@ def offload(req: ValidatedRequest, thresholds: tuple[float, float] | None = None
 def final_route(
     cost: CostModel, req: ValidatedRequest, *, staging: bool = True, preserve_reactive_routing: bool = False
 ) -> RoutePlan:
-    """Select a resume route using actual tokens and the staging outcome."""
+    """Select a resume route using actual tokens and the staging outcome.
+
+    With ``preserve_reactive_routing``, staging never changes which resumes offload: every cutoff is ``L*`` at the
+    miss reactive would see (``unstaged_miss``), not at the smaller miss that warm-ups left on P.
+    """
     if compulsory := initial_route(req):
         return compulsory
 
     thresholds = cost.final_thresholds(req.b, req.m_h, req.m_r)
     l_star_0, l_star_m = thresholds
+    if preserve_reactive_routing and req.unstaged_miss is not None:
+        l_star_m = cost.final_thresholds(req.b, *req.unstaged_miss)[1]
+        thresholds = (l_star_0, l_star_m)
 
     if staging and req.staging_state in (StageState.INFLIGHT, StageState.READY, StageState.FAILED):
         cutoff = l_star_m if preserve_reactive_routing else l_star_0

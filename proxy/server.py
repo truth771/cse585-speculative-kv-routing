@@ -493,6 +493,7 @@ class _Service:
             return
 
         log.m_h, log.m_r = session.missing(monotonic(), self.ttl_s)
+        unstaged_miss = session.missing(monotonic(), self.ttl_s, warmups=False)
         mode = stage.mode(log.m_h)
 
         truth = None
@@ -512,6 +513,7 @@ class _Service:
             tool_calls=matched.tool_calls,
             prefix_len=matched.prefix_len,
             assistant_tokens=matched.assistant_tokens,
+            unstaged_miss=unstaged_miss,
         )
         decision = self.policy.decide_staging(inputs)
 
@@ -532,7 +534,7 @@ class _Service:
         log.decision = decision.stage and denied is None
 
         if log.decision:
-            warmup = stage.start(session, turn, decision.mode or mode)
+            warmup = stage.start(session, turn, decision.mode or mode, unstaged_miss)
             await warmup.dispatched.wait()
             log.mode = warmup.fields.mode
             if warmup.fields.t_send is None:
@@ -659,8 +661,21 @@ class _Service:
             stamp = monotonic()
             state = current.handle_state(stamp, self.ttl_s) if current else HandleState.ABSENT
             m_h, m_r = current.missing(stamp, self.ttl_s) if current and not mismatch else (0, 0)
+            unstaged_miss = None
+            if warmup is not None and warmup.unstaged_miss is not None:
+                unstaged_miss = warmup.unstaged_miss
+            elif current is not None and not mismatch:
+                unstaged_miss = current.missing(stamp, self.ttl_s, warmups=False)
             snapshot = ValidatedRequest(
-                kind, n, m_h, m_r, self.decode_load(decoder), state, warmup.progress if warmup else None, mismatch
+                kind,
+                n,
+                m_h,
+                m_r,
+                self.decode_load(decoder),
+                state,
+                warmup.progress if warmup else None,
+                mismatch,
+                unstaged_miss,
             )
 
             plan = self.policy.route(snapshot)
@@ -864,7 +879,7 @@ class _Service:
                 entry.reuse_expected = len(session.prefix) // self.block_size * self.block_size
                 entry.reuse_cached = prefill.cached_tokens
                 entry.reuse_miss = (prefill.cached_tokens or 0) < entry.reuse_expected
-            session.p_len = len(body["prompt"])
+            session.p_len = session.prefill_len = len(body["prompt"])
 
         p_params = response.get("kv_transfer_params")
         return {**p_params, "remote_host": self.executor.p_host} if p_params else params

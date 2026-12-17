@@ -48,6 +48,8 @@ class Warmup:
         dispatched: Signals when a task has started or skipped worker I/O.
         settled: Signals when the worker is done or a resume no longer needs it.
         prefix_len_tokens: Number of prefix tokens in the dispatch snapshot.
+        unstaged_miss: Session's unstaged ``(m_h, m_r)`` at admission, or None if never admitted. A pull consumes
+            the D handle, so the resume cannot recompute this miss from the session.
         logged: Whether the terminal event has been written.
     """
 
@@ -57,6 +59,7 @@ class Warmup:
     dispatched: asyncio.Event = field(default_factory=asyncio.Event)
     settled: asyncio.Event = field(default_factory=asyncio.Event)
     prefix_len_tokens: int = 0
+    unstaged_miss: tuple[int, int] | None = None
     logged: bool = False
 
     @property
@@ -111,7 +114,7 @@ class StagingManager:
         warmup.fields.status = "skipped"
         self.close(warmup, StageState.SKIPPED)
 
-    def start(self, session: SessionState, turn: Turn, mode: str) -> Warmup:
+    def start(self, session: SessionState, turn: Turn, mode: str, unstaged_miss: tuple[int, int]) -> Warmup:
         """Snapshot the admitted prefix and reserve capacity until dispatch.
 
         The caller must pass the current turn immediately after admission,
@@ -121,6 +124,7 @@ class StagingManager:
         warmup = self._record(session, turn, mode)
         prefix = session.prefix.copy()
         warmup.prefix_len_tokens = len(prefix)
+        warmup.unstaged_miss = unstaged_miss
 
         payload = {"model": session.model, "prompt": prefix, "temperature": 0.0, "max_tokens": 1, "stream": False}
         if self.config.warmup_priority:
