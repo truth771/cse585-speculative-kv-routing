@@ -30,7 +30,7 @@ import httpx
 import numpy as np
 
 from common.config import ROUTE_HEADER, get_dotted
-from common.util import JsonlWriter, now, stable_hash
+from common.util import JsonlWriter, now, prom_parse, stable_hash
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from replayer.session import SessionPlan, TurnPlan
@@ -672,8 +672,6 @@ async def poll_metrics(servers: dict[str, str], out_path: Path, interval_s: floa
         interval_s: Interval s passed to wait for.
         stop: Stop whose is set is read.
     """
-    from analysis.metrics import prom_parse
-
     keep = (
         "vllm:kv_cache_usage_perc",
         "vllm:num_requests_running",

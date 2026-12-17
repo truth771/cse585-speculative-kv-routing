@@ -64,7 +64,7 @@ The trials replay Azure GitHub Copilot coding-agent sessions. Download the datas
 
 ```bash
 uv run --frozen python -m traces.convert_copilot "data/external/raw/azure-copilot-agent-2026/date=2026-06-02" \
-    --max-wait-s 60 -o data/traces/copilot-2026-06-02.jsonl
+    --max-wait-s 60 -o data/traces/copilot-2026-06-02-qwen3-8b.jsonl
 ```
 
 The trial command takes a policy, the number of sessions in flight, and an arrival seed. It runs on the Vast.ai profile unless `BENCH_ENV` names another. Dry-run the launch plans locally before provisioning.

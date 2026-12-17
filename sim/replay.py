@@ -208,21 +208,20 @@ class _SessionRun:
             cache_salt=self.plan.cache_salt,
         )
 
-        _fields = {
-            "turn_idx": turn_idx,
-            "request_kind": kind,
-            "prompt_len": self.context,
-            "new_tokens": new_tokens,
-            "expected_output_len": max_tokens,
-            "trace_output_len": prev.trace_output_len if prev else None,
-            "tool_name": ",".join(str(o["name"]) for o in observations) if observations else None,
-            "n_observations": len(observations),
-            "tool_latency_s": self.scaled_wait,
-        }
-
-        _fields.update({"t_tool_call": self.t_tool_call, "t_tool_return": self.t_tool_return})
-
-        row = self.replayer.row(self.plan, **_fields)
+        row = self.replayer.row(
+            self.plan,
+            turn_idx=turn_idx,
+            request_kind=kind,
+            prompt_len=self.context,
+            new_tokens=new_tokens,
+            expected_output_len=max_tokens,
+            trace_output_len=prev.trace_output_len if prev else None,
+            tool_name=",".join(str(o["name"]) for o in observations) if observations else None,
+            n_observations=len(observations),
+            tool_latency_s=self.scaled_wait,
+            t_tool_call=self.t_tool_call,
+            t_tool_return=self.t_tool_return,
+        )
 
         self.n_requests += 1
         row["t_send"] = time

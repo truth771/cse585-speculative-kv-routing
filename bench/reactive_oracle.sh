@@ -18,7 +18,7 @@ seed=$3
 shift 3
 
 env_name=${BENCH_ENV:-vastai}
-sessions=${BENCH_SESSIONS:-data/traces/copilot-2026-06-02.jsonl}
+sessions=${BENCH_SESSIONS:-data/traces/copilot-2026-06-02-qwen3-8b.jsonl}
 thresholds=${BENCH_THRESHOLDS:-sim/reference/thresholds.yaml}
 
 exec "${BENCH_PYTHON:-.venv/bin/python}" -m deploy.run \

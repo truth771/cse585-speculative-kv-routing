@@ -47,7 +47,7 @@ import yaml
 
 from analysis.decision_metrics import bytes_transferred, predictor_live, quantiles, staging_summary, victim_gaps
 from analysis.run_checks import run_checks
-from common.util import read_jsonl
+from common.util import prom_parse, read_jsonl
 
 RESUME_KINDS = ("resume", "final")
 
@@ -142,7 +142,7 @@ def add_request_metrics(df: pd.DataFrame) -> pd.DataFrame:
     """
     df = df.copy()
 
-    _group = (
+    numeric_cols = (
         "t_send",
         "t_first_token",
         "t_last_token",
@@ -153,7 +153,7 @@ def add_request_metrics(df: pd.DataFrame) -> pd.DataFrame:
         "new_tokens",
     )
 
-    for col in _group:
+    for col in numeric_cols:
         if col not in df:
             df[col] = np.nan
 
@@ -260,37 +260,27 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
     t0, t1 = req["t_send"].min(), req["t_last_token"].max()
     window = float(t1 - t0) if pd.notna(t0) and pd.notna(t1) else math.nan
 
-    _fields = {
-        "n_requests": int(len(req)),
-        "n_errors": int((~req["ok"]).sum()),
-        "errors": errors,
-        "routes": req["routed_to"].fillna("none").value_counts().to_dict() if "routed_to" in req else {},
-        "ttft_s": quantiles(ok["ttft_s"]),
-        "resume_ttft_s": quantiles(resume["resume_ttft_s"]),
-        "tpot_s": quantiles(ok["tpot_s"]),
-        "new_tokens_resume": quantiles(resume["new_tokens"]),
-    }
-
-    _fields.update(
+    out.update(
         {
+            "n_requests": int(len(req)),
+            "n_errors": int((~req["ok"]).sum()),
+            "errors": errors,
+            "routes": req["routed_to"].fillna("none").value_counts().to_dict() if "routed_to" in req else {},
+            "ttft_s": quantiles(ok["ttft_s"]),
+            "resume_ttft_s": quantiles(resume["resume_ttft_s"]),
+            "tpot_s": quantiles(ok["tpot_s"]),
+            "new_tokens_resume": quantiles(resume["new_tokens"]),
             "prefix_hit_ratio_resume": quantiles(resume["prefix_hit_ratio"]),
             "window_s": window,
             "throughput_output_tok_s": float(ok["output_len"].sum() / window) if window and window > 0 else None,
             "slo": slo_attainment(req, slo),
             "resume_ttft_by_bucket": resume_buckets(resume, (cfg.get("analysis") or {}).get("append_bucket_tokens")),
-        }
-    )
-
-    _fields.update(
-        {
             "bytes_transferred": bytes_transferred(deltas),
             "staging": staging_summary(events),
             "predictor_live": predictor_live(events),
             "victim_gaps": victim_gaps(ok, events),
         }
     )
-
-    out.update(**_fields)
 
     if not sess.empty:
         done = sess[sess["status"] == "ok"]
@@ -305,36 +295,6 @@ def summarize_run(run_dir: Path, slo: dict[str, float | None] | None = None) -> 
         }
 
     out["prometheus_deltas"] = deltas
-    return out
-
-
-_PROM_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
-
-
-def prom_parse(text: str) -> dict[str, float]:
-    """Sum each metric over its label sets. Histogram buckets are skipped.
-
-    Args:
-        text: Text whose splitlines is read.
-
-    Returns:
-        The prom parse.
-    """
-    out: dict[str, float] = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        m = _PROM_LINE.match(line)
-        if not m:
-            continue
-        name, value = m.group(1), m.group(3)
-
-        if name.endswith("_bucket") or name.endswith("_created"):
-            continue
-        try:
-            out[name] = out.get(name, 0.0) + float(value)
-        except ValueError:
-            continue
     return out
 
 

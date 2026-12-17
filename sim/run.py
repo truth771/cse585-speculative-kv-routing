@@ -3,7 +3,7 @@
 The options mirror ``deploy.run``. To repeat an archived trial, pass its
 resolved configuration:
 
-    uv run python -m sim.run --config results/.../RUN/config.yaml --out runs/sim/RUN
+    uv run python -m sim.run --config sim/reference/config.yaml --out runs/sim/RUN
 
 or build a run from the base configuration and an environment overlay:
 
@@ -188,15 +188,16 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
                 t: Simulation time of this sample, in seconds.
             """
             for name, scheduler in cluster.replicas.items():
-                _value = {"t": t, "server": name, "vllm:kv_cache_usage_perc": scheduler.kv.usage}
-
-                _value.update({"vllm:num_requests_running": float(scheduler.num_running)})
-
-                _value.update({"vllm:num_requests_waiting": float(scheduler.num_waiting)})
-
-                _value.update({"vllm:num_preemptions_total": float(scheduler.num_preemptions)})
-
-                log.poll.write(_value)
+                log.poll.write(
+                    {
+                        "t": t,
+                        "server": name,
+                        "vllm:kv_cache_usage_perc": scheduler.kv.usage,
+                        "vllm:num_requests_running": float(scheduler.num_running),
+                        "vllm:num_requests_waiting": float(scheduler.num_waiting),
+                        "vllm:num_preemptions_total": float(scheduler.num_preemptions),
+                    }
+                )
 
         for name in cluster.replicas:
             log.write_prometheus(name, "before", dict.fromkeys(_counters(cluster, name), 0.0))
@@ -228,9 +229,8 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
         "n_scheduled": interval["n_sessions"],
         "n_started": replayer.started,
         "n_censored": replayer.started - len(replayer.finished),
+        "n_not_started": len(plans) - replayer.started,
     }
-
-    summary.update({"n_not_started": len(plans) - replayer.started})
 
     if window is not None:
         start = interval["t_first"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -180,3 +181,32 @@ class JsonlWriter:
             traceback: Traceback.
         """
         self.close()
+
+
+_PROM_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eEinfNa]+)")
+
+
+def prom_parse(text: str) -> dict[str, float]:
+    """Sum each Prometheus metric over its label sets, skipping histogram buckets.
+
+    Args:
+        text: Prometheus text-exposition payload.
+
+    Returns:
+        Mapping from metric name to summed float value.
+    """
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_LINE.match(line)
+        if not m:
+            continue
+        name, value = m.group(1), m.group(3)
+        if name.endswith("_bucket") or name.endswith("_created"):
+            continue
+        try:
+            out[name] = out.get(name, 0.0) + float(value)
+        except ValueError:
+            continue
+    return out

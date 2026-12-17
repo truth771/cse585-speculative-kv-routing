@@ -24,7 +24,7 @@ capacity check are excluded from the primary comparison, and their lost pairs
 are reported. The SLO-attainment extension uses each (workload, load point,
 seed) ``upstream_offload`` run's p50 resume TTFT per append bucket and p50 TPOT.
 
-``uv run python -m analysis.compare runs/core [--out results/core]``
+``uv run python -m analysis.compare runs/core [--out runs/core-compare]``
 """
 
 from __future__ import annotations
@@ -392,12 +392,14 @@ def compare_runs(runs: list[Run], n_boot: int = BOOTSTRAP) -> dict[str, Any]:
                 ref, other = policies[reference], policies[policy]
 
                 if ref.capacity_ok is False or other.capacity_ok is False:
-                    _value = {"group": list(group), "reference": reference, "policy": policy}
-
-                    _value.update({"reason": "capacity check failed"})
-
-                    lost.append(_value)
-
+                    lost.append(
+                        {
+                            "group": list(group),
+                            "reference": reference,
+                            "policy": policy,
+                            "reason": "capacity check failed",
+                        }
+                    )
                     continue
                 (ref_res, ref_sess), (oth_res, oth_sess) = frames(ref), frames(other)
                 resume = pair_frames(ref_res, oth_res, ["session_id", "turn_idx"], "resume_ttft_s")

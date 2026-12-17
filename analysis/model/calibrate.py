@@ -27,7 +27,7 @@ Held-out checks compare predicted and measured staged recompute warm-ups and
 unstaged offload TTFT, again as differences from inline where client time
 would otherwise enter.
 
-``uv run python -m analysis.model.calibrate results/measure-first-2026-12-05/a100 --out PARAMS.json``
+``uv run python -m analysis.model.calibrate runs/micro/a100 --out PARAMS.json``
 """
 
 from __future__ import annotations

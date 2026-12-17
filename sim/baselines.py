@@ -7,8 +7,7 @@ plan per seed and summarizing both standalone metrics and paired comparisons aga
 ``reactive`` and across P/D splits.
 
 Example:
-    uv run --locked python -m sim.baselines --out runs/sim/baselines \
-        --archive results/sim-baselines-2026-12-17
+    uv run --locked python -m sim.baselines --out runs/sim/baselines
 """
 
 from __future__ import annotations

@@ -46,35 +46,27 @@ def staging_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
     ``wasted_transfer_tokens`` is None and ``n_transfer_unattributed`` counts the gaps.
 
     Args:
-        events: Events used by this function.
+        events: Proxy decision log records.
 
     Returns:
-        The fields 2.
+        Counts by final state and mode, wasted compute and transfer tokens,
+        unused P leases, and late-wait latency quantiles.
     """
     rows = [row for row in events if row["event"] == "staging"]
     transfer = [row.get("wasted_transfer_tokens") for row in rows]
 
-    _fields_2 = {
+    return {
         "n": len(rows),
         "final_states": dict(Counter(str(row.get("final_state")) for row in rows)),
         "modes": dict(Counter(str(row.get("mode")) for row in rows)),
         "wasted_compute_tokens": int(sum(row.get("wasted_compute_tokens") or 0 for row in rows)),
         "wasted_transfer_tokens": None if None in transfer else int(sum(v for v in transfer if v is not None)),
+        "n_transfer_unattributed": sum(v is None for v in transfer),
+        "p_lease_unused": sum(bool(row.get("p_lease_unused")) for row in rows),
+        "late_wait_s": quantiles(
+            pd.Series([row["late_wait_s"] for row in events if row["event"] == "request" and row.get("late_wait_s")])
+        ),
     }
-
-    _fields_2.update(
-        {
-            "n_transfer_unattributed": sum(v is None for v in transfer),
-            "p_lease_unused": sum(bool(row.get("p_lease_unused")) for row in rows),
-            "late_wait_s": quantiles(
-                pd.Series(
-                    [row["late_wait_s"] for row in events if row["event"] == "request" and row.get("late_wait_s")]
-                )
-            ),
-        }
-    )
-
-    return _fields_2
 
 
 def _scores(tp: int, fp: int, fn: int, tn: int) -> dict[str, Any]:
@@ -234,7 +226,7 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
     mean_overlap = float(np.mean(overlap)) if overlap else None
     mean_other = float(np.mean(other)) if other else None
 
-    _fields = {
+    return {
         "n_prefills": n_prefills,
         "n_intervals": len(intervals),
         "coverage": len(intervals) / n_prefills if n_prefills else None,
@@ -243,16 +235,9 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
         "mean_overlap_gap_s": mean_overlap,
         "mean_other_gap_s": mean_other,
         "p50_overlap_gap_s": float(np.median(overlap)) if overlap else None,
+        "p50_other_gap_s": float(np.median(other)) if other else None,
+        "ratio": mean_overlap / mean_other if mean_overlap is not None and mean_other else None,
     }
-
-    _fields.update(
-        {
-            "p50_other_gap_s": float(np.median(other)) if other else None,
-            "ratio": mean_overlap / mean_other if mean_overlap is not None and mean_other else None,
-        }
-    )
-
-    return _fields
 
 
 def bytes_transferred(deltas: dict[str, dict[str, float]]) -> dict[str, float | None]:

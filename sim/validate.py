@@ -4,7 +4,7 @@ For each archived run directory, the simulator replays the run's own
 ``config.yaml`` and the archived ``summary.json`` is compared with the
 simulated one. Runs that share a trace and seed reuse one session plan.
 
-    uv run python -m sim.validate results/.../trials-c16/* --out runs/sim/validate
+    uv run python -m sim.validate LIVE_RUN_DIR ... --out runs/sim/validate
 
 ``--set`` applies to every run. Prints a Markdown table per run and writes
 ``validation.json`` under ``--out``.

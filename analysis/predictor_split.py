@@ -10,6 +10,7 @@ training turns contribute to the history.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -21,19 +22,22 @@ from proxy.predictors import turns
 from proxy.predictors.base import LabeledTurn
 from traces import schema
 
-_CONFIG = config.load_config()
-_REPLAY_CONFIG = _CONFIG["replay"]
-
-# The planner settings of the live proxy and replayer, shared by both offline commands.
-LIVE_SETTINGS = turns.PlannerSettings(
-    max_model_len=_CONFIG["model"]["max_model_len"],
-    margin_tokens=_REPLAY_CONFIG["margin_tokens"],
-    filler_corpus=config.resolve_path(_REPLAY_CONFIG["filler_corpus"]),
-    filler_seed=_REPLAY_CONFIG["filler_seed"],
-)
 DEFAULT_SPLIT_ROOT = Path("analysis/predictor")
 DEFAULT_TRAIN_PERCENT = 25
 HASH_RULE = 'int.from_bytes(sha256(session_id.encode()).digest()[:8], "big") % 100 < train_percent (train, else eval)'
+
+
+@functools.lru_cache(maxsize=1)
+def live_settings() -> turns.PlannerSettings:
+    """Return the planner settings from ``deploy/config.yaml`` (loaded lazily)."""
+    cfg = config.load_config()
+    replay_cfg = cfg["replay"]
+    return turns.PlannerSettings(
+        max_model_len=cfg["model"]["max_model_len"],
+        margin_tokens=replay_cfg["margin_tokens"],
+        filler_corpus=config.resolve_path(replay_cfg["filler_corpus"]),
+        filler_seed=replay_cfg["filler_seed"],
+    )
 
 
 class Partition(TypedDict):
@@ -138,7 +142,7 @@ def write_split(
     trace_path: Path,
     benchmark: str,
     output_dir: Path,
-    settings: turns.PlannerSettings = LIVE_SETTINGS,
+    settings: turns.PlannerSettings | None = None,
     *,
     eval_jsonl: Path | None = None,
     train_percent: int = DEFAULT_TRAIN_PERCENT,
@@ -152,6 +156,7 @@ def write_split(
         benchmark: Supported workload slug.
         output_dir: Directory for ``split.json`` and ``history.jsonl``.
         settings: Planner settings used to determine replayable turns and waits.
+            Defaults to :func:`live_settings`.
         eval_jsonl: Optional output for the full held-out sessions in source order.
         train_percent: Share of sessions, in percent, that hash into training.
 
@@ -159,15 +164,18 @@ def write_split(
         The manifest with the partition, planner provenance, and output digests.
 
     """
+    resolved_settings = live_settings() if settings is None else settings
     history_file = output_dir / "history.jsonl"
     split_file = output_dir / "split.json"
 
     partition, sessions = partition_sessions(trace_path, benchmark, train_percent)
-    planner = turns.planner_provenance(sessions, settings)
+    planner = turns.planner_provenance(sessions, resolved_settings)
 
     train_ids = set(partition["train"])
     train_sessions = [session for session in sessions if session.session_id in train_ids]
-    rows = [_history_row(turn) for record in turns.plan_sessions(train_sessions, settings) for turn in record.turns]
+    rows = [
+        _history_row(turn) for record in turns.plan_sessions(train_sessions, resolved_settings) for turn in record.turns
+    ]
     header: predictor.HistoryHeader = {
         "benchmark": benchmark,
         "source_sha256": partition["source_sha256"],
@@ -188,16 +196,17 @@ def write_split(
 
 
 def add_planner_options(parser: argparse.ArgumentParser) -> None:
-    """Add the planner settings flags shared by both offline commands.
+    """Add planner settings flags defaulting to :func:`live_settings`.
 
     Args:
         parser: Parser that receives ``--max-model-len``, ``--margin-tokens``,
-            ``--filler-corpus`` and ``--filler-seed``, defaulting to ``LIVE_SETTINGS``.
+            ``--filler-corpus`` and ``--filler-seed``.
     """
-    parser.add_argument("--max-model-len", type=int, default=LIVE_SETTINGS.max_model_len)
-    parser.add_argument("--margin-tokens", type=int, default=LIVE_SETTINGS.margin_tokens)
-    parser.add_argument("--filler-corpus", type=Path, default=LIVE_SETTINGS.filler_corpus)
-    parser.add_argument("--filler-seed", type=int, default=LIVE_SETTINGS.filler_seed)
+    defaults = live_settings()
+    parser.add_argument("--max-model-len", type=int, default=defaults.max_model_len)
+    parser.add_argument("--margin-tokens", type=int, default=defaults.margin_tokens)
+    parser.add_argument("--filler-corpus", type=Path, default=defaults.filler_corpus)
+    parser.add_argument("--filler-seed", type=int, default=defaults.filler_seed)
 
 
 def planner_settings(args: argparse.Namespace) -> turns.PlannerSettings:
