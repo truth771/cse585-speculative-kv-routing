@@ -20,7 +20,7 @@ uv run pytest tests/analysis/model
 `--thresholds PATH` to write the table elsewhere. Generating the table and
 running the tests do not require TraceLab.
 
-The table applies to the Qwen3-1.7B revision in `deploy/versions.lock` with
+The table applies to the Qwen3-1.7B snapshot in `analysis/model/qwen3_1_7b.json` with
 a 40,960-token context.
 [Plan 01 section 7.1](../../plan/01_math_model.md#71-offload-thresholds)
 defines its format.

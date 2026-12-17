@@ -340,9 +340,9 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
 
 def test_deployment_defaults_match_spec_model() -> None:
     cfg = load_config()
-    spec, revision = load_spec()
+    spec, _ = load_spec()
 
-    assert cfg["model"]["revision"] == revision
+    assert (cfg["model"]["name"], cfg["model"]["revision"]) == read_model_pin()
     assert cfg["model"]["max_model_len"] == spec.context_limit_tokens
     assert cfg["vllm"]["serve_args"]["max-num-batched-tokens"] == spec.budget_tokens
     assert cfg["vllm"]["serve_args"]["block-size"] == spec.block_tokens
