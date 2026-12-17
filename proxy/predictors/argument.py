@@ -47,24 +47,68 @@ _SIGNED_INT_RE = re.compile(r"-?\d+")
 
 
 def _validate_nonneg_float(value: float, name: str) -> float:
+    """Validate nonneg float.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate nonneg float.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and nonnegative")
     return float(value)
 
 
 def _validate_positive_float(value: float, name: str) -> float:
+    """Validate positive float.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate positive float.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return float(value)
 
 
 def _validate_positive_int(value: int, name: str) -> int:
+    """Validate positive int.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate positive int.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) is not int or value < 1:
         raise ValueError(f"{name} must be a positive integer")
     return value
 
 
 def _normalize_exe(exe: str) -> str:
+    """Normalize exe.
+
+    Args:
+        exe: Exe.
+
+    Returns:
+        Result of normalize exe.
+    """
     base = basename(exe.strip("'\"")).lower()
     if base.startswith("python3") or base in ("python2", "python"):
         return "python"
@@ -76,6 +120,14 @@ def _normalize_exe(exe: str) -> str:
 
 
 def _first_non_assign_word(segment: str) -> list[str]:
+    """First non assign word.
+
+    Args:
+        segment: Segment.
+
+    Returns:
+        Result of first non assign word.
+    """
     words = segment.strip().split()
     pos = 0
     while pos < len(words) and _ENV_ASSIGN.match(words[pos]):
@@ -84,6 +136,14 @@ def _first_non_assign_word(segment: str) -> list[str]:
 
 
 def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
+    """Primary bash tokens.
+
+    Args:
+        command: Shell command text.
+
+    Returns:
+        Result of primary bash tokens.
+    """
     segments = [seg.strip() for seg in _SEGMENT_SPLIT.split(command) if seg.strip()]
     chosen_words: list[str] = []
     chosen_seg = ""
@@ -92,6 +152,7 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
         if not words:
             continue
         exe = _normalize_exe(words[0])
+
         chosen_words = words
         chosen_seg = seg
         if exe not in _SETUP_CMDS and not (exe == "echo" and len(segments) > 1):
@@ -103,6 +164,14 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
 
 
 def _bash_modifier(command: str) -> str:
+    """Bash modifier.
+
+    Args:
+        command: Shell command text.
+
+    Returns:
+        Result of bash modifier.
+    """
     lower = command.lower()
     if "<<" in lower:
         return "|heredoc"
@@ -121,6 +190,14 @@ def _bash_modifier(command: str) -> str:
 
 
 def _command_string(call: Mapping[str, Any]) -> str | None:
+    """Command string.
+
+    Args:
+        call: Call.
+
+    Returns:
+        Result of command string.
+    """
     args = call.get("args")
     if isinstance(args, Mapping) and isinstance(args.get("command"), str) and args["command"]:
         return args["command"]
@@ -131,6 +208,15 @@ def _command_string(call: Mapping[str, Any]) -> str | None:
 
 
 def _first_tool_name(turn: TurnContext, call: Mapping[str, Any]) -> str | None:
+    """First tool name.
+
+    Args:
+        turn: Turn being updated, if any.
+        call: Call.
+
+    Returns:
+        Result of first tool name.
+    """
     name = call.get("name")
     if isinstance(name, str) and name:
         return name
@@ -170,6 +256,17 @@ def improved_category_key(turn: TurnContext) -> str | None:
 
 
 def _shell_subcommand(exe: str, words: list[str], seg: str, cmd: str) -> str:
+    """Shell subcommand.
+
+    Args:
+        exe: Exe.
+        words: Words.
+        seg: Seg.
+        cmd: Cmd.
+
+    Returns:
+        Result of shell subcommand.
+    """
     sub = words[1].lower() if len(words) > 1 else ""
     lower_seg = seg.lower()
     if exe == "git":
@@ -192,6 +289,7 @@ def _shell_subcommand(exe: str, words: list[str], seg: str, cmd: str) -> str:
         return "inplace" if "-i" in words[1:4] else "range" if "-n" in words[1:4] else "stream"
     if exe == "find":
         return "exec" if "-exec" in lower_seg else "list"
+
     return _bash_modifier(cmd).lstrip("|>") or "plain"
 
 
@@ -228,16 +326,113 @@ def subcommand_hierarchy(turn: TurnContext) -> tuple[str | None, str | None, str
                 return name, val, cap
         if args:
             keys_sig = ",".join(sorted(str(key) for key in args)[:3])
+
             return name, keys_sig, cap
     return name, None, cap
 
 
 def _span_cap_label(span: int, *, small_max: int, medium_max: int) -> str:
+    """Span cap label.
+
+    Args:
+        span: Span.
+        small_max: Small max.
+        medium_max: Medium max.
+
+    Returns:
+        Result of span cap label.
+    """
     if span <= small_max:
         return "cap_tiny"
     if span <= medium_max:
         return "cap_medium"
     return "cap_large"
+
+
+def _editor_or_view_cap(call: Mapping[str, Any], args: Mapping[str, Any]) -> str | None:
+    """Return a cap from an editor command or an explicit view range.
+
+    Args:
+        call: Tool call mapping.
+        args: Argument mapping from that call.
+
+    Returns:
+        A cap label, or None when these fields do not decide one.
+    """
+    sub_cmd = str(args.get("command") or "").lower()
+    if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
+        return "suppressed"
+    if "view_range" not in args:
+        return None
+
+    nums = [int(x) for x in _SIGNED_INT_RE.findall(str(args["view_range"]))]
+    if len(nums) >= 2 and nums[0] >= 0 and nums[1] >= nums[0]:
+        return _span_cap_label(nums[1] - nums[0] + 1, small_max=25, medium_max=120)
+    return None
+
+
+def _numeric_limit_cap(args: Mapping[str, Any]) -> str | None:
+    """Return a cap from the first explicit numeric result limit.
+
+    Args:
+        args: Argument mapping from the tool call.
+
+    Returns:
+        A cap label, or None when no supported limit is set.
+    """
+    for key in ("limit", "top_k", "max_results", "n"):
+        val = args.get(key)
+        if isinstance(val, (int, str)) and not isinstance(val, bool) and str(val).isdigit():
+            return _span_cap_label(int(val), small_max=3, medium_max=15)
+    return None
+
+
+def _shell_output_is_suppressed(lower: str) -> bool:
+    """Return whether a shell command discards or redirects stdout.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        True when stdout is suppressed.
+    """
+    return "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower) is not None
+
+
+def _shell_pipe_is_tiny(lower: str) -> bool:
+    """Return whether a shell pipeline keeps only a tiny text summary.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        True for word-count, head, or tail pipelines.
+    """
+    return (
+        "| wc" in lower
+        or "|wc" in lower
+        or "| head" in lower
+        or "|head" in lower
+        or "| tail" in lower
+        or "|tail" in lower
+    )
+
+
+def _shell_span_cap(lower: str) -> str | None:
+    """Return a cap from a numeric head, tail, or sed range.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        A cap label, or None when no numeric span is present.
+    """
+    if match := _HEAD_TAIL_CAP.search(lower):
+        return _span_cap_label(int(match.group(1) or match.group(2)), small_max=25, medium_max=120)
+    if match := _SED_RANGE.search(lower):
+        span = max(1, int(match.group(2)) - int(match.group(1)) + 1)
+        return _span_cap_label(span, small_max=25, medium_max=120)
+    return None
 
 
 def classify_output_cap(turn: TurnContext) -> str:
@@ -255,33 +450,22 @@ def classify_output_cap(turn: TurnContext) -> str:
 
     call = turn.tool_calls[0]
     args = call.get("args")
-    cmd = _command_string(call) or ""
-    lower = cmd.lower()
-
+    lower = (_command_string(call) or "").lower()
     if isinstance(args, Mapping):
-        sub_cmd = str(args.get("command") or "").lower()
-        if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
-            return "suppressed"
-        if "view_range" in args:
-            nums = [int(x) for x in _SIGNED_INT_RE.findall(str(args["view_range"]))]
-            if len(nums) >= 2 and nums[0] >= 0 and nums[1] >= nums[0]:
-                return _span_cap_label(nums[1] - nums[0] + 1, small_max=25, medium_max=120)
-        for key in ("limit", "top_k", "max_results", "n"):
-            val = args.get(key)
-            if isinstance(val, (int, str)) and not isinstance(val, bool) and str(val).isdigit():
-                return _span_cap_label(int(val), small_max=3, medium_max=15)
+        if (label := _editor_or_view_cap(call, args)) is not None:
+            return label
+        if (label := _numeric_limit_cap(args)) is not None:
+            return label
 
-    if "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower):
+    if _shell_output_is_suppressed(lower):
         return "suppressed"
     if "| wc" in lower or "|wc" in lower:
         return "cap_tiny"
-    if match := _HEAD_TAIL_CAP.search(lower):
-        return _span_cap_label(int(match.group(1) or match.group(2)), small_max=25, medium_max=120)
-    if match := _SED_RANGE.search(lower):
-        span = max(1, int(match.group(2)) - int(match.group(1)) + 1)
-        return _span_cap_label(span, small_max=25, medium_max=120)
-    if "| head" in lower or "|head" in lower or "| tail" in lower or "|tail" in lower:
+    if (label := _shell_span_cap(lower)) is not None:
+        return label
+    if _shell_pipe_is_tiny(lower):
         return "cap_tiny"
+
     return "unbounded"
 
 
@@ -303,12 +487,16 @@ def extract_command_tokens(turn: TurnContext) -> list[str]:
     tokens.append(f"cap:{classify_output_cap(turn)}")
 
     raw = extract_primary_raw_text(turn)[:300].lower()
+
     for tok in _TOKEN_RE.findall(raw):
         tokens.append(f"tok:{tok}")
+
         if tok.startswith("-"):
             tokens.append(f"flag:{tok}")
+
         if "." in tok and len(tok) < 32:
             ext = tok.rsplit(".", 1)[-1]
+
             if ext.isalnum():
                 tokens.append(f"ext:{ext}")
 
@@ -325,12 +513,28 @@ def extract_command_tokens(turn: TurnContext) -> list[str]:
 
 
 def _hash_feature(token: str, dim: int) -> int:
-    """Hash a feature token deterministically into ``0..dim - 1`` using BLAKE2b."""
+    """Hash a feature token deterministically into ``0..dim - 1`` using BLAKE2b.
+
+    Args:
+        token: Token.
+        dim: Dim.
+
+    Returns:
+        Result of hash feature.
+    """
     digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "little") % dim
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
+    """Softmax.
+
+    Args:
+        logits: Logits.
+
+    Returns:
+        Result of softmax.
+    """
     shifted = logits - np.max(logits)
     exps = np.exp(shifted)
     return exps / np.sum(exps)
@@ -342,6 +546,14 @@ def _record_lru_bin(
     target_bin: int,
     max_keys: int,
 ) -> None:
+    """Record lru bin.
+
+    Args:
+        buckets: Buckets.
+        key: Lookup key.
+        target_bin: Target bin.
+        max_keys: Max keys.
+    """
     counts = buckets.get(key)
     if counts is None:
         counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
@@ -350,10 +562,20 @@ def _record_lru_bin(
             buckets.popitem(last=False)
     else:
         buckets.move_to_end(key)
+
     counts[target_bin] += 1.0
 
 
 def _pack_lru_bins(prefix: str, buckets: OrderedDict[str, np.ndarray]) -> tuple[list[str], np.ndarray]:
+    """Pack lru bins.
+
+    Args:
+        prefix: Prefix.
+        buckets: Buckets.
+
+    Returns:
+        Result of pack lru bins.
+    """
     keys = list(buckets.keys())
     if keys:
         matrix = np.stack([buckets[k] for k in keys], axis=0).astype(np.float64)
@@ -369,6 +591,21 @@ def _unpack_lru_bins(
     matrix_field: str,
     max_keys: int,
 ) -> OrderedDict[str, np.ndarray]:
+    """Unpack lru bins.
+
+    Args:
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        keys_field: Keys field.
+        matrix_field: Matrix field.
+        max_keys: Max keys.
+
+    Returns:
+        Result of unpack lru bins.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     keys = meta.get(keys_field) or []
     if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
         raise ValueError(f"checkpoint has invalid {keys_field} metadata")
@@ -388,7 +625,17 @@ def _unpack_lru_bins(
 
 
 class SubcommandHierarchyPredictor(ProxyPredictor):
-    """Three-level hierarchical Bayesian Dirichlet smoothing over 12 length bins."""
+    """Three-level hierarchical Bayesian Dirichlet smoothing over 12 length bins.
+
+    Initialize coarse and fine Dirichlet shrinkage strengths.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        m_coarse: Prior weight pulling coarse executables toward global counts.
+        m_fine: Prior weight pulling fine subcommand-cap keys toward coarse counts.
+        online_adapt: Whether ``update_turn`` mutates state.
+    """
 
     name = "arg_subcommand_hierarchy"
     family = "argument"
@@ -403,25 +650,25 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize coarse and fine Dirichlet shrinkage strengths.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            m_coarse: Prior weight pulling coarse executables toward global counts.
-            m_fine: Prior weight pulling fine subcommand-cap keys toward coarse counts.
-            online_adapt: Whether ``update_turn`` mutates state.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.m_coarse = _validate_nonneg_float(m_coarse, "m_coarse")
         self.m_fine = _validate_nonneg_float(m_fine, "m_fine")
         self._max_keys = _MAX_HIERARCHY_KEYS
         self._global_bins = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
         self._coarse_bins: OrderedDict[str, np.ndarray] = OrderedDict()
+
         self._fine_bins: OrderedDict[str, np.ndarray] = OrderedDict()
 
     @staticmethod
     def _hierarchy_keys(turn: TurnContext) -> tuple[str, str] | None:
+        """Hierarchy keys.
+
+        Args:
+            turn: Turn being updated, if any.
+
+        Returns:
+            Result of hierarchy keys.
+        """
         coarse, subcommand, cap = subcommand_hierarchy(turn)
         if coarse is None:
             return None
@@ -435,6 +682,14 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
         append_tokens: int,
         wait_s: float | None,
     ) -> None:
+        """Record turn.
+
+        Args:
+            turn: Turn being updated, if any.
+            categories: Tool categories.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
         self._waits.record(categories, wait_s)
         if not any(cat is not None for cat in categories):
             return
@@ -524,6 +779,7 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
         meta, wait_arrays = self._base_checkpoint_state()
         coarse_keys, coarse_matrix = _pack_lru_bins("coarse", self._coarse_bins)
         fine_keys, fine_matrix = _pack_lru_bins("fine", self._fine_bins)
+
         meta.update(
             {
                 "m_coarse": float(self.m_coarse),
@@ -532,6 +788,7 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
                 "fine_keys": fine_keys,
             }
         )
+
         arrays = {
             **wait_arrays,
             "global_bins": np.asarray(self._global_bins, dtype=np.float64),
@@ -579,7 +836,18 @@ class SubcommandHierarchyPredictor(ProxyPredictor):
 
 
 class HashedLinearArgPredictor(ProxyPredictor):
-    """Online AdaGrad 12-bin softmax regression over hashed argument tokens."""
+    """Online AdaGrad 12-bin softmax regression over hashed argument tokens.
+
+    Initialize hashed softmax weights and AdaGrad accumulators.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        dim: Hash bucket dimension for feature indices.
+        lr: AdaGrad learning rate.
+        l2: L2 regularization strength applied to active feature weights.
+        online_adapt: Whether ``update_turn`` mutates weights and waits.
+    """
 
     name = "arg_hashed_linear"
     family = "argument"
@@ -595,16 +863,6 @@ class HashedLinearArgPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize hashed softmax weights and AdaGrad accumulators.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            dim: Hash bucket dimension for feature indices.
-            lr: AdaGrad learning rate.
-            l2: L2 regularization strength applied to active feature weights.
-            online_adapt: Whether ``update_turn`` mutates weights and waits.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.dim = _validate_positive_int(dim, "dim")
         self.lr = _validate_positive_float(lr, "lr")
@@ -627,6 +885,14 @@ class HashedLinearArgPredictor(ProxyPredictor):
         return [_hash_feature(token, self.dim) for token in extract_command_tokens(turn)]
 
     def _predict_probs_from_indices(self, indices: Sequence[int]) -> np.ndarray:
+        """Predict probs from indices.
+
+        Args:
+            indices: Selected positions.
+
+        Returns:
+            Result of predict probs from indices.
+        """
         logits = self.bias.copy()
         if indices:
             logits += self.weights[list(indices)].sum(axis=0)
@@ -644,6 +910,12 @@ class HashedLinearArgPredictor(ProxyPredictor):
         return self._predict_probs_from_indices(self.indices_for(turn))
 
     def _step_indices(self, indices: Sequence[int], target_bin: int) -> None:
+        """Step indices.
+
+        Args:
+            indices: Selected positions.
+            target_bin: Target bin.
+        """
         grad = self._predict_probs_from_indices(indices)
         grad[target_bin] -= 1.0
 
@@ -755,6 +1027,7 @@ class HashedLinearArgPredictor(ProxyPredictor):
                 "l2": float(self.l2),
             }
         )
+
         arrays = {
             **wait_arrays,
             "weights": np.asarray(self.weights, dtype=np.float64),
@@ -784,10 +1057,14 @@ class HashedLinearArgPredictor(ProxyPredictor):
             raise ValueError("checkpoint missing weights or bias")
 
         weights = np.array(arrays["weights"], dtype=np.float64, copy=True)
+
         bias = np.array(arrays["bias"], dtype=np.float64, copy=True)
+
         dim = _validate_positive_int(int(meta.get("dim", weights.shape[0])), "dim")
+
         if weights.shape != (dim, NUM_LENGTH_BINS) or not np.all(np.isfinite(weights)):
             raise ValueError("checkpoint has invalid weights shape or values")
+
         if bias.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(bias)):
             raise ValueError("checkpoint has invalid bias shape or values")
 

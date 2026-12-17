@@ -26,6 +26,8 @@ class RequestState(StrEnum):
 class Request(BaseEntity):
     """Hold one request's token counts, worker state and output timestamps.
 
+    Create an unsubmitted request.
+
     Attributes:
         id: Unique request ID.
         cache_key: Prefix-cache namespace; requests with the same key share their prefix.
@@ -43,6 +45,17 @@ class Request(BaseEntity):
         kv_received: Whether the import completed.
         token_times: Time of each sampled output token.
         finished_at: Time the last output token was sampled, or the abort time.
+
+    Args:
+        cache_key: Cache key text.
+        prompt_tokens: Prompt tokens as a number.
+        max_tokens: Max tokens as a number.
+        priority: Priority as a number.
+        kv_export: Whether kv export is enabled.
+        kv_import: Kv import whose kv export is read.
+
+    Raises:
+        ValueError: If a count is not positive, or the import source does not export KV.
     """
 
     def __init__(
@@ -55,11 +68,6 @@ class Request(BaseEntity):
         kv_export: bool = False,
         kv_import: Request | None = None,
     ) -> None:
-        """Create an unsubmitted request.
-
-        Raises:
-            ValueError: If a count is not positive, or the import source does not export KV.
-        """
         if type(prompt_tokens) is not int or prompt_tokens <= 0:
             raise ValueError("prompt_tokens must be a positive integer")
         if type(max_tokens) is not int or max_tokens <= 0:
@@ -83,10 +91,15 @@ class Request(BaseEntity):
         self.num_preemptions = 0
         self.kv_received = False
         self.token_times: list[float] = []
+
         self.finished_at: float | None = None
 
     def __repr__(self) -> str:
-        """Return a compact description for logs and test failures."""
+        """Return a compact description for logs and test failures.
+
+        Returns:
+            The formatted text.
+        """
         return (
             f"Request(id={self.id}, key={self.cache_key!r}, prompt={self.prompt_tokens}, "
             f"max={self.max_tokens}, state={self.state}, computed={self.num_computed_tokens})"
@@ -126,6 +139,9 @@ class Request(BaseEntity):
 
         Returns:
             Whether the request sampled an output token.
+
+        Raises:
+            ValueError: Cannot compute tokens for.
         """
         if not 0 < num_tokens <= self.num_remaining_tokens:
             raise ValueError(f"cannot compute {num_tokens} tokens for {self!r}")

@@ -34,21 +34,48 @@ _EXPOSURE_POINTS = (
     (4096, 32768, 0),
     (4096, 0, 32768),
 )
+
 _EXTRAPOLATION_SCOPE = "Roofline extrapolation; VRAM fit not modeled"
 
 
 def _modeled_rows(table: routing_table.RoutingTable) -> list[routing_table.LoadRow]:
     # Reports cover the modeled loads; the table adds rows for the proxy.
+    """Compute the modeled rows.
+
+    Args:
+        table: Table used by this function.
+
+    Returns:
+        The modeled rows.
+    """
     return [row for row in table["by_b"] if row["b"] in spec.LOADS]
 
 
 def _reachable(tokens: int | float) -> int | None:
+    """Compute the reachable.
+
+    Args:
+        tokens: Tokens passed to isinf.
+
+    Returns:
+        The reachable.
+    """
     return None if isinf(tokens) else int(tokens)
 
 
 def _heatmap(
     path: Path, panels: list[list[list[float]]], rows: list[str], columns: list[str], title: str, cutoff: float
 ) -> None:
+    """Compute the heatmap.
+
+    Args:
+        path: Path passed to savefig.
+        panels: Panels used by this function.
+        rows: Rows used by this function.
+        columns: Columns passed to set xticks.
+        title: Title passed to suptitle.
+        cutoff: Cutoff as a number.
+    """
     fig = Figure(figsize=(15, 6), layout="constrained")
     FigureCanvasAgg(fig)
     vmax = max(cutoff, max(value for panel in panels for row in panel for value in row))
@@ -63,6 +90,7 @@ def _heatmap(
         for y, row in enumerate(panel):
             for x, value in enumerate(row):
                 mark = "*" if value > cutoff else ""
+
                 ax.text(
                     x,
                     y,
@@ -80,6 +108,14 @@ def _heatmap(
 def _render_heatmaps(
     reports: dict[str, Path], p: cost.Parameters, points: dict[str, cost.Parameters], trace: TraceLab
 ) -> None:
+    """Render the heatmaps.
+
+    Args:
+        reports: Reports used by this function.
+        p: P used by this function.
+        points: Points whose values is read.
+        trace: Trace whose bucket counts is read.
+    """
     x = spec.X_EVAL_TOKENS
     columns, appends = [], []
     labels = [name if point == p else f"{name}\n(extrapolation)" for name, point in points.items()]
@@ -121,6 +157,7 @@ def _render_heatmaps(
     )
 
     rx_columns = [f"{n // 1024}k\n{h // 1024}k, {m // 1024}k" for n, h, m in _EXPOSURE_POINTS]
+
     _heatmap(
         reports["exposure"],
         rx,
@@ -134,6 +171,7 @@ def _render_heatmaps(
     bucket_labels = [
         f"{low}–{high - 1}" for low, high in zip(APPEND_EDGES_TOKENS, APPEND_EDGES_TOKENS[1:], strict=False)
     ] + ["outside plotted buckets"]
+
     pd.DataFrame(
         {
             "append_tokens_bucket": bucket_labels,
@@ -146,6 +184,16 @@ def _render_heatmaps(
 
 
 def _project_staging(p: cost.Parameters, b: int, victim_context_tokens: int) -> list[dict[str, int | float | str]]:
+    """Project the staging.
+
+    Args:
+        p: P passed to prefix work.
+        b: B passed to Resume.
+        victim_context_tokens: Victim context tokens passed to Resume.
+
+    Returns:
+        The rows.
+    """
     rows = []
     for handle_tokens, recompute_tokens in ((8192, 0), (32768, 0), (0, 8192), (0, 32768)):
         r = cost.Resume(4096, handle_tokens + recompute_tokens, b, victim_context_tokens)
@@ -153,23 +201,25 @@ def _project_staging(p: cost.Parameters, b: int, victim_context_tokens: int) -> 
         reactive_offload = cost.offload_cost(p, r, work.total_s, prefix_transfer_s=work.transfer_s)
         inline = cost.inline_cost(p, r)
         use_offload = reactive_offload.total_s <= inline.total_s
+
         reactive = reactive_offload if use_offload else inline
         staged_s = cost.offload_cost(p, r).resume_s
 
-        rows.append(
-            {
-                "b": b,
-                "handle_tokens": handle_tokens,
-                "recompute_tokens": recompute_tokens,
-                "t_miss_s": work.total_s,
-                "staged_ttft_s": staged_s,
-                "reactive_offload_ttft_s": reactive_offload.resume_s,
-                "ttft_share_hidden_if_offloaded": work.total_s / reactive_offload.resume_s,
-                "reactive_route": "offload" if use_offload else "inline",
-                "reactive_ttft_s": reactive.resume_s,
-                "staged_minus_reactive_ttft_s": staged_s - reactive.resume_s,
-            }
-        )
+        _fields_2 = {
+            "b": b,
+            "handle_tokens": handle_tokens,
+            "recompute_tokens": recompute_tokens,
+            "t_miss_s": work.total_s,
+            "staged_ttft_s": staged_s,
+            "reactive_offload_ttft_s": reactive_offload.resume_s,
+            "ttft_share_hidden_if_offloaded": work.total_s / reactive_offload.resume_s,
+            "reactive_route": "offload" if use_offload else "inline",
+            "reactive_ttft_s": reactive.resume_s,
+        }
+
+        _fields_2.update({"staged_minus_reactive_ttft_s": staged_s - reactive.resume_s})
+
+        rows.append(_fields_2)
 
     return rows
 
@@ -179,6 +229,16 @@ def _project_constants(
     points: dict[str, cost.Parameters],
     table: routing_table.RoutingTable,
 ) -> list[dict[str, int | float | str | None]]:
+    """Project the constants.
+
+    Args:
+        p: P used by this function.
+        points: Points used by this function.
+        table: Table passed to modeled rows.
+
+    Returns:
+        The rows.
+    """
     x = table["x_eval_tokens"]
     ready_index = table["t_miss_grid_s"].index(0.0)
     rows = []
@@ -186,6 +246,7 @@ def _project_constants(
     for name, point in points.items():
         is_reference = point == p
         rc0, rc1 = cost.recompute_fit(point)
+
         gamma = (
             point.model.kv_bytes_per_token
             * point.eta_p
@@ -201,21 +262,21 @@ def _project_constants(
             else:
                 (l_star,) = exact_thresholds(point, b, x, x, [0.0])
 
-            rows.append(
-                {
-                    "model_hardware": name,
-                    "projection_scope": "Reference roofline" if is_reference else _EXTRAPOLATION_SCOPE,
-                    "b": b,
-                    "kappa_bytes_per_token": point.model.kv_bytes_per_token,
-                    "parameters": point.model.parameters,
-                    "gamma": gamma,
-                    "t_dec_s": cost.decode_s(point, baseline),
-                    "l_free_tokens": cost.free_tokens(point, baseline),
-                    "l_star_tokens": l_star,
-                    "t_rc0_s_per_token": rc0,
-                    "t_rc1_s_per_token_per_context_token": rc1,
-                }
-            )
+            _fields = {
+                "model_hardware": name,
+                "projection_scope": "Reference roofline" if is_reference else _EXTRAPOLATION_SCOPE,
+                "b": b,
+                "kappa_bytes_per_token": point.model.kv_bytes_per_token,
+                "parameters": point.model.parameters,
+                "gamma": gamma,
+                "t_dec_s": cost.decode_s(point, baseline),
+                "l_free_tokens": cost.free_tokens(point, baseline),
+                "l_star_tokens": l_star,
+            }
+
+            _fields.update({"t_rc0_s_per_token": rc0, "t_rc1_s_per_token_per_context_token": rc1})
+
+            rows.append(_fields)
 
     return rows
 
@@ -226,6 +287,14 @@ def _write_projections(
     points: dict[str, cost.Parameters],
     table: routing_table.RoutingTable,
 ) -> None:
+    """Write the projections.
+
+    Args:
+        reports: Reports used by this function.
+        p: P whose budget tokens is read.
+        points: Points passed to project constants.
+        table: Table passed to modeled rows.
+    """
     x = table["x_eval_tokens"]
     grid_s = table["t_miss_grid_s"]
     worked_indices = [
@@ -264,118 +333,107 @@ def _write_projections(
         for (handle_tokens, recompute_tokens), index in zip(
             routing_table.WORKED_PREFIX_CASES, worked_indices, strict=True
         ):
-            worked.append(
-                {
-                    "b": b,
-                    "handle_tokens": handle_tokens,
-                    "recompute_tokens": recompute_tokens,
-                    "t_miss_s": grid_s[index],
-                    "l_star_tokens": _reachable(row["l_star_tokens"][index]),
-                    "calculation_scope": "Exact model exposure and crossing; not proxy routing",
-                    "c_w_x": row["c_w_x"],
-                    "c_w_rc": row["c_w_rc"],
-                    "p_min_pull": row["c_w_x"] / (1 + row["c_w_x"]),
-                    "p_min_recompute": row["c_w_rc"] / (1 + row["c_w_rc"]),
-                }
-            )
+            _value = {"b": b, "handle_tokens": handle_tokens, "recompute_tokens": recompute_tokens}
 
-    for name, rows in (
+            _value.update({"t_miss_s": grid_s[index], "l_star_tokens": _reachable(row["l_star_tokens"][index])})
+
+            _value.update({"calculation_scope": "Exact model exposure and crossing; not proxy routing"})
+
+            _value.update({"c_w_x": row["c_w_x"], "c_w_rc": row["c_w_rc"]})
+
+            _value.update({"p_min_pull": row["c_w_x"] / (1 + row["c_w_x"])})
+
+            _value.update({"p_min_recompute": row["c_w_rc"] / (1 + row["c_w_rc"])})
+
+            worked.append(_value)
+
+    _group = (
         ("constants", _project_constants(p, points, table)),
         ("thresholds", worked),
         ("decode", decode),
         ("staging", staging),
-    ):
+    )
+
+    for name, rows in _group:
         frame = pd.DataFrame(rows)
+
         if "l_star_tokens" in frame:
             # Keep token counts integral when an unreachable crossing leaves a blank.
+
             frame["l_star_tokens"] = frame["l_star_tokens"].astype("Int64")
         frame.to_csv(reports[name], index=False)
 
     reports["grid"].write_text(routing_table.table_yaml(table), encoding="utf-8", newline="\n")
 
 
-def main() -> None:
-    """Publish the spec routing file and generate reports if a trace is supplied."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--tracelab", type=Path, help="Generate reports from TraceLab v0.0.1 sanitized JSONL or JSONL.gz"
-    )
-    parser.add_argument("--output-dir", type=Path, default=Path("runs/model"))
-    parser.add_argument("--thresholds", type=Path, default=Path(__file__).with_name("thresholds.yaml"))
-    parser.add_argument(
-        "--calibration", type=Path, help="Publish the table from a calibrate.py result instead of the spec point"
-    )
-    parser.add_argument(
-        "--max-load",
-        type=int,
-        default=routing_table.ROUTING_LOADS[-1],
-        help="Largest decode batch row to publish with --calibration",
-    )
-    args = parser.parse_args()
-    if args.calibration is None and args.max_load != routing_table.ROUTING_LOADS[-1]:
-        parser.error("--max-load applies only with --calibration")
+def _publish_calibrated_table(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Publish the routing table stored in a calibration result.
 
-    if args.calibration is not None:
-        if args.tracelab is not None:
-            parser.error("--calibration publishes the routing table only; omit --tracelab")
-        try:
-            validate_output_paths([spec.MODEL_SNAPSHOT, args.calibration], (args.thresholds,))
-            result = json.loads(args.calibration.read_text(encoding="utf-8"))
-            _, revision = spec.load_spec()
-            table = routing_table.build_routing_table(
-                calibrate.parameters_from(result),
-                revision,
-                params=result["label"],
-                waste=calibrate.waste_from(result),
-                max_load=args.max_load,
-            )
-        except (OSError, ValueError, KeyError) as exc:
-            parser.error(str(exc))
-        routing_table.publish_table(args.thresholds, table)
-        return
-
-    out = args.output_dir
-    manifest = out / "thresholds_run.json"
-    sources = [spec.MODEL_SNAPSHOT]
-    reports: dict[str, Path] = {}
+    Args:
+        parser: Parser that reports an unreadable or conflicting calibration path.
+        args: Parsed options naming the calibration file, table path, and max load.
+    """
     if args.tracelab is not None:
-        sources.append(args.tracelab)
-        reports = {
-            "phi": out / "F-M2_phi.png",
-            "exposure": out / "F-M3_exposure.png",
-            "append_buckets": out / "tracelab_append_buckets.csv",
-            "constants": out / "T-M2_constants.csv",
-            "thresholds": out / "T-M4_thresholds.csv",
-            "decode": out / "projected_decode.csv",
-            "staging": out / "projected_staging.csv",
-            "grid": out / "T-M4_grid.yaml",
-        }
-    outputs = (*reports.values(), manifest) if reports else ()
+        parser.error("--calibration publishes the routing table only; omit --tracelab")
+
     try:
-        validate_output_paths(sources, (args.thresholds, *outputs))
-    except (OSError, ValueError) as exc:
+        validate_output_paths([spec.MODEL_SNAPSHOT, args.calibration], (args.thresholds,))
+
+        result = json.loads(args.calibration.read_text(encoding="utf-8"))
+        _, revision = spec.load_spec()
+
+        table = routing_table.build_routing_table(
+            calibrate.parameters_from(result),
+            revision,
+            params=result["label"],
+            waste=calibrate.waste_from(result),
+            max_load=args.max_load,
+        )
+
+    except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
 
-    p, revision = spec.load_spec()
-    table = routing_table.build_routing_table(p, revision)
-    if args.tracelab is None:
-        routing_table.publish_table(args.thresholds, table)
-        return
+    routing_table.publish_table(args.thresholds, table)
 
+
+def _publish_trace_reports(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    out: Path,
+    manifest: Path,
+    reports: dict[str, Path],
+    parameters: spec.Parameters,
+    revision: str,
+    table: routing_table.RoutingTable,
+) -> None:
+    """Render TraceLab reports into the output directory and publish them.
+
+    Args:
+        parser: Parser that reports an unreadable or empty trace.
+        args: Parsed options naming the TraceLab input.
+        out: Directory that receives the published reports.
+        manifest: Destination of the provenance manifest.
+        reports: Report names and their published destinations.
+        parameters: Serving parameters used for the projections.
+        revision: Model snapshot revision recorded in the manifest.
+        table: Routing table published alongside the reports.
+    """
     try:
         trace_sha256 = sha256_file(args.tracelab)
-        trace = read_tracelab(args.tracelab, p.context_limit_tokens, include_windows=False)
+        trace = read_tracelab(args.tracelab, parameters.context_limit_tokens, include_windows=False)
     except (OSError, EOFError, ValueError, zlib.error) as exc:
         parser.error(f"could not read TraceLab input {args.tracelab}: {exc}")
+
     if not sum(trace.bucket_tokens):
         parser.error("TraceLab input contains no positive raw append counts")
 
-    points = spec.comparison_points(p)
+    points = spec.comparison_points(parameters)
     with stage_outputs(out) as directory:
         staged = {name: directory / destination.name for name, destination in reports.items()}
-        _render_heatmaps(staged, p, points, trace)
-        _write_projections(staged, p, points, table)
+        _render_heatmaps(staged, parameters, points, trace)
+        _write_projections(staged, parameters, points, table)
         staged_manifest = directory / manifest.name
+
         provenance.write_manifest(
             staged_manifest,
             trace=args.tracelab,
@@ -390,6 +448,68 @@ def main() -> None:
         for name, destination in reports.items():
             publish_output(staged[name], destination)
         publish_output(staged_manifest, manifest)
+
+
+def main() -> None:
+    """Publish the spec routing file and generate reports if a trace is supplied."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tracelab", type=Path, help="Generate reports from TraceLab v0.0.1 sanitized JSONL or JSONL.gz"
+    )
+    parser.add_argument("--output-dir", type=Path, default=Path("runs/model"))
+    parser.add_argument("--thresholds", type=Path, default=Path(__file__).with_name("thresholds.yaml"))
+
+    parser.add_argument(
+        "--calibration", type=Path, help="Publish the table from a calibrate.py result instead of the spec point"
+    )
+
+    parser.add_argument(
+        "--max-load",
+        type=int,
+        default=routing_table.ROUTING_LOADS[-1],
+        help="Largest decode batch row to publish with --calibration",
+    )
+
+    args = parser.parse_args()
+
+    if args.calibration is None and args.max_load != routing_table.ROUTING_LOADS[-1]:
+        parser.error("--max-load applies only with --calibration")
+
+    if args.calibration is not None:
+        _publish_calibrated_table(parser, args)
+        return
+
+    out = args.output_dir
+    manifest = out / "thresholds_run.json"
+    sources = [spec.MODEL_SNAPSHOT]
+    reports: dict[str, Path] = {}
+    if args.tracelab is not None:
+        sources.append(args.tracelab)
+
+        reports = {
+            "phi": out / "F-M2_phi.png",
+            "exposure": out / "F-M3_exposure.png",
+            "append_buckets": out / "tracelab_append_buckets.csv",
+            "constants": out / "T-M2_constants.csv",
+            "thresholds": out / "T-M4_thresholds.csv",
+            "decode": out / "projected_decode.csv",
+            "staging": out / "projected_staging.csv",
+            "grid": out / "T-M4_grid.yaml",
+        }
+
+    outputs = (*reports.values(), manifest) if reports else ()
+    try:
+        validate_output_paths(sources, (args.thresholds, *outputs))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    p, revision = spec.load_spec()
+    table = routing_table.build_routing_table(p, revision)
+    if args.tracelab is None:
+        routing_table.publish_table(args.thresholds, table)
+        return
+
+    _publish_trace_reports(parser, args, out, manifest, reports, p, revision, table)
 
 
 if __name__ == "__main__":

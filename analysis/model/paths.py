@@ -10,6 +10,48 @@ from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
 
+def _reject_output_name_conflict(path: Path, parts: tuple[str, ...], seen: dict[tuple[str, ...], Path]) -> None:
+    """Reject an output whose normalized path aliases an earlier path.
+
+    Args:
+        path: Output path being checked.
+        parts: Case-folded, Unicode-normalized path parts.
+        seen: Normalized parts already claimed by an input or output.
+
+    Raises:
+        ValueError: If this path aliases a file or a parent directory.
+    """
+    if parts in seen:
+        raise ValueError(f"{path} and {seen[parts]} refer to the same file")
+    if any(previous[: len(parts)] == parts or parts[: len(previous)] == previous for previous in seen):
+        raise ValueError(f"{path} conflicts with a directory needed by another file")
+
+
+def _record_existing_output(
+    path: Path, st_mode: int, st_dev: int, st_ino: int, output: bool, existing: dict[tuple[int, int], Path]
+) -> None:
+    """Reject directories and aliased existing outputs, then remember the inode.
+
+    Args:
+        path: Path that exists on disk.
+        st_mode: Stat mode of the resolved path.
+        st_dev: Device id of the resolved path.
+        st_ino: Inode of the resolved path.
+        output: Whether this path is an intended output.
+        existing: Inodes already claimed by an earlier path.
+
+    Raises:
+        ValueError: If the path is a directory or duplicates an existing output.
+    """
+    if S_ISDIR(st_mode):
+        raise ValueError(f"{path} is a directory, not a file")
+
+    identity = (st_dev, st_ino)
+    if output and identity in existing:
+        raise ValueError(f"{path} and {existing[identity]} refer to the same file")
+    existing[identity] = path
+
+
 def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> None:
     """Reject conflicting file paths before a report command writes anything.
 
@@ -23,7 +65,6 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
         outputs: Paths the command intends to write.
 
     Raises:
-        OSError: If a path cannot be resolved or inspected.
         ValueError: If a path is a directory, an output is not regular, paths
             conflict, or a symbolic link loop prevents resolution.
     """
@@ -40,10 +81,7 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
 
         parts = tuple(normalize("NFC", normalize("NFD", part).casefold()) for part in resolved.parts)
         if output:
-            if parts in seen:
-                raise ValueError(f"{path} and {seen[parts]} refer to the same file")
-            if any(previous[: len(parts)] == parts or parts[: len(previous)] == previous for previous in seen):
-                raise ValueError(f"{path} conflicts with a directory needed by another file")
+            _reject_output_name_conflict(path, parts, seen)
         seen[parts] = path
 
         try:
@@ -51,19 +89,24 @@ def validate_output_paths(sources: Iterable[Path], outputs: Iterable[Path]) -> N
         except FileNotFoundError:
             pass
         else:
-            if S_ISDIR(info.st_mode):
-                raise ValueError(f"{path} is a directory, not a file")
-
-            identity = (info.st_dev, info.st_ino)
-            if output and identity in existing:
-                raise ValueError(f"{path} and {existing[identity]} refer to the same file")
-            existing[identity] = path
+            _record_existing_output(path, info.st_mode, info.st_dev, info.st_ino, output, existing)
 
         if output:
             _output_mode(path)
 
 
 def _output_mode(path: Path) -> int | None:
+    """Return the permission bits of a regular output file.
+
+    Args:
+        path: Path whose lstat is read.
+
+    Returns:
+        The output mode, or nothing when it is absent.
+
+    Raises:
+        ValueError: The value is not a regular file.
+    """
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
@@ -84,8 +127,6 @@ def stage_outputs(output_dir: Path) -> Generator[Path, None, None]:
         Temporary directory that is removed on exit. The caller publishes
         completed files and creates the final directory when ready.
 
-    Raises:
-        OSError: If the temporary directory cannot be created or removed.
     """
     parent = output_dir.resolve()
     while not parent.is_dir():
@@ -102,9 +143,6 @@ def publish_output(staged: Path, destination: Path) -> None:
         staged: Fully written temporary file.
         destination: Validated output path in an existing directory.
 
-    Raises:
-        OSError: If permissions cannot be preserved or the file cannot be moved.
-        ValueError: If the destination exists and is not a regular file.
     """
     mode = _output_mode(destination)
     if mode is not None:

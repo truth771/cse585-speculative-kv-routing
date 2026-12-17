@@ -59,41 +59,114 @@ _NUM_HEDGE_EXPERTS = 5
 
 
 def _validate_nonneg_float(value: float, name: str) -> float:
+    """Validate nonneg float.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate nonneg float.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0.0:
         raise ValueError(f"{name} must be finite and nonnegative")
     return float(value)
 
 
 def _validate_positive_float(value: float, name: str) -> float:
+    """Validate positive float.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate positive float.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} must be finite and positive")
     return float(value)
 
 
 def _validate_nonneg_int(value: int, name: str) -> int:
+    """Validate nonneg int.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate nonneg int.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
     return value
 
 
 def _validate_positive_int(value: int, name: str) -> int:
+    """Validate positive int.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate positive int.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) is not int or value < 1:
         raise ValueError(f"{name} must be a positive integer")
     return value
 
 
 def _hash_feature(token: str, dim: int) -> int:
+    """Hash feature.
+
+    Args:
+        token: Token.
+        dim: Dim.
+
+    Returns:
+        Result of hash feature.
+    """
     digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "little") % dim
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
+    """Softmax.
+
+    Args:
+        logits: Logits.
+
+    Returns:
+        Result of softmax.
+    """
     shifted = logits - np.max(logits)
     exps = np.exp(shifted)
     return exps / np.sum(exps)
 
 
 def _tail_probs_at_refs(bin_probs: np.ndarray) -> tuple[float, float, float]:
+    """Tail probs at refs.
+
+    Args:
+        bin_probs: Bin probs.
+
+    Returns:
+        Result of tail probs at refs.
+    """
     vals = bin_probs.tolist()
     total = float(sum(vals))
     if total <= 0.0 or not math.isfinite(total):
@@ -104,6 +177,7 @@ def _tail_probs_at_refs(bin_probs: np.ndarray) -> tuple[float, float, float]:
     p512 = float(sum(vals[5:])) * inv_total
     p1024 = float(sum(vals[7:])) * inv_total
     p2048 = float(sum(vals[9:])) * inv_total
+
     return (
         min(1.0, max(0.0, p512)),
         min(1.0, max(0.0, p1024)),
@@ -116,6 +190,16 @@ def _prefix_state(
     meta: Mapping[str, Any],
     arrays: Mapping[str, np.ndarray],
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Prefix state.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+
+    Returns:
+        Result of prefix state.
+    """
     return (
         {f"{prefix}{key}": value for key, value in meta.items()},
         {f"{prefix}{key}": np.asarray(value) for key, value in arrays.items()},
@@ -127,6 +211,16 @@ def _unprefix_state(
     meta: Mapping[str, Any],
     arrays: Mapping[str, np.ndarray],
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Unprefix state.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+
+    Returns:
+        Result of unprefix state.
+    """
     return (
         {key.removeprefix(prefix): value for key, value in meta.items() if key.startswith(prefix)},
         {key.removeprefix(prefix): value for key, value in arrays.items() if key.startswith(prefix)},
@@ -139,12 +233,23 @@ def _pack_hashed_linear(
     *,
     include_waits: bool,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Pack hashed linear.
+
+    Args:
+        prefix: Prefix.
+        predictor: Token predictor.
+        include_waits: Include waits.
+
+    Returns:
+        Result of pack hashed linear.
+    """
     meta: dict[str, Any] = {
         "dim": int(predictor.dim),
         "lr": float(predictor.lr),
         "l2": float(predictor.l2),
         "n_seen": int(predictor._n_seen),
     }
+
     arrays: dict[str, np.ndarray] = {
         "weights": np.asarray(predictor.weights, dtype=np.float64),
         "bias": np.asarray(predictor.bias, dtype=np.float64),
@@ -168,6 +273,23 @@ def _unpack_hashed_linear(
     latency_scale: float,
     include_waits: bool,
 ) -> HashedLinearArgPredictor:
+    """Unpack hashed linear.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        default_p_long: Default p long.
+        online_adapt: Whether the model may keep adapting.
+        latency_scale: Latency scale applied to recorded waits.
+        include_waits: Include waits.
+
+    Returns:
+        Result of unpack hashed linear.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     sub_meta, sub_arrays = _unprefix_state(prefix, meta, arrays)
     if "weights" not in sub_arrays or "bias" not in sub_arrays:
         raise ValueError(f"checkpoint missing {prefix}weights or {prefix}bias")
@@ -177,6 +299,7 @@ def _unpack_hashed_linear(
     dim = _validate_positive_int(int(sub_meta.get("dim", weights.shape[0])), f"{prefix}dim")
     if weights.shape != (dim, NUM_LENGTH_BINS) or not np.all(np.isfinite(weights)):
         raise ValueError(f"checkpoint has invalid {prefix}weights shape or values")
+
     if bias.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(bias)):
         raise ValueError(f"checkpoint has invalid {prefix}bias shape or values")
 
@@ -192,6 +315,7 @@ def _unpack_hashed_linear(
         l2=l2,
         online_adapt=online_adapt,
     )
+
     if include_waits:
         pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
@@ -213,12 +337,23 @@ def _pack_naive_bayes(
     *,
     include_waits: bool,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Pack naive bayes.
+
+    Args:
+        prefix: Prefix.
+        predictor: Token predictor.
+        include_waits: Include waits.
+
+    Returns:
+        Result of pack naive bayes.
+    """
     meta: dict[str, Any] = {
         "dim": int(predictor.dim),
         "alpha": float(predictor.alpha),
         "temp": float(predictor.temp),
         "n_seen": int(predictor._n_seen),
     }
+
     arrays: dict[str, np.ndarray] = {
         "class_counts": predictor._class_counts.astype(np.float64, copy=True),
         "token_counts": predictor._token_counts.astype(np.float64, copy=True),
@@ -243,6 +378,23 @@ def _unpack_naive_bayes(
     latency_scale: float,
     include_waits: bool,
 ) -> NaiveBayesArgPredictor:
+    """Unpack naive bayes.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        default_p_long: Default p long.
+        online_adapt: Whether the model may keep adapting.
+        latency_scale: Latency scale applied to recorded waits.
+        include_waits: Include waits.
+
+    Returns:
+        Result of unpack naive bayes.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     sub_meta, sub_arrays = _unprefix_state(prefix, meta, arrays)
     for key in ("class_counts", "token_counts", "total_tokens"):
         if key not in sub_arrays:
@@ -254,22 +406,28 @@ def _unpack_naive_bayes(
     n_seen = _validate_nonneg_int(int(sub_meta.get("n_seen", 0)), f"{prefix}n_seen")
 
     class_counts = np.array(sub_arrays["class_counts"], dtype=np.float64, copy=True)
+
     token_counts = np.array(sub_arrays["token_counts"], dtype=np.float64, copy=True)
+
     total_tokens = np.array(sub_arrays["total_tokens"], dtype=np.float64, copy=True)
+
     if (
         class_counts.shape != (NUM_LENGTH_BINS,)
         or token_counts.shape != (NUM_LENGTH_BINS, dim)
         or total_tokens.shape != (NUM_LENGTH_BINS,)
     ):
         raise ValueError(f"checkpoint has invalid {prefix}NaiveBayes array shapes")
-    if (
+
+    invalid_counts = (
         not np.all(np.isfinite(class_counts))
         or np.any(class_counts < 0.0)
         or not np.all(np.isfinite(token_counts))
         or np.any(token_counts < 0.0)
         or not np.all(np.isfinite(total_tokens))
         or np.any(total_tokens < 0.0)
-    ):
+    )
+
+    if invalid_counts:
         raise ValueError(f"checkpoint has non-finite or negative {prefix}NaiveBayes counts")
 
     pred = NaiveBayesArgPredictor(
@@ -280,6 +438,7 @@ def _unpack_naive_bayes(
         temp=temp,
         online_adapt=online_adapt,
     )
+
     if include_waits:
         pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
@@ -295,6 +454,15 @@ def _pack_subcommand_hierarchy(
     prefix: str,
     predictor: SubcommandHierarchyPredictor,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Pack subcommand hierarchy.
+
+    Args:
+        prefix: Prefix.
+        predictor: Token predictor.
+
+    Returns:
+        Result of pack subcommand hierarchy.
+    """
     wait_meta, wait_arrays = predictor._waits.to_npz_arrays()
     coarse_keys, coarse_matrix = _pack_lru_bins("coarse", predictor._coarse_bins)
     fine_keys, fine_matrix = _pack_lru_bins("fine", predictor._fine_bins)
@@ -307,6 +475,7 @@ def _pack_subcommand_hierarchy(
         "coarse_keys": coarse_keys,
         "fine_keys": fine_keys,
     }
+
     arrays: dict[str, np.ndarray] = {
         **wait_arrays,
         "global_bins": np.asarray(predictor._global_bins, dtype=np.float64),
@@ -325,6 +494,22 @@ def _unpack_subcommand_hierarchy(
     online_adapt: bool,
     latency_scale: float,
 ) -> SubcommandHierarchyPredictor:
+    """Unpack subcommand hierarchy.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        default_p_long: Default p long.
+        online_adapt: Whether the model may keep adapting.
+        latency_scale: Latency scale applied to recorded waits.
+
+    Returns:
+        Result of unpack subcommand hierarchy.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     sub_meta, sub_arrays = _unprefix_state(prefix, meta, arrays)
     if "global_bins" not in sub_arrays:
         raise ValueError(f"checkpoint missing {prefix}global_bins")
@@ -345,6 +530,7 @@ def _unpack_subcommand_hierarchy(
         online_adapt=online_adapt,
     )
     pred._coarse_bins = _unpack_lru_bins(sub_meta, sub_arrays, "coarse_keys", "coarse_bins", pred._max_keys)
+
     pred._fine_bins = _unpack_lru_bins(sub_meta, sub_arrays, "fine_keys", "fine_bins", pred._max_keys)
     pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
@@ -358,6 +544,15 @@ def _pack_session_markov(
     prefix: str,
     predictor: SessionMarkovPredictor,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Pack session markov.
+
+    Args:
+        prefix: Prefix.
+        predictor: Token predictor.
+
+    Returns:
+        Result of pack session markov.
+    """
     wait_meta, wait_arrays = predictor._waits.to_npz_arrays()
     cat_keys, bin_arrays = _serialize_bin_table(predictor._base._global_bins, predictor._base._cat_bins)
 
@@ -372,6 +567,7 @@ def _pack_session_markov(
         "same_cat_boost": float(predictor.same_cat_boost),
         "max_sessions": int(predictor.max_sessions),
     }
+
     arrays = {**wait_arrays, **bin_arrays}
     return _prefix_state(prefix, meta, arrays)
 
@@ -385,6 +581,19 @@ def _unpack_session_markov(
     online_adapt: bool,
     latency_scale: float,
 ) -> SessionMarkovPredictor:
+    """Unpack session markov.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        default_p_long: Default p long.
+        online_adapt: Whether the model may keep adapting.
+        latency_scale: Latency scale applied to recorded waits.
+
+    Returns:
+        Result of unpack session markov.
+    """
     sub_meta, sub_arrays = _unprefix_state(prefix, meta, arrays)
     n_seen = _validate_nonneg_int(int(sub_meta.get("n_seen", 0)), f"{prefix}n_seen")
     prior_strength = _validate_nonneg_float(float(sub_meta.get("prior_strength", 5.0)), f"{prefix}prior_strength")
@@ -396,6 +605,7 @@ def _unpack_session_markov(
         f"{prefix}session_prior_weight",
     )
     same_cat_boost = _validate_nonneg_float(float(sub_meta.get("same_cat_boost", 2.0)), f"{prefix}same_cat_boost")
+
     max_sessions = _validate_positive_int(int(sub_meta.get("max_sessions", 2048)), f"{prefix}max_sessions")
 
     pred = SessionMarkovPredictor(
@@ -407,6 +617,7 @@ def _unpack_session_markov(
         max_sessions=max_sessions,
         online_adapt=online_adapt,
     )
+
     global_bins, cat_bins = _deserialize_bin_table(sub_meta, sub_arrays, pred._base._max_categories)
     pred._waits.load_npz_arrays(sub_meta, sub_arrays, latency_scale)
 
@@ -428,6 +639,16 @@ def _pack_gbdt(
     *,
     include_substate: bool,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Pack gbdt.
+
+    Args:
+        prefix: Prefix.
+        predictor: Token predictor.
+        include_substate: Include substate.
+
+    Returns:
+        Result of pack gbdt.
+    """
     meta: dict[str, Any] = {
         "n_seen": int(predictor._n_seen),
         "base_score": float(predictor._base_score),
@@ -438,9 +659,10 @@ def _pack_gbdt(
         "from_offline": bool(predictor._from_offline),
         "n_trees": int(predictor.n_trees),
         "max_depth": int(predictor.max_depth),
-        "min_leaf": int(predictor.min_leaf),
-        "seed": int(predictor.seed),
     }
+
+    meta.update({"min_leaf": int(predictor.min_leaf), "seed": int(predictor.seed)})
+
     arrays: dict[str, np.ndarray] = {
         **_pack_trees(predictor._trees),
         "sorted_residuals": np.asarray(predictor._residuals, dtype=np.float64),
@@ -466,6 +688,23 @@ def _unpack_gbdt(
     latency_scale: float,
     include_substate: bool,
 ) -> GbdtResidualPredictor:
+    """Unpack gbdt.
+
+    Args:
+        prefix: Prefix.
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        default_p_long: Default p long.
+        online_adapt: Whether the model may keep adapting.
+        latency_scale: Latency scale applied to recorded waits.
+        include_substate: Include substate.
+
+    Returns:
+        Result of unpack gbdt.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     sub_meta, sub_arrays = _unprefix_state(prefix, meta, arrays)
     if "sorted_residuals" not in sub_arrays:
         raise ValueError(f"checkpoint missing {prefix}sorted_residuals")
@@ -479,6 +718,7 @@ def _unpack_gbdt(
     n_trees = _validate_positive_int(int(sub_meta.get("n_trees", len(trees) or 35)), f"{prefix}n_trees")
     max_depth = _validate_positive_int(int(sub_meta.get("max_depth", 3)), f"{prefix}max_depth")
     min_leaf = _validate_positive_int(int(sub_meta.get("min_leaf", 20)), f"{prefix}min_leaf")
+
     lr = _validate_positive_float(float(sub_meta.get("lr", 0.12)), f"{prefix}lr")
     seed = int(sub_meta.get("seed", 17))
 
@@ -498,6 +738,7 @@ def _unpack_gbdt(
         seed=seed,
         online_adapt=online_adapt,
     )
+
     if include_substate:
         fallback = _EmpiricalBinPrior(prior_strength=5.0)
         fallback.load_npz_arrays(sub_meta, sub_arrays)
@@ -533,7 +774,19 @@ class _SessionLinearState:
 
 
 class ArgSessionLinearPredictor(ProxyPredictor):
-    """Unified AdaGrad 12-bin softmax over arguments, assistant text, and session state."""
+    """Unified AdaGrad 12-bin softmax over arguments, assistant text, and session state.
+
+    Initialize unified hashed linear parameters and bounded session state.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        dim: Hash bucket dimension for feature indices.
+        lr: AdaGrad learning rate.
+        l2: L2 weight decay applied to active feature weights.
+        max_sessions: Maximum number of active sessions tracked in LRU order.
+        online_adapt: Whether ``update_turn`` mutates weights and waits.
+    """
 
     name = "hybrid_arg_session_linear"
     family = "hybrid"
@@ -551,17 +804,6 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize unified hashed linear parameters and bounded session state.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            dim: Hash bucket dimension for feature indices.
-            lr: AdaGrad learning rate.
-            l2: L2 weight decay applied to active feature weights.
-            max_sessions: Maximum number of active sessions tracked in LRU order.
-            online_adapt: Whether ``update_turn`` mutates weights and waits.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.dim = _validate_positive_int(dim, "dim")
         self.lr = _validate_positive_float(lr, "lr")
@@ -575,6 +817,14 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         self._sessions: OrderedDict[str, _SessionLinearState] = OrderedDict()
 
     def _feature_tokens(self, turn: TurnContext) -> list[str]:
+        """Feature tokens.
+
+        Args:
+            turn: Turn being updated, if any.
+
+        Returns:
+            Result of feature tokens.
+        """
         tokens = [f"arg:{tok}" for tok in extract_command_tokens(turn)]
 
         text = (turn.assistant_text or "").strip().lower()[:500]
@@ -607,14 +857,19 @@ class ArgSessionLinearPredictor(ProxyPredictor):
             tokens.append(f"sess:trans:{state.prev2_bin}->{state.last_bin}")
 
         cats = [c for c in turn.categories if c is not None]
+
         primary_cat = cats[0] if cats else None
+
         if primary_cat is not None:
             cat_prev = state.cat_last_bin.get(primary_cat)
+
             if cat_prev is not None:
                 tokens.append(f"sess:cat_prev:{cat_prev}")
+
                 tokens.append(f"sess:cat_pair:{primary_cat}:{cat_prev}")
             else:
                 tokens.append("sess:cat_prev:none")
+
             if state.last_cat is not None:
                 tokens.append(f"sess:cat_trans:{state.last_cat}->{primary_cat}:{state.last_bin}")
 
@@ -632,6 +887,14 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         return [_hash_feature(tok, self.dim) for tok in self._feature_tokens(turn)]
 
     def _predict_probs_from_indices(self, indices: Sequence[int]) -> np.ndarray:
+        """Predict probs from indices.
+
+        Args:
+            indices: Selected positions.
+
+        Returns:
+            Result of predict probs from indices.
+        """
         logits = self.bias.copy()
         if indices:
             logits += self.weights[list(indices)].sum(axis=0)
@@ -649,6 +912,12 @@ class ArgSessionLinearPredictor(ProxyPredictor):
         return self._predict_probs_from_indices(self.indices_for(turn))
 
     def _step_indices(self, indices: Sequence[int], target_bin: int) -> None:
+        """Step indices.
+
+        Args:
+            indices: Selected positions.
+            target_bin: Target bin.
+        """
         grad = self._predict_probs_from_indices(indices)
         grad[target_bin] -= 1.0
 
@@ -663,6 +932,12 @@ class ArgSessionLinearPredictor(ProxyPredictor):
             self.weights[uniq] = w_sub - (self.lr / np.sqrt(self.acc_w[uniq])) * g_w
 
     def _advance_session(self, turn: TurnContext, target_bin: int) -> None:
+        """Advance session.
+
+        Args:
+            turn: Turn being updated, if any.
+            target_bin: Target bin.
+        """
         if self.max_sessions <= 0 or not turn.session_id:
             return
 
@@ -779,6 +1054,7 @@ class ArgSessionLinearPredictor(ProxyPredictor):
             path: Destination ``.npz`` checkpoint path.
         """
         meta, wait_arrays = self._base_checkpoint_state()
+
         meta.update(
             {
                 "dim": int(self.dim),
@@ -789,6 +1065,7 @@ class ArgSessionLinearPredictor(ProxyPredictor):
                 "default_p_long": float(self._default_p_long),
             }
         )
+
         arrays = {
             **wait_arrays,
             "weights": np.asarray(self.weights, dtype=np.float64),
@@ -818,10 +1095,14 @@ class ArgSessionLinearPredictor(ProxyPredictor):
             raise ValueError("checkpoint missing weights or bias")
 
         weights = np.array(arrays["weights"], dtype=np.float64, copy=True)
+
         bias = np.array(arrays["bias"], dtype=np.float64, copy=True)
+
         dim = _validate_positive_int(int(meta.get("dim", weights.shape[0])), "dim")
+
         if weights.shape != (dim, NUM_LENGTH_BINS) or not np.all(np.isfinite(weights)):
             raise ValueError("checkpoint has invalid weights shape or values")
+
         if bias.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(bias)):
             raise ValueError("checkpoint has invalid bias shape or values")
 
@@ -850,7 +1131,19 @@ class ArgSessionLinearPredictor(ProxyPredictor):
 
 
 class GbdtTextStackPredictor(ProxyPredictor):
-    """Leak-free two-stage prequential stack feeding Stage-1 tails into GBDT."""
+    """Leak-free two-stage prequential stack feeding Stage-1 tails into GBDT.
+
+    Initialize Stage-1 predictors, prequential tracker, and Stage-2 GBDT.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        n_trees: Number of boosting rounds for Stage-2 GBDT.
+        max_depth: Maximum depth of each Stage-2 regression tree.
+        lr: Shrinkage learning rate for Stage-2 GBDT.
+        seed: Random seed for Stage-2 GBDT subsampling.
+        online_adapt: Whether live updates adapt parameters and waits.
+    """
 
     name = "hybrid_gbdt_with_text_oof"
     family = "hybrid"
@@ -868,17 +1161,6 @@ class GbdtTextStackPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize Stage-1 predictors, prequential tracker, and Stage-2 GBDT.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            n_trees: Number of boosting rounds for Stage-2 GBDT.
-            max_depth: Maximum depth of each Stage-2 regression tree.
-            lr: Shrinkage learning rate for Stage-2 GBDT.
-            seed: Random seed for Stage-2 GBDT subsampling.
-            online_adapt: Whether live updates adapt parameters and waits.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.n_trees = _validate_positive_int(n_trees, "n_trees")
         self.max_depth = _validate_positive_int(max_depth, "max_depth")
@@ -890,12 +1172,15 @@ class GbdtTextStackPredictor(ProxyPredictor):
             default_p_long=default_p_long,
             online_adapt=online_adapt,
         )
+
         self._stage1_nb = NaiveBayesArgPredictor(
             min_history=0,
             default_p_long=default_p_long,
             online_adapt=online_adapt,
         )
+
         self._tracker = PrequentialFeatureTracker()
+
         self._stage2 = GbdtResidualPredictor(
             min_history=0,
             default_p_long=default_p_long,
@@ -912,6 +1197,14 @@ class GbdtTextStackPredictor(ProxyPredictor):
         self._cold_y: deque[float] = deque(maxlen=_COLD_BUFFER_MAXLEN)
 
     def _extract_x60(self, turn: TurnContext) -> np.ndarray:
+        """Extract x60.
+
+        Args:
+            turn: Turn being updated, if any.
+
+        Returns:
+            Result of extract x60.
+        """
         x60 = np.empty(60, dtype=np.float64)
         x60[:54] = self._tracker.extract(turn)
         has_cat = any(c is not None for c in turn.categories)
@@ -931,6 +1224,12 @@ class GbdtTextStackPredictor(ProxyPredictor):
         return x60
 
     def _fit_stage2(self, x_mat: np.ndarray, y_vec: np.ndarray) -> None:
+        """Fit stage2.
+
+        Args:
+            x_mat: X mat.
+            y_vec: Y vec.
+        """
         n = len(y_vec)
         val_mask: np.ndarray | None = None
         if n >= 100:
@@ -942,6 +1241,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
         self._ewma_bias = 0.0
 
     def _reset_untrained_state(self) -> None:
+        """Reset untrained state."""
         self._waits.clear()
         self._tracker.clear()
         self._cold_x.clear()
@@ -955,11 +1255,13 @@ class GbdtTextStackPredictor(ProxyPredictor):
             default_p_long=self._default_p_long,
             online_adapt=True,
         )
+
         self._stage1_nb = NaiveBayesArgPredictor(
             min_history=0,
             default_p_long=self._default_p_long,
             online_adapt=True,
         )
+
         self._stage2 = GbdtResidualPredictor(
             min_history=0,
             default_p_long=self._default_p_long,
@@ -1040,6 +1342,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
                 p_long = 1.0
             elif math.isinf(threshold_tokens):
                 p_long = 0.0
+
             elif self._ewma_bias != 0.0:
                 adj_threshold = math.expm1(max(0.0, math.log1p(threshold_tokens) - self._ewma_bias))
                 p_long = self._stage2.tail_prob_from_x(x60, adj_threshold)
@@ -1118,6 +1421,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
                 "default_p_long": float(self._default_p_long),
             }
         )
+
         arrays.update(lin_arrays)
         arrays.update(nb_arrays)
         arrays.update(s2_arrays)
@@ -1155,6 +1459,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
             latency_scale=scale,
             include_waits=False,
         )
+
         stage1_nb = _unpack_naive_bayes(
             "s1_nb_",
             meta,
@@ -1164,6 +1469,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
             latency_scale=scale,
             include_waits=False,
         )
+
         stage2 = _unpack_gbdt(
             "s2_",
             meta,
@@ -1173,6 +1479,7 @@ class GbdtTextStackPredictor(ProxyPredictor):
             latency_scale=scale,
             include_substate=False,
         )
+
         tracker = PrequentialFeatureTracker()
         tracker.load_npz_arrays(meta, arrays)
         tracker.reset_sessions()
@@ -1198,7 +1505,21 @@ class GbdtTextStackPredictor(ProxyPredictor):
 
 
 class OnlineHedgeEnsemblePredictor(ProxyPredictor):
-    """Multiplicative-weights Hedge meta-ensemble combining five diverse experts."""
+    """Multiplicative-weights Hedge meta-ensemble combining five diverse experts.
+
+    Initialize the Hedge learning rate, weight floor, and five experts.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        eta: Multiplicative-weights exponentiation learning rate.
+        min_weight: Minimum weight floor applied before renormalization.
+        ref_threshold: Reference token threshold used for log-loss scoring.
+        online_adapt: Whether live updates modify weights, experts, and waits.
+
+    Raises:
+        ValueError: If Hedge hyperparameters are out of range.
+    """
 
     name = "hybrid_online_hedge_ensemble"
     family = "hybrid"
@@ -1215,19 +1536,6 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize the Hedge learning rate, weight floor, and five experts.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            eta: Multiplicative-weights exponentiation learning rate.
-            min_weight: Minimum weight floor applied before renormalization.
-            ref_threshold: Reference token threshold used for log-loss scoring.
-            online_adapt: Whether live updates modify weights, experts, and waits.
-
-        Raises:
-            ValueError: If Hedge hyperparameters are out of range.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.eta = _validate_nonneg_float(eta, "eta")
         self.min_weight = _validate_nonneg_float(min_weight, "min_weight")
@@ -1241,20 +1549,44 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
 
     @staticmethod
     def _make_experts(*, default_p_long: float, online_adapt: bool) -> tuple[ProxyPredictor, ...]:
-        return (
+        """Make experts.
+
+        Args:
+            default_p_long: Default p long.
+            online_adapt: Whether the model may keep adapting.
+
+        Returns:
+            Result of make experts.
+        """
+        _items = (
             HashedLinearArgPredictor(min_history=0, default_p_long=default_p_long, online_adapt=online_adapt),
             SubcommandHierarchyPredictor(min_history=0, default_p_long=default_p_long, online_adapt=online_adapt),
             SessionMarkovPredictor(min_history=0, default_p_long=default_p_long, online_adapt=online_adapt),
+        )
+
+        _items += (
             NaiveBayesArgPredictor(min_history=0, default_p_long=default_p_long, online_adapt=online_adapt),
             GbdtResidualPredictor(min_history=0, default_p_long=default_p_long, online_adapt=online_adapt),
         )
 
+        return _items
+
     @property
     def expert_weights(self) -> dict[str, float]:
-        """Return normalized Hedge weights keyed by expert predictor name."""
+        """Return normalized Hedge weights keyed by expert predictor name.
+
+        Returns:
+            Result of expert weights.
+        """
         return {expert.name: float(w) for expert, w in zip(self._experts, self._weights, strict=True)}
 
     def _set_expert_adapt(self, *, online_adapt: bool, pretrained_loaded: bool) -> None:
+        """Set expert adapt.
+
+        Args:
+            online_adapt: Whether the model may keep adapting.
+            pretrained_loaded: Pretrained loaded.
+        """
         for expert in self._experts:
             expert.online_adapt = online_adapt
             if pretrained_loaded:
@@ -1265,6 +1597,12 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
                     expert._base._pretrained_loaded = True
 
     def _hedge_step(self, turn: TurnContext, append_tokens: int) -> None:
+        """Hedge step.
+
+        Args:
+            turn: Turn being updated, if any.
+            append_tokens: Append tokens.
+        """
         y = 1.0 if append_tokens >= self.ref_threshold else 0.0
         losses = np.empty(_NUM_HEDGE_EXPERTS, dtype=np.float64)
         for idx, expert in enumerate(self._experts):
@@ -1292,46 +1630,82 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             turns: Chronological labeled training turns.
         """
         validated = [(t, *validate_offline_turn(t)) for t in turns]
-        if self._pretrained_loaded and not self.online_adapt:
-            return
-        if self._pretrained_loaded and self.online_adapt:
-            for labeled, _, tokens_val, wait_val in validated:
-                self.update_turn(labeled.features, tokens_val, wait_val)
+        if self._apply_pretrained_fit(validated):
             return
 
         self._waits.clear()
         for _, cats, _, wait_s in validated:
             self._waits.record(cats, wait_s)
 
-        n = len(turns)
-        if n >= 120:
-            split_idx = int(n * 0.8)
-            self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
-            self._weights = np.full(_NUM_HEDGE_EXPERTS, 1.0 / float(_NUM_HEDGE_EXPERTS), dtype=np.float64)
-
-            for expert in self._experts:
-                expert.fit_offline(turns[:split_idx])
-            for labeled, cats, tokens_val, wait_val in validated[split_idx:]:
-                if any(c is not None for c in cats):
-                    self._hedge_step(labeled.features, tokens_val)
-                for expert in self._experts:
-                    expert.update_turn(labeled.features, tokens_val, wait_val)
-
-            calibrated_weights = self._weights.copy()
-            self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
-            for expert in self._experts:
-                expert.fit_offline(turns)
-            self._weights = calibrated_weights
-            self._weights_tuple = tuple(calibrated_weights.tolist())
+        if len(turns) >= 120:
+            self._fit_holdout(turns, validated)
         else:
-            self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
-            self._weights = np.full(_NUM_HEDGE_EXPERTS, 1.0 / float(_NUM_HEDGE_EXPERTS), dtype=np.float64)
-            self._weights_tuple = tuple(self._weights.tolist())
-            for expert in self._experts:
-                expert.fit_offline(turns)
+            self._fit_all_experts(turns)
 
         self._n_seen = sum(1 for _, cats, _, _ in validated if any(c is not None for c in cats))
         self._set_expert_adapt(online_adapt=self.online_adapt, pretrained_loaded=False)
+
+    def _apply_pretrained_fit(
+        self, validated: list[tuple[LabeledTurn, tuple[str | None, ...], int, float | None]]
+    ) -> bool:
+        """Update from a loaded checkpoint, or leave a frozen checkpoint unchanged.
+
+        Args:
+            validated: Labeled turns paired with categories, tokens, and waits.
+
+        Returns:
+            True when the checkpoint path handled the fit.
+        """
+        if self._pretrained_loaded and not self.online_adapt:
+            return True
+        if not self._pretrained_loaded or not self.online_adapt:
+            return False
+
+        for labeled, _, tokens_val, wait_val in validated:
+            self.update_turn(labeled.features, tokens_val, wait_val)
+        return True
+
+    def _fit_all_experts(self, turns: Sequence[LabeledTurn]) -> None:
+        """Refit every expert on the full sample with equal Hedge weights.
+
+        Args:
+            turns: Chronological labeled training turns.
+        """
+        self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
+        self._weights = np.full(_NUM_HEDGE_EXPERTS, 1.0 / float(_NUM_HEDGE_EXPERTS), dtype=np.float64)
+        self._weights_tuple = tuple(self._weights.tolist())
+        for expert in self._experts:
+            expert.fit_offline(turns)
+
+    def _fit_holdout(
+        self,
+        turns: Sequence[LabeledTurn],
+        validated: list[tuple[LabeledTurn, tuple[str | None, ...], int, float | None]],
+    ) -> None:
+        """Calibrate Hedge weights on the last 20 percent, then refit on all turns.
+
+        Args:
+            turns: Chronological labeled training turns.
+            validated: Those turns paired with categories, tokens, and waits.
+        """
+        split_idx = int(len(turns) * 0.8)
+        self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
+        self._weights = np.full(_NUM_HEDGE_EXPERTS, 1.0 / float(_NUM_HEDGE_EXPERTS), dtype=np.float64)
+        for expert in self._experts:
+            expert.fit_offline(turns[:split_idx])
+
+        for labeled, cats, tokens_val, wait_val in validated[split_idx:]:
+            if any(c is not None for c in cats):
+                self._hedge_step(labeled.features, tokens_val)
+            for expert in self._experts:
+                expert.update_turn(labeled.features, tokens_val, wait_val)
+
+        calibrated_weights = self._weights.copy()
+        self._experts = self._make_experts(default_p_long=self._default_p_long, online_adapt=True)
+        for expert in self._experts:
+            expert.fit_offline(turns)
+        self._weights = calibrated_weights
+        self._weights_tuple = tuple(calibrated_weights.tolist())
 
     def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         """Return convex mixture of expert predictions without mutating state.
@@ -1390,6 +1764,7 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             path: Destination ``.npz`` checkpoint path.
         """
         meta, arrays = self._base_checkpoint_state()
+
         meta.update(
             {
                 "eta": float(self.eta),
@@ -1399,6 +1774,7 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
                 "default_p_long": float(self._default_p_long),
             }
         )
+
         arrays["hedge_weights"] = np.asarray(self._weights, dtype=np.float64)
 
         exp_lin = self._experts[0]
@@ -1420,8 +1796,10 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             _pack_naive_bayes("exp3_", exp_nb, include_waits=True),
             _pack_gbdt("exp4_", exp_gbdt, include_substate=True),
         )
+
         for sub_meta, sub_arrays in parts:
             meta.update(sub_meta)
+
             arrays.update(sub_arrays)
 
         save_npz_checkpoint(path, meta, arrays)
@@ -1448,7 +1826,9 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             raise ValueError("checkpoint missing hedge_weights")
 
         loaded_weights = np.array(arrays["hedge_weights"], dtype=np.float64, copy=True)
+
         w_sum = float(np.sum(loaded_weights))
+
         if (
             loaded_weights.shape != (_NUM_HEDGE_EXPERTS,)
             or not np.all(np.isfinite(loaded_weights))
@@ -1456,6 +1836,7 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
             or w_sum <= 0.0
         ):
             raise ValueError("checkpoint has invalid hedge_weights")
+
         loaded_weights /= w_sum
 
         eta = _validate_nonneg_float(float(meta.get("eta", self.eta)), "eta")
@@ -1465,6 +1846,7 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
         ref_threshold = _validate_positive_float(float(meta.get("ref_threshold", self.ref_threshold)), "ref_threshold")
 
         effective_adapt = self.online_adapt if online_adapt is None else bool(online_adapt)
+
         experts: tuple[ProxyPredictor, ...] = (
             _unpack_hashed_linear(
                 "exp0_",
@@ -1483,6 +1865,9 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
                 online_adapt=effective_adapt,
                 latency_scale=scale,
             ),
+        )
+
+        experts += (
             _unpack_session_markov(
                 "exp2_",
                 meta,
@@ -1500,6 +1885,9 @@ class OnlineHedgeEnsemblePredictor(ProxyPredictor):
                 latency_scale=scale,
                 include_waits=True,
             ),
+        )
+
+        experts += (
             _unpack_gbdt(
                 "exp4_",
                 meta,

@@ -57,4 +57,5 @@ def make_policy(
         return cls(cost, preserve_reactive_routing=preserve_reactive_routing)
     if cls is Reactive:
         return cls(cost)
+
     raise ValueError(f"{name} has no configured policy constructor")

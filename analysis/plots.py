@@ -34,6 +34,7 @@ from analysis.metrics import RESUME_KINDS, load_requests, run_config, run_policy
 # surface, so report figures ship with a CSV table of the plotted values.
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#ee7fac", "#008a17"]
 # Each policy keeps its color in every figure, whichever subset is plotted.
+
 POLICY_COLORS = dict(
     zip(["upstream_offload", "decode_inline", "reactive", "stage_always", "predictive", "oracle"], SERIES, strict=True)
 )
@@ -50,7 +51,14 @@ LINE_W = 2 * 72 / DPI  # 2px lines, in points
 
 
 def style_axes(ax: plt.Axes, title: str, xlabel: str, ylabel: str = "Fraction of requests") -> None:
-    """Apply the shared surface, recessive axes and hairline grid; the y-axis spans 0 to 1."""
+    """Apply the shared surface, recessive axes and hairline grid; the y-axis spans 0 to 1.
+
+    Args:
+        ax: Ax whose set facecolor is read.
+        title: Title passed to set title.
+        xlabel: Xlabel passed to set xlabel.
+        ylabel: Ylabel passed to set ylabel.
+    """
     ax.set_facecolor(SURFACE)
     ax.figure.set_facecolor(SURFACE)
     ax.set_title(title, color=INK, loc="left", fontsize=12, pad=10)
@@ -69,6 +77,14 @@ def style_axes(ax: plt.Axes, title: str, xlabel: str, ylabel: str = "Fraction of
 
 
 def _cdf(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the cdf.
+
+    Args:
+        values: Numeric values.
+
+    Returns:
+        The v and the scaled value.
+    """
     v = np.sort(values[np.isfinite(values)])
     return v, np.arange(1, len(v) + 1) / max(1, len(v))
 
@@ -76,7 +92,21 @@ def _cdf(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def plot_cdfs(
     series: list[tuple[str, np.ndarray]], title: str, xlabel: str, out: Path, logx: bool = False
 ) -> Path | None:
-    """Plot finite observations and return the output path if a series remains."""
+    """Plot finite observations and return the output path if a series remains.
+
+    Args:
+        series: Numeric series.
+        title: Title passed to style axes.
+        xlabel: Xlabel passed to style axes.
+        out: Out whose parent is read.
+        logx: When true, override the following value.
+
+    Returns:
+        The plot cdfs, or nothing when it is absent.
+
+    Raises:
+        ValueError: At most series per chart; facet the rest.
+    """
     series = [(label, np.asarray(v, dtype=float)) for label, v in series]
     series = [(label, v[np.isfinite(v)]) for label, v in series]
     series = [(label, v) for label, v in series if len(v)]
@@ -93,10 +123,12 @@ def plot_cdfs(
             x = np.maximum(x, 1e-9)
         color = POLICY_COLORS.get(label, SERIES[i])
         ax.step(x, y, where="post", color=color, linewidth=LINE_W, label=label)
+
         if len(series) > 1:
             # Label each line at its own height so overlapping lines (the
             # expected case when replay matches the trace) keep readable labels.
             q = 0.2 + 0.6 * i / (len(series) - 1)
+
             ax.annotate(
                 label,
                 (float(np.quantile(values, q)), q),
@@ -121,7 +153,14 @@ def plot_cdfs(
 
 
 def plot_run(run_dir: Path) -> list[Path]:
-    """Write the request-level CDFs for one run."""
+    """Write the request-level CDFs for one run.
+
+    Args:
+        run_dir: Run directory passed to load requests.
+
+    Returns:
+        The made.
+    """
     run_dir = Path(run_dir)
     df = load_requests(run_dir)
     out_dir = run_dir / "analysis"
@@ -131,6 +170,7 @@ def plot_run(run_dir: Path) -> list[Path]:
 
     ok = df[df["ok"]]
     resume = ok[ok["request_kind"].isin(RESUME_KINDS)]
+
     p = plot_cdfs(
         [
             ("Replayed new_tokens", resume["new_tokens"].to_numpy()),
@@ -141,6 +181,7 @@ def plot_run(run_dir: Path) -> list[Path]:
         out_dir / "new_tokens_vs_trace.png",
         logx=True,
     )
+
     made += [p] if p else []
 
     p = plot_cdfs(
@@ -163,42 +204,69 @@ def plot_run(run_dir: Path) -> list[Path]:
 
 
 def plot_compare(run_dirs: list[Path], out_dir: Path) -> list[Path]:
-    """Write latency CDFs that compare successful requests across runs."""
+    """Write latency CDFs that compare successful requests across runs.
+
+    Args:
+        run_dirs: Run dirs walked one rd at a time.
+        out_dir: Filesystem path of the out directory.
+
+    Returns:
+        The made.
+    """
     runs = []
     for rd in run_dirs:
         label = run_policy(run_config(rd)) or Path(rd).name
         runs.append((label, load_requests(rd)))
     made: list[Path] = []
+
     resume = [
         (lbl, df[df["ok"] & df["request_kind"].isin(RESUME_KINDS)]["resume_ttft_s"].to_numpy())
         for lbl, df in runs
         if not df.empty
     ]
+
     tpot = [(lbl, df[df["ok"]]["tpot_s"].to_numpy() * 1000) for lbl, df in runs if not df.empty]
-    for series, title, xlabel, name, logx in (
+
+    _group = (
         (resume, "Resume TTFT by run", "Seconds (log scale)", "compare_resume_ttft.png", True),
         (tpot, "TPOT by run", "Milliseconds", "compare_tpot.png", False),
-    ):
+    )
+
+    for series, title, xlabel, name, logx in _group:
         p = plot_cdfs(series, title, xlabel, out_dir / name, logx=logx)
         made += [p] if p else []
     return made
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the requested plot mode and print the generated paths."""
+    """Run the requested plot mode and print the generated paths.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        Zero.
+    """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+
     ap.add_argument("run_dirs", nargs="+")
+
     ap.add_argument("--compare", action="store_true")
+
     ap.add_argument("-o", "--out-dir", default=None)
+
     args = ap.parse_args(argv)
+
     if args.compare:
         out = Path(args.out_dir or "runs/compare")
+
         for p in plot_compare([Path(r) for r in args.run_dirs], out):
             print(p)
     else:
         for rd in args.run_dirs:
             for p in plot_run(Path(rd)):
                 print(p)
+
     return 0
 
 

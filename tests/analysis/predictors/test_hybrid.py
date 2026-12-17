@@ -31,6 +31,7 @@ def _bash_turn(
 ) -> TurnFeatures:
     categories: tuple[str | None, ...] = (category,) if category is not None else (None,)
     tool_calls = ({"name": name, "args": {"command": command}, "input_chars": len(command)},) if category else ()
+
     return TurnFeatures(
         session_id=session_id,
         turn_idx=turn_idx,
@@ -48,12 +49,14 @@ def _arg_signal_corpus(n_rounds: int = 35, *, seed: int = 11) -> list[LabeledTur
     turns: list[LabeledTurn] = []
     for idx in range(n_rounds):
         sid = f"arg-{idx}"
+
         short_turn = _bash_turn(
             "ls -la src/ | head -n 5",
             session_id=sid,
             turn_idx=0,
             assistant_text="Run a brief directory check.",
         )
+
         long_turn = _bash_turn(
             "pytest tests/ -vv --full-trace",
             session_id=sid,
@@ -62,6 +65,7 @@ def _arg_signal_corpus(n_rounds: int = 35, *, seed: int = 11) -> list[LabeledTur
         )
         if int(rng.integers(0, 2)) == 0:
             turns.append(LabeledTurn(short_turn, 28, 0.1))
+
             turns.append(LabeledTurn(long_turn, 3200, 1.8))
         else:
             turns.append(LabeledTurn(long_turn, 3200, 1.8))
@@ -92,6 +96,7 @@ def test_all_hybrid_predictors_bounds_monotonicity_and_waits_cap() -> None:
         OnlineHedgeEnsemblePredictor(),
     ]
     corpus = _arg_signal_corpus(n_rounds=15)
+
     probe = _bash_turn("pytest tests/ -vv", session_id="probe-sess", turn_idx=2)
 
     for predictor in predictors:
@@ -132,12 +137,14 @@ def test_arg_session_linear_learns_args_assistant_text_and_session_causality() -
         turn_idx=0,
         assistant_text="Run a brief directory check.",
     )
+
     long_probe = _bash_turn(
         "pytest tests/ -vv --full-trace",
         session_id="unseen",
         turn_idx=0,
         assistant_text="Inspect the full verbose test suite trace and logs.",
     )
+
     short_est = pred.predict(short_probe, 512.0)
     long_est = pred.predict(long_probe, 512.0)
 
@@ -156,6 +163,7 @@ def test_arg_session_linear_learns_args_assistant_text_and_session_causality() -
         s_short = f"pers-short-{round_idx}"
         for t_idx in range(3):
             sess_pred.update(_bash_turn("cat data.log", session_id=s_long, turn_idx=t_idx), 3200, 1.0)
+
             sess_pred.update(_bash_turn("cat data.log", session_id=s_short, turn_idx=t_idx), 25, 0.1)
 
     # Active sessions ending long vs short separate on the same ambiguous command.
@@ -166,6 +174,7 @@ def test_arg_session_linear_learns_args_assistant_text_and_session_causality() -
         ]
     )
     p_live_long = sess_pred.predict(_bash_turn("cat data.log", session_id="live-long", turn_idx=1), 1024.0).p_long
+
     p_live_short = sess_pred.predict(_bash_turn("cat data.log", session_id="live-short", turn_idx=1), 1024.0).p_long
     assert p_live_long > p_live_short
 
@@ -188,6 +197,7 @@ def test_linear_session_bayes_consistency_gating_and_non_mutation() -> None:
         for t_idx in range(4):
             c_len = 2500 if is_long else 30
             o_len = 2500 if (t_idx % 2 == 0) else 30
+
             consistent.update(_bash_turn("cat file.txt", session_id=c_sid, turn_idx=t_idx), c_len, 0.5)
             oscillating.update(_bash_turn("cat file.txt", session_id=o_sid, turn_idx=t_idx), o_len, 0.5)
 
@@ -274,6 +284,7 @@ def test_pretrained_hashed_linear_save_load_zeroshot_and_adapt(tmp_path: Path) -
         turn_idx=0,
         assistant_text="Run a brief directory check.",
     )
+
     probe_pytest = _bash_turn(
         "pytest tests/ -vv --full-trace",
         session_id="eval",

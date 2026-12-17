@@ -40,22 +40,56 @@ _GRU_NUM_DIM = 6
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
+    """Compute the valid wait.
+
+    Args:
+        wait_s: Wait s as a number.
+
+    Returns:
+        The valid wait, or nothing when it is absent.
+    """
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
 
 
 def _hash_idx(text: str, mod: int) -> int:
+    """Hash the idx.
+
+    Args:
+        text: Text whose encode is read.
+        mod: Mod as a number.
+
+    Returns:
+        The hash index.
+    """
     return zlib.crc32(text.encode("utf-8")) % mod
 
 
 def _softmax_batch(logits: np.ndarray) -> np.ndarray:
+    """Compute the softmax batch.
+
+    Args:
+        logits: Numeric logits.
+
+    Returns:
+        The scaled value.
+    """
     shifted = logits - np.max(logits, axis=1, keepdims=True)
     exps = np.exp(shifted)
     return exps / np.sum(exps, axis=1, keepdims=True)
 
 
 def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[float, np.ndarray]:
+    """Compute the cross entropy and grad.
+
+    Args:
+        logits: Logits whose shape is read.
+        targets: Numeric targets.
+
+    Returns:
+        The loss and the grad.
+    """
     probs = _softmax_batch(logits)
     n = logits.shape[0]
     chosen = np.clip(probs[np.arange(n), targets], 1e-12, 1.0)
@@ -68,6 +102,12 @@ def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[fl
 
 
 def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
+    """Compute the clip grads.
+
+    Args:
+        grads: Grads whose values is read.
+        max_norm: Max norm as a number.
+    """
     total_sq = sum(float(np.sum(g * g)) for g in grads.values())
     norm = math.sqrt(total_sq)
     if norm > max_norm:
@@ -77,7 +117,13 @@ def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
 
 
 class _AdamW:
-    """Minimal AdamW optimizer over named NumPy parameter arrays."""
+    """Minimal AdamW optimizer over named NumPy parameter arrays.
+
+    Args:
+        params: Numeric parameters.
+        lr: Lr as a number.
+        weight_decay: Weight decay as a number.
+    """
 
     def __init__(self, params: dict[str, np.ndarray], lr: float = 3e-3, weight_decay: float = 1e-4) -> None:
         self.lr = lr
@@ -87,6 +133,11 @@ class _AdamW:
         self.v = {k: np.zeros_like(v) for k, v in params.items()}
 
     def reset_state(self, params: dict[str, np.ndarray]) -> None:
+        """Store t, m, and v.
+
+        Args:
+            params: Numeric parameters.
+        """
         self.t = 0
         self.m = {k: np.zeros_like(v) for k, v in params.items()}
         self.v = {k: np.zeros_like(v) for k, v in params.items()}
@@ -97,6 +148,13 @@ class _AdamW:
         grads: dict[str, np.ndarray],
         lr_override: float | None = None,
     ) -> None:
+        """Compute the step.
+
+        Args:
+            params: Numeric parameters.
+            grads: Grads passed to clip grads.
+            lr_override: Lr override as a number.
+        """
         _clip_grads(grads)
         self.t += 1
         lr = self.lr if lr_override is None else lr_override
@@ -112,6 +170,7 @@ class _AdamW:
             self.v[key] = b2 * self.v[key] + (1.0 - b2) * (grad * grad)
             m_hat = self.m[key] / b1_corr
             v_hat = self.v[key] / b2_corr
+
             param -= lr * m_hat / (np.sqrt(v_hat) + eps)
 
 
@@ -123,6 +182,12 @@ class _WaitTracker:
         self.cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=512))
 
     def record(self, turn: TurnFeatures, wait_s: float | None) -> None:
+        """Record.
+
+        Args:
+            turn: Turn whose categories is read.
+            wait_s: Wait s passed to valid wait.
+        """
         valid = _valid_wait(wait_s)
         if valid is None:
             return
@@ -132,6 +197,14 @@ class _WaitTracker:
             self.cat_waits[cats[0]].append(valid)
 
     def waits_for(self, turn: TurnFeatures) -> tuple[float, ...]:
+        """Compute the waits for.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The waits for.
+        """
         cats = [c for c in turn.categories if c is not None]
         if cats:
             c_waits = self.cat_waits.get(cats[0])
@@ -186,7 +259,14 @@ def extract_dense_features(turn: TurnFeatures) -> np.ndarray:
 
 
 def encode_text_ids(turn: TurnFeatures) -> np.ndarray:
-    """Hash tool names, argument tokens, and char 4-grams into a fixed ID array."""
+    """Hash tool names, argument tokens, and char 4-grams into a fixed ID array.
+
+    Args:
+        turn: Turn whose categories is read.
+
+    Returns:
+        The ids.
+    """
     ids = np.zeros(_TEXT_MAX_LEN, dtype=np.int64)
     tokens: list[str] = []
     for cat in turn.categories:
@@ -208,7 +288,14 @@ def encode_text_ids(turn: TurnFeatures) -> np.ndarray:
 
 
 def encode_char_ids(turn: TurnFeatures) -> np.ndarray:
-    """Encode printable ASCII characters of the tool call into ``0..95``."""
+    """Encode printable ASCII characters of the tool call into ``0..95``.
+
+    Args:
+        turn: Turn passed to extract primary raw text.
+
+    Returns:
+        The ids.
+    """
     ids = np.zeros(_CHAR_MAX_LEN, dtype=np.int64)
     raw = extract_primary_raw_text(turn)[:_CHAR_MAX_LEN]
     for pos, ch in enumerate(raw):
@@ -217,10 +304,19 @@ def encode_char_ids(turn: TurnFeatures) -> np.ndarray:
             ids[pos] = code - 31
         else:
             ids[pos] = 95
+
     return ids
 
 
 def _train_val_session_indices(turns: Sequence[LabeledTurn]) -> tuple[np.ndarray, np.ndarray]:
+    """Train the val session indices.
+
+    Args:
+        turns: Turns walked one t at a time.
+
+    Returns:
+        The index and the empty.
+    """
     session_order: list[str] = []
     seen: set[str] = set()
     for t in turns:
@@ -240,7 +336,14 @@ def _train_val_session_indices(turns: Sequence[LabeledTurn]) -> tuple[np.ndarray
 
 
 class _BatchNeuralBase(BasePredictor):
-    """Shared offline early-stopped AdamW training and online buffer adaptation."""
+    """Shared offline early-stopped AdamW training and online buffer adaptation.
+
+    Args:
+        seed: Seed as a number.
+        epochs: Epochs as a number.
+        batch_size: Batch size as a number.
+        online_lr: Online lr as a number.
+    """
 
     family = "neural"
 
@@ -257,39 +360,101 @@ class _BatchNeuralBase(BasePredictor):
         self._online_buf: deque[tuple[TurnFeatures, int]] = deque(maxlen=64)
 
     def state_dict(self) -> dict[str, np.ndarray]:
-        """Return a copy of all model parameters."""
+        """Return a copy of all model parameters.
+
+        Returns:
+            The state dict.
+        """
         return {k: v.copy() for k, v in self.params.items()}
 
     def load_state_dict(self, state: dict[str, np.ndarray], *, reset_waits: bool = False) -> None:
-        """Load model parameters from a state dictionary."""
+        """Load model parameters from a state dictionary.
+
+        Args:
+            state: Numeric state.
+            reset_waits: When true, override the following value.
+
+        Raises:
+            ValueError: Incompatible parameter.
+        """
         for key, arr in state.items():
             if key not in self.params or self.params[key].shape != arr.shape:
                 raise ValueError(f"incompatible parameter {key}")
+
             self.params[key] = arr.astype(np.float64, copy=True)
+
         if self.opt is not None:
             self.opt.reset_state(self.params)
+
         self.n_seen = max(self.n_seen, 1)
+
         if reset_waits:
             self.waits = _WaitTracker()
 
     def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+        """Reject invalid encode turn.
+
+        Args:
+            turn: Turn used by this function.
+
+        Returns:
+            Nothing.
+
+        Raises:
+            NotImplementedError: Raised when this operation cannot continue.
+        """
         raise NotImplementedError
 
     def _forward_batch(self, x_batch: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+        """Reject invalid forward batch.
+
+        Args:
+            x_batch: Numeric x batch.
+
+        Returns:
+            Nothing.
+
+        Raises:
+            NotImplementedError: Raised when this operation cannot continue.
+        """
         raise NotImplementedError
 
     def _backward_batch(self, grad_logits: np.ndarray, cache: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Reject invalid backward batch.
+
+        Args:
+            grad_logits: Numeric grad logits.
+            cache: Cache used by this function.
+
+        Returns:
+            Nothing.
+
+        Raises:
+            NotImplementedError: Raised when this operation cannot continue.
+        """
         raise NotImplementedError
 
     def batch_loss_and_grads(self, x_batch: np.ndarray, y_batch: np.ndarray) -> tuple[float, dict[str, np.ndarray]]:
-        """Compute cross-entropy loss and exact gradients for a mini-batch."""
+        """Compute cross-entropy loss and exact gradients for a mini-batch.
+
+        Args:
+            x_batch: X batch passed to forward batch.
+            y_batch: Y batch passed to cross entropy and grad.
+
+        Returns:
+            The loss and the grads.
+        """
         logits, cache = self._forward_batch(x_batch)
         loss, grad_logits = _cross_entropy_and_grad(logits, y_batch)
         grads = self._backward_batch(grad_logits, cache)
         return loss, grads
 
     def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Train offline using mini-batch AdamW with validation early stopping."""
+        """Train offline using mini-batch AdamW with validation early stopping.
+
+        Args:
+            turns: Turns walked one t at a time.
+        """
         tool_turns = [t for t in turns if any(c is not None for c in t.features.categories)]
         for t in turns:
             self.waits.record(t.features, t.wait_s)
@@ -319,13 +484,18 @@ class _BatchNeuralBase(BasePredictor):
 
             if len(val_idx) > 0:
                 val_logits, _ = self._forward_batch(x_all[val_idx])
+
                 val_loss, _ = _cross_entropy_and_grad(val_logits, y_all[val_idx])
+
                 if val_loss < best_val - 1e-4:
                     best_val = val_loss
+
                     best_state = self.state_dict()
+
                     patience = 0
                 else:
                     patience += 1
+
                     if patience >= 3:
                         break
             else:
@@ -335,7 +505,15 @@ class _BatchNeuralBase(BasePredictor):
         self.n_seen += len(tool_turns)
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Predict tail probability without modifying weights or replay buffers."""
+        """Predict tail probability without modifying weights or replay buffers.
+
+        Args:
+            turn: Turn whose categories is read.
+            threshold_tokens: Threshold tokens passed to cdf tail prob.
+
+        Returns:
+            The Estimate.
+        """
         if self.n_seen == 0 or not any(c is not None for c in turn.categories):
             return Estimate(0.0, (), "default", self.n_seen)
 
@@ -346,7 +524,13 @@ class _BatchNeuralBase(BasePredictor):
         return Estimate(p_long, self.waits.waits_for(turn), "category", self.n_seen)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Record wait and perform periodic mini-batch online AdamW updates."""
+        """Record wait and perform periodic mini-batch online AdamW updates.
+
+        Args:
+            turn: Turn whose categories is read.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s passed to record.
+        """
         self.waits.record(turn, wait_s)
         if not any(c is not None for c in turn.categories):
             return
@@ -366,15 +550,24 @@ class _BatchNeuralBase(BasePredictor):
 
 
 class FeatureMlpPredictor(_BatchNeuralBase):
-    """Two-hidden-layer MLP over 48 cross-harness structured features."""
+    """Two-hidden-layer MLP over 48 cross-harness structured features.
+
+    Initialize a 48 -> 64 -> 32 -> 12 ReLU MLP.
+
+    Args:
+        seed: Seed passed to initial.
+        epochs: Epochs passed to initial.
+        lr: Lr passed to Adam W.
+        online_lr: Online lr passed to initial.
+    """
 
     name = "nn_feature_mlp"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 14, lr: float = 3e-3, online_lr: float = 1e-3) -> None:
-        """Initialize a 48 -> 64 -> 32 -> 12 ReLU MLP."""
         super().__init__(seed=seed, epochs=epochs, online_lr=online_lr)
         rng = np.random.default_rng(seed)
+
         self.params = {
             "W1": rng.normal(0.0, math.sqrt(2.0 / _FEATURE_DIM), (_FEATURE_DIM, 64)),
             "b1": np.zeros(64, dtype=np.float64),
@@ -383,12 +576,29 @@ class FeatureMlpPredictor(_BatchNeuralBase):
             "W3": rng.normal(0.0, math.sqrt(2.0 / 32), (32, NUM_LENGTH_BINS)),
             "b3": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
         }
+
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
     def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+        """Encode the turn.
+
+        Args:
+            turn: Turn passed to extract dense features.
+
+        Returns:
+            The extract dense features.
+        """
         return extract_dense_features(turn)
 
     def _forward_batch(self, x_batch: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+        """Compute the forward batch.
+
+        Args:
+            x_batch: Numeric x batch.
+
+        Returns:
+            The logits and x, z1, a1, z2, and a2.
+        """
         z1 = x_batch @ self.params["W1"] + self.params["b1"]
         a1 = np.maximum(0.0, z1)
         z2 = a1 @ self.params["W2"] + self.params["b2"]
@@ -397,6 +607,15 @@ class FeatureMlpPredictor(_BatchNeuralBase):
         return logits, {"x": x_batch, "z1": z1, "a1": a1, "z2": z2, "a2": a2}
 
     def _backward_batch(self, grad_logits: np.ndarray, cache: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Compute the backward batch.
+
+        Args:
+            grad_logits: Grad logits whose sum is read.
+            cache: Cache used by this function.
+
+        Returns:
+            W1, b1, W2, b2, W3, and b3.
+        """
         dW3 = cache["a2"].T @ grad_logits
         db3 = grad_logits.sum(axis=0)
         da2 = grad_logits @ self.params["W3"].T
@@ -413,15 +632,24 @@ class FeatureMlpPredictor(_BatchNeuralBase):
 
 
 class TextEmbedMlpPredictor(_BatchNeuralBase):
-    """Hashed token-embedding bag with mean/max pooling and an MLP head."""
+    """Hashed token-embedding bag with mean/max pooling and an MLP head.
+
+    Initialize an Embedding(4096, 32) -> [Mean;Max] -> Linear(64, 48) -> Linear(48, 12) net.
+
+    Args:
+        seed: Seed passed to initial.
+        epochs: Epochs passed to initial.
+        lr: Lr passed to Adam W.
+        online_lr: Online lr passed to initial.
+    """
 
     name = "nn_text_embed_mlp"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 12, lr: float = 3e-3, online_lr: float = 1e-3) -> None:
-        """Initialize an Embedding(4096, 32) -> [Mean;Max] -> Linear(64, 48) -> Linear(48, 12) net."""
         super().__init__(seed=seed, epochs=epochs, online_lr=online_lr)
         rng = np.random.default_rng(seed)
+
         self.params = {
             "E": rng.normal(0.0, 0.05, (_TEXT_VOCAB, 32)),
             "W1": rng.normal(0.0, math.sqrt(2.0 / 64), (64, 48)),
@@ -429,13 +657,30 @@ class TextEmbedMlpPredictor(_BatchNeuralBase):
             "W2": rng.normal(0.0, math.sqrt(2.0 / 48), (48, NUM_LENGTH_BINS)),
             "b2": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
         }
+
         self.params["E"][0] = 0.0
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
     def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+        """Encode the turn.
+
+        Args:
+            turn: Turn passed to encode text ids.
+
+        Returns:
+            The encode text ids.
+        """
         return encode_text_ids(turn)
 
     def _forward_batch(self, x_batch: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+        """Compute the forward batch.
+
+        Args:
+            x_batch: Numeric x batch.
+
+        Returns:
+            The forward batch.
+        """
         mask = x_batch != 0
         emb = self.params["E"][x_batch]
         counts = np.maximum(1.0, mask.sum(axis=1, keepdims=True))
@@ -450,6 +695,7 @@ class TextEmbedMlpPredictor(_BatchNeuralBase):
         z1 = h @ self.params["W1"] + self.params["b1"]
         a1 = np.maximum(0.0, z1)
         logits = a1 @ self.params["W2"] + self.params["b2"]
+
         cache = {
             "ids": x_batch,
             "mask": mask,
@@ -460,9 +706,19 @@ class TextEmbedMlpPredictor(_BatchNeuralBase):
             "z1": z1,
             "a1": a1,
         }
+
         return logits, cache
 
     def _backward_batch(self, grad_logits: np.ndarray, cache: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Compute the backward batch.
+
+        Args:
+            grad_logits: Grad logits whose sum is read.
+            cache: Cache used by this function.
+
+        Returns:
+            E, W1, b1, W2, and b2.
+        """
         dW2 = cache["a1"].T @ grad_logits
         db2 = grad_logits.sum(axis=0)
         da1 = grad_logits @ self.params["W2"].T
@@ -492,15 +748,24 @@ class TextEmbedMlpPredictor(_BatchNeuralBase):
 
 
 class CharCnnPredictor(_BatchNeuralBase):
-    """Character-level 1D CNN with parallel kernel-3 and kernel-5 filters."""
+    """Character-level 1D CNN with parallel kernel-3 and kernel-5 filters.
+
+    Initialize char embedding (96x16), k=3/k=5 1D convolutions, and MLP head.
+
+    Args:
+        seed: Seed passed to initial.
+        epochs: Epochs passed to initial.
+        lr: Lr passed to Adam W.
+        online_lr: Online lr passed to initial.
+    """
 
     name = "nn_char_cnn"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 12, lr: float = 3e-3, online_lr: float = 1e-3) -> None:
-        """Initialize char embedding (96x16), k=3/k=5 1D convolutions, and MLP head."""
         super().__init__(seed=seed, epochs=epochs, online_lr=online_lr)
         rng = np.random.default_rng(seed)
+
         self.params = {
             "E": rng.normal(0.0, 0.05, (_CHAR_VOCAB, 16)),
             "Wc3": rng.normal(0.0, math.sqrt(2.0 / (3 * 16)), (3 * 16, 20)),
@@ -509,18 +774,43 @@ class CharCnnPredictor(_BatchNeuralBase):
             "bc5": np.zeros(20, dtype=np.float64),
             "W1": rng.normal(0.0, math.sqrt(2.0 / 40), (40, 32)),
             "b1": np.zeros(32, dtype=np.float64),
-            "W2": rng.normal(0.0, math.sqrt(2.0 / 32), (32, NUM_LENGTH_BINS)),
-            "b2": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
         }
+
+        self.params.update(
+            {
+                "W2": rng.normal(0.0, math.sqrt(2.0 / 32), (32, NUM_LENGTH_BINS)),
+                "b2": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
+            }
+        )
+
         self.params["E"][0] = 0.0
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
 
     def _encode_turn(self, turn: TurnFeatures) -> np.ndarray:
+        """Encode the turn.
+
+        Args:
+            turn: Turn passed to encode char ids.
+
+        Returns:
+            The encode char ids.
+        """
         return encode_char_ids(turn)
 
     def _conv_pool_forward(
         self, x_seq: np.ndarray, w_conv: np.ndarray, b_conv: np.ndarray, k: int
     ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Compute the conv pool forward.
+
+        Args:
+            x_seq: X sequence whose shape is read.
+            w_conv: Numeric w conv.
+            b_conv: Numeric b conv.
+            k: K passed to sliding window view.
+
+        Returns:
+            The pooled and win flat, pre, max idx, and k.
+        """
         win = np.lib.stride_tricks.sliding_window_view(x_seq, window_shape=k, axis=1)
         win_flat = np.transpose(win, (0, 1, 3, 2)).reshape(x_seq.shape[0], x_seq.shape[1] - k + 1, k * 16)
         pre = win_flat @ w_conv + b_conv
@@ -532,6 +822,17 @@ class CharCnnPredictor(_BatchNeuralBase):
     def _conv_pool_backward(
         self, d_pool: np.ndarray, w_conv: np.ndarray, c_cache: dict[str, Any], seq_len: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute the conv pool backward.
+
+        Args:
+            d_pool: D pool passed to at.
+            w_conv: W conv whose T is read.
+            c_cache: C cache used by this function.
+            seq_len: Sequence len as a number.
+
+        Returns:
+            The d sequence, the d W, and the db.
+        """
         win_flat = c_cache["win_flat"]
         pre = c_cache["pre"]
         k = c_cache["k"]
@@ -553,6 +854,14 @@ class CharCnnPredictor(_BatchNeuralBase):
         return d_seq, dW, db
 
     def _forward_batch(self, x_batch: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+        """Compute the forward batch.
+
+        Args:
+            x_batch: Numeric x batch.
+
+        Returns:
+            The logits and ids, c3, c5, feat, z1, and a1.
+        """
         x_seq = self.params["E"][x_batch]
         p3, c3 = self._conv_pool_forward(x_seq, self.params["Wc3"], self.params["bc3"], 3)
         p5, c5 = self._conv_pool_forward(x_seq, self.params["Wc5"], self.params["bc5"], 5)
@@ -564,6 +873,15 @@ class CharCnnPredictor(_BatchNeuralBase):
         return logits, {"ids": x_batch, "c3": c3, "c5": c5, "feat": feat, "z1": z1, "a1": a1}
 
     def _backward_batch(self, grad_logits: np.ndarray, cache: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Compute the backward batch.
+
+        Args:
+            grad_logits: Grad logits whose sum is read.
+            cache: Cache used by this function.
+
+        Returns:
+            E, Wc3, bc3, Wc5, bc5, W1, b1, and W2, and other fields.
+        """
         dW2 = cache["a1"].T @ grad_logits
         db2 = grad_logits.sum(axis=0)
         da1 = grad_logits @ self.params["W2"].T
@@ -580,6 +898,7 @@ class CharCnnPredictor(_BatchNeuralBase):
         dE = np.zeros_like(self.params["E"])
         np.add.at(dE, cache["ids"], d_seq3 + d_seq5)
         dE[0] = 0.0
+
         return {
             "E": dE,
             "Wc3": dWc3,
@@ -594,12 +913,30 @@ class CharCnnPredictor(_BatchNeuralBase):
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
+    """Compute the sigmoid.
+
+    Args:
+        x: X passed to clip.
+
+    Returns:
+        The scaled value.
+    """
     clipped = np.clip(x, -30.0, 30.0)
     return 1.0 / (1.0 + np.exp(-clipped))
 
 
 class SessionGruPredictor(BasePredictor):
-    """Single-layer recurrent GRU tracking session tool and length trajectories."""
+    """Single-layer recurrent GRU tracking session tool and length trajectories.
+
+    Initialize the 1-layer GRU (22 -> 32 -> 12) and session state cache.
+
+    Args:
+        seed: Seed passed to default rng.
+        hidden_dim: Hidden dim as a number.
+        epochs: Epochs as a number.
+        lr: Lr passed to Adam W.
+        online_lr: Online lr as a number.
+    """
 
     name = "nn_session_gru"
     family = "neural"
@@ -612,7 +949,6 @@ class SessionGruPredictor(BasePredictor):
         lr: float = 4e-3,
         online_lr: float = 1e-3,
     ) -> None:
-        """Initialize the 1-layer GRU (22 -> 32 -> 12) and session state cache."""
         self.seed = seed
         self.hidden_dim = hidden_dim
         self.epochs = epochs
@@ -622,6 +958,7 @@ class SessionGruPredictor(BasePredictor):
 
         h = hidden_dim
         x = self.in_dim
+
         self.params = {
             "E_tool": rng.normal(0.0, 0.1, (_GRU_TOOL_BUCKETS, 16)),
             "W_xz": rng.normal(0.0, math.sqrt(1.0 / x), (x, h)),
@@ -630,12 +967,17 @@ class SessionGruPredictor(BasePredictor):
             "W_xr": rng.normal(0.0, math.sqrt(1.0 / x), (x, h)),
             "W_hr": rng.normal(0.0, math.sqrt(1.0 / h), (h, h)),
             "b_r": np.zeros(h, dtype=np.float64),
-            "W_xn": rng.normal(0.0, math.sqrt(1.0 / x), (x, h)),
-            "W_hn": rng.normal(0.0, math.sqrt(1.0 / h), (h, h)),
-            "b_n": np.zeros(h, dtype=np.float64),
-            "W_out": rng.normal(0.0, math.sqrt(2.0 / h), (h, NUM_LENGTH_BINS)),
-            "b_out": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
         }
+
+        self.params.update(
+            {
+                "W_xn": rng.normal(0.0, math.sqrt(1.0 / x), (x, h)),
+                "W_hn": rng.normal(0.0, math.sqrt(1.0 / h), (h, h)),
+                "b_n": np.zeros(h, dtype=np.float64),
+                "W_out": rng.normal(0.0, math.sqrt(2.0 / h), (h, NUM_LENGTH_BINS)),
+                "b_out": np.zeros(NUM_LENGTH_BINS, dtype=np.float64),
+            }
+        )
 
         self.opt = _AdamW(self.params, lr=lr, weight_decay=1e-4)
         self.waits = _WaitTracker()
@@ -644,8 +986,19 @@ class SessionGruPredictor(BasePredictor):
         self._online_seq_buf: deque[list[tuple[int, np.ndarray, int]]] = deque(maxlen=16)
 
     def _step_inputs(self, turn: TurnFeatures, prev_append: int, prev_wait: float) -> tuple[int, np.ndarray]:
+        """Compute the step inputs.
+
+        Args:
+            turn: Turn whose categories is read.
+            prev_append: Previous append as a number.
+            prev_wait: Previous wait as a number.
+
+        Returns:
+            The tool identifier and the number.
+        """
         cats = [c for c in turn.categories if c is not None]
         tool_id = _hash_idx(cats[0], _GRU_TOOL_BUCKETS) if cats else 0
+
         num = np.array(
             [
                 math.log1p(max(0, prev_append)) / 10.0,
@@ -657,11 +1010,21 @@ class SessionGruPredictor(BasePredictor):
             ],
             dtype=np.float64,
         )
+
         return tool_id, num
 
     def _gru_cell_forward(
         self, x_t: np.ndarray, h_prev: np.ndarray
     ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """Compute the gru cell forward.
+
+        Args:
+            x_t: Numeric x t.
+            h_prev: Numeric h previous.
+
+        Returns:
+            The h new and the x t, the h previous, the z, and the r.
+        """
         p = self.params
         z = _sigmoid(x_t @ p["W_xz"] + h_prev @ p["W_hz"] + p["b_z"])
         r = _sigmoid(x_t @ p["W_xr"] + h_prev @ p["W_hr"] + p["b_r"])
@@ -677,7 +1040,17 @@ class SessionGruPredictor(BasePredictor):
         targets: np.ndarray,
         mask: np.ndarray,
     ) -> tuple[float, dict[str, np.ndarray]]:
-        """Run padded sequence forward and BPTT backward passes."""
+        """Run padded sequence forward and BPTT backward passes.
+
+        Args:
+            tool_ids: Tool ids whose shape is read.
+            nums: Numeric nums.
+            targets: Numeric targets.
+            mask: Mask whose sum is read.
+
+        Returns:
+            The scaled value and the grads.
+        """
         b_size, seq_len = tool_ids.shape
         p = self.params
         h = np.zeros((b_size, self.hidden_dim), dtype=np.float64)
@@ -739,6 +1112,14 @@ class SessionGruPredictor(BasePredictor):
         return total_loss / total_mask, grads
 
     def _build_session_sequences(self, turns: Sequence[LabeledTurn]) -> list[list[tuple[int, np.ndarray, int]]]:
+        """Build the session sequences.
+
+        Args:
+            turns: Turns walked one t at a time.
+
+        Returns:
+            The sequences.
+        """
         by_sid: dict[str, list[LabeledTurn]] = defaultdict(list)
         for t in turns:
             by_sid[t.features.session_id].append(t)
@@ -751,6 +1132,7 @@ class SessionGruPredictor(BasePredictor):
             for t in sess_turns:
                 if any(c is not None for c in t.features.categories):
                     tid, num = self._step_inputs(t.features, prev_len, prev_wait)
+
                     seq.append((tid, num, bin_index(t.append_tokens)))
                     if len(seq) >= 48:
                         sequences.append(seq)
@@ -759,9 +1141,17 @@ class SessionGruPredictor(BasePredictor):
                 prev_wait = float(t.wait_s or 0.0)
             if seq:
                 sequences.append(seq)
+
         return sequences
 
     def _train_on_sequences(self, seqs: list[list[tuple[int, np.ndarray, int]]], epochs: int, lr: float) -> None:
+        """Train the on sequences.
+
+        Args:
+            seqs: Numeric seqs.
+            epochs: Epochs as a number.
+            lr: Lr passed to step.
+        """
         if not seqs:
             return
         rng = np.random.default_rng(self.seed)
@@ -770,6 +1160,7 @@ class SessionGruPredictor(BasePredictor):
             perm = rng.permutation(len(seqs))
             for start in range(0, len(perm), batch_size):
                 batch_seqs = [seqs[i] for i in perm[start : start + batch_size]]
+
                 max_t = max(len(s) for s in batch_seqs)
                 b_size = len(batch_seqs)
                 tool_ids = np.zeros((b_size, max_t), dtype=np.int64)
@@ -788,7 +1179,11 @@ class SessionGruPredictor(BasePredictor):
                 self.opt.step(self.params, grads, lr_override=lr)
 
     def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Train the GRU over session subsequences with truncated BPTT."""
+        """Train the GRU over session subsequences with truncated BPTT.
+
+        Args:
+            turns: Turns walked one t at a time.
+        """
         for t in turns:
             self.waits.record(t.features, t.wait_s)
         seqs = self._build_session_sequences(turns)
@@ -797,9 +1192,18 @@ class SessionGruPredictor(BasePredictor):
         if len(seqs) > 1500:
             seqs = seqs[:1500]
         self._train_on_sequences(seqs, epochs=self.epochs, lr=self.opt.lr)
+
         self.n_seen += sum(len(s) for s in seqs)
 
     def _session_state(self, session_id: str) -> dict[str, Any]:
+        """Compute the session state.
+
+        Args:
+            session_id: Session identifier passed to move to end.
+
+        Returns:
+            The state.
+        """
         state = self._sessions.get(session_id)
         if state is None:
             state = {
@@ -808,6 +1212,7 @@ class SessionGruPredictor(BasePredictor):
                 "prev_wait": 0.0,
                 "seq": [],
             }
+
             self._sessions[session_id] = state
             while len(self._sessions) > 1024:
                 self._sessions.popitem(last=False)
@@ -816,7 +1221,15 @@ class SessionGruPredictor(BasePredictor):
         return state
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Compute one GRU step from current session hidden state without mutating it."""
+        """Compute one GRU step from current session hidden state without mutating it.
+
+        Args:
+            turn: Turn whose categories is read.
+            threshold_tokens: Threshold tokens passed to cdf tail prob.
+
+        Returns:
+            The Estimate.
+        """
         if self.n_seen == 0 or not any(c is not None for c in turn.categories):
             return Estimate(0.0, (), "default", self.n_seen)
 
@@ -834,7 +1247,13 @@ class SessionGruPredictor(BasePredictor):
         return Estimate(p_long, self.waits.waits_for(turn), "category", self.n_seen)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Advance the session hidden state and periodically run online sequence BPTT."""
+        """Advance the session hidden state and periodically run online sequence BPTT.
+
+        Args:
+            turn: Turn whose session identifier is read.
+            append_tokens: Append tokens passed to bin index.
+            wait_s: Wait s passed to record.
+        """
         self.waits.record(turn, wait_s)
         state = self._session_state(turn.session_id)
         prev_len = state["prev_len"]

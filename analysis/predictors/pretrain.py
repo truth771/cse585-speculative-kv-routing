@@ -32,42 +32,77 @@ _BASH_NAMES = frozenset({"shell", "bash", "Bash", "execute_bash", "exec_command"
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
+    """Compute the valid wait.
+
+    Args:
+        wait_s: Wait s as a number.
+
+    Returns:
+        The valid wait, or nothing when it is absent.
+    """
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
 
 
 def _hierarchical_keys(turn: TurnFeatures) -> tuple[str, str, str] | None:
+    """Compute the hierarchical keys.
+
+    Args:
+        turn: Turn whose categories is read.
+
+    Returns:
+        The coarse, the exe, and the fine, or nothing when it is absent.
+    """
     cats = [c for c in turn.categories if c is not None]
     if not turn.tool_calls and not cats:
         return None
 
     fine = improved_category_key(turn) or (cats[0] if cats else "tool")
+
     if turn.tool_calls:
         call = turn.tool_calls[0]
+
         raw_name = str(call.get("name") or (cats[0] if cats else "tool"))
+
         exes = call.get("executables")
+
         args = call.get("args")
+
         cmd = args.get("command") if isinstance(args, dict) else None
+
         if raw_name in _BASH_NAMES:
             coarse = "shell"
+
             if isinstance(cmd, str) and cmd:
                 exe, _, _ = _primary_bash_tokens(cmd)
+
             elif isinstance(exes, (list, tuple)) and exes:
                 exe = str(exes[0]).lower()
             else:
                 exe = fine.split("|", 1)[0].split(">", 1)[0]
         else:
             coarse = raw_name.lower()
+
             exe = coarse
     else:
         coarse = str(cats[0]).lower()
+
         exe = coarse
+
     return coarse, exe, fine
 
 
 class PretrainedTraceLabPriorPredictor(BasePredictor):
-    """Hierarchical 12-bin prior pretrained on TraceLab and optionally adapted online."""
+    """Hierarchical 12-bin prior pretrained on TraceLab and optionally adapted online.
+
+    Initialize TraceLab prior and online adaptation hyperparameters.
+
+    Args:
+        prior_strength: Prior strength as a number.
+        adapt_strength: Adapt strength as a number.
+        online_adapt: Whether online adapt is enabled.
+    """
 
     name = "pretrain_tracelab_prior"
     family = "pretrain"
@@ -79,7 +114,6 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         adapt_strength: float = 10.0,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize TraceLab prior and online adaptation hyperparameters."""
         self.prior_strength = prior_strength
         self.adapt_strength = adapt_strength
         self.online_adapt = online_adapt
@@ -88,6 +122,7 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         self._prior_coarse: dict[str, np.ndarray] = defaultdict(lambda: np.zeros(NUM_LENGTH_BINS, dtype=np.float64))
         self._prior_exe: dict[str, np.ndarray] = defaultdict(lambda: np.zeros(NUM_LENGTH_BINS, dtype=np.float64))
         self._prior_fine: dict[str, np.ndarray] = defaultdict(lambda: np.zeros(NUM_LENGTH_BINS, dtype=np.float64))
+
         self._prior_waits_global: list[float] = []
         self._prior_waits_exe: dict[str, list[float]] = defaultdict(list)
 
@@ -95,10 +130,15 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         self._target_exe: dict[str, np.ndarray] = defaultdict(lambda: np.zeros(NUM_LENGTH_BINS, dtype=np.float64))
         self._target_fine: dict[str, np.ndarray] = defaultdict(lambda: np.zeros(NUM_LENGTH_BINS, dtype=np.float64))
         self._target_waits_global: deque[float] = deque(maxlen=512)
+
         self._target_waits_exe: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=512))
 
     def fit_pretrain(self, turns: Sequence[LabeledTurn]) -> None:
-        """Fit hierarchical length histograms and bounded wait samples from pretraining turns."""
+        """Fit hierarchical length histograms and bounded wait samples from pretraining turns.
+
+        Args:
+            turns: Turns walked one t at a time.
+        """
         for t in turns:
             keys = _hierarchical_keys(t.features)
             if keys is None:
@@ -119,7 +159,11 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
                     self._prior_waits_exe[exe].append(valid_wait)
 
     def save(self, path: Path) -> None:
-        """Persist pretrained TraceLab histograms to a JSON file."""
+        """Persist pretrained TraceLab histograms to a JSON file.
+
+        Args:
+            path: Path whose parent is read.
+        """
         payload = {
             "prior_strength": self.prior_strength,
             "adapt_strength": self.adapt_strength,
@@ -130,12 +174,21 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
             "waits_global": self._prior_waits_global,
             "waits_exe": dict(self._prior_waits_exe),
         }
+
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     @classmethod
     def load(cls, path: Path, *, online_adapt: bool = True) -> PretrainedTraceLabPriorPredictor:
-        """Load a serialized TraceLab prior JSON into a fresh predictor."""
+        """Load a serialized TraceLab prior JSON into a fresh predictor.
+
+        Args:
+            path: Path whose read text is read.
+            online_adapt: Online adapt passed to class.
+
+        Returns:
+            The object.
+        """
         payload = json.loads(path.read_text(encoding="utf-8"))
         obj = cls(
             prior_strength=float(payload["prior_strength"]),
@@ -157,7 +210,14 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         return obj
 
     def clone_fresh(self, *, online_adapt: bool | None = None) -> PretrainedTraceLabPriorPredictor:
-        """Return a copy with frozen pretraining state and empty target adaptation counts."""
+        """Return a copy with frozen pretraining state and empty target adaptation counts.
+
+        Args:
+            online_adapt: Online adapt used by this function.
+
+        Returns:
+            The copy object.
+        """
         copy_obj = PretrainedTraceLabPriorPredictor(
             prior_strength=self.prior_strength,
             adapt_strength=self.adapt_strength,
@@ -178,6 +238,16 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         return copy_obj
 
     def _prior_probs(self, coarse: str, exe: str, fine: str) -> np.ndarray:
+        """Compute the prior probs.
+
+        Args:
+            coarse: Coarse text.
+            exe: Exe text.
+            fine: Fine text.
+
+        Returns:
+            The scaled value when the guard holds, otherwise the p e.
+        """
         uniform = np.full(NUM_LENGTH_BINS, 1.0 / NUM_LENGTH_BINS, dtype=np.float64)
         n_g = float(self._prior_global.sum())
         p_g = (self._prior_global + uniform) / (n_g + 1.0)
@@ -193,13 +263,25 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         return (f_cnt + m * p_e) / (float(f_cnt.sum()) + m) if f_cnt is not None else p_e
 
     def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Replay target training turns only when online adaptation is enabled."""
+        """Replay target training turns only when online adaptation is enabled.
+
+        Args:
+            turns: Turns passed to fit offline.
+        """
         if not self.online_adapt:
             return
         super().fit_offline(turns)
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Predict tail probability blending TraceLab hierarchical prior with target history."""
+        """Predict tail probability blending TraceLab hierarchical prior with target history.
+
+        Args:
+            turn: Turn passed to hierarchical keys.
+            threshold_tokens: Threshold tokens passed to cdf tail prob.
+
+        Returns:
+            The Estimate.
+        """
         keys = _hierarchical_keys(turn)
         if keys is None or self._prior_global.sum() == 0:
             return Estimate(0.0, (), "default", 0)
@@ -231,7 +313,13 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
         return Estimate(cdf_tail_prob(final_probs, threshold_tokens), tuple(waits), source, hist_n)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Adapt target counts online when enabled and record target waits."""
+        """Adapt target counts online when enabled and record target waits.
+
+        Args:
+            turn: Turn passed to hierarchical keys.
+            append_tokens: Append tokens passed to bin index.
+            wait_s: Wait s passed to valid wait.
+        """
         keys = _hierarchical_keys(turn)
         valid_wait = _valid_wait(wait_s)
         if valid_wait is not None:
@@ -249,7 +337,12 @@ class PretrainedTraceLabPriorPredictor(BasePredictor):
 
 
 class _PretrainedNeuralTransferBase(BasePredictor):
-    """Wrap a pretrained neural network with clean checkpointing and online adaptation."""
+    """Wrap a pretrained neural network with clean checkpointing and online adaptation.
+
+    Args:
+        online_adapt: Whether online adapt is enabled.
+        online_lr: Online lr as a number.
+    """
 
     family = "pretrain"
 
@@ -260,25 +353,41 @@ class _PretrainedNeuralTransferBase(BasePredictor):
         self.net: Any = None
 
     def fit_pretrain(self, turns: Sequence[LabeledTurn]) -> None:
-        """Train the underlying neural network on an external pretraining corpus."""
+        """Train the underlying neural network on an external pretraining corpus.
+
+        Args:
+            turns: Turns passed to fit offline.
+        """
         self.net.fit_offline(turns)
         self._pretrained_state = self.net.state_dict()
 
     def save(self, path: Path) -> None:
-        """Save pretrained weights to a compressed ``.npz`` file."""
+        """Save pretrained weights to a compressed ``.npz`` file.
+
+        Args:
+            path: Path whose parent is read.
+        """
         state = self._pretrained_state or self.net.state_dict()
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(path, allow_pickle=True, **state)
 
     def load(self, path: Path) -> None:
-        """Load pretrained weights from an ``.npz`` file."""
+        """Load pretrained weights from an ``.npz`` file.
+
+        Args:
+            path: Path passed to load.
+        """
         with np.load(path, allow_pickle=False) as archive:
             state = {key: archive[key] for key in archive.files}
         self._pretrained_state = {k: v.copy() for k, v in state.items()}
         self.net.load_state_dict(state, reset_waits=True)
 
     def reset_to_pretrained(self, *, online_adapt: bool | None = None) -> None:
-        """Restore exact pretrained weights and reset target wait trackers."""
+        """Restore exact pretrained weights and reset target wait trackers.
+
+        Args:
+            online_adapt: Online adapt used by this function.
+        """
         adapt = self.online_adapt if online_adapt is None else online_adapt
         self.online_adapt = adapt
         self.net.online_lr = self.online_lr if adapt else 0.0
@@ -286,29 +395,55 @@ class _PretrainedNeuralTransferBase(BasePredictor):
             self.net.load_state_dict(self._pretrained_state, reset_waits=True)
 
     def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Fine-tune on target training turns only when adaptation is enabled."""
+        """Fine-tune on target training turns only when adaptation is enabled.
+
+        Args:
+            turns: Turns passed to fit offline.
+        """
         if not self.online_adapt:
             return
         self.net.fit_offline(turns)
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Delegate prediction to the pretrained neural network."""
+        """Delegate prediction to the pretrained neural network.
+
+        Args:
+            turn: Turn passed to predict.
+            threshold_tokens: Threshold tokens passed to predict.
+
+        Returns:
+            The predict.
+        """
         return self.net.predict(turn, threshold_tokens)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Record waits and optionally perform online fine-tuning."""
+        """Record waits and optionally perform online fine-tuning.
+
+        Args:
+            turn: Turn used by this function.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s as a number.
+        """
         self.net.online_lr = self.online_lr if self.online_adapt else 0.0
         self.net.update(turn, append_tokens, wait_s)
 
 
 class PretrainedTextNnPredictor(_PretrainedNeuralTransferBase):
-    """Token-embedding MLP pretrained on external SWE-smith bash trajectories."""
+    """Token-embedding MLP pretrained on external SWE-smith bash trajectories.
+
+    Initialize a SWE-smith transferable ``TextEmbedMlpPredictor``.
+
+    Args:
+        seed: Seed passed to Text Embed Mlp Predictor.
+        epochs: Epochs passed to Text Embed Mlp Predictor.
+        online_adapt: Online adapt passed to initial.
+        online_lr: Online lr passed to initial.
+    """
 
     name = "pretrain_swesmith_text_nn"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 10, online_adapt: bool = True, online_lr: float = 1e-3) -> None:
-        """Initialize a SWE-smith transferable ``TextEmbedMlpPredictor``."""
         super().__init__(online_adapt=online_adapt, online_lr=online_lr)
         self.seed = seed
         self.epochs = epochs
@@ -319,28 +454,47 @@ class PretrainedTextNnPredictor(_PretrainedNeuralTransferBase):
         )
 
     def clone_fresh(self, *, online_adapt: bool | None = None) -> PretrainedTextNnPredictor:
-        """Create a fresh instance initialized with the saved pretrained weights."""
+        """Create a fresh instance initialized with the saved pretrained weights.
+
+        Args:
+            online_adapt: Online adapt used by this function.
+
+        Returns:
+            The clone.
+        """
         adapt = self.online_adapt if online_adapt is None else online_adapt
+
         clone = PretrainedTextNnPredictor(
             seed=self.seed,
             epochs=self.epochs,
             online_adapt=adapt,
             online_lr=self.online_lr,
         )
+
         if self._pretrained_state is not None:
             clone._pretrained_state = {k: v.copy() for k, v in self._pretrained_state.items()}
+
             clone.reset_to_pretrained(online_adapt=adapt)
+
         return clone
 
 
 class PretrainedMultiCorpusMlpPredictor(_PretrainedNeuralTransferBase):
-    """Feature MLP pretrained via leave-one-dataset-out (LODO) multi-corpus transfer."""
+    """Feature MLP pretrained via leave-one-dataset-out (LODO) multi-corpus transfer.
+
+    Initialize a cross-harness transferable ``FeatureMlpPredictor``.
+
+    Args:
+        seed: Seed passed to Feature Mlp Predictor.
+        epochs: Epochs passed to Feature Mlp Predictor.
+        online_adapt: Online adapt passed to initial.
+        online_lr: Online lr passed to initial.
+    """
 
     name = "pretrain_lodo_feature_mlp"
     supports_args = True
 
     def __init__(self, seed: int = 17, epochs: int = 12, online_adapt: bool = True, online_lr: float = 1e-3) -> None:
-        """Initialize a cross-harness transferable ``FeatureMlpPredictor``."""
         super().__init__(online_adapt=online_adapt, online_lr=online_lr)
         self.seed = seed
         self.epochs = epochs
@@ -351,15 +505,26 @@ class PretrainedMultiCorpusMlpPredictor(_PretrainedNeuralTransferBase):
         )
 
     def clone_fresh(self, *, online_adapt: bool | None = None) -> PretrainedMultiCorpusMlpPredictor:
-        """Create a fresh instance initialized with the saved LODO weights."""
+        """Create a fresh instance initialized with the saved LODO weights.
+
+        Args:
+            online_adapt: Online adapt used by this function.
+
+        Returns:
+            The clone.
+        """
         adapt = self.online_adapt if online_adapt is None else online_adapt
+
         clone = PretrainedMultiCorpusMlpPredictor(
             seed=self.seed,
             epochs=self.epochs,
             online_adapt=adapt,
             online_lr=self.online_lr,
         )
+
         if self._pretrained_state is not None:
             clone._pretrained_state = {k: v.copy() for k, v in self._pretrained_state.items()}
+
             clone.reset_to_pretrained(online_adapt=adapt)
+
         return clone

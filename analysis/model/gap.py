@@ -44,6 +44,17 @@ _TICKS_PER_MICROSECOND = _TICKS_PER_SECOND // MICROSECONDS_PER_SECOND
 
 
 def _event_ticks(seconds: float) -> int:
+    """Convert a finite event time in seconds to an integer clock tick.
+
+    Args:
+        seconds: Seconds as a number.
+
+    Returns:
+        The event ticks.
+
+    Raises:
+        ValueError: Replay event time exceeds the finite clock range.
+    """
     if not isfinite(seconds):
         raise ValueError("replay event time exceeds the finite clock range")
     # Interpret floats using their shortest decimal representation before subtracting starts.
@@ -63,7 +74,11 @@ class _CacheEntry:
 
 
 class _PrefixCache:
-    """Track P's block-aligned prefixes in least-recently-used order."""
+    """Track P's block-aligned prefixes in least-recently-used order.
+
+    Args:
+        p: P whose block tokens is read.
+    """
 
     def __init__(self, p: cost.Parameters) -> None:
         self._block_tokens = p.block_tokens
@@ -73,12 +88,30 @@ class _PrefixCache:
         self._generations = count()
 
     def get(self, session: int, *, touch: bool = False) -> _CacheEntry | None:
+        """Return a session's cached prefix, and mark it recently used when asked.
+
+        Args:
+            session: Session passed to move to end.
+            touch: When true, move to end.
+
+        Returns:
+            The entry.
+        """
         entry = self._entries.get(session)
         if touch and entry is not None:
             self._entries.move_to_end(session)
         return entry
 
     def put(self, session: int, prefix_tokens: int) -> _CacheEntry | None:
+        """Store a block-aligned prefix, evicting least-recent entries until the cache fits.
+
+        Args:
+            session: Session passed to move to end.
+            prefix_tokens: Prefix tokens as a number.
+
+        Returns:
+            The put.
+        """
         previous = self.get(session)
         previous_tokens = previous.tokens if previous is not None else 0
         aligned_tokens = max(prefix_tokens // self._block_tokens * self._block_tokens, previous_tokens)
@@ -120,6 +153,14 @@ class _Stage:
     joined: bool = False
 
     def survives(self, entry: _CacheEntry | None) -> bool:
+        """Return whether a warm-up still matches the cached prefix generation.
+
+        Args:
+            entry: Entry whose generation is read.
+
+        Returns:
+            Whether any condition holds.
+        """
         return self.generation is None or (entry is not None and entry.generation == self.generation)
 
 
@@ -142,17 +183,29 @@ class _Turn:
 
     @property
     def trace(self) -> ToolResume:
+        """Return the recorded tool resume for this turn."""
         return self.window.resumes[self.index]
 
     @property
     def long(self) -> bool:
+        """Return whether the ready route is as cheap as decoding inline."""
         return self.ready.total_s <= self.inline.total_s
 
     def exposure_s(self, work: cost.PrefixWork) -> float:
+        """Return how long a staged prefix stays exposed before the tool wait ends.
+
+        Args:
+            work: Work passed to staging exposure s.
+
+        Returns:
+            The staging exposure s.
+        """
         return cost.staging_exposure_s(work, self.trace.wait_s - self.launch_elapsed_s)
 
 
 class _Event(IntEnum):
+    """Name the cache-update, turn-start, tool-return, and stage-launch events."""
+
     CACHE_UPDATE = 0
     TURN_START = 1
     TOOL_RETURN = 2
@@ -197,16 +250,39 @@ class _Row(TypedDict):
 
 
 def _predictor_target(append_tokens: int, threshold_tokens: int | None) -> bool:
+    """Return whether an append length meets the reference long threshold.
+
+    Args:
+        append_tokens: Append tokens as a number.
+        threshold_tokens: Threshold tokens as a number.
+
+    Returns:
+        Whether every required condition holds.
+    """
     return threshold_tokens is not None and append_tokens >= threshold_tokens
 
 
 class _History:
+    """Remember recent append lengths and waits, globally and per tool.
+
+    Args:
+        threshold_tokens: Threshold tokens as a number.
+    """
+
     def __init__(self, threshold_tokens: int | None) -> None:
         self._threshold_tokens = threshold_tokens
         self._global: deque[tuple[int, float]] = deque(maxlen=256)
         self._by_tool: dict[str, deque[tuple[int, float]]] = defaultdict(lambda: deque(maxlen=256))
 
     def samples(self, tools: tuple[str, ...]) -> Collection[tuple[int, float]]:
+        """Choose a history long enough to score this turn's tools.
+
+        Args:
+            tools: Tools used by this function.
+
+        Returns:
+            The global.
+        """
         if not tools or len(self._global) <= 20:
             return ()
         if self._threshold_tokens is None:
@@ -218,12 +294,33 @@ class _History:
         return max(candidates, key=self._probability)
 
     def _probability(self, history: deque[tuple[int, float]]) -> float:
+        """Return the share of long observations in one history.
+
+        Args:
+            history: History used by this function.
+
+        Returns:
+            The scaled value.
+        """
         return sum(self.is_long(append_tokens) for append_tokens, _ in history) / len(history)
 
     def is_long(self, append_tokens: int) -> bool:
+        """Return whether an append length meets the long threshold.
+
+        Args:
+            append_tokens: Append tokens passed to predictor target.
+
+        Returns:
+            The predictor target.
+        """
         return _predictor_target(append_tokens, self._threshold_tokens)
 
     def observe(self, resume: ToolResume) -> None:
+        """Record one tool resume in the global history and, when unique, the tool history.
+
+        Args:
+            resume: Resume whose append tokens is read.
+        """
         observation = (resume.append_tokens, resume.wait_s)
         self._global.append(observation)
         if len(resume.tools) == 1:
@@ -231,6 +328,19 @@ class _History:
 
 
 class _Replay:
+    """Replay one routing policy over cache residency, staging, and tool-return events.
+
+    Args:
+        p: P passed to Prefix Cache.
+        b: B passed to staging waste coefficients.
+        policy: Policy text.
+        prediction_s: Prediction s as a number.
+        force_recompute: Whether force recompute is enabled.
+        threshold_tokens: Threshold tokens as a number.
+        inline_handles: Whether inline handles is enabled.
+        waste: Waste passed to staging waste coefficients.
+    """
+
     def __init__(
         self,
         p: cost.Parameters,
@@ -260,12 +370,33 @@ class _Replay:
         self.threshold_tokens = threshold_tokens
 
     def schedule(self, tick: int, kind: _Event, session: int, event: Callable[[int], None]) -> None:
+        """Reject invalid schedule.
+
+        Args:
+            tick: Tick as a number.
+            kind: Kind used by this function.
+            session: Session as a number.
+            event: Event used by this function.
+
+        Raises:
+            ValueError: Replay event time exceeds the finite clock range.
+        """
         if tick > _MAX_CLOCK_TICKS:
             raise ValueError("replay event time exceeds the finite clock range")
         # A newly scheduled same-time event still runs after the event that caused it.
         heappush(self.pending, (tick, kind, session, next(self.order), event))
 
     def missing(self, session: int, prefix_tokens: int, now: int) -> tuple[int, int]:
+        """Compute the missing.
+
+        Args:
+            session: Session as a number.
+            prefix_tokens: Prefix tokens as a number.
+            now: Now as a number.
+
+        Returns:
+            The missing.
+        """
         entry = self.cache.get(session)
         cached_tokens = min(prefix_tokens, entry.tokens) if entry is not None else 0
         handle = self.handles.get(session)
@@ -273,6 +404,16 @@ class _Replay:
         return max(0, covered_tokens - cached_tokens), prefix_tokens - max(cached_tokens, covered_tokens)
 
     def _staged_cost(self, r: cost.Resume, work: cost.PrefixWork, exposed_s: float = 0.0) -> cost.Cost:
+        """Compute the staged cost.
+
+        Args:
+            r: R whose prefix tokens is read.
+            work: Work whose transfer s is read.
+            exposed_s: Exposed s passed to offload cost.
+
+        Returns:
+            The offload cost.
+        """
         return cost.offload_cost(
             self.p,
             r,
@@ -282,10 +423,19 @@ class _Replay:
         )
 
     def tool_call(self, window: ReplayWindow, session: int, index: int, now: int) -> None:
+        """Compute the tool call.
+
+        Args:
+            window: Window whose resumes is read.
+            session: Session passed to Turn.
+            index: Index passed to Turn.
+            now: Now as a number.
+        """
         trace = window.resumes[index]
         r = cost.Resume(trace.append_tokens, trace.prefix_tokens, self.b, spec.X_EVAL_TOKENS)
         ready_s = trace.prefix_ready_offset_s
         launch_elapsed_s = max(self.prediction_s, ready_s)
+
         turn = _Turn(
             window,
             session,
@@ -300,13 +450,22 @@ class _Replay:
         # A window starts at first emission; subsequent calls start at modeled
         # response completion, so the observed time to prefix readiness has elapsed.
         elapsed_ticks = _event_ticks(ready_s) if index else 0
+
         return_tick = now + _event_ticks(max(trace.wait_s, ready_s)) - elapsed_ticks
+
         on_return = partial(self._return, turn)
+
         if self.policy in ("reactive", "stage_always", "predictive", "oracle") and launch_elapsed_s < trace.wait_s:
             launch_tick = now + _event_ticks(launch_elapsed_s) - elapsed_ticks
+
             if launch_tick == return_tick:
                 # Preserve the launch dependency in the return's queue slot.
                 def launch_then_return(tick: int) -> None:
+                    """Launch the warm-up, then schedule the tool return on the same tick.
+
+                    Args:
+                        tick: Clock tick when both the launch and the return are due.
+                    """
                     self._launch(turn, tick)
                     self.schedule(tick, _Event.TOOL_RETURN, session, on_return)
 
@@ -316,6 +475,12 @@ class _Replay:
         self.schedule(return_tick, _Event.TOOL_RETURN, session, on_return)
 
     def _launch(self, turn: _Turn, now: int) -> None:
+        """Launch.
+
+        Args:
+            turn: Turn whose aligned tokens is read.
+            now: Now passed to missing.
+        """
         if not 0 < turn.aligned_tokens <= self.p.p_capacity_tokens:
             return
 
@@ -327,22 +492,30 @@ class _Replay:
         )
         if not (work.pulled_tokens or work.recompute_s):
             return
+
         if self.policy == "reactive":
             turn.launch_work = work
+
             return
+
         if self.policy == "predictive" and not self._should_predict_stage(turn, work, now):
             return
+
         if self.policy == "oracle":
             if not turn.long:
                 return
             # The oracle prices reactive work at launch; it cannot foresee cache evictions.
+
             miss = cost.prefix_work(
                 self.p,
                 turn.resume.prefix_tokens,
                 *self.missing(turn.session, turn.resume.prefix_tokens, now),
             )
+
             unstaged = cost.offload_cost(self.p, turn.resume, miss.total_s, prefix_transfer_s=miss.transfer_s)
+
             staged = self._staged_cost(turn.resume, work, turn.exposure_s(work))
+
             if staged.total_s >= min(turn.inline.total_s, unstaged.total_s):
                 return
 
@@ -354,6 +527,16 @@ class _Replay:
         self.schedule(done_tick, _Event.CACHE_UPDATE, turn.session, partial(self._finish_stage, turn))
 
     def _should_predict_stage(self, turn: _Turn, work: cost.PrefixWork, now: int) -> bool:
+        """Compute the should predict stage.
+
+        Args:
+            turn: Turn whose window is read.
+            work: Work passed to staging waste s.
+            now: Now passed to missing.
+
+        Returns:
+            The should predict stage.
+        """
         history = self.history.get(turn.window.provider)
         if history is None:
             return False
@@ -363,12 +546,18 @@ class _Replay:
             return False
 
         prefix_tokens = turn.resume.prefix_tokens
+
         max_append_tokens = cost.max_append_tokens(self.p, prefix_tokens)
+
         miss = cost.prefix_work(self.p, prefix_tokens, *self.missing(turn.session, prefix_tokens, now))
+
         waste_s = cost.staging_waste_s(work, *self.waste_weights)
         # Repeated appends have the same route costs but may expose different waits.
+
         gain_by_append_s: dict[int, float | None] = {}
+
         effect_s = 0.0
+
         for append_tokens, wait_s in samples:
             if wait_s <= turn.launch_elapsed_s or append_tokens > max_append_tokens:
                 continue
@@ -387,7 +576,16 @@ class _Replay:
         return effect_s > 0
 
     def _unexposed_gain_s(self, r: cost.Resume, miss: cost.PrefixWork, work: cost.PrefixWork) -> float | None:
-        """Return the gain before wait exposure, or ``None`` if staging would go unused."""
+        """Return the gain before wait exposure, or ``None`` if staging would go unused.
+
+        Args:
+            r: R passed to inline cost.
+            miss: Miss whose total s is read.
+            work: Work passed to staged cost.
+
+        Returns:
+            The difference, or nothing when it is absent.
+        """
         inline_s = cost.inline_cost(self.p, r).total_s
         ready_s = cost.offload_cost(self.p, r).total_s
         if ready_s > inline_s:
@@ -397,6 +595,11 @@ class _Replay:
         return min(inline_s, unstaged_s) - self._staged_cost(r, work).total_s
 
     def _finish_stage(self, turn: _Turn, _: int) -> None:
+        """Mark a warm-up reusable when its prefix is still cached.
+
+        Args:
+            turn: Turn whose stage is read.
+        """
         stage = turn.stage
         assert stage is not None
         if stage.joined or stage.survives(self.cache.get(turn.session)):
@@ -405,6 +608,12 @@ class _Replay:
             stage.generation = entry.generation
 
     def _return(self, turn: _Turn, now: int) -> None:
+        """Handle a tool return and choose the route for the resumed turn.
+
+        Args:
+            turn: Turn whose resume is read.
+            now: Now passed to missing.
+        """
         r = turn.resume
         handle_tokens, recompute_tokens = self.missing(turn.session, r.prefix_tokens, now)
         miss = cost.prefix_work(self.p, r.prefix_tokens, handle_tokens, recompute_tokens)
@@ -413,6 +622,15 @@ class _Replay:
         self._schedule_response(turn, offload, now + _event_ticks(chosen.resume_s))
 
     def _select_route(self, turn: _Turn, miss: cost.PrefixWork) -> tuple[cost.Cost, bool]:
+        """Select the route.
+
+        Args:
+            turn: Turn whose resume is read.
+            miss: Miss whose total s is read.
+
+        Returns:
+            The select route.
+        """
         r, stage, session = turn.resume, turn.stage, turn.session
         if stage is not None and turn.long and stage.survives(self.cache.get(session)):
             stage.joined = True
@@ -427,12 +645,23 @@ class _Replay:
             if miss.pulled_tokens:
                 self.handles.pop(session, None)
             self.cache.get(session, touch=True)
+
             return unstaged, True
         return turn.inline, False
 
     def _record_return(
         self, turn: _Turn, chosen: cost.Cost, offload: bool, handle_tokens: int, recompute_tokens: int, missing_s: float
     ) -> None:
+        """Append one completed turn to the replay rows.
+
+        Args:
+            turn: Turn whose stage is read.
+            chosen: Chosen whose resume s is read.
+            offload: Whether offload is enabled.
+            handle_tokens: Handle tokens as a number.
+            recompute_tokens: Recompute tokens as a number.
+            missing_s: Missing s as a number.
+        """
         stage = turn.stage
         used = stage is not None and stage.joined
         wasted_s = cost.staging_waste_s(stage.work, *self.waste_weights) if stage is not None and not used else 0.0
@@ -445,20 +674,23 @@ class _Replay:
         base = min(turn.inline.total_s, base_offload)
         gain_s, waste_s, effect_s = self._counterfactual(turn, chosen)
 
-        self.rows.append(
+        _fields = {
+            "provider": turn.window.provider,
+            "b": self.b,
+            "policy": self.policy,
+            "window": turn.session,
+            "turn": turn.index,
+            "append_tokens": r.append_tokens,
+            "prefix_tokens": r.prefix_tokens,
+            "wait_s": trace.wait_s,
+            "handle_tokens": handle_tokens,
+            "recompute_tokens": recompute_tokens,
+            "missing_s": missing_s,
+            "long": turn.long,
+        }
+
+        _fields.update(
             {
-                "provider": turn.window.provider,
-                "b": self.b,
-                "policy": self.policy,
-                "window": turn.session,
-                "turn": turn.index,
-                "append_tokens": r.append_tokens,
-                "prefix_tokens": r.prefix_tokens,
-                "wait_s": trace.wait_s,
-                "handle_tokens": handle_tokens,
-                "recompute_tokens": recompute_tokens,
-                "missing_s": missing_s,
-                "long": turn.long,
                 "predictor_target": _predictor_target(r.append_tokens, self.threshold_tokens),
                 "staged": stage is not None,
                 "staged_used": used,
@@ -468,6 +700,11 @@ class _Replay:
                 "cost_s": chosen.total_s + wasted_s,
                 "bound_s": base,
                 "misroute_s": (base_offload if offload else turn.inline.total_s) - base,
+            }
+        )
+
+        _fields.update(
+            {
                 "exposed_s": chosen.total_s - turn.ready.total_s if offload else 0.0,
                 "wasted_s": wasted_s,
                 "queue_s": self.p.queue_s if offload else 0.0,
@@ -477,12 +714,21 @@ class _Replay:
             }
         )
 
+        self.rows.append(_fields)
+
         if self.policy == "predictive":
             if turn.window.provider not in self.history:
                 self.history[turn.window.provider] = _History(self.threshold_tokens)
             self.history[turn.window.provider].observe(trace)
 
     def _schedule_response(self, turn: _Turn, offload: bool, response_tick: int) -> None:
+        """Schedule decode completion and the cache update for a response.
+
+        Args:
+            turn: Turn whose resume is read.
+            offload: When true, schedule.
+            response_tick: Response tick passed to schedule.
+        """
         r, trace, session = turn.resume, turn.trace, turn.session
         prompt_tokens = r.prefix_tokens + r.append_tokens
         end_tokens = prompt_tokens + trace.output_tokens
@@ -492,6 +738,7 @@ class _Replay:
         if offload:
 
             def cache_prompt(_: int) -> None:
+                """Store the prompt prefix when an offloaded response starts."""
                 self.cache.put(session, prompt_tokens)
 
             self.schedule(response_tick, _Event.CACHE_UPDATE, session, cache_prompt)
@@ -499,6 +746,15 @@ class _Replay:
         self.schedule(done_tick, _Event.TURN_START, session, partial(self._finish_turn, turn, offload, end_tokens))
 
     def _counterfactual(self, turn: _Turn, reactive: cost.Cost) -> tuple[float, float, float]:
+        """Compute the counterfactual.
+
+        Args:
+            turn: Turn whose launch work is read.
+            reactive: Reactive whose total s is read.
+
+        Returns:
+            The counterfactual.
+        """
         work = turn.launch_work
         if work is None:
             return 0.0, 0.0, 0.0
@@ -507,9 +763,18 @@ class _Replay:
             return 0.0, waste_s, -waste_s
         staged = self._staged_cost(turn.resume, work, turn.exposure_s(work))
         gain_s = reactive.total_s - staged.total_s
+
         return gain_s, waste_s, gain_s
 
     def _finish_turn(self, turn: _Turn, offload: bool, end_tokens: int, now: int) -> None:
+        """Finish the turn.
+
+        Args:
+            turn: Turn whose index is read.
+            offload: When true, override the following value.
+            end_tokens: End tokens passed to Handle.
+            now: Now passed to tool call.
+        """
         if turn.index + 1 == len(turn.window.resumes):
             self.handles.pop(turn.session, None)
             return
@@ -519,6 +784,14 @@ class _Replay:
 
 
 def _finite_seconds(value: float) -> bool:
+    """Compute the finite seconds.
+
+    Args:
+        value: Value as a number.
+
+    Returns:
+        False.
+    """
     if not isinstance(value, Real) or isinstance(value, bool):
         return False
     try:
@@ -528,19 +801,28 @@ def _finite_seconds(value: float) -> bool:
 
 
 def _validate_windows(p: cost.Parameters, windows: tuple[ReplayWindow, ...]) -> None:
+    """Reject invalid validate windows.
+
+    Args:
+        p: P passed to validate turn.
+        windows: Windows walked one window at a time.
+
+    Raises:
+        ValueError: Replay needs a nonempty tuple of windows.
+    """
     if not isinstance(windows, tuple) or not windows:
         raise ValueError("replay needs a nonempty tuple of windows")
 
     source_orders: set[int] = set()
+
     for window in windows:
-        if (
-            not isinstance(window, ReplayWindow)
-            or not isinstance(window.provider, str)
-            or not window.provider
-            or not _finite_seconds(window.start_s)
-            or not isinstance(window.resumes, tuple)
-            or not window.resumes
-        ):
+        _flag = not isinstance(window, ReplayWindow) or not isinstance(window.provider, str)
+
+        _flag = _flag or not window.provider or not _finite_seconds(window.start_s)
+
+        _flag = _flag or not isinstance(window.resumes, tuple) or not window.resumes
+
+        if _flag:
             raise ValueError("replay windows need a provider, a finite start and a nonempty tuple of resumes")
 
         if window.start_us is not None and (
@@ -561,7 +843,19 @@ def _validate_windows(p: cost.Parameters, windows: tuple[ReplayWindow, ...]) -> 
 
 
 def _validate_turn(p: cost.Parameters, turn: ToolResume, previous_end_tokens: int | None) -> int:
-    """Validate a tool resume and return the prefix length for the next turn."""
+    """Validate a tool resume and return the prefix length for the next turn.
+
+    Args:
+        p: P whose context limit tokens is read.
+        turn: Turn whose prefix tokens is read.
+        previous_end_tokens: Previous end tokens as a number.
+
+    Returns:
+        The end tokens.
+
+    Raises:
+        ValueError: Replay windows must contain tool resumes.
+    """
     if not isinstance(turn, ToolResume):
         raise ValueError("replay windows must contain tool resumes")
 
@@ -590,20 +884,32 @@ def _validate_turn(p: cost.Parameters, turn: ToolResume, previous_end_tokens: in
         raise ValueError("tool resumes need a nonempty tuple of tool names")
 
     offsets = turn.tool_emission_offsets_s
-    if not isinstance(offsets, tuple) or (
+
+    _flag_2 = not isinstance(offsets, tuple) or (
         offsets
         and (
             len(offsets) != len(turn.tools)
             or any(not cost.is_nonnegative_seconds(offset) or offset > turn.wait_s for offset in offsets)
             or min(offsets) != 0
         )
-    ):
+    )
+
+    if _flag_2:
         raise ValueError("tool emission offsets must match tool names and span from zero within the wait")
 
     return end_tokens
 
 
 def _reference_threshold(p: cost.Parameters, b: int) -> int | None:
+    """Compute the reference threshold.
+
+    Args:
+        p: P passed to exact thresholds.
+        b: B passed to exact thresholds.
+
+    Returns:
+        The reference threshold.
+    """
     return exact_thresholds(p, b, spec.X_EVAL_TOKENS, spec.X_EVAL_TOKENS, [0.0])[0]
 
 
@@ -678,6 +984,7 @@ def replay(
         raise ValueError("decode victim count must be an integer within the iteration token budget")
     if not isinstance(policy, str) or policy not in POLICIES:
         raise ValueError("unknown replay policy")
+
     if not cost.is_nonnegative_seconds(prediction_s):
         raise ValueError("prediction delay must be finite and nonnegative")
     if type(force_recompute) is not bool:
@@ -702,6 +1009,22 @@ def _run_replay(
     inline_handles: bool = False,
     waste: spec.WasteAssumptions = spec.SPEC_WASTE,
 ) -> pd.DataFrame:
+    """Run the replay.
+
+    Args:
+        p: P passed to Replay.
+        windows: Windows used by this function.
+        b: B passed to Replay.
+        policy: Policy passed to Replay.
+        prediction_s: Prediction s passed to Replay.
+        force_recompute: Force recompute passed to Replay.
+        threshold_tokens: Threshold tokens passed to Replay.
+        inline_handles: Inline handles passed to Replay.
+        waste: Waste passed to Replay.
+
+    Returns:
+        The run replay.
+    """
     engine = _Replay(p, b, policy, prediction_s, force_recompute, threshold_tokens, inline_handles, waste)
     ranked_windows = sorted(windows, key=lambda window: (window.source_order is None, window.source_order))
     starts = [
@@ -709,6 +1032,7 @@ def _run_replay(
         for window in ranked_windows
     ]
     origin = min(starts)
+
     for session, (window, start) in enumerate(zip(ranked_windows, starts, strict=True)):
         engine.schedule(start - origin, _Event.TURN_START, session, partial(engine.tool_call, window, session, 0))
     while engine.pending:
@@ -718,7 +1042,11 @@ def _run_replay(
 
 
 def main() -> None:
-    """Run the spec-only reference replay and write CSVs and figures."""
+    """Run the spec-only reference replay and write CSVs and figures.
+
+    Raises:
+        RuntimeError: Replay violated the cost bound or gap decomposition.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tracelab", type=Path, required=True, help="TraceLab v0.0.1 sanitized JSONL or JSONL.gz")
     parser.add_argument("--output-dir", type=Path, default=Path("runs/model"))
@@ -760,18 +1088,17 @@ def main() -> None:
         raise RuntimeError("replay violated the cost bound or gap decomposition")
 
     with paths.stage_outputs(args.output_dir) as staged:
-        gap_reports.write_reports(
-            staged,
-            frame,
-            p,
-            policies=POLICIES,
-            losses=LOSSES,
-            prediction_s=args.prediction_s,
-            force_recompute=force_recompute,
-            reference_thresholds=reference_thresholds,
-        )
+        _args = (staged, frame, p)
+
+        _fields_2 = {"policies": POLICIES, "losses": LOSSES, "prediction_s": args.prediction_s}
+
+        _fields_2.update({"force_recompute": force_recompute, "reference_thresholds": reference_thresholds})
+
+        gap_reports.write_reports(*_args, **_fields_2)
+
         staged_reports = gap_reports.report_paths(staged)
         staged_manifest = staged / manifest.name
+
         provenance.write_manifest(
             staged_manifest,
             trace=args.tracelab,
@@ -785,6 +1112,7 @@ def main() -> None:
             },
             reports=staged_reports,
         )
+
         args.output_dir.mkdir(parents=True, exist_ok=True)
         for source, destination in zip(staged_reports, outputs, strict=True):
             paths.publish_output(source, destination)

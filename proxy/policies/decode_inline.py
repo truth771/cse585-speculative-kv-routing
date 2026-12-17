@@ -12,5 +12,12 @@ class DecodeInline(Policy):
     name = "decode_inline"
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the forced prefill or a direct D route."""
+        """Return the forced prefill or a direct D route.
+
+        Args:
+            req: Req.
+
+        Returns:
+            Result of route.
+        """
         return initial_route(req) or RoutePlan("D", Reason.INLINE)

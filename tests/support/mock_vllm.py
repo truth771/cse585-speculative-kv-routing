@@ -115,15 +115,19 @@ class MockFabric:
     def gate_next_prefill(self, predicate: Callable[[dict[str, Any]], bool]) -> Generator[PrefillGate, None, None]:
         """Pause the next matching P request until released or the context exits."""
         gate = PrefillGate()
+
         fault = _PrefillFault(predicate, gate=gate)
+
         with self._lock:
             self._prefill_faults.append(fault)
+
         try:
             yield gate
         finally:
             with self._lock:
                 if fault in self._prefill_faults:
                     self._prefill_faults.remove(fault)
+
             gate.release.set()
 
     async def prefill_fault(self, body: dict[str, Any]) -> int | None:
@@ -214,6 +218,7 @@ class MockState:
     sources: dict[str, int] = field(
         default_factory=lambda: {"local_compute": 0, "local_cache_hit": 0, "external_kv_transfer": 0}
     )
+
     running: int = 0
 
     fabric: MockFabric | None = None
@@ -238,6 +243,7 @@ class MockState:
         # vLLM always computes at least the last prompt token.
         for i in range(max(0, len(prompt) - 1) // block):
             h = hashlib.blake2b(h + json.dumps(prompt[i * block : (i + 1) * block]).encode(), digest_size=16).digest()
+
             if h not in self.block_hashes:
                 break
             hits += 1
@@ -275,19 +281,28 @@ def create_app(state: MockState) -> FastAPI:
     async def metrics() -> Response:
         if state.fabric is not None:
             state.fabric.expire_handles()
+
         lines = [
             f'vllm:prefix_cache_queries_total{{engine="0",model_name="qwen"}} {state.prefix_queries}',
             f'vllm:prefix_cache_hits_total{{engine="0",model_name="qwen"}} {state.prefix_hits}',
             f'vllm:request_success_total{{engine="0",finished_reason="length"}} {len(state.requests)}',
             f'vllm:kv_cache_usage_perc{{engine="0"}} {min(1.0, len(state.held) / 100):.3f}',
-            f'vllm:num_requests_running{{engine="0"}} {state.running}',
-            'vllm:num_requests_waiting{engine="0"} 0',
-            'vllm:num_preemptions_total{engine="0"} 0',
-            f'vllm:nixl_bytes_transferred_sum{{engine="0"}} {state.sources["external_kv_transfer"] * MOCK_KV_BYTES}',
-            f'vllm:nixl_xfer_time_seconds_sum{{engine="0"}} {state.sources["external_kv_transfer"] * 1e-6}',
-            'vllm:nixl_num_failed_transfers_total{engine="0"} 0',
-            'vllm:nixl_num_kv_expired_reqs_total{engine="0"} 0',
         ]
+
+        lines.extend(
+            [
+                f'vllm:num_requests_running{{engine="0"}} {state.running}',
+                'vllm:num_requests_waiting{engine="0"} 0',
+                'vllm:num_preemptions_total{engine="0"} 0',
+                f'vllm:nixl_bytes_transferred_sum{{engine="0"}} {state.sources["external_kv_transfer"] * MOCK_KV_BYTES}',
+                f'vllm:nixl_xfer_time_seconds_sum{{engine="0"}} {state.sources["external_kv_transfer"] * 1e-6}',
+            ]
+        )
+
+        lines.extend(
+            ['vllm:nixl_num_failed_transfers_total{engine="0"} 0', 'vllm:nixl_num_kv_expired_reqs_total{engine="0"} 0']
+        )
+
         lines += [
             f'vllm:prompt_tokens_by_source_total{{engine="0",source="{source}"}} {count}'
             for source, count in state.sources.items()
@@ -312,6 +327,7 @@ def create_app(state: MockState) -> FastAPI:
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 16)
         kv_in = body.get("kv_transfer_params")
         req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+
         rec: dict[str, Any] = {
             "t": time.time(),
             "request_id": req_id,
@@ -329,6 +345,7 @@ def create_app(state: MockState) -> FastAPI:
             "pulled_tokens": 0,
             "pull_skipped": False,
         }
+
         state.requests.append(rec)
 
         fabric = state.fabric
@@ -344,16 +361,23 @@ def create_app(state: MockState) -> FastAPI:
         state.prefix_hits += cached
 
         block = state.block_size
+
         kv_out: dict[str, Any] | None = None
+
         remote_decode = state.role == "producer" and kv_in and kv_in.get("do_remote_decode")
+
         omit_export = bool(state.omit_kv_export and state.omit_kv_export(body))
+
         if remote_decode:
             if kv_in.get("remote_block_ids"):
                 if fabric is not None and not fabric.consume_handle(kv_in.get("remote_request_id")):
                     return JSONResponse({"error": "unknown, expired or consumed decode handle"}, status_code=500)
+
                 remote = min(int(kv_in.get("remote_num_tokens") or 0), len(prompt)) - cached
+
                 if remote > 0 and remote >= state.recompute_threshold:
                     rec["pulled_from"] = kv_in.get("remote_engine_id")
+
                     rec["pulled_tokens"] = remote
                 else:
                     rec["pull_skipped"] = True
@@ -361,6 +385,7 @@ def create_app(state: MockState) -> FastAPI:
         if remote_decode and not omit_export:
             n_blocks = (len(prompt) + block - 1) // block
             state.held[req_id] = n_blocks
+
             kv_out = {
                 "do_remote_prefill": True,
                 "do_remote_decode": False,
@@ -372,6 +397,7 @@ def create_app(state: MockState) -> FastAPI:
                 "remote_num_tokens": len(prompt),
                 "tp_size": 1,
             }
+
             rec["kv_out"] = kv_out
 
         if state.role == "consumer" and kv_in and kv_in.get("do_remote_prefill"):
@@ -401,6 +427,7 @@ def create_app(state: MockState) -> FastAPI:
 
             # NIXL classifies the request as P if this input flag is set.
             as_prefill = bool(kv_in and kv_in.get("do_remote_decode"))
+
             lease = {
                 "do_remote_prefill": as_prefill,
                 "do_remote_decode": not as_prefill,
@@ -412,6 +439,7 @@ def create_app(state: MockState) -> FastAPI:
                 "remote_blocks_expiry_time": expiry,
                 "tp_size": 1,
             }
+
             if state.report_decode_coverage:
                 lease["remote_num_tokens"] = len(prompt) + len(out) - 1
             rec["kv_out"] = lease
@@ -429,6 +457,7 @@ def create_app(state: MockState) -> FastAPI:
             state.insert(prompt + out[:-1], namespace)
             if exports:
                 kv_out = publish_decode_handle()
+
             return JSONResponse(
                 {
                     "id": rid,
@@ -456,11 +485,13 @@ def create_app(state: MockState) -> FastAPI:
                 if state.token_delay_s:
                     await asyncio.sleep(state.token_delay_s)
                 last = i == len(out) - 1
+
                 choice: dict[str, Any] = {
                     "index": 0,
                     "text": "x",
                     "finish_reason": "length" if last else None,
                 }
+
                 if echo_prompt:
                     choice["token_ids"] = [tid]
                     if i == 0:
@@ -473,10 +504,13 @@ def create_app(state: MockState) -> FastAPI:
                     "model": body.get("model"),
                     "choices": [choice],
                 }
+
                 if last and exports:
                     chunk["kv_transfer_params"] = publish_decode_handle()
+
                 if last:
                     state.insert(prompt + out[:-1], namespace)
+
                 yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
 
             if include_usage:
@@ -497,6 +531,7 @@ def main() -> None:
     p.add_argument("--role", choices=["producer", "consumer", "plain"], default="plain")
     p.add_argument("--name", default="mock")
     p.add_argument("--token-delay", type=float, default=0.002)
+
     p.add_argument("--no-decode-handles", action="store_true")
 
     args = p.parse_args()

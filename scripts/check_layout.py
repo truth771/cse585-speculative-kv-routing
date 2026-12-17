@@ -12,7 +12,15 @@ MAX_TEXT_BLOCK_LINES = 30
 
 
 def python_layout(source: str, tree: ast.Module) -> Iterator[Finding]:
-    """Flag adjacent Python statements that may benefit from a blank line."""
+    """Flag adjacent Python statements that may benefit from a blank line.
+
+    Args:
+        source: Python source whose blank lines separate statement runs.
+        tree: Parsed module used to walk each statement body.
+
+    Yields:
+        LAY001 findings for runs longer than the adjacent-statement limit.
+    """
     lines = source.splitlines()
     for node in ast.walk(tree):
         for _, body in ast.iter_fields(node):
@@ -39,7 +47,15 @@ def python_layout(source: str, tree: ast.Module) -> Iterator[Finding]:
 
 
 def python_test_placement(tree: ast.Module, name: str) -> Iterator[Finding]:
-    """Locate module-level test functions declared outside the test directory."""
+    """Locate module-level test functions declared outside the test directory.
+
+    Args:
+        tree: Parsed module whose top-level functions are scanned.
+        name: Repo-relative path used to skip files already under tests/.
+
+    Yields:
+        LAY003 findings for module-level functions whose names start with test_.
+    """
     if name.startswith("tests/"):
         return
     for node in tree.body:
@@ -48,6 +64,14 @@ def python_test_placement(tree: ast.Module, name: str) -> Iterator[Finding]:
 
 
 def _statement_block(run: list[ast.stmt]) -> Iterator[Finding]:
+    """Report one run of adjacent statements when it exceeds the limit.
+
+    Args:
+        run: Consecutive statements with no blank line between them.
+
+    Yields:
+        A LAY001 finding at the first statement when the run is too long.
+    """
     if len(run) > MAX_ADJACENT_STATEMENTS:
         yield (
             run[0].lineno,
@@ -57,11 +81,20 @@ def _statement_block(run: list[ast.stmt]) -> Iterator[Finding]:
 
 
 def text_layout(source: str) -> Iterator[Finding]:
-    """Flag long uninterrupted runs in configuration and shell text."""
+    """Flag long uninterrupted runs in configuration and shell text.
+
+    Args:
+        source: Configuration or shell text split into lines.
+
+    Yields:
+        LAY002 findings for nonempty runs longer than the text-block limit.
+    """
     for nonempty, group in groupby(enumerate(source.splitlines(), 1), key=lambda row: bool(row[1].strip())):
         if not nonempty:
             continue
+
         lines = list(group)
+
         if len(lines) > MAX_TEXT_BLOCK_LINES:
             yield (
                 lines[0][0],
@@ -71,7 +104,15 @@ def text_layout(source: str) -> Iterator[Finding]:
 
 
 def whitespace(source: str, *, markdown: bool) -> Iterator[Finding]:
-    """Check for stray trailing whitespace and a terminal newline."""
+    """Check for stray trailing whitespace and a terminal newline.
+
+    Args:
+        source: File text to scan line by line.
+        markdown: When true, allow the two trailing spaces Markdown uses for a break.
+
+    Yields:
+        FMT001 for trailing whitespace and FMT002 when the file omits a final newline.
+    """
     for number, line in enumerate(source.splitlines(), 1):
         clean = line.rstrip(" \t")
         if clean != line and (not markdown or not clean or line != clean + "  "):

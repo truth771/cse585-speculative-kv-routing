@@ -69,6 +69,7 @@ def test_preload_scales_waits_preserving_online_sample_counts(tmp_path: Path) ->
     )
 
     predictor = Predictor(min_history=0)
+
     assert predictor.preload(path, latency_scale=0.5) == {
         "history_file": str(path),
         "benchmark": "browsecomp-plus",
@@ -99,6 +100,7 @@ def test_preload_rejects_invalid_rows_without_partial_mutation(
 ) -> None:
     path = tmp_path / "bad.jsonl"
     turn = {"session_id": "train", "turn_idx": 0, "wait_s": 1, "append_tokens": 10, "categories": ["cat"]}
+
     write_jsonl(
         path,
         [

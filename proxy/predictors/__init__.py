@@ -21,10 +21,15 @@ PREDICTORS: dict[str, type[ProxyPredictor]] = {
     "classic_knn_tfidf": KnnTfidfPredictor,
     "classic_gbdt": GbdtResidualPredictor,
     "nn_feature_mlp": FeatureMlpPredictor,
-    "hybrid_arg_session_linear": ArgSessionLinearPredictor,
-    "hybrid_gbdt_with_text_oof": GbdtTextStackPredictor,
-    "hybrid_online_hedge_ensemble": OnlineHedgeEnsemblePredictor,
 }
+
+PREDICTORS.update(
+    {
+        "hybrid_arg_session_linear": ArgSessionLinearPredictor,
+        "hybrid_gbdt_with_text_oof": GbdtTextStackPredictor,
+        "hybrid_online_hedge_ensemble": OnlineHedgeEnsemblePredictor,
+    }
+)
 
 __all__ = [
     "ArgSessionLinearPredictor",

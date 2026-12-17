@@ -20,6 +20,7 @@ P_EXPORT = {
     "remote_block_ids": [[0, 1], []],
     "remote_port": 5600,
 }
+
 D_EXPORT = {**P_EXPORT, "do_remote_prefill": False, "do_remote_decode": True, "remote_engine_id": "D"}
 
 
@@ -41,6 +42,7 @@ def test_prefill_reports_malformed_reply_as_worker_failure(body: object) -> None
                 await executor.prefill({"prompt": [1]}, None, "test")
             assert failure.value.phase.error
             assert failure.value.phase.status == 200
+
             assert executor.p_inflight == 0
         finally:
             await executor.aclose()
@@ -76,6 +78,7 @@ def test_prefill_rejects_malformed_exports_even_when_absence_is_allowed(field: s
                 await executor.prefill({"prompt": [1]}, None, "completion")
             assert failure.value.phase.kv_out is None
             assert failure.value.phase.t_done is not None
+
             assert executor.p_inflight == 0
         finally:
             await executor.aclose()
@@ -93,6 +96,7 @@ def test_prefill_preserves_block_layout_without_coverage(blocks: list[int] | lis
             response, phase = await executor.prefill({"prompt": [1]}, None, "completion", require_export=True)
             assert response == body
             assert phase.kv_out is not None
+
             assert phase.kv_out["remote_num_tokens"] is None
         finally:
             await executor.aclose()

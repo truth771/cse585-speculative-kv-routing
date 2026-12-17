@@ -64,25 +64,41 @@ class Warmup:
 
     @property
     def progress(self) -> StageState:
-        """Return the routing view of worker progress, independent of disposition."""
+        """Return the routing view of worker progress, independent of disposition.
+
+        Returns:
+            Result of progress.
+        """
         match self.fields.status:
             case None:
                 return StageState.INFLIGHT
+
             case "ready":
                 return StageState.READY
+
             case "failed":
                 return StageState.FAILED
+
             case _:
                 return StageState.SKIPPED
 
 
 class StagingManager:
-    """Admit tool-time warm-ups and drain sent requests on shutdown."""
+    """Admit tool-time warm-ups and drain sent requests on shutdown.
+
+    Bind worker execution and the admission limits for this process.
+
+    Args:
+        executor: Worker HTTP client.
+        log: Decision log.
+        config: Deployment configuration.
+        ttl_s: Lifetime in seconds.
+        recompute_threshold_tokens: Recompute threshold tokens.
+    """
 
     def __init__(
         self, executor: Executor, log: DecisionLog, config: StagingConfig, ttl_s: float, recompute_threshold_tokens: int
     ) -> None:
-        """Bind worker execution and the admission limits for this process."""
         self.executor = executor
         self.log = log
         self.config = config
@@ -93,7 +109,14 @@ class StagingManager:
         self._reserved = 0
 
     def mode(self, m_h: int) -> str:
-        """Select pull only when enabled and enough missing tokens are covered."""
+        """Select pull only when enabled and enough missing tokens are covered.
+
+        Args:
+            m_h: M h.
+
+        Returns:
+            Result of mode.
+        """
         return effective_stage_mode(self.config.mode, m_h, self.recompute_threshold_tokens)
 
     def admission_reason(self, m_h: int, m_r: int) -> Reason | None:
@@ -101,6 +124,13 @@ class StagingManager:
 
         In-flight P requests and pending reservations both count against the
         cap. A normal prefill can still start, so dispatch checks capacity again.
+
+        Args:
+            m_h: M h.
+            m_r: M r.
+
+        Returns:
+            Result of admission reason.
         """
         if self.executor.p_inflight + self._reserved >= self.config.p_inflight_cap:
             return Reason.P_INFLIGHT_CAP
@@ -109,7 +139,13 @@ class StagingManager:
         return None
 
     def skip(self, session: SessionState, turn: Turn, mode: str | None = None) -> None:
-        """Close a skipped record without starting any worker operation."""
+        """Close a skipped record without starting any worker operation.
+
+        Args:
+            session: Session for this request, if one exists.
+            turn: Turn being updated, if any.
+            mode: Warm-up mode.
+        """
         warmup = self._record(session, turn, mode or self.config.mode)
         warmup.fields.status = "skipped"
         self.close(warmup, StageState.SKIPPED)
@@ -120,6 +156,15 @@ class StagingManager:
         The caller must pass the current turn immediately after admission,
         without yielding to another request between the check and reservation.
         The task takes any D handle only when it is ready to send.
+
+        Args:
+            session: Session for this request, if one exists.
+            turn: Turn being updated, if any.
+            mode: Warm-up mode.
+            unstaged_miss: Unstaged miss.
+
+        Returns:
+            Result of start.
         """
         warmup = self._record(session, turn, mode)
         prefix = session.prefix.copy()
@@ -141,12 +186,33 @@ class StagingManager:
         return warmup
 
     def _record(self, session: SessionState, turn: Turn, mode: str) -> Warmup:
+        """Record.
+
+        Args:
+            session: Session for this request, if one exists.
+            turn: Turn being updated, if any.
+            mode: Warm-up mode.
+
+        Returns:
+            Result of record.
+        """
         request_id = f"stage-{uuid4().hex}"
         warmup = Warmup(session.session_id, StagingLog(request_id, turn.idx, mode, now()))
         turn.staging = warmup
         return warmup
 
     async def _run(self, session: SessionState, warmup: Warmup, payload: dict[str, Any], cache_epoch: int) -> None:
+        """Run.
+
+        Args:
+            session: Session for this request, if one exists.
+            warmup: Previous turn's warm-up, if any.
+            payload: Decoded event payload.
+            cache_epoch: Cache epoch.
+
+        Raises:
+            asyncio.CancelledError: If the operation fails.
+        """
         self._reserved -= 1
         fields = warmup.fields
 
@@ -181,6 +247,7 @@ class StagingManager:
             fields.status = "failed"
         except asyncio.CancelledError:
             fields.status = "cancelled"
+
             raise
         else:
             fields.http_status = phase.status
@@ -197,7 +264,11 @@ class StagingManager:
             self._write_closed(warmup)
 
     def preempt_active(self) -> int:
-        """Cancel all in-flight warm-ups on P so an incoming real request is not blocked."""
+        """Cancel all in-flight warm-ups on P so an incoming real request is not blocked.
+
+        Returns:
+            Result of preempt active.
+        """
         count = 0
         for warmup in list(self._active.values()):
             if warmup.task is not None and not warmup.task.done():
@@ -211,6 +282,10 @@ class StagingManager:
         """Wait until the worker finishes or the warm-up closes, for at most ``limit_s`` seconds.
 
         Cancelling the caller or reaching the limit only stops the wait, not the worker operation.
+
+        Args:
+            warmup: Previous turn's warm-up, if any.
+            limit_s: Limit s.
 
         Returns:
             The elapsed wait in seconds, and whether the warm-up settled within it.
@@ -232,7 +307,13 @@ class StagingManager:
         return (monotonic() - start if start is not None else 0.0), True
 
     def close(self, warmup: Warmup, disposition: StageState, *, cancel: bool = False) -> None:
-        """Close a warm-up, optionally cancelling its in-flight worker I/O."""
+        """Close a warm-up, optionally cancelling its in-flight worker I/O.
+
+        Args:
+            warmup: Previous turn's warm-up, if any.
+            disposition: Disposition.
+            cancel: Cancel.
+        """
         if warmup.fields.final_state is not None:
             return
 
@@ -245,6 +326,11 @@ class StagingManager:
         self._write_closed(warmup)
 
     def _write_closed(self, warmup: Warmup) -> None:
+        """Write closed.
+
+        Args:
+            warmup: Previous turn's warm-up, if any.
+        """
         fields = warmup.fields
         if warmup.logged or fields.final_state is None or (fields.t_send is not None and fields.t_done is None):
             return
@@ -261,7 +347,11 @@ class StagingManager:
         self.log.write(fields, warmup.session_id)
 
     async def aclose(self) -> None:
-        """Drain all warm-ups before the worker clients close."""
+        """Drain all warm-ups before the worker clients close.
+
+        Raises:
+            result: If the operation fails.
+        """
         if self._tasks:
             results = await asyncio.gather(*self._tasks, return_exceptions=True)
             for result in results:

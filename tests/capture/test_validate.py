@@ -49,6 +49,7 @@ def converter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, validator: Module
     converter.eot_ids = {99}
     converter.think_tokens = 4
     converter.malformed_wrapper_tokens = 9
+
     converter.manifest = {
         "run_id": tmp_path.name,
         "host_label": HOST,
@@ -91,6 +92,7 @@ def _record_attempt(
         "run_id": ledger.root.name,
     }
     events = [{"event": "attempt_start", **start}, {"event": "sandbox", "inspect": {}, "image_env": []}]
+
     messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
 
     request = {
@@ -101,8 +103,10 @@ def _record_attempt(
     prompt_tokens = 1
     for idx, length in enumerate(output_lengths):
         t = 10 * idx
+
         generation_tokens = final_generation_tokens if idx == len(output_lengths) - 1 else 1
-        request = request | {
+
+        _fields = {
             "event": "model_request",
             "call_index": idx,
             "request_attempt": 1,
@@ -116,14 +120,21 @@ def _record_attempt(
             "token_ids": [1] * generation_tokens + [99],
             "prompt_token_ids": [1] * prompt_tokens,
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": generation_tokens + 1},
-            "messages_sha256": message_hash([{k: v for k, v in msg.items() if k != "extra"} for msg in messages]),
         }
+
+        _fields.update(
+            {"messages_sha256": message_hash([{k: v for k, v in msg.items() if k != "extra"} for msg in messages])}
+        )
+
+        request = request | _fields
+
         events.append(request)
         messages.append({"role": "assistant", "content": "ls", "extra": {"actions": [{"command": "ls -l"}]}})
 
         output = "word " * (length - 2)
         extra = {"raw_output": output, "returncode": 0, "exception_info": None}
         content = f"<output>\n{output}</output>"
+
         events.extend(
             [
                 {
@@ -139,12 +150,14 @@ def _record_attempt(
                 {"event": "observation", "kind": "tool", "content": content, "t_ready": t + 5, "call_index": idx},
             ]
         )
+
         messages.append({"role": "user", "content": content, "extra": extra})
         prompt_tokens = length + 5
 
     exit_status = "LimitsExceeded"
     if termination == "context_exhausted":
         exit_status = "ContextWindowExceededError"
+
         events.append(
             request
             | {
@@ -192,6 +205,7 @@ def test_accepted_file_and_coverage_share_the_same_plans(
         _record_attempt(ledger, converter, "accepted", last_output_tokens=36844)
         _record_attempt(ledger, converter, "overflow", last_output_tokens=37842)
         _record_attempt(ledger, converter, "context", last_output_tokens=37842, termination="context_exhausted")
+
         _record_attempt(ledger, converter, "dropped", final_generation_tokens=40960)
         conversion = converter.run(candidate)
         acceptance, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, conversion.invalid)
@@ -220,6 +234,7 @@ def test_accepted_file_and_coverage_share_the_same_plans(
             "planned_tokens": 4110,
         },
     ]
+
     assert {plan.session_id: plan.truncated for plan in plans} == {ids["accepted"]: False, ids["context"]: True}
 
     coverage = coverage_report(tmp_path, BENCHMARK, plans)
@@ -270,18 +285,26 @@ def test_invalid_snapshot_clears_previous_accepted_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     candidate = _candidate_path(tmp_path)
+
     accepted = _accepted_path(tmp_path)
+
     with Ledger(tmp_path) as ledger:
         _record_attempt(ledger, converter, "task")
+
         converter.run(candidate)
+
         validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
+
         assert accepted.stat().st_size
+
         if failure == "empty":
             candidate.write_text("")
+
         elif failure == "malformed":
             candidate.write_text("{\n")
         else:
             monkeypatch.setattr(converter.tok.hf, "chat_template", "locally changed template")
+
         report, plans = validator.validate(tmp_path, BENCHMARK, ledger, {}, converter, {})
 
     assert not plans and accepted.read_bytes() == b""
@@ -333,6 +356,7 @@ def test_candidate_must_match_raw_events(
         good, session = load_sessions(candidate)
         if field == "wait_s":
             session.turns[0].wait_s = 1
+
         elif field == "observations":
             session.turns[0].observations[0].args_raw = "other command"
         elif field == "meta":
@@ -353,12 +377,14 @@ def test_timing_and_terminal_evidence_across_retries(
     with Ledger(tmp_path) as ledger:
         path = _record_attempt(ledger, converter, "task", termination="context_exhausted")
     raw = RawAttempt.read(path)
+
     retry = raw.requests[1] | {
         "error": "RuntimeError: vLLM stream error",
         "t_send": 6,
         "t_first_token": 7,
         "t_done": 8,
     }
+
     raw.requests[1]["request_attempt"] = 2
     raw.requests.insert(1, retry)
     validator._requests(raw, converter.manifest)
@@ -371,6 +397,7 @@ def test_timing_and_terminal_evidence_across_retries(
     retry["call_index"] = 2
     with pytest.raises(ValueError, match="transport retries are out of order"):
         validator._requests(raw, converter.manifest)
+
     retry["call_index"] = 1
 
     raw.requests[-1]["http_status"] = 500

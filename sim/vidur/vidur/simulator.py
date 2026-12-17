@@ -14,15 +14,24 @@ from vidur.scheduler.global_scheduler import BaseGlobalScheduler
 class Simulator:
     """Process events in time order until none remain or the time limit passes.
 
+    Create an empty event queue at time zero.
+
     Attributes:
         cluster: Workers and links.
         controller: Receiver of engine milestones.
         time_limit: Last simulated time to process; later events are dropped.
         time: Time of the event being processed, or of the time limit once reached.
+
+    Args:
+        cluster: Cluster used by this function.
+        controller: Controller used by this function.
+        time_limit: Time limit as a number.
+
+    Raises:
+        ValueError: Time_limit must be positive.
     """
 
     def __init__(self, cluster: Cluster, controller: BaseGlobalScheduler, time_limit: float = math.inf) -> None:
-        """Create an empty event queue at time zero."""
         if not time_limit > 0:
             raise ValueError("time_limit must be positive")
         self.cluster = cluster
@@ -32,7 +41,14 @@ class Simulator:
         self._queue: list[tuple[tuple[float, int, int], BaseEvent]] = []
 
     def add_events(self, events: Iterable[BaseEvent]) -> None:
-        """Queue events; none may precede the current time."""
+        """Queue events; none may precede the current time.
+
+        Args:
+            events: Events walked one event at a time.
+
+        Raises:
+            ValueError: At precedes the clock at.
+        """
         for event in events:
             if event.time < self.time:
                 raise ValueError(f"{type(event).__name__} at {event.time} precedes the clock at {self.time}")

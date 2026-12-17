@@ -55,22 +55,55 @@ __all__ = [
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
+    """Compute the valid wait.
+
+    Args:
+        wait_s: Wait s as a number.
+
+    Returns:
+        The valid wait, or nothing when it is absent.
+    """
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
 
 
 def _hash_feature(token: str, dim: int) -> int:
+    """Hash the feature.
+
+    Args:
+        token: Token whose encode is read.
+        dim: Dim as a number.
+
+    Returns:
+        The hash feature.
+    """
     return zlib.crc32(token.encode("utf-8")) % dim
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
+    """Compute the softmax.
+
+    Args:
+        logits: Numeric logits.
+
+    Returns:
+        The scaled value.
+    """
     shifted = logits - np.max(logits)
     exps = np.exp(shifted)
     return exps / np.sum(exps)
 
 
 def _tail_probs_at_refs(bin_probs: np.ndarray) -> tuple[float, float, float]:
+    """Compute the tail probs at refs.
+
+    Args:
+        bin_probs: Bin probs whose tolist is read.
+
+    Returns:
+        Zero, zero, and zero.
+    """
     vals = bin_probs.tolist()
     total = float(sum(vals))
     if total <= 0.0 or not math.isfinite(total):
@@ -81,6 +114,7 @@ def _tail_probs_at_refs(bin_probs: np.ndarray) -> tuple[float, float, float]:
     p512 = float(sum(vals[5:])) * inv_total
     p1024 = float(sum(vals[7:])) * inv_total
     p2048 = float(sum(vals[9:])) * inv_total
+
     return (
         min(1.0, max(0.0, p512)),
         min(1.0, max(0.0, p1024)),
@@ -96,6 +130,12 @@ class _WaitTracker:
         self.cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def record(self, turn: TurnFeatures, wait_s: float | None) -> None:
+        """Record.
+
+        Args:
+            turn: Turn whose categories is read.
+            wait_s: Wait s passed to valid wait.
+        """
         valid = _valid_wait(wait_s)
         if valid is None:
             return
@@ -106,6 +146,14 @@ class _WaitTracker:
             self.cat_waits[cats[0]].append(valid)
 
     def waits_for(self, turn: TurnFeatures) -> tuple[float, ...]:
+        """Compute the waits for.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The waits for.
+        """
         cats = [c for c in turn.categories if c is not None]
         if cats:
             c_waits = self.cat_waits.get(cats[0])
@@ -115,7 +163,13 @@ class _WaitTracker:
 
 
 class _HashedAdaGradSoftmax:
-    """Shared AdaGrad 12-bin softmax linear classifier over hashed tokens."""
+    """Shared AdaGrad 12-bin softmax linear classifier over hashed tokens.
+
+    Args:
+        dim: Dim as a number.
+        lr: Lr as a number.
+        l2: L2 as a number.
+    """
 
     def __init__(self, dim: int = 4096, lr: float = 0.2, l2: float = 1e-4) -> None:
         self.dim = dim
@@ -129,14 +183,26 @@ class _HashedAdaGradSoftmax:
         self.n_seen = 0
 
     def predict_probs(self, indices: list[int]) -> np.ndarray:
-        """Compute the 12-bin softmax probability vector for hashed indices."""
+        """Compute the 12-bin softmax probability vector for hashed indices.
+
+        Args:
+            indices: Indices used by this function.
+
+        Returns:
+            The softmax.
+        """
         logits = self.bias.copy()
         if indices:
             logits += self.weights[indices].sum(axis=0)
         return _softmax(logits)
 
     def step_indices(self, indices: list[int], target_bin: int) -> None:
-        """Apply one AdaGrad cross-entropy update step."""
+        """Apply one AdaGrad cross-entropy update step.
+
+        Args:
+            indices: Indices passed to predict probs.
+            target_bin: Target bin as a number.
+        """
         grad = self.predict_probs(indices)
         grad[target_bin] -= 1.0
 
@@ -154,7 +220,14 @@ class _HashedAdaGradSoftmax:
 
 
 def _extract_arg_and_asst_tokens(turn: TurnFeatures) -> list[str]:
-    """Extract hashed string tokens from tool arguments and assistant text."""
+    """Extract hashed string tokens from tool arguments and assistant text.
+
+    Args:
+        turn: Turn whose categories is read.
+
+    Returns:
+        The tokens.
+    """
     tokens: list[str] = []
     for cat in turn.categories:
         if cat is not None:
@@ -166,12 +239,16 @@ def _extract_arg_and_asst_tokens(turn: TurnFeatures) -> list[str]:
     tokens.append(f"arg:cap:{classify_output_cap(turn)}")
 
     raw_lower = extract_primary_raw_text(turn)[:300].lower()
+
     for tok in _TOKEN_RE.findall(raw_lower):
         tokens.append(f"arg:tok:{tok}")
+
         if tok.startswith("-"):
             tokens.append(f"arg:flag:{tok}")
+
         if "." in tok and len(tok) < 32:
             ext = tok.rsplit(".", 1)[-1]
+
             if ext.isalnum():
                 tokens.append(f"arg:ext:{ext}")
 
@@ -203,7 +280,16 @@ class _SessionLinearState:
 
 
 class ArgSessionLinearPredictor(BasePredictor):
-    """Unified AdaGrad 12-bin softmax over arguments, assistant text, and session state."""
+    """Unified AdaGrad 12-bin softmax over arguments, assistant text, and session state.
+
+    Initialize unified hashed linear and bounded session state parameters.
+
+    Args:
+        dim: Hash table width for feature indices.
+        lr: AdaGrad learning rate.
+        l2: L2 weight decay applied to active rows.
+        max_sessions: Maximum number of active sessions tracked in LRU order.
+    """
 
     name = "hybrid_arg_session_linear"
     family = "hybrid"
@@ -211,14 +297,6 @@ class ArgSessionLinearPredictor(BasePredictor):
     supports_assistant_text = True
 
     def __init__(self, dim: int = 4096, lr: float = 0.18, l2: float = 1e-4, max_sessions: int = 2048) -> None:
-        """Initialize unified hashed linear and bounded session state parameters.
-
-        Args:
-            dim: Hash table width for feature indices.
-            lr: AdaGrad learning rate.
-            l2: L2 weight decay applied to active rows.
-            max_sessions: Maximum number of active sessions tracked in LRU order.
-        """
         self.dim = dim
         self.lr = lr
         self.l2 = l2
@@ -229,6 +307,14 @@ class ArgSessionLinearPredictor(BasePredictor):
         self._waits = _WaitTracker()
 
     def _indices(self, turn: TurnFeatures) -> list[int]:
+        """Compute the indices.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The indices.
+        """
         tokens = _extract_arg_and_asst_tokens(turn)
         cats = [c for c in turn.categories if c is not None]
         primary_cat = cats[0] if cats else None
@@ -252,17 +338,26 @@ class ArgSessionLinearPredictor(BasePredictor):
 
         if primary_cat is not None:
             cat_prev = state.cat_last_bin.get(primary_cat)
+
             if cat_prev is not None:
                 tokens.append(f"sess:cat_prev:{cat_prev}")
+
                 tokens.append(f"sess:cat_pair:{primary_cat}:{cat_prev}")
             else:
                 tokens.append("sess:cat_prev:none")
+
             if state.last_cat is not None:
                 tokens.append(f"sess:cat_trans:{state.last_cat}->{primary_cat}:{state.last_bin}")
 
         return [_hash_feature(tok, self.dim) for tok in tokens]
 
     def _advance_session(self, turn: TurnFeatures, target_bin: int) -> None:
+        """Compute the advance session.
+
+        Args:
+            turn: Turn whose categories is read.
+            target_bin: Target bin as a number.
+        """
         if self.max_sessions <= 0:
             return
         cats = [c for c in turn.categories if c is not None]
@@ -298,6 +393,7 @@ class ArgSessionLinearPredictor(BasePredictor):
             target_bin = bin_index(labeled.append_tokens)
             indices = self._indices(labeled.features)
             samples.append((indices, target_bin))
+
             self._advance_session(labeled.features, target_bin)
 
         if not samples:
@@ -357,7 +453,18 @@ class _SessionBayesState:
 
 
 class LinearSessionBayesPredictor(BasePredictor):
-    """Consistency-gated Bayesian posterior over linear arg prior and session counts."""
+    """Consistency-gated Bayesian posterior over linear arg prior and session counts.
+
+    Initialize hashed linear prior and session-consistency Bayes state.
+
+    Args:
+        dim: Hash width for the ``HashedLinearArgPredictor`` prior.
+        lr: AdaGrad learning rate for the linear prior.
+        l2: L2 regularization for the linear prior.
+        decay: Recency decay per step within a session.
+        same_cat_boost: Weight multiplier for same-category predecessor turns.
+        max_sessions: Maximum number of active sessions tracked in LRU order.
+    """
 
     name = "hybrid_linear_plus_session_bayes"
     family = "hybrid"
@@ -372,16 +479,6 @@ class LinearSessionBayesPredictor(BasePredictor):
         same_cat_boost: float = 2.0,
         max_sessions: int = 2048,
     ) -> None:
-        """Initialize hashed linear prior and session-consistency Bayes state.
-
-        Args:
-            dim: Hash width for the ``HashedLinearArgPredictor`` prior.
-            lr: AdaGrad learning rate for the linear prior.
-            l2: L2 regularization for the linear prior.
-            decay: Recency decay per step within a session.
-            same_cat_boost: Weight multiplier for same-category predecessor turns.
-            max_sessions: Maximum number of active sessions tracked in LRU order.
-        """
         self._linear = HashedLinearArgPredictor(dim=dim, lr=lr, l2=l2)
         self.decay = decay
         self.same_cat_boost = same_cat_boost
@@ -393,6 +490,15 @@ class LinearSessionBayesPredictor(BasePredictor):
         self._waits = _WaitTracker()
 
     def _session_distribution(self, turn: TurnFeatures, state: _SessionBayesState) -> tuple[np.ndarray, float]:
+        """Compute the session distribution.
+
+        Args:
+            turn: Turn whose categories is read.
+            state: State whose history is read.
+
+        Returns:
+            The scaled value and the den.
+        """
         current_cats = {c for c in turn.categories if c is not None}
         counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
         den = 0.0
@@ -470,6 +576,7 @@ class LinearSessionBayesPredictor(BasePredictor):
             if state.history:
                 _, prev_bin = state.history[-1]
                 # Index 7 corresponds to 1024 tokens in LENGTH_BINS.
+
                 agree = 1.0 if (target_bin >= 7) == (prev_bin >= 7) else 0.0
                 self._repeat_agree += agree
                 self._repeat_total += 1.0
@@ -483,7 +590,16 @@ class LinearSessionBayesPredictor(BasePredictor):
 
 
 class GbdtTextStackPredictor(BasePredictor):
-    """Leak-free two-stage prequential stack feeding Stage-1 tails into GBDT."""
+    """Leak-free two-stage prequential stack feeding Stage-1 tails into GBDT.
+
+    Initialize Stage-1 online models, feature tracker, and Stage-2 GBDT.
+
+    Args:
+        n_trees: Number of boosting rounds for Stage-2 GBDT.
+        max_depth: Maximum depth of each Stage-2 regression tree.
+        lr: Shrinkage learning rate for Stage-2 GBDT.
+        seed: Random seed for Stage-2 GBDT subsampling.
+    """
 
     name = "hybrid_gbdt_with_text_oof"
     family = "hybrid"
@@ -491,14 +607,6 @@ class GbdtTextStackPredictor(BasePredictor):
     supports_assistant_text = True
 
     def __init__(self, n_trees: int = 35, max_depth: int = 3, lr: float = 0.12, seed: int = 17) -> None:
-        """Initialize Stage-1 online models, feature tracker, and Stage-2 GBDT.
-
-        Args:
-            n_trees: Number of boosting rounds for Stage-2 GBDT.
-            max_depth: Maximum depth of each Stage-2 regression tree.
-            lr: Shrinkage learning rate for Stage-2 GBDT.
-            seed: Random seed for Stage-2 GBDT subsampling.
-        """
         self.n_trees = n_trees
         self.max_depth = max_depth
         self.lr = lr
@@ -517,6 +625,14 @@ class GbdtTextStackPredictor(BasePredictor):
         self._waits = _WaitTracker()
 
     def _extract_x60(self, turn: TurnFeatures) -> np.ndarray:
+        """Compute the extract x60.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The x60.
+        """
         x60 = np.empty(60, dtype=np.float64)
         x60[:54] = self._tracker.extract(turn)
         has_cat = any(c is not None for c in turn.categories)
@@ -536,6 +652,12 @@ class GbdtTextStackPredictor(BasePredictor):
         return x60
 
     def _fit_stage2(self, x_mat: np.ndarray, y_vec: np.ndarray) -> None:
+        """Store stage2 ready and ewma bias.
+
+        Args:
+            x_mat: X mat passed to fit matrix.
+            y_vec: Y vec passed to fit matrix.
+        """
         n = len(y_vec)
         val_mask: np.ndarray | None = None
         if n >= 100:
@@ -602,6 +724,7 @@ class GbdtTextStackPredictor(BasePredictor):
                 p_long = 0.0
             elif self._ewma_bias != 0.0:
                 adj_threshold = math.expm1(max(0.0, math.log1p(threshold_tokens) - self._ewma_bias))
+
                 p_long = self._stage2.tail_prob_from_x(x60, adj_threshold)
             else:
                 p_long = self._stage2.tail_prob_from_x(x60, threshold_tokens)
@@ -647,7 +770,17 @@ class GbdtTextStackPredictor(BasePredictor):
 
 
 class PretrainedHashedLinearPredictor(BasePredictor):
-    """Pretrainable hashed linear 12-bin model supporting zero-shot or online adaptation."""
+    """Pretrainable hashed linear 12-bin model supporting zero-shot or online adaptation.
+
+    Initialize hashed linear transfer predictor and optional checkpoint.
+
+    Args:
+        dim: Hash table width for feature indices.
+        lr: AdaGrad learning rate.
+        l2: L2 weight decay applied to active rows.
+        online_adapt: Whether ``update`` and ``fit_offline`` adapt weights.
+        checkpoint_path: Optional ``.npz`` checkpoint path to preload.
+    """
 
     name = "hybrid_pretrained_hashed_linear"
     family = "pretrain"
@@ -662,15 +795,6 @@ class PretrainedHashedLinearPredictor(BasePredictor):
         online_adapt: bool = True,
         checkpoint_path: Path | None = None,
     ) -> None:
-        """Initialize hashed linear transfer predictor and optional checkpoint.
-
-        Args:
-            dim: Hash table width for feature indices.
-            lr: AdaGrad learning rate.
-            l2: L2 weight decay applied to active rows.
-            online_adapt: Whether ``update`` and ``fit_offline`` adapt weights.
-            checkpoint_path: Optional ``.npz`` checkpoint path to preload.
-        """
         self.dim = dim
         self.lr = lr
         self.l2 = l2
@@ -687,6 +811,14 @@ class PretrainedHashedLinearPredictor(BasePredictor):
             self.load(self.checkpoint_path)
 
     def _indices(self, turn: TurnFeatures) -> list[int]:
+        """Compute the indices.
+
+        Args:
+            turn: Turn passed to extract arg and asst tokens.
+
+        Returns:
+            The indices.
+        """
         return [_hash_feature(tok, self.dim) for tok in _extract_arg_and_asst_tokens(turn)]
 
     def fit_pretrain(self, turns: Sequence[LabeledTurn], epochs: int = 2) -> None:
@@ -724,6 +856,7 @@ class PretrainedHashedLinearPredictor(BasePredictor):
         target.parent.mkdir(parents=True, exist_ok=True)
         weights = self._pretrained_weights if self._pretrained_weights is not None else self._model.weights
         bias = self._pretrained_bias if self._pretrained_bias is not None else self._model.bias
+
         np.savez_compressed(
             target,
             weights=weights,
@@ -796,6 +929,7 @@ class PretrainedHashedLinearPredictor(BasePredictor):
             online_adapt=adapt,
             checkpoint_path=None,
         )
+
         clone.checkpoint_path = self.checkpoint_path
         if self._pretrained_weights is not None and self._pretrained_bias is not None:
             clone._pretrained_weights = self._pretrained_weights.copy()
@@ -872,7 +1006,15 @@ class PretrainedHashedLinearPredictor(BasePredictor):
 
 
 class OnlineHedgeEnsemblePredictor(BasePredictor):
-    """Multiplicative-weights Hedge meta-ensemble combining five diverse experts."""
+    """Multiplicative-weights Hedge meta-ensemble combining five diverse experts.
+
+    Initialize the Hedge learning rate, weight floor, and reference threshold.
+
+    Args:
+        eta: Multiplicative-weights exponentiation learning rate.
+        min_weight: Minimum weight floor applied before renormalization.
+        ref_threshold: Reference token threshold used for log-loss scoring.
+    """
 
     name = "hybrid_online_hedge_ensemble"
     family = "hybrid"
@@ -880,13 +1022,6 @@ class OnlineHedgeEnsemblePredictor(BasePredictor):
     supports_assistant_text = True
 
     def __init__(self, eta: float = 0.15, min_weight: float = 0.02, ref_threshold: float = 1024.0) -> None:
-        """Initialize the Hedge learning rate, weight floor, and reference threshold.
-
-        Args:
-            eta: Multiplicative-weights exponentiation learning rate.
-            min_weight: Minimum weight floor applied before renormalization.
-            ref_threshold: Reference token threshold used for log-loss scoring.
-        """
         self.eta = eta
         self.min_weight = min_weight
         self.ref_threshold = ref_threshold
@@ -899,6 +1034,11 @@ class OnlineHedgeEnsemblePredictor(BasePredictor):
 
     @staticmethod
     def _make_experts() -> tuple[BasePredictor, ...]:
+        """Build the experts.
+
+        Returns:
+            Hashed-linear, hierarchy, Markov, naive-Bayes, and gradient-boosting experts.
+        """
         return (
             HashedLinearArgPredictor(),
             SubcommandHierarchyPredictor(),
@@ -913,6 +1053,12 @@ class OnlineHedgeEnsemblePredictor(BasePredictor):
         return {expert.name: float(w) for expert, w in zip(self._experts, self._weights, strict=True)}
 
     def _hedge_step(self, turn: TurnFeatures, append_tokens: int) -> None:
+        """Store weights and weights tuple.
+
+        Args:
+            turn: Turn passed to predict.
+            append_tokens: Append tokens as a number.
+        """
         y = 1.0 if append_tokens >= self.ref_threshold else 0.0
         losses = np.empty(len(self._experts), dtype=np.float64)
         for idx, expert in enumerate(self._experts):
@@ -965,6 +1111,7 @@ class OnlineHedgeEnsemblePredictor(BasePredictor):
             self._weights_tuple = tuple(calibrated_weights.tolist())
         else:
             self._experts = self._make_experts()
+
             self._weights = np.full(len(self._experts), 1.0 / len(self._experts), dtype=np.float64)
             self._weights_tuple = tuple(self._weights.tolist())
             for expert in self._experts:

@@ -43,6 +43,7 @@ def make_cfg(
         metrics_poll_s=0.2,
         latency_scale=0.05,
     )
+
     settings.update(replay)
     cfg["replay"].update(settings)
     cfg["paths"]["runs_dir"] = str(tmp_path / "runs")

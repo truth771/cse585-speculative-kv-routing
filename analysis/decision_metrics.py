@@ -23,24 +23,51 @@ def staging_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     Unused transfer is reported only when records attribute it; otherwise
     ``wasted_transfer_tokens`` is None and ``n_transfer_unattributed`` counts the gaps.
+
+    Args:
+        events: Events used by this function.
+
+    Returns:
+        The fields 2.
     """
     rows = [row for row in events if row["event"] == "staging"]
     transfer = [row.get("wasted_transfer_tokens") for row in rows]
-    return {
+
+    _fields_2 = {
         "n": len(rows),
         "final_states": dict(Counter(str(row.get("final_state")) for row in rows)),
         "modes": dict(Counter(str(row.get("mode")) for row in rows)),
         "wasted_compute_tokens": int(sum(row.get("wasted_compute_tokens") or 0 for row in rows)),
         "wasted_transfer_tokens": None if None in transfer else int(sum(v for v in transfer if v is not None)),
-        "n_transfer_unattributed": sum(v is None for v in transfer),
-        "p_lease_unused": sum(bool(row.get("p_lease_unused")) for row in rows),
-        "late_wait_s": quantiles(
-            pd.Series([row["late_wait_s"] for row in events if row["event"] == "request" and row.get("late_wait_s")])
-        ),
     }
+
+    _fields_2.update(
+        {
+            "n_transfer_unattributed": sum(v is None for v in transfer),
+            "p_lease_unused": sum(bool(row.get("p_lease_unused")) for row in rows),
+            "late_wait_s": quantiles(
+                pd.Series(
+                    [row["late_wait_s"] for row in events if row["event"] == "request" and row.get("late_wait_s")]
+                )
+            ),
+        }
+    )
+
+    return _fields_2
 
 
 def _scores(tp: int, fp: int, fn: int, tn: int) -> dict[str, Any]:
+    """Compute the scores.
+
+    Args:
+        tp: Tp as a number.
+        fp: Fp as a number.
+        fn: Function as a number.
+        tn: Tn as a number.
+
+    Returns:
+        Tp, fp, fn, tn, precision, and recall.
+    """
     return {
         "tp": tp,
         "fp": fp,
@@ -57,6 +84,9 @@ def predictor_live(events: list[dict[str, Any]]) -> dict[str, Any]:
     A tool event counts when its record has a finite cutoff and a known append
     length. A staging record with a worker dispatch time is a positive decision.
     The label uses the cutoff logged at tool time.
+
+    Args:
+        events: Events walked one row at a time.
 
     Returns:
         Overall and per-tool confusion counts with precision and recall, and the
@@ -77,6 +107,7 @@ def predictor_live(events: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         key = (row["session_id"], row["turn_idx"])
         long = row["truth_new_tokens"] >= row["l_star_0"]
+
         staged = key in dispatched
 
         index = 0 if long and staged else 1 if staged else 2 if long else 3
@@ -89,6 +120,7 @@ def predictor_live(events: list[dict[str, Any]]) -> dict[str, Any]:
             n_long += 1
             resume = resumes.get((row["session_id"], row["turn_idx"] + 1))
             stage = dispatched.get(key)
+
             if (
                 stage is not None
                 and resume is not None
@@ -107,7 +139,14 @@ def predictor_live(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _stream_times(row: pd.Series) -> list[float]:
-    """Return a request's distinct absolute token timestamps in stream order."""
+    """Return a request's distinct absolute token timestamps in stream order.
+
+    Args:
+        row: Numeric row.
+
+    Returns:
+        The times.
+    """
     rel = row.get("token_times")
     if not isinstance(rel, list) or pd.isna(row.get("t_send")):
         return []
@@ -125,6 +164,10 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
     carrying several tokens count once. Gaps that overlap any interval are
     compared with the remaining gaps of the same streams.
 
+    Args:
+        req: Request whose empty is read.
+        events: Events walked one row at a time.
+
     Returns:
         Counts, means and medians of both gap sets in seconds, their ratio, and
         ``coverage``: the fraction of qualifying prefills with an estimated interval.
@@ -137,13 +180,19 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
         if pd.notna(t)
     }
     intervals = []
+
     n_prefills = 0
+
     for row in events:
         if row["event"] != "request" or row.get("route") != "D" or (row.get("n") or 0) < VICTIM_PREFILL_MIN_TOKENS:
             continue
+
         n_prefills += 1
+
         decode = [phase for phase in row.get("phases") or [] if phase.get("role") == "decode"]
+
         end = first_token.get((row["session_id"], row.get("turn_idx")))
+
         if decode and decode[0].get("t_send") is not None and end is not None:
             intervals.append((decode[0]["t_send"], end, (row["session_id"], row.get("turn_idx"))))
 
@@ -155,6 +204,7 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
         stream_overlap, stream_other = [], []
         for a, b in zip(times, times[1:], strict=False):
             hit = any(a < end and b > start for start, end, key in intervals if key != own)
+
             (stream_overlap if hit else stream_other).append(b - a)
         if stream_overlap:
             overlap += stream_overlap
@@ -162,7 +212,8 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
 
     mean_overlap = float(np.mean(overlap)) if overlap else None
     mean_other = float(np.mean(other)) if other else None
-    return {
+
+    _fields = {
         "n_prefills": n_prefills,
         "n_intervals": len(intervals),
         "coverage": len(intervals) / n_prefills if n_prefills else None,
@@ -171,11 +222,25 @@ def victim_gaps(req: pd.DataFrame, events: list[dict[str, Any]]) -> dict[str, An
         "mean_overlap_gap_s": mean_overlap,
         "mean_other_gap_s": mean_other,
         "p50_overlap_gap_s": float(np.median(overlap)) if overlap else None,
-        "p50_other_gap_s": float(np.median(other)) if other else None,
-        "ratio": mean_overlap / mean_other if mean_overlap is not None and mean_other else None,
     }
+
+    _fields.update(
+        {
+            "p50_other_gap_s": float(np.median(other)) if other else None,
+            "ratio": mean_overlap / mean_other if mean_overlap is not None and mean_other else None,
+        }
+    )
+
+    return _fields
 
 
 def bytes_transferred(deltas: dict[str, dict[str, float]]) -> dict[str, float | None]:
-    """Return each worker's ``vllm:nixl_bytes_transferred_sum`` delta, or None if absent."""
+    """Return each worker's ``vllm:nixl_bytes_transferred_sum`` delta, or None if absent.
+
+    Args:
+        deltas: Deltas used by this function.
+
+    Returns:
+        The bytes transferred.
+    """
     return {server: values.get("vllm:nixl_bytes_transferred_sum") for server, values in deltas.items()}

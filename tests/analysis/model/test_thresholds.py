@@ -33,6 +33,7 @@ REPORT_NAMES = (
     "T-M4_grid.yaml",
     "thresholds_run.json",
 )
+
 TRACE = b'{"newly_append_tokens": 128}\n'
 
 
@@ -49,6 +50,7 @@ def test_published_yaml_matches_spec() -> None:
 
 def test_published_yaml_labels_the_pinned_spec_point() -> None:
     published = yaml.safe_load(PUBLISHED_TABLE.read_text(encoding="utf-8"))
+
     assert set(published) == {
         "objective",
         "params",
@@ -59,6 +61,7 @@ def test_published_yaml_labels_the_pinned_spec_point() -> None:
         "t_miss_grid_s",
         "by_b",
     }
+
     assert published["objective"] == "completion_time"
     assert published["params"] == "spec"
     assert ("Qwen/Qwen3-1.7B", published["model_revision"]) == read_model_pin(REPO_ROOT / "deploy/versions.lock")
@@ -91,6 +94,7 @@ def test_published_yaml_threshold_rows_align_with_the_exposure_grid() -> None:
         assert set(row) == {"b", "l_star_tokens", "c_w_x", "c_w_rc"}
         assert len(row["l_star_tokens"]) == len(published["t_miss_grid_s"])
         assert row["l_star_tokens"] == sorted(row["l_star_tokens"])
+
         assert all((type(tokens) is int and tokens > 0) or tokens == math.inf for tokens in row["l_star_tokens"])
 
     # Inline decode always wins with no other decodes to delay.
@@ -168,6 +172,7 @@ def test_cli_publishes_identical_yaml_with_or_without_reports(
         manifest = json.loads((out / "thresholds_run.json").read_text())
         assert manifest["input"] == {"name": trace.name, "sha256": sha256_file(trace)}
         assert manifest["model_revision"] == read_model_pin()[1]
+
         assert manifest["settings"] == {"command": "thresholds", "params": "spec"}
         assert set(manifest["reports_sha256"]) == set(REPORT_NAMES) - {"thresholds_run.json"}
     else:
@@ -202,6 +207,7 @@ def worked_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_cli_worked_report_values(worked_reports: Path) -> None:
     with (worked_reports / "T-M4_thresholds.csv").open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
+
     assert [
         tuple(int(row[key]) for key in ("b", "handle_tokens", "recompute_tokens", "l_star_tokens")) for row in rows
     ] == [
@@ -212,12 +218,14 @@ def test_cli_worked_report_values(worked_reports: Path) -> None:
         (16, 8192, 0, 819),
         (16, 0, 8192, 1273),
     ]
+
     assert {row["calculation_scope"] for row in rows} == {"Exact model exposure and crossing; not proxy routing"}
 
     assert [float(row["t_miss_s"]) for row in rows] == pytest.approx([0, 0.0031317469866666667, 0.1763578352246154] * 2)
     assert [float(row["c_w_x"]) for row in rows] == pytest.approx([0.204] * 3 + [0.756] * 3)
     assert [float(row["c_w_rc"]) for row in rows] == pytest.approx([0.3125] * 6)
     assert [float(row["p_min_pull"]) for row in rows] == pytest.approx([0.16943521595] * 3 + [0.4305239180] * 3)
+
     assert [float(row["p_min_recompute"]) for row in rows] == pytest.approx([0.2380952381] * 6)
 
 
@@ -233,6 +241,7 @@ def test_ttft_projection_distinguishes_forced_offload_from_reactive_choice(worke
     assert float(recompute["ttft_share_hidden_if_offloaded"]) == pytest.approx(0.8210, abs=0.0001)
     assert float(recompute["reactive_ttft_s"]) == pytest.approx(0.166, abs=0.0005)
     assert float(recompute["staged_ttft_s"]) == pytest.approx(0.175, abs=0.0005)
+
     assert float(recompute["staged_minus_reactive_ttft_s"]) == pytest.approx(0.009, abs=0.0005)
 
     pull = by_case[4, 8192, 0]
@@ -248,6 +257,7 @@ def test_cli_comparison_points_are_labeled_as_extrapolations(worked_reports: Pat
     assert {row["projection_scope"] for row in rows if row["model_hardware"] == spec.EXPERIMENT_POINT} == {
         "Reference roofline"
     }
+
     assert {row["projection_scope"] for row in rows if row["model_hardware"] != spec.EXPERIMENT_POINT} == {
         "Roofline extrapolation; VRAM fit not modeled"
     }
@@ -284,13 +294,19 @@ def test_reference_reports_read_crossings_from_routing_table(tmp_path: Path, mon
     for name in ("constants", "thresholds", "decode"):
         with reports[name].open(newline="", encoding="utf-8") as file:
             report = list(csv.DictReader(file))
+
         assert {int(row["b"]) for row in report} == set(spec.LOADS)
+
         if name != "decode":
             # The first row for each load is the ready prefix, the edited entry.
+
             by_b: dict[int, str] = {}
+
             for row in report:
                 by_b.setdefault(int(row["b"]), row["l_star_tokens"])
+
             assert by_b[first] == "1234"
+
             assert by_b[last] == ""
 
 

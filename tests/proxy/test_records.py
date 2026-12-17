@@ -8,6 +8,7 @@ def test_decision_log_rows_validate_against_the_schema() -> None:
 
     assert validate_row(row) == []
     assert validate_row({**row, "extra": 1}) == ["load: unexpected ['extra']"]
+
     assert (
         "not a StageState"
         in validate_row(

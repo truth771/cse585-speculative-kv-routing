@@ -72,7 +72,11 @@ class SessionPlan:
     meta: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
-        """Return the plan metadata included in the session log."""
+        """Return the plan metadata included in the session log.
+
+        Returns:
+            Replay id, session id, source, initial tokens, n turns trace, n turns planned, truncated, and total tokens.
+        """
         return {
             "replay_id": self.replay_id,
             "session_id": self.session_id,
@@ -90,6 +94,18 @@ class DroppedSession(Exception):
 
 
 def _recorded_wait(session_id: str, turn: Turn) -> float:
+    """Compute the recorded wait.
+
+    Args:
+        session_id: Session identifier text.
+        turn: Turn whose wait s is read.
+
+    Returns:
+        The wait s.
+
+    Raises:
+        ValueError: : missing recorded wait.
+    """
     wait_s = turn.wait_s
     location = f"session {session_id!r}, turn {turn.turn_idx}"
     if wait_s is None:
@@ -98,6 +114,7 @@ def _recorded_wait(session_id: str, turn: Turn) -> float:
             if observation.latency_source != "recorded" or observation.latency_s is None:
                 raise ValueError(f"{location}: missing recorded wait")
             latencies.append(observation.latency_s)
+
         wait_s = max(latencies) if turn.parallel else sum(latencies)
 
     if not math.isfinite(wait_s) or wait_s < 0:
@@ -118,9 +135,19 @@ def plan_session(
     The budget is ``max_model_len - margin``. Each kept turn uses its recorded
     wait or the recorded latencies of all its observations.
 
+    Args:
+        session: Session whose final len tokens is read.
+        tok: Tokens whose initial prompt ids is read.
+        max_model_len: Max model len as a number.
+        margin: Margin as a number.
+        replay_id: Replay identifier text.
+        cache_salt: Cache salt passed to Session Plan.
+
+    Returns:
+        The Session Plan.
+
     Raises:
         DroppedSession: If the initial prompt and final generation exceed the budget.
-        ValueError: If a kept turn lacks a finite, nonnegative recorded wait.
     """
     budget = max_model_len - margin
     initial = tok.initial_prompt_ids(session)
@@ -137,6 +164,7 @@ def plan_session(
         if ctx + need + final > budget:
             truncated = True
             break
+
         turns.append(
             TurnPlan(
                 turn_idx=turn.turn_idx,
@@ -150,6 +178,7 @@ def plan_session(
                 wait_s=_recorded_wait(session.session_id, turn),
             )
         )
+
         ctx += need
 
     return SessionPlan(

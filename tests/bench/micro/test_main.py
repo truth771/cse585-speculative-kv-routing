@@ -99,6 +99,7 @@ def test_benchmark_rows_carry_identifiers_and_measurements(name: str, point: dic
         assert all(float(r["transferred_tokens"]) > 0 and float(r["bytes"]) > 0 for r in rows)
     if name == "resume" and not point.get("retention"):
         assert all(float(r["resume_ttft_s"]) > 0 for r in rows)
+
         if point["route"] == "staged":
             assert all(r["ready_before_return"] == "True" for r in rows)
     if point.get("retention"):

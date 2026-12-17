@@ -18,16 +18,22 @@ def p() -> cost.Parameters:
 @pytest.mark.parametrize(("victims", "worked_tokens"), [(4, [537, 690, 2691]), (16, [1115, 1152, 1559])])
 def test_spec_exact_thresholds(p: cost.Parameters, victims: int, worked_tokens: list[int]) -> None:
     prefix_tokens = spec.X_EVAL_TOKENS
+
     exposures_s = [
         0.0,
         cost.prefix_work(p, prefix_tokens, 8192, 0).total_s,
         cost.prefix_work(p, prefix_tokens, 0, 8192).total_s,
     ]
+
     assert solver.exact_thresholds(p, victims, prefix_tokens, prefix_tokens, exposures_s) == worked_tokens
+
     for crossing_tokens, t_miss_s in zip(worked_tokens, exposures_s, strict=True):
         r = cost.Resume(crossing_tokens, prefix_tokens, victims, prefix_tokens)
+
         assert cost.inline_cost(p, r).total_s >= cost.offload_cost(p, r, t_miss_s).total_s
+
         r = replace(r, append_tokens=crossing_tokens - 1)
+
         assert cost.inline_cost(p, r).total_s < cost.offload_cost(p, r, t_miss_s).total_s
 
 

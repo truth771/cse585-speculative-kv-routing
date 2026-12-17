@@ -36,6 +36,7 @@ def test_rent_checks_quote_and_requests_only_ssh(
     assert vastai.main([*args, "--max-hourly", "2", "--yes"]) == 0
     query = client.search_offers.call_args.kwargs["query"]
     assert query["id"] == {"eq": offer_id} and query["num_gpus"] == {"eq": gpu_count}
+
     client.create_instance.assert_called_once_with(
         id=offer_id,
         image=IMAGE,

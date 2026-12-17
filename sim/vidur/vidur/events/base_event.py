@@ -30,23 +30,38 @@ class EventType(IntEnum):
 class BaseEvent(ABC):
     """Represent one timed action that may create further events.
 
+    Stamp the event with its time and creation order.
+
     Attributes:
         time: Simulated time in seconds.
         event_type: Rank among events at the same time.
+
+    Args:
+        time: Time as a number.
     """
 
     event_type: ClassVar[EventType]
     _ids: ClassVar[count] = count()
 
     def __init__(self, time: float) -> None:
-        """Stamp the event with its time and creation order."""
         self.time = time
         self._id = next(BaseEvent._ids)
 
     def sort_key(self) -> tuple[float, int, int]:
-        """Return the priority-queue key."""
+        """Return the priority-queue key.
+
+        Returns:
+            The time, the event type, and the id.
+        """
         return self.time, self.event_type, self._id
 
     @abstractmethod
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Apply the event and return the events it causes."""
+        """Apply the event and return the events it causes.
+
+        Args:
+            sim: Sim used by this function.
+
+        Returns:
+            Nothing.
+        """

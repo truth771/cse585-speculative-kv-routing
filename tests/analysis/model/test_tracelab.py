@@ -26,7 +26,7 @@ def _round(
     if result_ids is None:
         result_ids = (f"search-{index - 1}", f"read-{index - 1}") if index else ()
 
-    return {
+    _fields = {
         "provider": "claude",
         "session_id": "test",
         "round_index": index,
@@ -36,21 +36,28 @@ def _round(
         "current_tool_result_count": 2 if index else 0,
         "current_user_message_count": 0,
         "timing_events": [{"event_type": "tool_result", "tool_call_id": result_id} for result_id in result_ids],
-        "tools": [
-            {
-                "tool_name": "Read",
-                "tool_call_id": call_ids[0],
-                "emitted_at": f"2026-01-01T00:00:{emitted_second + 1:02}Z",
-                "result_at": f"2026-01-01T00:00:{emitted_second + 3:02}Z",
-            },
-            {
-                "tool_name": "Search",
-                "tool_call_id": call_ids[1],
-                "emitted_at": f"2026-01-01T00:00:{emitted_second:02}Z",
-                "result_at": f"2026-01-01T00:00:{emitted_second + 2:02}Z",
-            },
-        ],
     }
+
+    _fields.update(
+        {
+            "tools": [
+                {
+                    "tool_name": "Read",
+                    "tool_call_id": call_ids[0],
+                    "emitted_at": f"2026-01-01T00:00:{emitted_second + 1:02}Z",
+                    "result_at": f"2026-01-01T00:00:{emitted_second + 3:02}Z",
+                },
+                {
+                    "tool_name": "Search",
+                    "tool_call_id": call_ids[1],
+                    "emitted_at": f"2026-01-01T00:00:{emitted_second:02}Z",
+                    "result_at": f"2026-01-01T00:00:{emitted_second + 2:02}Z",
+                },
+            ]
+        }
+    )
+
+    return _fields
 
 
 def test_adapter_uses_adjacent_net_growth_and_wall_span(tmp_path: Path) -> None:
@@ -112,10 +119,13 @@ def test_prefix_readiness_uses_only_previous_round_assistant_output_times(tmp_pa
     ]
     second = _round(1, 1500, 10, 450, emitted_second=5)
     third = _round(2, 2000, 100, 490, emitted_second=15)
-    for row, event in (
+
+    _group = (
         (second, {"event_type": "reasoning", "timestamp": "2026-01-01T01:00:12.000001+01:00"}),
         (third, {"event_type": "text", "timestamp": "2026-01-01T00:00:19Z"}),
-    ):
+    )
+
+    for row, event in _group:
         events = row["timing_events"]
         assert isinstance(events, list)
         events.append(event)
@@ -174,6 +184,7 @@ def test_adapter_window_order_is_independent_of_jsonl_order(tmp_path: Path) -> N
             _round(1, 1050 + append_tokens, 10, append_tokens),
         )
     ]
+
     path = tmp_path / "test.jsonl"
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     trace = read_tracelab(path, 40960)
@@ -196,6 +207,7 @@ def test_equal_result_count_with_wrong_ids_breaks_windows_without_dropping_raw_c
         _round(3, 2500, 50, 400),
         _round(4, 40960, 1, 38410, result_ids=("read-3", "search-other")),
     )
+
     codex_rows = tuple(
         dict(row, provider="codex")
         for row in (
@@ -203,6 +215,7 @@ def test_equal_result_count_with_wrong_ids_breaks_windows_without_dropping_raw_c
             _round(1, 1500, 10, 450, result_ids=("read-other", "search-other")),
         )
     )
+
     path = tmp_path / "test.jsonl"
     path.write_text("\n".join(map(json.dumps, (*claude_rows, *codex_rows))), encoding="utf-8")
 
@@ -276,6 +289,7 @@ def test_duplicate_round_indices_break_windows_without_discarding_raw_counts(
         _round(3, 2500, 50, 400),
         _round(4, 3000, 50, 450),
     )
+
     path = tmp_path / "test.jsonl"
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     trace = read_tracelab(path, 40960)

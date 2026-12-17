@@ -32,12 +32,21 @@ class RunInputs:
 
 
 def _model_calibration(study: Study, layout: Layout) -> dict[str, Any]:
-    """The simulator calibration: the reference fit with the projected model and GPU."""
+    """The simulator calibration: the reference fit with the projected model and GPU.
+
+    Args:
+        study: Study whose reference calibration is read.
+        layout: Layout whose model is read.
+
+    Returns:
+        The model calibration.
+    """
     result = json.loads(study.reference_calibration.read_text())
     if layout.model is None:
         return result
     m = layout.model
     gpu = study.gpus[m.gpu]
+
     shape: dict[str, Any] = {
         "parameters": int(m.parameters),
         "layers": m.layers,
@@ -48,15 +57,18 @@ def _model_calibration(study: Study, layout: Layout) -> dict[str, Any]:
         "hidden_size": m.hidden_size,
         "weight_element_bytes": m.weight_bytes,
     }
+
     if m.experts:
         shape.update(expert_parameters=int(m.expert_parameters), experts=m.experts, active_experts=m.active_experts)
     result["label"] = f"projection-{m.gpu}-{m.name}"
+
     result["parameters"].update(
         model=shape,
         peak_flops_per_s=gpu.fp8_flops_per_s if m.weight_bytes == 1 else gpu.bf16_flops_per_s,
         attention_flops_per_s=gpu.bf16_flops_per_s,
         memory_bytes_per_s=gpu.memory_bytes_per_s,
     )
+
     return result
 
 
@@ -67,6 +79,17 @@ def _routing_calibration(study: Study, layout: Layout, sim: dict[str, Any]) -> d
     table uses decode-group units: P's smaller group shows up as a lower prefill efficiency,
     all-reduce time folds into efficiency and overhead, and FP8 weights and experts enter as
     active 16-bit-equivalent parameters with the same per-token linear time.
+
+    Args:
+        study: Study whose gpus is read.
+        layout: Layout whose model is read.
+        sim: Sim passed to deepcopy.
+
+    Returns:
+        The table.
+
+    Raises:
+        ValueError: : would need efficiency > 1 in table units.
     """
     table = copy.deepcopy(sim)
     q = table["parameters"]
@@ -76,6 +99,7 @@ def _routing_calibration(study: Study, layout: Layout, sim: dict[str, Any]) -> d
     m = layout.model
     gpu = study.gpus[m.gpu]
     linear_peak = q["peak_flops_per_s"]
+
     q["model"] = {
         "parameters": int(m.active_parameters * m.weight_bytes / 2),
         "layers": m.layers,
@@ -84,6 +108,7 @@ def _routing_calibration(study: Study, layout: Layout, sim: dict[str, Any]) -> d
         "head_dim": m.head_dim,
         "element_bytes": 2,
     }
+
     q.pop("attention_flops_per_s")
     q["peak_flops_per_s"] = gpu.bf16_flops_per_s * layout.tp_d
     q["memory_bytes_per_s"] = q["memory_bytes_per_s"] * layout.tp_d
@@ -92,6 +117,7 @@ def _routing_calibration(study: Study, layout: Layout, sim: dict[str, Any]) -> d
         real = 2 * m.active_parameters / (q[key] * linear_peak * tp)
         if tp > 1:
             real += 2 * m.layers * 2 * (tp - 1) / tp * m.hidden_size * 2 / gpu.allreduce_bytes_per_s
+
         eta = 2 * q["model"]["parameters"] / (q["peak_flops_per_s"] * real)
         if eta > 1:
             raise ValueError(f"{layout.label}: {key} would need efficiency {eta:.2f} > 1 in table units")
@@ -102,6 +128,13 @@ def _routing_calibration(study: Study, layout: Layout, sim: dict[str, Any]) -> d
 
 
 def _publish(calibration: dict[str, Any], path: Path, max_load: int) -> None:
+    """Write the calibrated routing table for this layout.
+
+    Args:
+        calibration: Calibration passed to parameters from.
+        path: Path passed to publish table.
+        max_load: Max load passed to build routing table.
+    """
     _, revision = spec.load_spec()
     table = routing_table.build_routing_table(
         calibrate.parameters_from(calibration),
@@ -110,6 +143,7 @@ def _publish(calibration: dict[str, Any], path: Path, max_load: int) -> None:
         waste=calibrate.waste_from(calibration),
         max_load=max_load,
     )
+
     routing_table.publish_table(path, table)
 
 

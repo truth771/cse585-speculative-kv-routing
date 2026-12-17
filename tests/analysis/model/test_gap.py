@@ -214,6 +214,7 @@ def test_counterfactual_prices_launch_handle_against_return_recompute() -> None:
         cost.Resume(turn.append_tokens, turn.prefix_tokens, 4, spec.X_EVAL_TOKENS),
         prefix_transfer_s=launch_work.transfer_s,
     )
+
     transfer_weight = 4 * spec.SPEC_WASTE.transfer_slowdown + spec.SPEC_WASTE.link_utilization
 
     assert row["handle_tokens"] == 0
@@ -335,6 +336,7 @@ def test_inflight_stage_requires_its_launch_cache_hit_until_join(evict_offset_s:
     decode_s = cost.decode_s(p, cost.Resume(0, 12384, 4, spec.X_EVAL_TOKENS))
     second_launch_s = 1 + first["resume_s"] + 95 * decode_s
     other_start_s = second_launch_s + evict_offset_s - cost.prefill_s(p, 4096, 0)
+
     other = _window((4096, 32, 1), prefix_tokens=4096, start_s=other_start_s)
 
     rows = gap.replay(p, (window, other), 4, "stage_always")
@@ -454,6 +456,7 @@ def test_reference_predictor_only_uses_tool_names_visible_at_launch() -> None:
     examples = (_window((4096, 32, 1), start_s=10 * i) for i in range(21, 42))
     long = tuple(replace(w, resumes=(replace(w.resumes[0], tools=("Late",)),)) for w in examples)
     probe = _window((4096, 32, 1), start_s=420)
+
     probe = replace(
         probe,
         resumes=(replace(probe.resumes[0], tools=("Read", "Late"), tool_emission_offsets_s=(0.0, 0.5)),),
@@ -510,6 +513,7 @@ def test_replay_preserves_source_microseconds_when_start_s_cannot_distinguish_th
     for session, microseconds in (("a", "000004"), ("z", "000003")):
         timestamp = f"2300-01-01T00:00:00.{microseconds}Z"
         row = dict(provider="test", session_id=session, current_user_message_count=0, output_tokens=32)
+
         rows.extend(
             [
                 dict(
@@ -530,6 +534,7 @@ def test_replay_preserves_source_microseconds_when_start_s_cannot_distinguish_th
                 ),
             ]
         )
+
     trace = tmp_path / "trace.jsonl"
     trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     p = spec.spec_parameters()
@@ -736,30 +741,37 @@ def test_cli_diagnoses_unusable_trace_input(
 
 def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     trace = tmp_path / "reference.jsonl"
-    rows = [
-        {
-            "provider": "test",
-            "session_id": "test",
-            "round_index": index,
-            "input_tokens_total": prompt_tokens,
-            "output_tokens": 32,
-            "current_tool_result_count": int(index > 0),
-            "current_user_message_count": 0,
-            "tools": [
-                {
-                    "tool_name": "Read",
-                    "tool_call_id": f"call-{index}",
-                    "emitted_at": f"2026-01-01T00:00:0{index}Z",
-                    "result_at": f"2026-01-01T00:00:0{index + 1}Z",
-                }
-            ],
-            "timing_events": [{"event_type": "tool_result", "tool_call_id": f"call-{index - 1}"}] if index else [],
-        }
-        for index, prompt_tokens in enumerate((8160, 12288, 12448))
-    ]
+
+    _built = []
+
+    for index, prompt_tokens in enumerate((8160, 12288, 12448)):
+        _fields = {"provider": "test", "session_id": "test", "round_index": index, "output_tokens": 32}
+
+        _fields["input_tokens_total"] = prompt_tokens
+        _fields["current_tool_result_count"] = int(index > 0)
+        _fields["current_user_message_count"] = 0
+
+        _fields["tools"] = [
+            {
+                "tool_name": "Read",
+                "tool_call_id": f"call-{index}",
+                "emitted_at": f"2026-01-01T00:00:0{index}Z",
+                "result_at": f"2026-01-01T00:00:0{index + 1}Z",
+            }
+        ]
+
+        _fields.update(
+            {"timing_events": [{"event_type": "tool_result", "tool_call_id": f"call-{index - 1}"}] if index else []}
+        )
+
+        _built.append(_fields)
+
+    rows = _built
+
     trace.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
 
     out = tmp_path / "reports"
+
     monkeypatch.setattr(
         sys,
         "argv",
@@ -798,6 +810,7 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
     gap.main()
 
     assert tuple(computed) == spec.LOADS
+
     assert {file.name for file in out.iterdir()} == {
         "resumes_tracelab.csv",
         "gap_tracelab.csv",
@@ -808,6 +821,7 @@ def test_cli_writes_all_reference_reports(tmp_path: Path, monkeypatch: pytest.Mo
         "F-M6_predictor_requirement.png",
         "gap_run.json",
     }
+
     manifest = json.loads((out / "gap_run.json").read_text())
     assert manifest["input"] == {"name": trace.name, "sha256": sha256_file(trace)}
     assert manifest["model_revision"] == spec.load_spec()[1]

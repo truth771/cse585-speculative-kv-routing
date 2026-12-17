@@ -11,14 +11,18 @@ from vidur.scheduler.replica_scheduler import ReplicaScheduler
 class Cluster:
     """Build one scheduler per worker and one queue per link.
 
+    Create idle workers with empty caches and free links.
+
     Attributes:
         config: Validated cluster description.
         replicas: Worker schedulers by name, in configuration order.
         links: Links by ``(src, dst)``.
+
+    Args:
+        config: Configuration whose model is read.
     """
 
     def __init__(self, config: ClusterConfig) -> None:
-        """Create idle workers with empty caches and free links."""
         self.config = config
         self.replicas = {
             replica.name: ReplicaScheduler(replica, RooflineExecutionTimePredictor(config.model, replica.timing))
@@ -28,6 +32,13 @@ class Cluster:
 
     def link(self, src: str, dst: str) -> KvLink:
         """Return the link from ``src`` to ``dst``.
+
+        Args:
+            src: Source text.
+            dst: Dst text.
+
+        Returns:
+            The link.
 
         Raises:
             KeyError: If the configuration has no such link.

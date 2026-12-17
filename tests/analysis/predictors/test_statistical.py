@@ -48,6 +48,7 @@ def test_baseline_empirical_parity_with_proxy_predictor() -> None:
         _turn(("bash", None)),
         _turn((None,)),
     ]
+
     thresholds = (10.0, 100.0, 500.0, float("inf"))
 
     def assert_parity() -> None:
@@ -225,11 +226,16 @@ def test_lognormal_monotonicity_and_convergence_to_empirical_moments() -> None:
 
     # Verify monotonicity across zero, finite thresholds, and infinity.
     grid = (0.0, 1.0, 16.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, float("inf"))
+
     probs = [predictor.predict(_turn(("bash",)), threshold).p_long for threshold in grid]
+
     assert probs[0] == 1.0
+
     assert probs[-1] == 0.0
+
     for idx in range(len(probs) - 1):
         assert probs[idx] >= probs[idx + 1]
+
     for idx in range(1, len(probs) - 2):
         assert probs[idx] > probs[idx + 1]
 

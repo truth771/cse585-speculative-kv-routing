@@ -154,6 +154,7 @@ def build_routing_table(
     for victims in range(max_load + 1):
         cw_x, cw_rc = spec.staging_waste_coefficients(victims, waste)
         crossings = exact_thresholds(p, victims, x, x, grid)
+
         by_b.append(
             {
                 "b": victims,
@@ -185,6 +186,15 @@ def build_routing_table(
 
 def _space_grid_values(text: str, item_prefix: str) -> str:
     # Group the exposure and threshold grids at the same offsets.
+    """Compute the space grid values.
+
+    Args:
+        text: Text whose splitlines is read.
+        item_prefix: Item prefix passed to startswith.
+
+    Returns:
+        The space grid values.
+    """
     lines = []
     values = 0
     for line in text.splitlines(keepends=True):
@@ -193,6 +203,7 @@ def _space_grid_values(text: str, item_prefix: str) -> str:
                 lines.append("\n")
             values += 1
         lines.append(line)
+
     return "".join(lines)
 
 
@@ -206,12 +217,15 @@ def table_yaml(table: RoutingTable) -> str:
         YAML text with a trailing newline.
     """
     sections = []
+
     for key, value in table.items():
         if key == "by_b" and table["by_b"]:
             rows = (yaml.safe_dump([row], sort_keys=False) for row in table["by_b"])
+
             text = "by_b:\n" + "\n".join(_space_grid_values(row, "  - ") for row in rows)
         else:
             text = yaml.safe_dump({key: value}, sort_keys=False)
+
             if key == "t_miss_grid_s":
                 text = _space_grid_values(text, "- ")
 
@@ -228,9 +242,6 @@ def publish_table(destination: Path, table: RoutingTable) -> None:
         destination: YAML output path, distinct from any input or other output.
         table: Routing table to serialize and publish.
 
-    Raises:
-        OSError: If the table cannot be written or replaced.
-        ValueError: If the destination exists and is not a regular file.
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
 

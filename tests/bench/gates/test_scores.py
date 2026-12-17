@@ -46,11 +46,13 @@ def test_link_gate_requires_low_variation_in_both_directions(tmp_path: Path) -> 
     link.write_text(json.dumps({"valid": True, "peak_gb_per_s": 20.0}))
     env = tmp_path / "env.json"
     env.write_text(json.dumps({"effective_vllm": {"workers": {"P": {"ucx_transports": ["cuda_ipc"]}}}}))
+
     rows = [
         {"direction": d, "n_tokens": 8192, "xfer_time_s": t, "victims": False}
         for d in ("p_to_d", "d_to_p")
         for t in [0.040, 0.041, 0.039, 0.040, 0.040, 0.041, 0.039, 0.040, 0.040, 0.040]
     ]
+
     transfer = tmp_path / "transfer.csv"
     pd.DataFrame(rows).to_csv(transfer, index=False)
 
@@ -67,6 +69,7 @@ def _resume(tmp_path: Path, staged_s: float) -> Path:
     for repeat in range(5):
         base = {"append_tokens": 4096, "b": 0, "m_h": 8192, "m_r": 0, "wait_s": 10.0, "repeat": repeat}
         jitter = 0.001 * repeat
+
         rows.append(
             {
                 **base,
@@ -76,6 +79,7 @@ def _resume(tmp_path: Path, staged_s: float) -> Path:
                 "ready_before_return": False,
             }
         )
+
         rows.append(
             {
                 **base,
@@ -85,6 +89,7 @@ def _resume(tmp_path: Path, staged_s: float) -> Path:
                 "ready_before_return": True,
             }
         )
+
     path = tmp_path / "resume.csv"
     pd.DataFrame(rows).to_csv(path, index=False)
     return path
@@ -117,6 +122,7 @@ def test_retention_scores_only_loaded_one_and_ten_second_waits(tmp_path: Path) -
         for loaded in (False, True)
         for w in (1.0, 10.0, 60.0)
     ]
+
     path = tmp_path / "retention.csv"
     pd.DataFrame(rows).to_csv(path, index=False)
 

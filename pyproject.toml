@@ -26,8 +26,10 @@ capture = [
 ]
 dev = [
     "pytest>=8.3",
-    "ruff>=0.17.6",
-    "ty>=1.1.0",
+    "ruff>=0.17.7",
+    "ty>=1.4",
+    "pydoclint>=0.12",
+    "interrogate>=1.7",
 ]
 # Installed only on the GPU nodes: `uv sync --group serve`.
 # Pins must match deploy/versions.lock.
@@ -53,18 +55,45 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-# Archived run outputs keep the scripts exactly as they produced the data.
-extend-exclude = ["results"]
+# Archived outputs, the vendored proxy, and extracted reference trees are not maintained here.
+extend-exclude = ["results", "proxy/upstream", "plan/nanoflow", "plan/tracelab"]
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "D"]
+select = ["E", "F", "W", "D", "I", "B", "UP", "C90", "PLR0915"]
+# Constructor arguments are documented in the class docstring (Google style).
+ignore = ["D105", "D107"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["D"]
+# Test names state what they check; fixtures are not documented per argument.
+"tests/**" = ["D103"]
+
+[tool.pydoclint]
+style = "google"
+exclude = "(^|/)(\\.venv|tests|results)/|(^|/)(plan/(nanoflow|tracelab)|proxy/upstream)/"
+arg-type-hints-in-docstring = false
+check-return-types = false
+check-yield-types = false
+skip-checking-short-docstrings = false
+# Google style lists public instance attributes under Attributes; pydoclint expects class variables.
+check-class-attributes = false
+
+# ruff requires docstrings only on public definitions. interrogate also covers private and nested ones.
+[tool.interrogate]
+fail-under = 100
+exclude = [".venv", "tests", "results", "proxy/upstream", "plan/nanoflow", "plan/tracelab"]
+ignore-init-method = true
+ignore-magic = true
+ignore-overloaded-functions = true
+ignore-setters = true
+verbose = 2
+omit-covered-files = true
+
+[tool.ty.environment]
+python = ".venv"
 
 [tool.ty.src]
 # Parity tests verify this upstream reference byte-for-byte; it is not maintained here.

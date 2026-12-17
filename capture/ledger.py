@@ -32,9 +32,13 @@ def write_json(path: Path, value: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as out:
         json.dump(value, out, indent=2, ensure_ascii=False, sort_keys=True)
+
         out.write("\n")
+
         out.flush()
+
         os.fsync(out.fileno())
+
     tmp.replace(path)
 
 
@@ -44,6 +48,14 @@ class Ledger:
     Starts and ends are serialized within the process. The ledger owns
     attempt numbering and the retry budget for infrastructure failures.
 
+    Prepare a ledger without acquiring the run lock yet.
+
+    Args:
+        root: Directory for this run's artifacts.
+        resume: Recover an existing journal on context entry.
+        verify_resume: Optional check called under the lock before recovery. If it raises, no attempt
+            records are changed.
+
     Attributes:
         root: Run directory containing the ledger and attempt artifacts.
         path: Append-only journal under the run directory.
@@ -51,20 +63,17 @@ class Ledger:
     """
 
     def __init__(self, root: Path, *, resume: bool = False, verify_resume: Callable[[], None] | None = None) -> None:
-        """Prepare a ledger without acquiring the run lock yet.
-
-        Args:
-            root: Directory for this run's artifacts.
-            resume: Recover an existing journal on context entry.
-            verify_resume: Optional check called under the lock before recovery.
-                If it raises, no attempt records are changed.
-        """
         self.root = root
+
         self.path = root / "ledger.jsonl"
         self.resume = resume
+
         self._verify_resume = verify_resume
+
         self._guard = Lock()
+
         self._attempts: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
         self._append_failed = False
 
     def __enter__(self) -> Ledger:
@@ -74,23 +83,27 @@ class Ledger:
             The ledger with the run lock held.
 
         Raises:
-            BlockingIOError: If another runner holds the lock.
-            ValueError: If a journal already exists without resume enabled,
-                or resume validation rejects it.
+            BaseException: Raised when this operation fails.
+            ValueError: If a journal already exists without resume enabled, or resume validation rejects it.
         """
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = (self.root / "run.lock").open("a")
 
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
             if self.resume:
                 if self._verify_resume is not None:
                     self._verify_resume()
+
                 self._recover()
+
             elif self.path.exists():
                 raise ValueError(f"{self.path} already exists; use --resume")
+
         except BaseException:
             self._lock.close()
+
             raise
 
         return self
@@ -101,22 +114,38 @@ class Ledger:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Release ownership of the run directory."""
+        """Release ownership of the run directory.
+
+        Args:
+            exc_type: Exc type.
+            exc: Exc.
+            traceback: Traceback.
+        """
         self._lock.close()
 
     def _append(self, row: dict[str, Any]) -> None:
+        """Append.
+
+        Args:
+            row: Row.
+
+        Raises:
+            OSError: Raised when this operation fails.
+        """
         if self._append_failed:
             raise OSError("ledger state is uncertain after an append failure; reopen with --resume")
-
         self._validate_transition(row)
         payload = (json.dumps(row, separators=(",", ":")) + "\n").encode()
         fd = os.open(self.path, os.O_APPEND | os.O_WRONLY | os.O_CREAT, 0o600)
+
         try:
             # A failed write or sync can leave bytes that only replay can reconcile.
+
             self._append_failed = True
             if os.write(fd, payload) != len(payload):
                 raise OSError("short ledger write")
             os.fsync(fd)
+
         finally:
             os.close(fd)
 
@@ -124,6 +153,14 @@ class Ledger:
         self._append_failed = False
 
     def _validate_transition(self, row: dict[str, Any]) -> None:
+        """Validate transition.
+
+        Args:
+            row: Row.
+
+        Raises:
+            ValueError: Raised when this operation fails.
+        """
         history = self._attempts.get((row["benchmark"], row["task_id"]), [])
         if row["event"] == "start":
             if row["attempt_id"] != f"a{len(history)}" or (history and "termination" not in history[-1]):
@@ -131,12 +168,19 @@ class Ledger:
         elif row["event"] == "end":
             if "termination" not in row:
                 raise ValueError("attempt end missing termination")
+
             if not history or history[-1]["attempt_id"] != row["attempt_id"] or "termination" in history[-1]:
                 raise ValueError("attempt end without a unique open start")
+
         else:
             raise ValueError(f"unknown ledger event {row['event']!r}")
 
     def _apply(self, row: dict[str, Any]) -> None:
+        """Apply.
+
+        Args:
+            row: Row.
+        """
         history = self._attempts[row["benchmark"], row["task_id"]]
         if row["event"] == "start":
             history.append(row)
@@ -144,6 +188,11 @@ class Ledger:
             history[-1] = history[-1] | {k: v for k, v in row.items() if k != "event"}
 
     def _recover(self) -> None:
+        """Recover.
+
+        Raises:
+            ValueError: Raised when this operation fails.
+        """
         self._attempts.clear()
         if self.path.exists():
             with self.path.open("r+b") as stream:
@@ -152,6 +201,7 @@ class Ledger:
                         stream.truncate(stream.tell() - len(line))
                         break
                     row = json.loads(line)
+
                     self._validate_transition(row)
                     self._apply(row)
 
@@ -159,17 +209,21 @@ class Ledger:
                 os.fsync(stream.fileno())
 
         self._append_failed = False
-
         for history in self._attempts.values():
             attempt = history[-1]
             if "termination" not in attempt:
                 path = self.attempt_path(attempt) / "result.json"
+
                 try:
                     # The attempt may have committed its result just before the runner died.
+
                     termination = json.loads(path.read_text())["termination"]
+
                 except FileNotFoundError:
                     termination = "interrupted"
+
                     write_json(path, {"termination": termination})
+
                 if termination not in _OUTCOMES:
                     raise ValueError(f"{path}: invalid attempt termination {termination!r}")
                 self.end(attempt, termination)
@@ -216,6 +270,7 @@ class Ledger:
                 "stage": stage,
                 "attempt_id": f"a{len(history)}",
             }
+
             self._append(row)
             return row.copy()
 
@@ -225,9 +280,6 @@ class Ledger:
         Args:
             attempt: Record for the currently open attempt.
             termination: Outcome already recorded in the attempt's result.
-
-        Raises:
-            ValueError: If the record does not identify a unique open attempt.
         """
         with self._guard:
             self._append(attempt | {"event": "end", "termination": termination})

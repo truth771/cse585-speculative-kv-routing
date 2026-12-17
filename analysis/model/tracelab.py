@@ -106,6 +106,8 @@ class TraceLab:
 
 @dataclass(frozen=True)
 class _ToolTiming:
+    """Track Tool Timing state."""
+
     name: str
     call_id: str | None
     emitted_us: int
@@ -114,6 +116,8 @@ class _ToolTiming:
 
 @dataclass(frozen=True)
 class _Round:
+    """Track Round state."""
+
     index: int
     prompt_tokens: int | None
     output_tokens: int | None
@@ -126,14 +130,38 @@ class _Round:
 
 
 def _count(value: object) -> int | None:
+    """Count.
+
+    Args:
+        value: Value used by this function.
+
+    Returns:
+        The count.
+    """
     return value if type(value) is int and value >= 0 else None
 
 
 def _tool_id(value: object) -> str | None:
+    """Compute the tool id.
+
+    Args:
+        value: Value used by this function.
+
+    Returns:
+        The tool identifier.
+    """
     return value if isinstance(value, str) and value else None
 
 
 def _timestamp_us(value: object) -> int | None:
+    """Compute the timestamp us.
+
+    Args:
+        value: Value passed to fromisoformat.
+
+    Returns:
+        The sum, or nothing when it is absent.
+    """
     if not isinstance(value, str):
         return None
     try:
@@ -142,12 +170,20 @@ def _timestamp_us(value: object) -> int | None:
         return None
     if timestamp.tzinfo is None:
         return None
+
     elapsed = timestamp - _EPOCH
     return (elapsed.days * 86_400 + elapsed.seconds) * MICROSECONDS_PER_SECOND + elapsed.microseconds
 
 
 def _round_events(events: object) -> tuple[tuple[str | None, ...], int | None]:
-    """Extract tool result IDs and the latest available assistant text or reasoning time."""
+    """Extract tool result IDs and the latest available assistant text or reasoning time.
+
+    Args:
+        events: Events walked one event at a time.
+
+    Returns:
+        The round events.
+    """
     if not isinstance(events, list):
         return (), None
     result_ids = []
@@ -156,6 +192,7 @@ def _round_events(events: object) -> tuple[tuple[str | None, ...], int | None]:
         if not isinstance(event, dict):
             continue
         kind = event.get("event_type")
+
         if kind == "tool_result":
             result_ids.append(_tool_id(event.get("tool_call_id")))
         elif kind in ("text", "reasoning"):
@@ -166,13 +203,25 @@ def _round_events(events: object) -> tuple[tuple[str | None, ...], int | None]:
 
 
 def _calls(tools: object) -> tuple[_ToolTiming, ...]:
+    """Compute the calls.
+
+    Args:
+        tools: Tools walked one tool at a time.
+
+    Returns:
+        The calls.
+    """
     if not isinstance(tools, list):
         return ()
+
     calls = []
+
     for tool in tools:
         if not isinstance(tool, dict):
             return ()
+
         name = tool.get("tool_name")
+
         if not isinstance(name, str) or not name:
             return ()
 
@@ -185,8 +234,17 @@ def _calls(tools: object) -> tuple[_ToolTiming, ...]:
 
 
 def _resume_candidate(prev: _Round, current: _Round, context_limit_tokens: int) -> tuple[int, int, ToolResume] | None:
-    """Build a timed candidate before checking the call and result identities."""
-    if (
+    """Build a timed candidate before checking the call and result identities.
+
+    Args:
+        prev: Previous whose index is read.
+        current: Current whose index is read.
+        context_limit_tokens: Context limit tokens as a number.
+
+    Returns:
+        The first emission us, the last result us, and the resume, or nothing when it is absent.
+    """
+    _flag = (
         current.index != prev.index + 1
         or current.user_messages != 0
         or not current.tool_results
@@ -195,7 +253,9 @@ def _resume_candidate(prev: _Round, current: _Round, context_limit_tokens: int) 
         or prev.output_tokens is None
         or current.prompt_tokens is None
         or current.output_tokens is None
-    ):
+    )
+
+    if _flag:
         return None
 
     prefix_tokens = prev.prompt_tokens + prev.output_tokens
@@ -218,15 +278,34 @@ def _resume_candidate(prev: _Round, current: _Round, context_limit_tokens: int) 
         tuple((call.emitted_us - first_emission_us) / MICROSECONDS_PER_SECOND for call in prev.calls),
         prefix_ready_offset_s=(ready_us - first_emission_us) / MICROSECONDS_PER_SECOND,
     )
+
     return first_emission_us, last_result_us, resume
 
 
 def _tool_ids_match(calls: tuple[_ToolTiming, ...], result_ids: tuple[str | None, ...]) -> bool:
+    """Return whether every required condition holds.
+
+    Args:
+        calls: Calls used by this function.
+        result_ids: Result ids used by this function.
+
+    Returns:
+        Whether every required condition holds.
+    """
     call_ids = {call.call_id for call in calls}
     return None not in call_ids and len(call_ids) == len(calls) == len(result_ids) and call_ids == set(result_ids)
 
 
 def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_tokens: int) -> tuple[ReplayWindow, ...]:
+    """Build the windows.
+
+    Args:
+        groups: Groups used by this function.
+        context_limit_tokens: Context limit tokens passed to resume candidate.
+
+    Returns:
+        The built windows.
+    """
     windows = []
 
     for (provider, _), rounds in sorted(groups.items()):
@@ -262,16 +341,34 @@ def _build_windows(groups: dict[tuple[str, str], list[_Round]], context_limit_to
 
 
 def _window(provider: str, start_us: int, resumes: list[ToolResume], source_order: int) -> ReplayWindow:
+    """Compute the window.
+
+    Args:
+        provider: Provider passed to Replay Window.
+        start_us: Start us passed to Replay Window.
+        resumes: Resumes used by this function.
+        source_order: Source order passed to Replay Window.
+
+    Returns:
+        The Replay Window.
+    """
     return ReplayWindow(provider, start_us / MICROSECONDS_PER_SECOND, tuple(resumes), source_order, start_us=start_us)
 
 
 def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Round]]) -> None:
+    """Group the round.
+
+    Args:
+        row: Row used by this function.
+        groups: Groups used by this function.
+    """
     index = _count(row.get("round_index"))
     provider, session = row.get("provider"), row.get("session_id")
     if index is None or not isinstance(provider, str) or not provider or not isinstance(session, str) or not session:
         return
 
     result_ids, last_output_us = _round_events(row.get("timing_events"))
+
     groups[provider, session].append(
         _Round(
             index=index,
@@ -284,6 +381,25 @@ def _group_round(row: dict[str, object], groups: dict[tuple[str, str], list[_Rou
             last_assistant_output_us=last_output_us,
         )
     )
+
+
+def _validate_tracelab_inputs(path: Path, context_limit_tokens: int, include_windows: bool) -> None:
+    """Reject a trace path or limit that the reader cannot interpret.
+
+    Args:
+        path: Trace file to open.
+        context_limit_tokens: Maximum prompt plus output size, in tokens.
+        include_windows: Whether replay windows will be built.
+
+    Raises:
+        ValueError: If the path type, token limit, or flag is not usable.
+    """
+    if not isinstance(path, Path):
+        raise ValueError("trace path must be a Path")
+    if type(context_limit_tokens) is not int or context_limit_tokens <= 0:
+        raise ValueError("context limit must be a positive integer token count")
+    if type(include_windows) is not bool:
+        raise ValueError("include_windows must be a boolean")
 
 
 def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: bool = True) -> TraceLab:
@@ -306,17 +422,8 @@ def read_tracelab(path: Path, context_limit_tokens: int, *, include_windows: boo
     Raises:
         ValueError: If the input options are invalid, or if a nonblank input
             line is not a JSON object. Record errors include the line number.
-        OSError: If the trace cannot be opened or read.
-        EOFError: If the gzip stream ends prematurely.
-        zlib.error: If the compressed data is corrupt.
     """
-    if not isinstance(path, Path):
-        raise ValueError("trace path must be a Path")
-    if type(context_limit_tokens) is not int or context_limit_tokens <= 0:
-        raise ValueError("context limit must be a positive integer token count")
-    if type(include_windows) is not bool:
-        raise ValueError("include_windows must be a boolean")
-
+    _validate_tracelab_inputs(path, context_limit_tokens, include_windows)
     bucket_counts = [0] * len(APPEND_EDGES_TOKENS)
     bucket_tokens = [0] * len(APPEND_EDGES_TOKENS)
     groups: dict[tuple[str, str], list[_Round]] = defaultdict(list)

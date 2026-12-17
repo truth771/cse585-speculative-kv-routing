@@ -33,14 +33,28 @@ class Check:
     """
 
     name: str
+
     ok: bool | None = None
+
     criteria: str = ""
+
     values: dict[str, Any] = field(default_factory=dict)
+
     error: str | None = None
 
 
 def write_verdict(name: str, verdict: str, payload: dict[str, Any], results_dir: Path = RESULTS_DIR) -> Path:
-    """Write ``results_dir/NAME.json`` with provenance and return its path."""
+    """Write ``results_dir/NAME.json`` with provenance and return its path.
+
+    Args:
+        name: Name.
+        verdict: Verdict.
+        payload: Payload.
+        results_dir: Results dir.
+
+    Returns:
+        The computed result.
+    """
     results_dir.mkdir(parents=True, exist_ok=True)
     out = results_dir / f"{name}.json"
     record = {"gate": name, "verdict": verdict, "time": time.time(), "git_commit": git_commit(), **payload}
@@ -50,6 +64,17 @@ def write_verdict(name: str, verdict: str, payload: dict[str, Any], results_dir:
 
 
 def _json_default(value: Any) -> Any:
+    """Json default.
+
+    Args:
+        value: Value.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        TypeError: Raised when this operation fails.
+    """
     if isinstance(value, Check):
         return asdict(value)
     if isinstance(value, Path):
@@ -60,5 +85,12 @@ def _json_default(value: Any) -> Any:
 
 
 def overall(checks: list[Check]) -> str:
-    """Return ``pass`` when every check with a pass rule passed, otherwise ``fail``."""
+    """Return ``pass`` when every check with a pass rule passed, otherwise ``fail``.
+
+    Args:
+        checks: Checks.
+
+    Returns:
+        The computed result.
+    """
     return "pass" if all(check.ok is not False for check in checks) else "fail"

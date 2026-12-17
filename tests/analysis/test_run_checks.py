@@ -1,3 +1,5 @@
+"""Tests for recorded-run validation."""
+
 from __future__ import annotations
 
 import json
@@ -30,6 +32,7 @@ def test_run_checks_use_the_middle_half_of_the_planned_interval(tmp_path: Path) 
     )
     loads = [proxy_event("load", t=float(t), b=b, p_inflight=0) for t, b in [(0, 0), (10, 16), (30, 2), (40, 0)]]
     requests = [proxy_event("request", b=b) for b in (0, 1, 20)]
+
     write_jsonl(
         tmp_path / "metrics" / "poll.jsonl",
         [
@@ -78,6 +81,7 @@ def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) ->
         json.dumps({"arrival_interval": {"t_first": 1000}, "t_end": 1900.1, "measurement_window": [1300, 1900]})
     )
     loads = [proxy_event("load", t=t, b=b, p_inflight=0) for t, b in [(1000, 2), (1300, 13)]]
+
     write_jsonl(
         tmp_path / "metrics" / "poll.jsonl",
         [
@@ -85,6 +89,7 @@ def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) ->
             for t, b, kv in [(1000, 2, 0.1), (1300, 13, 0.6)]
         ],
     )
+
     checks = run_checks.run_checks(tmp_path, cfg, loads, {})
 
     assert checks["mean_b_window"] == 13

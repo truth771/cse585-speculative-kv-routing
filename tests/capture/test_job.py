@@ -18,7 +18,8 @@ from capture.process import reap_owned_processes, signal_process
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="capture runs on Linux and uses pidfds")
 
-_FIXTURE = """
+_FIXTURE = """\
+
 import os
 import subprocess
 import sys
@@ -32,6 +33,9 @@ from capture.process import OWNER_ENV, reap_owned_processes
 def run(profile, run_dir, resume, until, progress, supplement):
     if os.environ.get("CAPTURE_TEST_FAIL"):
         raise RuntimeError("test preflight failed")
+"""
+
+_FIXTURE += """\
     owner = "test-owner-" + str(run_dir)
     if resume:
         reap_owned_processes(owner)
@@ -40,6 +44,9 @@ def run(profile, run_dir, resume, until, progress, supplement):
             write_json(ledger.attempt_path(attempt) / "result.json", {"termination": "submitted"})
             ledger.end(attempt, "submitted")
         attempt = ledger.start("test", "open", "smoke")
+"""
+
+_FIXTURE += """\
         result = ledger.attempt_path(attempt) / "result.json"
         progress("working")
         if resume:
@@ -54,19 +61,11 @@ def run(profile, run_dir, resume, until, progress, supplement):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        try:
-            (run_dir / "model.pid").write_text(str(child.pid))
-            events = result.with_name("events.jsonl")
-            events.parent.mkdir(parents=True, exist_ok=True)
-            for _ in range(600):
-                with events.open("a") as out:
-                    out.write("{}\\n")
-                time.sleep(.1)
-            raise RuntimeError("fixture timed out")
-        finally:
-            child.terminate()
-            child.wait(timeout=5)
+"""
 
+_FIXTURE += '        try:\n            (run_dir / "model.pid").write_text(str(child.pid))\n            events = result.with_name("events.jsonl")\n            events.parent.mkdir(parents=True, exist_ok=True)\n            for _ in range(600):\n                with events.open("a") as out:\n                    out.write("{}\\n")\n                time.sleep(.1)\n            raise RuntimeError("fixture timed out")\n        finally:\n            child.terminate()\n            child.wait(timeout=5)\n\n'
+
+_FIXTURE += """\
 cli(run, Path(os.environ["CAPTURE_TEST_LOCK"]))
 """
 
@@ -109,17 +108,23 @@ def capture_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
 
 def test_disconnect_then_hard_stop_and_resume(capture_job: tuple[list[str], Path]) -> None:
     command, run_dir = capture_job
+
     events = run_dir / "attempts/test/open/a0/events.jsonl"
-    with subprocess.Popen(
+
+    _context = subprocess.Popen(
         [sys.executable, "-c", _SUPERVISOR, *command],
         start_new_session=True,
         stdout=subprocess.DEVNULL,
-    ) as supervisor:
+    )
+
+    with _context as supervisor:
         try:
             _wait_for(events.exists)
             # SIGHUP goes to the supervisor session's group, including any
             # foreground child. The capture job must be in a different session.
+
             os.killpg(supervisor.pid, signal.SIGHUP)
+
             assert supervisor.wait(timeout=5) == -signal.SIGHUP
         finally:
             if supervisor.poll() is None:
@@ -172,15 +177,22 @@ def test_graceful_stop_is_reported(capture_job: tuple[list[str], Path]) -> None:
 
 def test_watch_flags_stall_without_stopping_runner(capture_job: tuple[list[str], Path]) -> None:
     command, run_dir = capture_job
+
     subprocess.run([*command, "--run-id", "test", "--detach"], check=True, timeout=5)
+
     _wait_for(lambda: (run_dir / "model.pid").is_file())
+
     process = snapshot(run_dir, 30)["process"]
+
     assert not signal_process(process | {"start_ticks": process["start_ticks"] + 1}, signal.SIGSTOP)
+
     assert signal_process(process, signal.SIGSTOP)
+
     try:
         watch = subprocess.run(
             [*command, "--watch", "test", "--interval", "1", "--stall-after", "1"], capture_output=True, timeout=5
         )
+
         assert watch.returncode == 2 and b'"stalled": true' in watch.stdout
         assert snapshot(run_dir, 1)["active"]
     finally:

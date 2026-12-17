@@ -12,4 +12,11 @@ class BaseExecutionTimePredictor(ABC):
 
     @abstractmethod
     def batch_time_s(self, batch: Batch) -> float:
-        """Return the iteration time of a batch in seconds, including fixed per-iteration costs."""
+        """Return the iteration time of a batch in seconds, including fixed per-iteration costs.
+
+        Args:
+            batch: Batch used by this function.
+
+        Returns:
+            Nothing.
+        """

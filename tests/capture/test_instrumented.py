@@ -33,8 +33,10 @@ def test_stream_records_partial_evidence_and_first_content(tmp_path: Path, conte
 
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=sse))) as client:
         model.client = client
+
         try:
             messages = [{"role": "user", "content": "test"}]
+
             if done:
                 model._query(messages)
             else:

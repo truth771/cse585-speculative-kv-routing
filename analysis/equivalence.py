@@ -67,7 +67,15 @@ def load_outputs(run_dir: Path) -> dict[tuple[str, int], list[int]]:
 
 
 def first_divergence(a: list[int], b: list[int]) -> int | None:
-    """Return the index of the first differing or missing token, if any."""
+    """Return the index of the first differing or missing token, if any.
+
+    Args:
+        a: A used by this function.
+        b: B used by this function.
+
+    Returns:
+        The i.
+    """
     for i, (x, y) in enumerate(zip(a, b, strict=False)):
         if x != y:
             return i
@@ -136,7 +144,14 @@ def compare(ref_dir: Path, other_dir: Path, early_tokens: int = 8) -> dict[str, 
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Report each comparison and fail on invalid runs or early divergence."""
+    """Report each comparison and fail on invalid runs or early divergence.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        One when the guard holds, otherwise zero.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference", type=Path)
     parser.add_argument("others", nargs="+", type=Path)
@@ -151,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{args.reference} vs {other}: {exc}", file=sys.stderr)
             failed = True
             continue
+
         print(json.dumps(report, indent=2))
         failed |= report["diverged_in_first_tokens"] > 0
     return 1 if failed else 0

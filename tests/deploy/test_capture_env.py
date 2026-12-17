@@ -10,12 +10,15 @@ from deploy import capture_env
 from deploy.capture_env import check_effective, parse_worker_log
 
 LOG = """\
-(APIServer pid=1) INFO 12-03 17:40:33 [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3-1.7B', \
-'gpu_memory_utilization': 0.45, 'enable_extensible_kv_cache': False, 'enable_prefix_caching': True, \
-'block_size': 16, 'max_num_batched_tokens': 2048, 'kv_transfer_config': KVTransferConfig(kv_role='kv_producer')}
-(EngineCore pid=2) INFO 12-03 17:40:43 [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: \
-model='Qwen/Qwen3-1.7B', dtype=torch.bfloat16, max_seq_len=40960, enable_prefix_caching=True
+(APIServer pid=1) INFO 12-03 17:40:33 [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3-1.7B', 'gpu_memory_utilization': 0.45, 'enable_extensible_kv_cache': False, 'enable_prefix_caching': True, 'block_size': 16, 'max_num_batched_tokens': 2048, 'kv_transfer_config': KVTransferConfig(kv_role='kv_producer')}
+"""
+
+LOG += """\
+(EngineCore pid=2) INFO 12-03 17:40:43 [core.py:153] Initializing a V1 LLM engine (v0.34.0) with config: model='Qwen/Qwen3-1.7B', dtype=torch.bfloat16, max_seq_len=40960, enable_prefix_caching=True
 (EngineCore pid=2) INFO 12-03 17:41:26 [kv_cache_utils.py:1168] GPU KV cache size: 57,792 tokens, Maximum concurrency
+"""
+
+LOG += """\
 [1.0] [host:2 :0]   | remote memory read by ucp_get* from cuda/dev[0] to cuda/dev[0] |
 [1.0] [host:2 :0]   | 0..inf | zero-copy   | cuda_ipc/cuda                     |
 [1.0] [host:2 :0]   | remote memory write by ucp_put* from host memory to host |

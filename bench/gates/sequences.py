@@ -15,20 +15,23 @@ from analysis import equivalence
 from bench.client import WorkerClient, text_prompt
 
 PREFIX_TOKENS = 4096
-
-
 GEN_TOKENS = 64
-
-
 TOOL_WAIT_S = 10.0
-
 
 # Exact ties in the reference's top-2 logprobs; a divergence there is a tie-break flip.
 TIE_MARGIN = 1e-6
 
 
 def first_divergence(reference: list[int], other: list[int]) -> int | None:
-    """Return the first differing token position, or None for equal outputs."""
+    """Return the first differing token position, or None for equal outputs.
+
+    Args:
+        reference: Reference.
+        other: Other.
+
+    Returns:
+        The computed result.
+    """
     return equivalence.first_divergence(reference, other)
 
 
@@ -50,14 +53,27 @@ class Sequence:
     """
 
     name: str
+
     salt: str
+
     prefix: list[int]
+
     appends: list[list[int]]
+
     outputs: list[list[int]] = field(default_factory=list)
+
     margins: list[list[float]] = field(default_factory=list)
 
     def prompt(self, turn: int, generated: list[list[int]] | None = None) -> list[int]:
-        """Return the prompt of ``turn`` built from ``generated`` (default: the reference outputs)."""
+        """Return the prompt of ``turn`` built from ``generated`` (default: the reference outputs).
+
+        Args:
+            turn: Turn.
+            generated: Generated.
+
+        Returns:
+            The computed result.
+        """
         generated = self.outputs if generated is None else generated
         tokens = list(self.prefix)
         for i in range(turn):
@@ -66,6 +82,10 @@ class Sequence:
 
     def compare(self, turn: int, generated: list[list[int]]) -> dict[str, Any]:
         """Compare a P/D generation of ``turn`` with the reference for the same prompt.
+
+        Args:
+            turn: Turn.
+            generated: Generated.
 
         Returns:
             ``equal`` (None when an earlier turn diverged, so the prompts differ),
@@ -76,6 +96,7 @@ class Sequence:
         position = first_divergence(self.outputs[turn], generated[turn])
         margins = self.margins[turn] if turn < len(self.margins) else []
         margin = margins[position] if position is not None and position < len(margins) else None
+
         return {
             "equal": position is None,
             "first_divergence": position,
@@ -85,8 +106,16 @@ class Sequence:
 
 
 def sequences(block: int) -> dict[str, Sequence]:
-    """Build the correctness sequences deterministically, so references and P/D prompts match."""
+    """Build the correctness sequences deterministically, so references and P/D prompts match.
+
+    Args:
+        block: Block.
+
+    Returns:
+        The computed result.
+    """
     append = block + 32
+
     specs = {
         "prefix_cache": 1,
         "p_to_d": 0,
@@ -97,6 +126,7 @@ def sequences(block: int) -> dict[str, Sequence]:
         "probe_p_to_d": 0,
         "probe_d_to_p": 1,
     }
+
     out = {}
     for i, (name, turns) in enumerate(specs.items()):
         out[name] = Sequence(
@@ -105,11 +135,17 @@ def sequences(block: int) -> dict[str, Sequence]:
             prefix=text_prompt(PREFIX_TOKENS, 100 + i),
             appends=[text_prompt(append, 200 + 10 * i + t) for t in range(turns)],
         )
+
     return out
 
 
 async def run_references(client: WorkerClient, seqs: dict[str, Sequence]) -> None:
-    """Generate every turn of every sequence on the plain server, with logprob margins."""
+    """Generate every turn of every sequence on the plain server, with logprob margins.
+
+    Args:
+        client: Client.
+        seqs: Seqs.
+    """
     for seq in seqs.values():
         seq.outputs, seq.margins = [], []
         for turn in range(len(seq.appends) + 1):

@@ -36,6 +36,9 @@ METRICS = (
     ("output tok/s", ("throughput_output_tok_s",)),
     ("requests", ("n_requests",)),
     ("mean decode batch", ("run_checks", "mean_b_window")),
+)
+
+METRICS += (
     ("decoder KV mean", ("run_checks", "d_kv_usage_avg")),
     ("decoder KV peak", ("run_checks", "d_kv_usage_peak")),
     ("decoder preemptions", ("run_checks", "d_preemptions")),
@@ -44,6 +47,15 @@ METRICS = (
 
 
 def _get(summary: dict[str, Any], path: tuple[str, ...]) -> Any:
+    """Return the value.
+
+    Args:
+        summary: Summary used by this function.
+        path: Path walked one key at a time.
+
+    Returns:
+        The get.
+    """
     value: Any = summary
     for key in path:
         value = value.get(key) if isinstance(value, dict) else None
@@ -51,12 +63,21 @@ def _get(summary: dict[str, Any], path: tuple[str, ...]) -> Any:
 
 
 def compare(live: dict[str, Any], simulated: dict[str, Any]) -> dict[str, Any]:
-    """Return the compared metrics, route counts and staging dispositions of both runs."""
+    """Return the compared metrics, route counts and staging dispositions of both runs.
+
+    Args:
+        live: Live passed to get.
+        simulated: Simulated passed to get.
+
+    Returns:
+        Metrics, routes, and staging.
+    """
     rows = {}
     for label, path in METRICS:
         a, b = _get(live, path), _get(simulated, path)
         error = b / a - 1 if isinstance(a, int | float) and isinstance(b, int | float) and a else None
         rows[label] = {"live": a, "sim": b, "rel_error": error}
+
     return {
         "metrics": rows,
         "routes": {"live": live.get("routes"), "sim": simulated.get("routes")},
@@ -68,30 +89,56 @@ def compare(live: dict[str, Any], simulated: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fmt(value: Any) -> str:
+    """Compute the fmt.
+
+    Args:
+        value: Value used by this function.
+
+    Returns:
+        The formatted text.
+    """
     if isinstance(value, float):
         return f"{value:.4g}"
     return "" if value is None else str(value)
 
 
 def render(name: str, result: dict[str, Any]) -> str:
-    """Return one run's comparison as Markdown."""
+    """Return one run's comparison as Markdown.
+
+    Args:
+        name: Name text.
+        result: Result used by this function.
+
+    Returns:
+        The sum.
+    """
     lines = [f"### {name}", "", "| Metric | Live | Simulated | Relative error |", "|---|---:|---:|---:|"]
     for label, row in result["metrics"].items():
         error = f"{row['rel_error']:+.1%}" if row["rel_error"] is not None else ""
         lines.append(f"| {label} | {_fmt(row['live'])} | {_fmt(row['sim'])} | {error} |")
     lines.append(f"| routes | {result['routes']['live']} | {result['routes']['sim']} | |")
+
     lines.append(f"| staging | {result['staging']['live']} | {result['staging']['sim']} | |")
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Simulate each archived run and print the comparisons."""
+    """Simulate each archived run and print the comparisons.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        Zero.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("runs", type=Path, nargs="+", help="archived run directories with config.yaml and summary.json")
     p.add_argument("--set", dest="overrides", action="append", default=[], help="KEY.PATH=VALUE override")
+
     p.add_argument(
         "--out", type=Path, default=Path("runs/sim/validate"), help="output root; each run directory is replaced"
     )
+
     args = p.parse_args(argv)
 
     plans: dict[tuple[Any, ...], list[SessionPlan]] = {}
@@ -113,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         (run_dir / "analysis").mkdir(exist_ok=True)
         write_json(run_dir / "analysis" / "summary.json", simulated)
         write_json(run_dir / "run_status.json", {"ok": True, "simulated": True})
+
         write_json(run_dir / "run_meta.json", {"run_id": run_id, "simulated": True, "reference": str(run)})
 
         results[str(run)] = compare(live, simulated)

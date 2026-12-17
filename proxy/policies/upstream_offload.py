@@ -11,5 +11,12 @@ class UpstreamOffload(Policy):
     name = "upstream_offload"
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the upstream route without consuming a handle."""
+        """Return the upstream route without consuming a handle.
+
+        Args:
+            req: Req.
+
+        Returns:
+            Result of route.
+        """
         return initial_route(req) or offload(req)

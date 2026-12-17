@@ -1,3 +1,5 @@
+"""Tests for predictors pretrained on external corpora."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -42,6 +44,7 @@ def _pretrain_corpus(n_sessions: int = 12) -> list[LabeledTurn]:
         turns.append(
             LabeledTurn(_make_turn(sid, 2, "bash", "bash", "pytest tests/ -vv --full-trace", 3500, 120), 3000, 2.0)
         )
+
         turns.append(
             LabeledTurn(_make_turn(sid, 3, "bash", "bash", "grep -rn class analysis/ | cat", 4000, 140), 3500, 2.5)
         )
@@ -69,10 +72,13 @@ def test_tracelab_prior_save_load_roundtrip(tmp_path: Path) -> None:
         _make_turn("eval", 2, "bash", "bash", "ls -la src/ | head -n 5", 100, 15),
         _make_turn("eval", 3, "search", "web_search", "python docs", 200, 30),
     ]
+
     for probe in probes:
         for threshold in (64.0, 512.0, 2048.0):
             expected = prior.predict(probe, threshold)
+
             assert loaded.predict(probe, threshold) == expected
+
             assert loaded_frozen.predict(probe, threshold) == expected
 
     assert loaded.predict(probes[0], 512.0).p_long < loaded.predict(probes[1], 512.0).p_long

@@ -48,6 +48,7 @@ def run(tmp_path: Path, policy: str, *overrides: str) -> dict:
             *overrides,
         ],
     )
+
     settings = build_settings(cfg)
     opts = ReplayOptions.from_config(cfg, f"test-{policy}")
     summary = simulate(settings, opts, plans(), tmp_path)
@@ -118,6 +119,7 @@ def test_sessions_spread_over_several_prefill_workers(tmp_path):
         for phase in r["phases"]
         if phase["role"] == "prefill"
     }
+
     decode_workers = {r["decode_worker"] for r in requests if r["event"] == "request"}
     assert prefill_workers == {"P", "D3"}
     assert "D3" not in decode_workers
@@ -134,6 +136,7 @@ def test_tensor_parallel_workers_scale_their_kv_links():
 
 def placement_log(run_dir: Path, decoder: str) -> Path:
     run_dir.mkdir()
+
     records = [
         {
             "event": "request",
@@ -144,6 +147,7 @@ def placement_log(run_dir: Path, decoder: str) -> Path:
         }
         for i in range(6)
     ]
+
     (run_dir / "proxy.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
     return run_dir
 

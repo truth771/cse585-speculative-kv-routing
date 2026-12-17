@@ -19,6 +19,7 @@ def test_correctness_checks_pass_against_mock_workers(tmp_path: Path, monkeypatc
         f"deployments.pd.instances.P.port={free_port()}",
         f"deployments.pd.instances.D.port={free_port()}",
     ]
+
     checks = pd_correctness.run_pd_correctness(
         "mock", {"prefix_cache", "p_to_d", "d_to_p", "staged_reuse"}, tmp_path, ports
     )

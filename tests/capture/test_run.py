@@ -87,6 +87,7 @@ def test_recovery_targets_only_recorded_owner(tmp_path: Path, monkeypatch: pytes
     assert not commands
     write_json(tmp_path / "services.json", {"owner": owner})
     run._recover_services(tmp_path)
+
     assert commands == [
         ("vllm", owner),
         ("ps", "-aq", "--filter", f"label=cse585.capture={owner}"),
@@ -110,6 +111,7 @@ def test_resume_before_manifest_rebuilds_setup(
     monkeypatch.setattr(run, "load_prompts", lambda *_: {SWE: {"swe-task": "prompt"}, BCP: {"bcp-task": "prompt"}})
     monkeypatch.setattr(run, "swe_image", lambda _: "swe-image")
     monkeypatch.setattr(run, "merged_config", lambda *_: {})
+
     monkeypatch.setattr(run, "build_manifest", lambda *_: {"identity": "test"})
 
     monkeypatch.setattr(
@@ -153,6 +155,7 @@ def test_image_probe_can_consume_the_remaining_stage_budget(
             service=None,
             stop_server=lambda: None,
         )
+
         assert not complete
         assert not ledger.path.exists()
 
@@ -221,6 +224,7 @@ def test_interrupt_stops_server_before_waiting_for_blocked_workers(
                 service="retrieval",
                 stop_server=stream_closed.set,
             )
+
         assert ledger.histories(BCP)[0][0]["termination"] == "interrupted"
 
 
@@ -250,6 +254,7 @@ def test_confirmed_retrieval_outage_closes_attempt_without_retrying(
                 "retrieval",
                 stop_server.set,
             )
+
         (history,) = ledger.histories(BCP)
         assert [(row["task_id"], row["termination"]) for row in history] == [("failed", "infra_failed")]
     assert stop_server.is_set()
@@ -258,21 +263,31 @@ def test_confirmed_retrieval_outage_closes_attempt_without_retrying(
 def test_handoff_is_rebuilt_if_accepted_file_was_replaced_before_the_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: ModuleType
 ) -> None:
-    for folder, name in (
+
+    _group = (
         ("converted", f"{SWE}.jsonl"),
         ("converted", f"{SWE}.report.json"),
         ("accepted", f"{SWE}.jsonl"),
         ("coverage", f"{SWE}.json"),
         (f"coverage/{SWE}", "tool_output_tokens.png"),
         (f"coverage/{SWE}", "latencies_s.png"),
-    ):
+    )
+
+    for folder, name in _group:
         path = tmp_path / folder / name
+
         path.parent.mkdir(parents=True, exist_ok=True)
+
         path.write_text("completed smoke output")
+
     candidate = tmp_path / "converted" / f"{SWE}.jsonl"
+
     accepted = tmp_path / "accepted" / f"{SWE}.jsonl"
+
     validation = tmp_path / "validation" / f"{SWE}.json"
+
     decision = {"benchmark": SWE, "stage": "smoke", "complete": True, "invalid": 0}
+
     rebuilt = []
 
     def write_report() -> None:
@@ -352,6 +367,7 @@ def test_supplemental_resume_keeps_selection_without_reopening_source(
         Task("new1", SUPPLEMENT),
         Task("later", None, "original-image:later"),
     ]
+
     selections = []
     image_requests = []
     captures = []
@@ -405,6 +421,7 @@ def test_supplemental_resume_keeps_selection_without_reopening_source(
         "excluded_task_ids": ["used"],
     }
     assert set(manifest["task_list_sha256"]) == {SWE}
+
     assert list((directory / "tasks").iterdir()) == [directory / "tasks" / f"{SWE}.json"]
 
     with pytest.raises(ValueError, match="changed since capture started"):
@@ -427,6 +444,7 @@ def test_supplement_runs_requested_batch_without_regular_coverage_gate(
     monkeypatch.setattr(run, "retrieval", lambda *_: nullcontext())
     monkeypatch.setattr(run, "run_path", lambda _: {"QUERY_TEMPLATE": "{Question}"})
     monkeypatch.setattr(run, "_summarize", lambda *args: args[-1] | {"accepted_sessions": 1, "expand": True})
+
     monkeypatch.setattr(run, "_handoff_matches_report", lambda *_: True)
 
     with Ledger(tmp_path) as ledger:
@@ -475,6 +493,7 @@ def test_supplement_cli_persists_request_and_resumes_with_same_endpoint(
         "argv",
         [*args, "--run-id", "extra", "--supplement-from", "baseline", "--benchmark", SWE, "--task-count", "20"],
     )
+
     job.cli(execute, tmp_path / "host.lock")
     monkeypatch.setattr(sys, "argv", [*args, "--resume", run_dir.name])
     job.cli(execute, tmp_path / "host.lock")
@@ -509,6 +528,7 @@ def capture(_profile, run_dir, resume, until, _progress, supplement):
 job.cli(capture, Path(sys.argv.pop(1)))
 """
     command = [sys.executable, "-c", worker, str(tmp_path / "host.lock"), "--profile", str(profile)]
+
     subprocess.run(
         [
             *command,
@@ -525,6 +545,7 @@ job.cli(capture, Path(sys.argv.pop(1)))
         check=True,
         timeout=5,
     )
+
     subprocess.run([*command, "--watch", "extra", "--interval", "1"], check=True, timeout=5)
 
     receipt = tmp_path / "host" / "extra" / "received.json"

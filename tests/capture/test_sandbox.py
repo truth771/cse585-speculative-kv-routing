@@ -26,11 +26,13 @@ def test_build_receipts_follow_image_inputs(tmp_path: Path, monkeypatch: pytest.
     (code / "searcher").mkdir(parents=True)
     tokenizer = tmp_path / "tokenizer-revision"
     tokenizer.mkdir()
+
     inputs = {
         "paths": {"code": str(code), "snippet_tokenizer": str(tokenizer)},
         "pins": {"browsecomp_code": {"revision": "code-revision"}, "snippet_tokenizer": {"revision": tokenizer.name}},
         "sha256": {"snippet_tokenizer": {"tokenizer.json": "tokenizer-hash"}},
     }
+
     images: dict[str, dict[str, Any]] = {}
 
     def fake_build(command: list[str], *, check: bool) -> None:
@@ -127,11 +129,14 @@ def test_retrieval_uses_task_options_and_requires_a_valid_egress_result(
 
     def fake_docker(*args: str, check: bool = True) -> str:
         calls.append(args)
+
         match args:
             case ("run", "-d", *_):
                 return "probe\n"
+
             case ("exec", "probe", "search", _) | ("exec", "service", "python", "-c", _, "search", "query", _):
                 return '[{"docid":"first"}]\n'
+
             case ("exec", "probe", "get_document", "first") | (
                 "exec",
                 "service",
@@ -143,13 +148,17 @@ def test_retrieval_uses_task_options_and_requires_a_valid_egress_result(
                 "first",
             ):
                 return "document\n"
+
             case ("exec", "probe", "python", "-c", _):
                 assert check
+
                 if isinstance(probe_output, RuntimeError):
                     raise probe_output
+
                 return probe_output
             case ("rm", "-f", "probe"):
                 return ""
+
         pytest.fail(f"unexpected Docker call: {args}")
 
     monkeypatch.setattr(sandbox, "docker", fake_docker)

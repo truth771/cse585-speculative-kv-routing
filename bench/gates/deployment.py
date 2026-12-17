@@ -20,7 +20,11 @@ BIDIRECTIONAL_KV_OVERRIDE = "vllm.kv_transfer.kv_connector_extra_config.bidirect
 
 
 def gpu_compute_processes() -> list[str] | None:
-    """Return running GPU compute processes, or None when ``nvidia-smi`` is unavailable."""
+    """Return running GPU compute processes, or None when ``nvidia-smi`` is unavailable.
+
+    Returns:
+        The computed result.
+    """
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid,name,used_memory", "--format=csv,noheader"],
@@ -29,8 +33,10 @@ def gpu_compute_processes() -> list[str] | None:
             check=True,
             timeout=30,
         ).stdout
+
     except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
+
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -46,40 +52,80 @@ def require_idle_gpu() -> None:
 
 
 def gate_config(env: str | None, deployment: str, overrides: list[str] | None = None) -> dict[str, Any]:
-    """Resolve the configuration for one gate deployment."""
+    """Resolve the configuration for one gate deployment.
+
+    Args:
+        env: Env.
+        deployment: Deployment.
+        overrides: Overrides.
+
+    Returns:
+        The computed result.
+    """
     return load_config(overrides=[f"deployment={deployment}", *(overrides or [])], env=env)
 
 
 @contextmanager
 def workers(cfg: dict[str, Any], run_dir: Path, extra_env: dict[str, str] | None = None) -> Generator[None]:
-    """Start the configured deployment, record its effective settings, and always stop it."""
+    """Start the configured deployment, record its effective settings, and always stop it.
+
+    Args:
+        cfg: Cfg.
+        run_dir: Run dir.
+        extra_env: Extra env.
+
+    Yields:
+        The yielded value.
+    """
     if cfg["vllm"].get("launcher") != "mock":
         require_idle_gpu()
     run_dir.mkdir(parents=True, exist_ok=True)
     capture(run_dir, cfg.get("env"))
     servers = launch.up(cfg, run_dir, extra_env=extra_env)
+
     try:
         launch.wait_healthy(servers)
+
         if cfg["vllm"].get("launcher") != "mock":
             record_effective(run_dir, cfg)
         yield
+
     finally:
         launch.stop(servers)
+
         (run_dir / "pids.json").unlink(missing_ok=True)
 
 
 def clients(cfg: dict[str, Any]) -> dict[str, WorkerClient]:
-    """Open a client for each configured instance, keyed by instance name."""
+    """Open a client for each configured instance, keyed by instance name.
+
+    Args:
+        cfg: Cfg.
+
+    Returns:
+        The computed result.
+    """
     model = cfg["model"]["served_name"]
     return {name: WorkerClient(instance_url(cfg, inst), model) for name, inst in deployment_instances(cfg).items()}
 
 
 async def close_clients(cs: dict[str, WorkerClient]) -> None:
-    """Close every client opened by ``clients``."""
+    """Close every client opened by ``clients``.
+
+    Args:
+        cs: Cs.
+    """
     for client in cs.values():
         await client.aclose()
 
 
 def block_size(cfg: dict[str, Any]) -> int:
-    """Return the configured worker block size."""
+    """Return the configured worker block size.
+
+    Args:
+        cfg: Cfg.
+
+    Returns:
+        The computed result.
+    """
     return int(cfg["vllm"]["serve_args"]["block-size"])

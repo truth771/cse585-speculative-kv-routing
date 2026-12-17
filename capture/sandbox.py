@@ -34,6 +34,7 @@ BCP_IMAGE = "cse585-bcp-sandbox"
 RETRIEVAL_IMAGE = "cse585-bcp-retrieval"
 SANDBOX_FILES = Path(__file__).with_suffix("")
 _BUILD_LABEL = "cse585.capture.build-inputs"
+
 _DIRECT_RETRIEVAL_PROBE = """
 import asyncio, sys
 from fastmcp import Client
@@ -43,6 +44,7 @@ async def main():
             print(item.text)
 asyncio.run(main())
 """
+
 _EGRESS_PROBE = """
 import errno
 import socket
@@ -51,12 +53,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
     conn.settimeout(2)
     try:
         conn.connect(("1.1.1.1", 443))
+
     except OSError as error:
         if not isinstance(error, TimeoutError) and error.errno not in {
             errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM,
         }:
             raise
         print("denied")
+
     else:
         print("connected")
 """
@@ -79,30 +83,45 @@ def docker(*args: str, check: bool = True, timeout: float | None = None) -> str:
 
     Raises:
         RuntimeError: If Docker exits nonzero and checking is enabled.
-        subprocess.TimeoutExpired: If the command exceeds its timeout.
     """
     result = subprocess.run(["docker", *args], capture_output=True, text=True, check=False, timeout=timeout)
     if check and result.returncode:
         raise RuntimeError(f"docker {args[0]} failed ({result.returncode}): {result.stderr.strip()}")
-
     return result.stdout
 
 
 def check_retrieval(container: str) -> None:
-    """Require the shared service to answer a known-good search within ten seconds."""
+    """Require the shared service to answer a known-good search within ten seconds.
+
+    Args:
+        container: Container.
+
+    Raises:
+        RetrievalUnavailable: Raised when this operation fails.
+    """
     try:
         docker(
             "exec", container, "python", "-c", _DIRECT_RETRIEVAL_PROBE, "search", "query", "world history", timeout=10
         )
+
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         raise RetrievalUnavailable(f"BrowseComp-Plus retrieval is unavailable: {error}") from error
 
 
 def _image_receipts(inputs: dict[str, Any]) -> dict[str, str]:
+    """Image receipts.
+
+    Args:
+        inputs: Inputs.
+
+    Returns:
+        The computed result.
+    """
     task_context = SANDBOX_FILES / "bcp"
     task_files = {
         name: sha256_file(task_context / name) for name in ("Dockerfile", "constraints.txt", "search", "get_document")
     }
+
     receipt_inputs = {
         BCP: task_files,
         "retrieval": {
@@ -114,6 +133,7 @@ def _image_receipts(inputs: dict[str, Any]) -> dict[str, str]:
             "tokenizer_sha256": inputs["sha256"]["snippet_tokenizer"],
         },
     }
+
     return {
         name: hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for name, receipt in receipt_inputs.items()
@@ -130,8 +150,8 @@ def build(inputs: dict[str, Any]) -> dict[str, str]:
         Immutable local IDs for the BrowseComp-Plus task and retrieval images.
 
     Raises:
-        ValueError: If the network is not an idle internal bridge or an image
-            does not match the verified inputs after build.
+        ValueError: If the network is not an idle internal bridge or an image does not match the verified
+            inputs after build.
     """
     receipts = _image_receipts(inputs)
     if not docker("network", "ls", "--filter", f"name=^{NETWORK}$", "--format", "{{.Name}}").strip():
@@ -144,21 +164,25 @@ def build(inputs: dict[str, Any]) -> dict[str, str]:
         ["docker", "build", "-t", BCP_IMAGE, "--label", f"{_BUILD_LABEL}={receipts[BCP]}", str(SANDBOX_FILES / "bcp")],
         check=True,
     )
+
     paths = inputs["paths"]
+
     with tempfile.TemporaryDirectory() as directory:
         context = Path(directory)
-        shutil.copy2(SANDBOX_FILES / "retrieval" / "Dockerfile", context)
-        shutil.copy2(SANDBOX_FILES / "bcp" / "constraints.txt", context)
-        shutil.copytree(Path(paths["code"]) / "searcher", context / "searcher")
 
+        shutil.copy2(SANDBOX_FILES / "retrieval" / "Dockerfile", context)
+
+        shutil.copy2(SANDBOX_FILES / "bcp" / "constraints.txt", context)
+
+        shutil.copytree(Path(paths["code"]) / "searcher", context / "searcher")
         # Recreate the local Hub cache layout for offline tokenizer lookup.
         tokenizer = Path(paths["snippet_tokenizer"])
         dest = context / "tokenizer"
         shutil.copytree(tokenizer, dest / "snapshots" / tokenizer.name)
         (dest / "refs").mkdir()
         (dest / "refs" / "main").write_text(tokenizer.name)
-
         label = f"{_BUILD_LABEL}={receipts['retrieval']}"
+
         subprocess.run(
             ["docker", "build", "-t", RETRIEVAL_IMAGE, "--label", label, str(context)],
             check=True,
@@ -184,6 +208,7 @@ def image_ids(inputs: dict[str, Any]) -> dict[str, str]:
     for name, tag in ((BCP, BCP_IMAGE), ("retrieval", RETRIEVAL_IMAGE)):
         image = json.loads(docker("image", "inspect", tag))[0]
         labels = image["Config"].get("Labels") or {}
+
         if labels.get(_BUILD_LABEL) != receipts[name]:
             raise ValueError(
                 f"{tag} does not match the capture build inputs; rebuild with python -m capture.sandbox build"
@@ -203,10 +228,12 @@ def swe_image(task_id: str) -> str:
         Docker Hub image reference with the registry's manifest digest.
     """
     name = f"swebench/sweb.eval.x86_64.{task_id.replace('__', '_1776_')}".lower()
+
     token = httpx.get(
         "https://auth.docker.io/token",
         params={"service": "registry.docker.io", "scope": f"repository:{name}:pull"},
     )
+
     token.raise_for_status()
 
     manifest = httpx.head(
@@ -219,6 +246,7 @@ def swe_image(task_id: str) -> str:
             ),
         },
     )
+
     manifest.raise_for_status()
     return f"docker.io/{name}@{manifest.headers['Docker-Content-Digest']}"
 
@@ -285,26 +313,29 @@ def assert_isolated(
         expected_env: Environment entries from the pinned image.
 
     Raises:
-        ValueError: If the container has host access or differs from its configured
-            network, resource limits, or image environment.
+        ValueError: If the container has host access or differs from its configured network, resource
+            limits, or image environment.
     """
     host = inspect["HostConfig"]
+
     network = profile["networks"][benchmark]
 
-    if (
+    mounts_open = (
         inspect["Mounts"]
         or host["Privileged"]
         or host.get("Devices")
         or host.get("DeviceRequests")
         or host.get("Binds")
         or host.get("PortBindings")
-        or host["NetworkMode"] != network
-        or set(inspect["NetworkSettings"]["Networks"]) != {network}
-        or sorted(inspect["Config"]["Env"] or []) != sorted(expected_env)
-        or "no-new-privileges" not in (host["SecurityOpt"] or [])
-        or host["Memory"] != profile["sandbox_gib"] * 1024**3
-        or host["NanoCpus"] != profile["sandbox_cpus"] * 10**9
-    ):
+    )
+
+    network_open = host["NetworkMode"] != network or set(inspect["NetworkSettings"]["Networks"]) != {network}
+    env_open = sorted(inspect["Config"]["Env"] or []) != sorted(expected_env)
+    limits_open = "no-new-privileges" not in (host["SecurityOpt"] or [])
+    limits_open = limits_open or host["Memory"] != profile["sandbox_gib"] * 1024**3
+    limits_open = limits_open or host["NanoCpus"] != profile["sandbox_cpus"] * 10**9
+
+    if mounts_open or network_open or env_open or limits_open:
         raise ValueError("sandbox inspection failed the capture isolation contract")
 
 
@@ -332,15 +363,16 @@ def retrieval(
     network = json.loads(docker("network", "inspect", NETWORK))[0]
     if not network["Internal"] or network.get("Containers"):
         raise ValueError(f"{NETWORK} must be empty and internal before retrieval starts")
-
     # Hub snapshots contain links into the blob cache. Materialize them so
     # only the index itself needs to be visible inside the retrieval container.
     with tempfile.TemporaryDirectory(dir=index.parent.parent) as directory:
         mount = Path(directory)
+
         for file in index.iterdir():
             os.link(file.resolve(), mount / file.name)
+        # Pyserini imports its unused OpenAI encoder while loading BM25.
 
-        container = docker(
+        launch = [
             "run",
             "-d",
             "--network",
@@ -351,48 +383,64 @@ def retrieval(
             str(profile["retrieval_cpus"]),
             "--memory",
             f"{profile['retrieval_gib']}g",
+        ]
+
+        launch += [
             "--security-opt",
             "no-new-privileges",
             "--label",
             f"cse585.capture={owner}",
-            # Pyserini imports its unused OpenAI encoder while loading BM25.
             "--env",
             "OPENAI_API_KEY=unused",
             "--mount",
             f"type=bind,source={mount},target=/index/bm25,readonly",
             image,
-        ).strip()
+        ]
+
+        container = docker(*launch).strip()
 
         try:
             yield container
+
         finally:
             docker("rm", "-f", container, check=False)
 
 
 def _probe_retrieval(container: str, probe: str, queries: list[str]) -> None:
-    """Wait for search to work from the task network and compare both MCP tools."""
+    """Wait for search to work from the task network and compare both MCP tools.
+
+    Args:
+        container: Container.
+        probe: Probe.
+        queries: Queries.
+
+    Raises:
+        RuntimeError: Raised when this operation fails.
+        ValueError: Raised when this operation fails.
+    """
     first_query = queries[0]
     deadline = time.monotonic() + 180
+
     while True:
         try:
             hit = docker("exec", probe, "search", first_query)
+
             break
+
         except RuntimeError as error:
-            if time.monotonic() >= deadline or not docker("ps", "-q", "--filter", f"id={container}").strip():
-                logs = subprocess.run(
-                    ["docker", "logs", container],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    check=False,
-                ).stdout
-                raise RuntimeError(f"retrieval failed to start:\n{logs}\n{error}") from error
+            expired = time.monotonic() >= deadline
+
+            if expired or not docker("ps", "-q", "--filter", f"id={container}").strip():
+                log_cmd = ["docker", "logs", container]
+                completed = subprocess.run(
+                    log_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+                )
+                raise RuntimeError(f"retrieval failed to start:\n{completed.stdout}\n{error}") from error
             time.sleep(2)
 
     direct = ("exec", container, "python", "-c", _DIRECT_RETRIEVAL_PROBE)
     if hit != docker(*direct, "search", "query", first_query):
         raise ValueError("sandbox search differs from direct retrieval")
-
     docid = str(json.loads(hit)[0]["docid"])
     if docker("exec", probe, "get_document", docid) != docker(*direct, "get_document", "docid", docid):
         raise ValueError("sandbox get_document differs from direct retrieval")
@@ -412,14 +460,14 @@ def ensure_retrieval(container: str, image: str, queries: list[str], owner: str,
         profile: Validated profile supplying task sandbox limits and network.
 
     Raises:
-        ValueError: If queries are missing, sandbox output differs from direct
-            MCP output, or the sandbox can reach the internet probe.
         RuntimeError: If retrieval startup or the egress probe cannot be verified.
+        ValueError: If queries are missing, sandbox output differs from direct MCP output, or the sandbox
+            can reach the internet probe.
     """
     if not queries:
         raise ValueError("retrieval preflight needs at least one warm-up query")
-
     probe = docker("run", "-d", *run_args(profile, BCP, owner), image, "sleep", "600").strip()
+
     try:
         _probe_retrieval(container, probe, queries)
 
@@ -427,11 +475,11 @@ def ensure_retrieval(container: str, image: str, queries: list[str], owner: str,
             egress = docker("exec", probe, "python", "-c", _EGRESS_PROBE).strip()
         except RuntimeError as error:
             raise RuntimeError(f"could not verify BrowseComp-Plus egress: {error}") from error
-
         if egress == "connected":
             raise ValueError("BrowseComp-Plus sandbox has internet egress")
         if egress != "denied":
             raise RuntimeError(f"unexpected BrowseComp-Plus egress probe output: {egress!r}")
+
     finally:
         docker("rm", "-f", probe, check=False)
 

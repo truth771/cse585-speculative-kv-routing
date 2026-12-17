@@ -104,6 +104,7 @@ def source_run(tmp_path: Path) -> tuple[Path, dict[str, Any], list[str]]:
     write_json(source / "status.json", {"status": "complete"})
 
     inputs = {"pins": {"seed": 17}, "sha256": {"fixture": "digest"}}
+
     write_json(
         source / "manifest.json",
         {
@@ -115,6 +116,7 @@ def source_run(tmp_path: Path) -> tuple[Path, dict[str, Any], list[str]]:
             "supplement": {"benchmark": SWE, "excluded_task_ids": ["b"]},
         },
     )
+
     write_jsonl(
         source / "ledger.jsonl",
         [
@@ -123,6 +125,7 @@ def source_run(tmp_path: Path) -> tuple[Path, dict[str, Any], list[str]]:
             {"event": "start", "benchmark": BCP, "task_id": "e"},
         ],
     )
+
     return source, inputs, ids
 
 

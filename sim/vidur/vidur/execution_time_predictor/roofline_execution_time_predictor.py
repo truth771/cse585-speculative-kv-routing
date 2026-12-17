@@ -32,15 +32,28 @@ from vidur.execution_time_predictor.base_execution_time_predictor import BaseExe
 
 
 class RooflineExecutionTimePredictor(BaseExecutionTimePredictor):
-    """Apply one worker's roofline parameters to a model shape."""
+    """Apply one worker's roofline parameters to a model shape.
+
+    Bind the model shape and the worker's rates.
+
+    Args:
+        model: Model used by this function.
+        timing: Timing used by this function.
+    """
 
     def __init__(self, model: ModelConfig, timing: RooflineConfig) -> None:
-        """Bind the model shape and the worker's rates."""
         self._model = model
         self._timing = timing
 
     def batch_time_s(self, batch: Batch) -> float:
-        """Return the roofline iteration time of a batch."""
+        """Return the roofline iteration time of a batch.
+
+        Args:
+            batch: Batch whose number tokens is read.
+
+        Returns:
+            The sum.
+        """
         m, t = self._model, self._timing
         tokens = batch.num_tokens
         pairs = sum(item.num_tokens * (item.num_context_tokens + item.num_tokens / 2) for item in batch.items)
@@ -55,6 +68,14 @@ class RooflineExecutionTimePredictor(BaseExecutionTimePredictor):
         return t.overhead_s + max(compute_s, memory_s) + self._allreduce_s(tokens)
 
     def _allreduce_s(self, tokens: int) -> float:
+        """Compute the allreduce s.
+
+        Args:
+            tokens: Tokens as a number.
+
+        Returns:
+            The allreduce s.
+        """
         m, t = self._model, self._timing
         g = t.tensor_parallel
         if g == 1:

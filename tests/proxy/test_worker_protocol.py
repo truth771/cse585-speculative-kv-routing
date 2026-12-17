@@ -104,11 +104,16 @@ async def test_decode_counter_and_stream_cleanup(finish: str) -> None:
 
             if finish == "done":
                 assert await anext(chunks) == b"\n"
+
                 assert await anext(chunks) == b"data: [DONE]\n"
+
                 assert executor.b == 0
+
                 assert [chunk async for chunk in chunks] == [b"\n"]
+
             elif finish == "truncated":
                 assert await anext(chunks) == b"\n"
+
                 with pytest.raises(WorkerError, match=r"without \[DONE\]"):
                     await anext(chunks)
 

@@ -21,15 +21,19 @@ from traces import schema
 
 def test_hash_is_stable_across_processes() -> None:
     ids = ["alpha", "beta", "gamma", "delta", "ε"]
+
     expected = [False, False, False, False, True]
+
     script = (
         "import json, sys; from analysis import predictor_split;"
         " print(json.dumps([predictor_split.is_training_session(s) for s in sys.argv[1:]]))"
     )
+
     for seed in ("12", "99"):
         output = subprocess.check_output(
             [sys.executable, "-c", script, *ids], env={**os.environ, "PYTHONHASHSEED": seed}, text=True
         )
+
         assert json.loads(output) == expected
 
 
@@ -66,6 +70,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
         latency_s=2,
         latency_source="recorded",
     )
+
     non_tool = schema.Observation(
         kind="scaffold",
         name="format_error",
@@ -73,6 +78,7 @@ def test_artifacts_keep_the_complete_split_but_only_replayable_train_turns(
         latency_s=2,
         latency_source="recorded",
     )
+
     train = helpers.synthetic_session(
         benchmark,
         True,
@@ -157,6 +163,7 @@ def test_cli_exports_full_held_out_sessions_in_source_order(monkeypatch: pytest.
     helpers.synthetic_settings(monkeypatch)
     train = helpers.synthetic_session(benchmark, True, [])
     held_out_ids = [sid for i in reversed(range(10)) if not predictor_split.is_training_session(sid := f"held-out:{i}")]
+
     first, second = [
         helpers.synthetic_session(benchmark, False, []).model_copy(
             update={
@@ -226,6 +233,7 @@ def test_training_categories_follow_trace_source(
         benchmark, True, [schema.Turn(turn_idx=0, assistant_len_tokens=1, observations=[tool], wait_s=1)]
     ).model_copy(update={"source": source})
     traces, output = tmp_path / "source.jsonl", tmp_path / "split"
+
     schema.write_sessions(traces, [train])
 
     predictor_split.write_split(traces, benchmark, output, settings)

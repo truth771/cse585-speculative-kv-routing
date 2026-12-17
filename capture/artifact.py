@@ -48,6 +48,7 @@ def build_manifest(
         The manifest to persist and compare on resume.
     """
     # Fixtures and the post-capture archive registry do not control capture.
+
     paths = sorted(
         path
         for directory in ("capture", "traces", "replayer", "common", "deploy")
@@ -58,24 +59,27 @@ def build_manifest(
         and path.name != "artifacts.yaml"
         and path.suffix != ".pyc"
     )
+
     code_hash = hashlib.sha256()
     for path in paths:
         code_hash.update(f"{path.relative_to(REPO_ROOT)} {sha256_file(path)}\n".encode())
 
-    return {
+    manifest = {
         "run_id": run_dir.name,
         "host_label": run_dir.parent.name,
         "profile_sha256": sha256_file(profile_path),
         "code_sha256": code_hash.hexdigest(),
         "git_commit": git_commit() or os.environ.get("CAPTURE_GIT_COMMIT"),
         "pins": inputs["pins"],
-        "input_sha256": inputs["sha256"],
-        "images": images,
-        "task_list_sha256": {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in benchmarks},
-        "sampling": sampling,
-        "chat_template_kwargs": template_kwargs,
-        "uv_lock_sha256": sha256_file(REPO_ROOT / "uv.lock"),
     }
+
+    manifest["input_sha256"] = inputs["sha256"]
+    manifest["images"] = images
+    manifest["task_list_sha256"] = {name: sha256_file(run_dir / "tasks" / f"{name}.json") for name in benchmarks}
+    manifest["sampling"] = sampling
+    manifest["chat_template_kwargs"] = template_kwargs
+    manifest["uv_lock_sha256"] = sha256_file(REPO_ROOT / "uv.lock")
+    return manifest
 
 
 def verify_resume(run_dir: Path, manifest: dict[str, Any]) -> None:
@@ -102,6 +106,7 @@ def write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[st
         host: Host preflight metadata merged into the environment record.
     """
     write_json(run_dir / "manifest.json", manifest)
+
     write_json(run_dir / "env.json", capture_environment() | host | {"git_commit": manifest["git_commit"]})
 
     for benchmark, config in configs.items():
@@ -111,7 +116,17 @@ def write_run_metadata(run_dir: Path, manifest: dict[str, Any], configs: dict[st
 
 
 def _archive(run_dir: Path, host_label: str) -> Path:
+    """Archive.
+
+    Args:
+        run_dir: Run dir.
+        host_label: Host label.
+
+    Returns:
+        The computed result.
+    """
     sums = run_dir / "SHA256SUMS"
+
     files = sorted(
         path
         for path in run_dir.rglob("*")
@@ -120,11 +135,12 @@ def _archive(run_dir: Path, host_label: str) -> Path:
         and path.name not in {"run.lock", "archive_status.json", "job.lock", "job.json", "runner.log"}
         and not any(part.endswith(".tmp") for part in path.relative_to(run_dir).parts)
     )
-    sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
 
+    sums.write_text("".join(f"{sha256_file(path)}  {path.relative_to(run_dir)}\n" for path in files))
     # Pack beside the destination so replacement happens on the same filesystem.
     archive = run_dir.parent / f"cse585-traces-{host_label}-{run_dir.name}.tar.zst"
     tmp = archive.with_suffix(".tmp")
+
     try:
         subprocess.run(
             ["tar", "--zstd", "-cf", str(tmp), "-C", str(run_dir), "-T", "-"],
@@ -132,7 +148,9 @@ def _archive(run_dir: Path, host_label: str) -> Path:
             text=True,
             check=True,
         )
+
         tmp.replace(archive)
+
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -146,8 +164,8 @@ def finish(run_dir: Path, host_label: str, outcome: dict[str, Any], capture_erro
         run_dir: Run directory to package.
         host_label: Host identifier used in the archive name.
         outcome: Terminal capture status, independent of packing success.
-        capture_error: Original capture error, if any; packing failure is
-            attached to it so the caller can still propagate that error.
+        capture_error: Original capture error, if any; packing failure is attached to it so the caller can
+            still propagate that error.
 
     Raises:
         OSError: If packing fails with an I/O error and there is no capture error.
@@ -163,7 +181,10 @@ def finish(run_dir: Path, host_label: str, outcome: dict[str, Any], capture_erro
         write_json(path, {"status": "failed", "error": str(error)})
         if capture_error is None:
             raise
+
         capture_error.add_note(f"Archive publication failed: {error}")
+
     else:
         write_json(path, {"status": "published", "archive": archive.name})
+
         print(archive, flush=True)

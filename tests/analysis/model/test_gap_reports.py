@@ -30,6 +30,7 @@ def saved_figures(monkeypatch: pytest.MonkeyPatch) -> dict[str, Figure]:
 
 def test_workload_ecdfs_jump_at_observations(tmp_path: Path, saved_figures: dict[str, Figure]) -> None:
     low, high = spec.LOADS
+
     reactive = pd.DataFrame(
         {
             "b": [low, low, low, low, high],
@@ -44,15 +45,22 @@ def test_workload_ecdfs_jump_at_observations(tmp_path: Path, saved_figures: dict
     _cdf(tmp_path, reactive, {high: None, low: 17}, prediction_s=0.25)
 
     appends_ax, waits_ax = saved_figures["F-M1_workload.png"].axes
+
     resumes, tokens, threshold = appends_ax.lines
+
     waits, refresh_low, refresh_high = waits_ax.lines
-    for line, x, y in (
+
+    _group = (
         (resumes, [1, 1, 2, 4], [0.0, 0.5, 0.75, 1.0]),
         (tokens, [1, 1, 2, 4], [0.0, 0.25, 0.5, 1.0]),
         (waits, [0.0, 0.0, 2.0, 4.0], [0.0, 0.5, 0.75, 1.0]),
-    ):
+    )
+
+    for line, x, y in _group:
         assert line.get_drawstyle() == "steps-post"
+
         assert line.get_xdata() == pytest.approx(x)
+
         assert line.get_ydata() == pytest.approx(y)
 
     assert threshold.get_xdata() == pytest.approx([17, 17])
@@ -79,6 +87,7 @@ def test_requirement_uses_signed_effects_by_label(tmp_path: Path, negative_effec
     assert report["mean_gain_s"].tolist() == [3.0] * len(spec.LOADS)
     assert report["mean_waste_s"].tolist() == [-negative_effect_s] * len(spec.LOADS)
     assert report["break_even_precision"].tolist() == pytest.approx([break_even] * len(spec.LOADS))
+
     assert report["reference_precision"].tolist() == [0.5] * len(spec.LOADS)
     assert report["reference_recall"].tolist() == [0.5] * len(spec.LOADS)
 
@@ -101,6 +110,7 @@ def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
         }
     )
     contourf = Axes.contourf
+
     sampled_gains = []
 
     def record_contour(ax: Axes, precision: np.ndarray, recall: np.ndarray, gain: np.ma.MaskedArray, *args, **kwargs):
@@ -119,6 +129,7 @@ def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
     for ax, gain in zip(fig.axes[: len(spec.LOADS)], sampled_gains, strict=True):
         # Two true positives cannot have six false positives in this sample.
         assert gain.mask[100, 24]
+
         assert gain[25, 24] == pytest.approx((benefit_s + 3 * negative_effect_s) / 2)
         assert gain[100, 49] == pytest.approx(2 * (benefit_s + negative_effect_s))
         assert gain[100, 99] == pytest.approx(2 * benefit_s)
@@ -127,6 +138,7 @@ def test_requirement_plots_signed_total_seconds_for_nonpositive_benefit(
             assert line.get_label() == "Break-even 0.33 (gain below)"
             assert line.get_xdata() == pytest.approx([1 / 3, 1 / 3])
             # Higher recall is infeasible at this precision.
+
             assert line.get_ydata() == pytest.approx([0.0, 0.5])
         else:
             assert not ax.lines
@@ -146,6 +158,7 @@ def test_requirement_leaves_undefined_metrics_blank(tmp_path: Path, saved_figure
             "counterfactual_effect_s": [2.0, -1.0, 3.0, -1.0],
         }
     )
+
     predictive = reactive.assign(staged=[False, False, True, False])
 
     _requirement(tmp_path, reactive, predictive)
@@ -179,6 +192,7 @@ def test_win_region_labels_assumptions_and_reserves_output(
             "recompute_tokens": 4096,
         }
     )
+
     point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + context_headroom)
 
     _win_region(tmp_path, reactive, point, prediction_s=0, force_recompute=False)
@@ -189,6 +203,7 @@ def test_win_region_labels_assumptions_and_reserves_output(
     assert "Assumed missing: 8,192 covered / 0 uncovered" in panels[1].get_title()
     assert "Roofline extrapolation" in panels[2].get_title()
     assert "Assumed fallback missing: 0 covered / 8,192 uncovered" in panels[3].get_title()
+
     for ax in panels:
         assert f"Assumed prefix: {spec.X_EVAL_TOKENS:,} tokens" in ax.get_title()
         if context_headroom == 1:
@@ -212,6 +227,7 @@ def test_win_region_keeps_a_workload_scale_for_a_finite_oversized_delay(
             "recompute_tokens": 4096,
         }
     )
+
     point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + 2)
 
     _win_region(tmp_path, reactive, point, prediction_s=float_info.max, force_recompute=False)
@@ -235,30 +251,38 @@ def test_write_reports_preserves_rows_and_aggregates_totals(tmp_path: Path, pred
         ("claude", 2, 3.0, (1.0, 0.0, 0.5, 0.25)),
         ("codex", 3, 2.0, (0.0, 0.0, 0.0, 0.5)),
     )
-    frame = pd.DataFrame(
-        [
-            {
-                "provider": provider,
-                "b": b,
-                "policy": policy,
-                "append_tokens": append_tokens,
-                "wait_s": 0.5,
-                "long": append_tokens >= 2,
-                "missing_s": 0.25,
-                "handle_tokens": 0,
-                "recompute_tokens": 4096,
-                "predictor_target": append_tokens >= 2,
-                "counterfactual_effect_s": 0.5 if append_tokens >= 2 else -0.5,
-                "staged": policy == "predictive" and append_tokens > 1,
-                "bound_s": bound_s,
-                "cost_s": bound_s + scale * sum(components),
-                **{loss: scale * value for loss, value in zip(losses, components, strict=True)},
-            }
-            for b in spec.LOADS
-            for scale, policy in enumerate(policies, start=1)
-            for provider, append_tokens, bound_s, components in samples
-        ]
-    )
+
+    _built = []
+
+    for b in spec.LOADS:
+        for scale, policy in enumerate(policies, start=1):
+            for provider, append_tokens, bound_s, components in samples:
+                _fields = {"provider": provider, "b": b, "policy": policy, "append_tokens": append_tokens}
+
+                _fields.update(
+                    {
+                        "wait_s": 0.5,
+                        "long": append_tokens >= 2,
+                        "missing_s": 0.25,
+                        "handle_tokens": 0,
+                        "recompute_tokens": 4096,
+                        "predictor_target": append_tokens >= 2,
+                        "counterfactual_effect_s": 0.5 if append_tokens >= 2 else -0.5,
+                        "staged": policy == "predictive" and append_tokens > 1,
+                        "bound_s": bound_s,
+                    }
+                )
+
+                _fields.update(
+                    {
+                        "cost_s": bound_s + scale * sum(components),
+                        **{loss: scale * value for loss, value in zip(losses, components, strict=True)},
+                    }
+                )
+
+                _built.append(_fields)
+
+    frame = pd.DataFrame(_built)
 
     point = replace(spec.spec_parameters(), context_limit_tokens=spec.X_EVAL_TOKENS + 4)
 
@@ -282,6 +306,7 @@ def test_write_reports_preserves_rows_and_aggregates_totals(tmp_path: Path, pred
     for b in spec.LOADS:
         assert groups.loc[("codex", b, "reactive")].tolist() == [4.5, 3.0, 0.25, 0.5, 0.25, 0.5, 2]
         assert groups.loc[("codex", b, "predictive")].tolist() == [6.0, 3.0, 0.5, 1.0, 0.5, 1.0, 2]
+
         assert groups.loc[("claude", b, "reactive")].tolist() == [4.75, 3.0, 1.0, 0.0, 0.5, 0.25, 1]
         assert groups.loc[("claude", b, "predictive")].tolist() == [6.5, 3.0, 2.0, 0.0, 1.0, 0.5, 1]
     assert summary["resumes"].sum() == len(frame)

@@ -88,6 +88,7 @@ def _assert_worker_traffic(
             prefill = prefill_by_id.pop(decode["request_id"])
             assert prefill["prompt"] == prompt
             assert prefill["kv_out"] is not None
+
             assert kv_in == {**prefill["kv_out"], "remote_host": p_host}
             params = prefill["kv_in"]
             if row["routed_to"] == "D>P>D":
@@ -163,6 +164,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
             log_token_ids=True,
             metrics_poll_s=None,
         )
+
         cfg["model"]["tokenizer"] = "synthetic"
         cfg["cost"]["thresholds_file"] = str(thresholds)
         cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
@@ -175,11 +177,14 @@ def test_real_replayer_routes_and_equivalent_outputs(
         assert planned[1]["n_truncated"] == planned[1]["n_dropped"] == 0
 
         path = run_dir / "proxy.jsonl"
-        with (
-            ServerThread(mock_app(p), p_port),
-            ServerThread(mock_app(d), d_port),
-            ServerThread(create_app(cfg, path), proxy_port),
-        ):
+
+        _context = ServerThread(mock_app(p), p_port)
+
+        _context_2 = ServerThread(mock_app(d), d_port)
+
+        _context_3 = ServerThread(create_app(cfg, path), proxy_port)
+
+        with _context, _context_2, _context_3:
             summary = asyncio.run(replay_module.replay(cfg, run_dir, "mock", planned))
 
         assert summary["n_failed"] == 0, policy
@@ -189,6 +194,7 @@ def test_real_replayer_routes_and_equivalent_outputs(
         assert not any(row["reuse_miss"] for row in requests), policy
 
         instances = cfg["deployments"]["pd"]["instances"]
+
         _assert_worker_traffic(
             session_plan,
             run_dir,

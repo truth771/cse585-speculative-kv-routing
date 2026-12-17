@@ -1,3 +1,5 @@
+"""Tests for analytic model comparisons."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,6 +14,7 @@ from tests.support.runs import fake_run, proxy_event, write_jsonl
 
 def test_model_compare_prices_each_resume_on_its_logged_route(tmp_path: Path) -> None:
     run_dir = fake_run(tmp_path, "reactive", 0, {("s0", 1): 0.3, ("s1", 1): 0.05})
+
     write_jsonl(
         run_dir / "proxy.jsonl",
         [
@@ -37,6 +40,7 @@ def test_model_compare_prices_each_resume_on_its_logged_route(tmp_path: Path) ->
             },
         ],
     )
+
     params = tmp_path / "params.yaml"
     params.write_text(yaml.safe_dump({"params": "a100-test", "parameters": {"link_bytes_per_s": 16e9}}))
 

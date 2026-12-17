@@ -20,7 +20,15 @@ from analysis.plots import INK_2, LINE_W, SERIES  # noqa: E402
 
 
 def fig_decode_interference(ctx: dict[str, Any], out: Path) -> Path:
-    """Plot decode gap vs b per context, and victim inflation vs append length per b."""
+    """Plot decode gap vs b per context, and victim inflation vs append length per b.
+
+    Args:
+        ctx: Context used by this function.
+        out: Out passed to save figure.
+
+    Returns:
+        The save figure.
+    """
     decode = read_csv(ctx["micro"] / "decode" / "decode.csv")
     inter = read_csv(ctx["micro"] / "interference" / "interference.csv")
     fig, (left, right) = figure_axes("Decode iteration and victim inflation", "", "", ncols=2)
@@ -51,7 +59,15 @@ def fig_decode_interference(ctx: dict[str, Any], out: Path) -> Path:
 
 
 def fig_transfer_time(ctx: dict[str, Any], out: Path) -> Path:
-    """Plot NIXL transfer time vs tokens per direction, with the link-probe line."""
+    """Plot NIXL transfer time vs tokens per direction, with the link-probe line.
+
+    Args:
+        ctx: Context used by this function.
+        out: Out passed to save figure.
+
+    Returns:
+        The save figure.
+    """
     transfer = read_csv(ctx["micro"] / "transfer" / "transfer.csv")
     fig, (ax,) = figure_axes("KV transfer time", "Tokens", "Transfer time (s)")
 
@@ -74,12 +90,21 @@ def fig_transfer_time(ctx: dict[str, Any], out: Path) -> Path:
 
 
 def fig_resume_routes(ctx: dict[str, Any], out: Path) -> Path:
-    """Plot resume TTFT by route vs append length, faceted by missing-prefix state."""
+    """Plot resume TTFT by route vs append length, faceted by missing-prefix state.
+
+    Args:
+        ctx: Context used by this function.
+        out: Out passed to save figure.
+
+    Returns:
+        The save figure.
+    """
     resume = read_csv(ctx["micro"] / "resume" / "resume.csv")
     resume["label"] = resume["route"] + resume["stage_mode"].fillna("").map(lambda m: f" ({m})" if m else "")
     resume["state"] = "m_h = " + resume["m_h"].astype(str) + ", m_r = " + resume["m_r"].astype(str)
     states = resume.groupby("state")
     fig, axes = figure_axes("Resume TTFT by route", "Append tokens", "Resume TTFT (s)", ncols=min(3, len(states)))
+
     for ax, (state, g) in zip(axes, states, strict=False):
         ax.set_title(str(state), loc="left", fontsize=10)
         for i, (label, gg) in enumerate(g.groupby("label")):

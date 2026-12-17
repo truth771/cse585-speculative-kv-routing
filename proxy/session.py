@@ -32,7 +32,15 @@ class DHandle:
     t_issued: float
 
     def worker_expired(self, now_s: float, ttl_s: float) -> bool:
-        """Check the lease deadline on the worker and proxy's shared monotonic clock."""
+        """Check the lease deadline on the worker and proxy's shared monotonic clock.
+
+        Args:
+            now_s: Current monotonic time.
+            ttl_s: Lifetime in seconds.
+
+        Returns:
+            Result of worker expired.
+        """
         expiry = self.params.get("remote_blocks_expiry_time")
         if isinstance(expiry, (int, float)) and self.t_issued < expiry <= self.t_issued + ttl_s:
             return now_s >= expiry
@@ -124,7 +132,15 @@ class SessionState:
     ended: bool = False
 
     def handle_state(self, now_s: float, ttl_s: float) -> HandleState:
-        """Return validity using only the proxy's monotonic clock."""
+        """Return validity using only the proxy's monotonic clock.
+
+        Args:
+            now_s: Current monotonic time.
+            ttl_s: Lifetime in seconds.
+
+        Returns:
+            Result of handle state.
+        """
         if self.d_handle is None:
             return HandleState.ABSENT
         if now_s - self.d_handle.t_issued >= ttl_s:
@@ -136,6 +152,13 @@ class SessionState:
 
         The session retains no handle after this call, even if the caller's
         worker request later fails. An expired or absent handle returns none.
+
+        Args:
+            now_s: Current monotonic time.
+            ttl_s: Lifetime in seconds.
+
+        Returns:
+            Result of take handle.
         """
         handle = self.d_handle if self.handle_state(now_s, ttl_s) == HandleState.VALID else None
         self.d_handle = None
@@ -154,6 +177,10 @@ class SessionState:
         The snapshot must share the session's current cache generation and
         match the start of its committed prefix. A later turn may have extended
         that prefix without invalidating the warmed blocks.
+
+        Args:
+            prefix: Prefix.
+            cache_epoch: Cache epoch.
         """
         if not self.ended and cache_epoch == self.cache_epoch and self.prefix[: len(prefix)] == prefix:
             self.p_len = max(self.p_len, len(prefix))
@@ -165,6 +192,9 @@ class SessionState:
             now_s: Current monotonic time, for handle validity.
             ttl_s: Handle lifetime.
             warmups: Count P coverage added by warm-ups. False gives the miss an unstaged policy would see.
+
+        Returns:
+            Result of missing.
         """
         h = 0
         if self.d_handle is not None and self.handle_state(now_s, ttl_s) == HandleState.VALID:

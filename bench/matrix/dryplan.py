@@ -19,26 +19,37 @@ from common.config import load_config, resolve_path
 from common.util import read_jsonl
 
 # The capture coverage gate's long-output rule: tool observations of at least this many tokens.
+
 LONG_OUTPUT_TOKENS = 2048
-
-
 LONG_OUTPUTS_PER_SESSION = 5
-
-
 SPARSE_BUCKET = 10
 
 
 def plan_inputs(spec: dict[str, Any], workload: Workload, num_sessions: int | None, seed: int = 0) -> tuple[list, dict]:
-    """Plan a workload's held-out sessions with the shared replay settings."""
+    """Plan a workload's held-out sessions with the shared replay settings.
+
+    Args:
+        spec: Spec.
+        workload: Workload.
+        num_sessions: Num sessions.
+        seed: Seed.
+
+    Returns:
+        The computed result.
+    """
     from replayer.options import ReplayOptions
     from replayer.planning import build_plans
 
     replay = spec["replay"]
+
     overrides = [
         f"replay.sessions_file={workload.sessions}",
         f"replay.margin_tokens={replay['margin_tokens']}",
         f"replay.latency_scale={replay['latency_scale']}",
         f"replay.filler_seed={replay['filler_seed']}",
+    ]
+
+    overrides += [
         f"model.max_model_len={replay['max_model_len']}",
         f"replay.seed={seed}",
         f"replay.num_sessions={'null' if num_sessions is None else num_sessions}",
@@ -54,9 +65,17 @@ def coverage(plans: list, cutoff: float | None) -> dict[str, Any]:
     Long outputs follow the capture coverage rule: tool observations of at least
     2,048 delivered tokens in kept turns, at most five per session. Positives
     count kept tool turns whose replayed append meets ``cutoff``.
+
+    Args:
+        plans: Plans.
+        cutoff: Cutoff.
+
+    Returns:
+        The computed result.
     """
     kept = sum(len(p.turns) for p in plans)
     tool_turns = sum(any(o["kind"] == "tool" for o in t.observations) for p in plans for t in p.turns)
+
     long_outputs = sum(
         min(
             LONG_OUTPUTS_PER_SESSION,
@@ -68,6 +87,7 @@ def coverage(plans: list, cutoff: float | None) -> dict[str, Any]:
         )
         for p in plans
     )
+
     report: dict[str, Any] = {
         "planned_sessions": len(plans),
         "distinct_source_sessions": len({p.session_id for p in plans}),
@@ -77,6 +97,7 @@ def coverage(plans: list, cutoff: float | None) -> dict[str, Any]:
         "truncated_sessions": sum(p.truncated for p in plans),
         "longest_wait_s": max((t.wait_s for p in plans for t in p.turns), default=0.0),
     }
+
     if cutoff is not None and math.isfinite(cutoff):
         positives = [(p.session_id, len(t.segment_ids)) for p in plans for t in p.turns if len(t.segment_ids) >= cutoff]
         report.update(
@@ -85,20 +106,37 @@ def coverage(plans: list, cutoff: float | None) -> dict[str, Any]:
             positive_sessions=len({sid for sid, _ in positives}),
             sparse=len(positives) < SPARSE_BUCKET,
         )
+
     return report
 
 
 def handle_ttl(longest_wait_s: float) -> int:
-    """Choose the worker TTL for a workload: the vLLM default or the longest wait plus 60 s."""
+    """Choose the worker TTL for a workload: the vLLM default or the longest wait plus 60 s.
+
+    Args:
+        longest_wait_s: Longest wait s.
+
+    Returns:
+        The computed result.
+    """
     return max(480, math.ceil(longest_wait_s) + 60)
 
 
 def dryplan(spec: dict[str, Any], exp_name: str, inputs_dir: Path, *, allow_uncalibrated: bool) -> dict[str, Any]:
     """Verify every workload of an experiment and dry-plan its held-out sessions.
 
+    Args:
+        spec: Spec.
+        exp_name: Exp name.
+        inputs_dir: Inputs dir.
+        allow_uncalibrated: Allow uncalibrated.
+
+    Returns:
+        The computed result.
+
     Raises:
-        ValueError: If a bundle fails verification, the dry plan drops a session or
-            has none, or a half lacks replayable tool turns.
+        ValueError: If a bundle fails verification, the dry plan drops a session or has none, or a half
+            lacks replayable tool turns.
     """
     exp = experiment(spec, exp_name)
     table_path = resolve_path(exp.get("thresholds") or spec["thresholds"])
@@ -112,12 +150,13 @@ def dryplan(spec: dict[str, Any], exp_name: str, inputs_dir: Path, *, allow_unca
         workload = resolve_workload(spec, name, inputs_dir)
         count = (spec.get("session_counts") or {}).get(name)
         plans, report = plan_inputs(spec, workload, count)
-
         if report["n_dropped"] or not plans:
             raise ValueError(f"{name}: dry plan dropped {report['n_dropped']} sessions, planned {len(plans)}")
         load_targets = [targets[lp] for lp in exp.get("load_points", []) if lp in targets]
+
         cutoff = staged_cutoff(table_path, max(load_targets)) if table_path and load_targets else None
         cov = coverage(plans, cutoff)
+
         entry: dict[str, Any] = {
             "inputs": {
                 k: str(v) for k, v in vars(workload).items() if k in ("sessions", "history", "split") and v is not None

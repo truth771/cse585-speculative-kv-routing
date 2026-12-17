@@ -50,6 +50,7 @@ def _render_append_only_reference(tok, messages, tools):
     before, *assistant_turns = rendered.split(header)
     assert assistant_turns[-1] == preamble
     # Full template rendering omits earlier generation-only preambles.
+
     return before + "".join(header + preamble + turn.removeprefix(preamble) for turn in assistant_turns)
 
 
@@ -62,6 +63,7 @@ def test_incremental_ids_preserve_generation_prompts(tok: ChatTokenizer, session
         assert turn.assistant_text is not None
         ids += tok.encode(turn.assistant_text)
         seg = tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
+
         ids += seg
         messages.append({"role": "assistant", "content": turn.assistant_text})
         messages += [{"role": "tool", "content": o.output_text} for o in turn.observations]
@@ -78,9 +80,11 @@ def test_parallel_and_user_observations_render_like_the_template(
         ids += tok.encode("ok")
         ids += tok.observation_segment_ids(turn.observations, (s.session_id, turn.turn_idx))
         messages.append({"role": "assistant", "content": "ok"})
+
         messages += [
             {"role": "tool" if o.kind == "tool" else "user", "content": o.output_text} for o in turn.observations
         ]
+
     assert ids == tok.encode(_render_append_only_reference(tok, messages, s.tools))
 
 
@@ -193,6 +197,7 @@ def test_qwen3_drift_is_think_blocks(qwen3_tokenizer: ChatTokenizer, qwen3_sessi
         messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "file"}]
         segment = tok.observation_segment_ids([observation], ("s",))
         incremental += tok.encode("ok") + segment
+
         assert len(incremental) - len(_qwen3_render(tok, messages)) == 4 * n
 
 
@@ -248,6 +253,7 @@ def test_tokenizer_mismatch_only_fails_for_pinned_traces(
 
     monkeypatch.setattr(planning, "ChatTokenizer", SyntheticTokenizer)
     path = tmp_path / "input.jsonl"
+
     session = Session(
         session_id="test",
         source="test",
@@ -257,6 +263,7 @@ def test_tokenizer_mismatch_only_fails_for_pinned_traces(
         turns=[],
         meta={"tokenizer_revision": "revision"} if pinned else {},
     )
+
     write_sessions(path, [session])
     cfg = load_config(
         None, [f"replay.sessions_file={path}", "model.tokenizer=replay/model", "replay.num_sessions=null"]
@@ -300,6 +307,7 @@ def test_build_plans_checks_tokenizer_agreement_only_for_eligible_rows(
             return [1]
 
     monkeypatch.setattr(planning, "ChatTokenizer", PinnedTokenizer)
+
     eligible = Session(
         session_id="eligible",
         source="capture",
@@ -310,6 +318,7 @@ def test_build_plans_checks_tokenizer_agreement_only_for_eligible_rows(
         chat_template_kwargs={"enable_thinking": False},
         meta={"tokenizer_revision": "capture-revision"},
     )
+
     excluded = eligible.model_copy(update={"session_id": "excluded", **excluded_update})
     path = tmp_path / "input.jsonl"
     write_sessions(path, [excluded, eligible])

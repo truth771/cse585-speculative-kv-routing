@@ -39,7 +39,25 @@ from sim.runlog import RunLog, write_json
 
 
 def _every(interval: float, action: Any) -> ControllerEvent:
+    """Compute the every.
+
+    Args:
+        interval: Interval as a number.
+        action: Action used by this function.
+
+    Returns:
+        The Controller Event.
+    """
+
     def tick(t: float) -> list[BaseEvent]:
+        """Compute the tick.
+
+        Args:
+            t: T passed to action.
+
+        Returns:
+            The tick.
+        """
         action(t)
         return [ControllerEvent(t + interval, tick)]
 
@@ -47,6 +65,15 @@ def _every(interval: float, action: Any) -> ControllerEvent:
 
 
 def _counters(cluster: Cluster, name: str) -> dict[str, float]:
+    """Compute the counters.
+
+    Args:
+        cluster: Cluster whose replicas is read.
+        name: Name text.
+
+    Returns:
+        Vllm:num preemptions total, vllm:nixl bytes transferred sum, and vllm:kv evicted blocks total.
+    """
     scheduler = cluster.replicas[name]
     imported = sum(link.bytes_transferred for (_, dst), link in cluster.links.items() if dst == name)
     return {
@@ -81,17 +108,21 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
         sim = Simulator(cluster, proxy, time_limit=duration)
 
         def poll(t: float) -> None:
+            """Record KV-cache and queue gauges for every replica.
+
+            Args:
+                t: Simulation time of this sample, in seconds.
+            """
             for name, scheduler in cluster.replicas.items():
-                log.poll.write(
-                    {
-                        "t": t,
-                        "server": name,
-                        "vllm:kv_cache_usage_perc": scheduler.kv.usage,
-                        "vllm:num_requests_running": float(scheduler.num_running),
-                        "vllm:num_requests_waiting": float(scheduler.num_waiting),
-                        "vllm:num_preemptions_total": float(scheduler.num_preemptions),
-                    }
-                )
+                _value = {"t": t, "server": name, "vllm:kv_cache_usage_perc": scheduler.kv.usage}
+
+                _value.update({"vllm:num_requests_running": float(scheduler.num_running)})
+
+                _value.update({"vllm:num_requests_waiting": float(scheduler.num_waiting)})
+
+                _value.update({"vllm:num_preemptions_total": float(scheduler.num_preemptions)})
+
+                log.poll.write(_value)
 
         for name in cluster.replicas:
             log.write_prometheus(name, "before", dict.fromkeys(_counters(cluster, name), 0.0))
@@ -108,6 +139,7 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
 
     interval = replayer.arrival_interval
     window = opts.measurement_window_s
+
     summary: dict[str, Any] = {
         "run_id": opts.run_id,
         "mode": opts.mode,
@@ -122,8 +154,10 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
         "n_scheduled": interval["n_sessions"],
         "n_started": replayer.started,
         "n_censored": replayer.started - len(replayer.finished),
-        "n_not_started": len(plans) - replayer.started,
     }
+
+    summary.update({"n_not_started": len(plans) - replayer.started})
+
     if window is not None:
         start = interval["t_first"]
         complete = end >= start + window[1]
@@ -133,11 +167,17 @@ def simulate(settings: SimSettings, opts: ReplayOptions, plans: list[SessionPlan
 
 
 def _parser() -> argparse.ArgumentParser:
+    """Compute the parser.
+
+    Returns:
+        The p.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", help="base or archived run configuration (default deploy/config.yaml)")
     p.add_argument("--env", help="environment overlay under deploy/env")
     p.add_argument("--policy", help="proxy policy")
     p.add_argument("--sessions", help="session JSONL to replay")
+
     p.add_argument("--set", dest="overrides", action="append", default=[], help="KEY.PATH=VALUE override")
     p.add_argument("--run-id", help="run ID (default: timestamp, policy and seed)")
     p.add_argument("--out", type=Path, help="run directory (default runs/sim/RUN_ID)")
@@ -146,7 +186,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Simulate one run and summarize it."""
+    """Simulate one run and summarize it.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        Zero.
+    """
     args = _parser().parse_args(argv)
     overrides = list(args.overrides)
     if args.policy:

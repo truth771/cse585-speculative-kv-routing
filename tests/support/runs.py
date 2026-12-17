@@ -23,6 +23,7 @@ def fake_run(
     root: Path, policy: str, seed: int, ttft: dict[tuple[str, int], float], ok: bool = True, capacity_ok: bool = True
 ) -> Path:
     run_dir = root / f"{policy}-s{seed}"
+
     rows = [
         {
             "session_id": sid,
@@ -40,8 +41,10 @@ def fake_run(
         }
         for (sid, turn), value in ttft.items()
     ]
+
     write_jsonl(run_dir / "requests.jsonl", rows)
     sessions = {sid for sid, _ in ttft}
+
     write_jsonl(
         run_dir / "sessions.jsonl",
         [
@@ -54,6 +57,7 @@ def fake_run(
             for sid in sorted(sessions)
         ],
     )
+
     (run_dir / "analysis").mkdir(parents=True)
 
     summary = {
@@ -64,6 +68,7 @@ def fake_run(
     }
     (run_dir / "analysis" / "summary.json").write_text(json.dumps(summary))
     (run_dir / "config.yaml").write_text(yaml.safe_dump({"proxy": {"policy": policy}, "replay": {"seed": seed}}))
+
     meta = {"cell": {"workload": "swe", "load_point": "b16", "seed": seed, "policy": policy}}
     (run_dir / "run_meta.json").write_text(json.dumps(meta))
     (run_dir / "run_status.json").write_text(json.dumps({"ok": ok}))

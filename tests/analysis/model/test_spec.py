@@ -52,10 +52,12 @@ def test_spec_rejects_malformed_snapshot_fields(
     path.write_text(json.dumps(snapshot), encoding="utf-8")
     monkeypatch.setattr(spec, "MODEL_SNAPSHOT", path)
 
-    with pytest.raises(
+    _context = pytest.raises(
         ValueError,
         match=field if field not in {"tie_word_embeddings", "attention_bias", "torch_dtype"} else "tied BF16",
-    ):
+    )
+
+    with _context:
         spec.spec_parameters()
 
 

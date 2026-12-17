@@ -51,6 +51,7 @@ def _write_thresholds(path: Path, *, l_star_0: float = 512.0, l_star_1: float = 
             {"b": 0, "l_star_tokens": [l_star_0, l_star_1], "c_w_x": 0.2, "c_w_rc": 0.3},
         ],
     }
+
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return path
 
@@ -59,6 +60,7 @@ def _make_training_turns(n_pairs: int = 60, *, benchmark: str = "tracelab-claude
     turns: list[LabeledTurn] = []
     for idx in range(n_pairs):
         sid = f"train_s{idx % 10}"
+
         turns.append(
             LabeledTurn(
                 features=TurnContext(
@@ -74,6 +76,7 @@ def _make_training_turns(n_pairs: int = 60, *, benchmark: str = "tracelab-claude
                 wait_s=2.0,
             )
         )
+
         turns.append(
             LabeledTurn(
                 features=TurnContext(
@@ -89,6 +92,7 @@ def _make_training_turns(n_pairs: int = 60, *, benchmark: str = "tracelab-claude
                 wait_s=2.0,
             )
         )
+
     return turns
 
 
@@ -110,6 +114,7 @@ async def _proxy_pair(
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy="predictive", latency_scale=latency_scale)
     cfg["cost"]["thresholds_file"] = str(thresholds_path)
     cfg["staging"]["mode"] = "pull"
+
     cfg["predictor"] = {
         "name": predictor_name,
         "min_history": min_history,
@@ -131,10 +136,12 @@ async def _proxy_pair(
 
     log_path = tmp_path / f"proxy_{predictor_name}.jsonl"
     app = server.create_app(cfg, log_path, transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context = app.router.lifespan_context(app)
+
+    _context_2 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context, _context_2 as client:
         yield client, p, d, log_path
 
 
@@ -199,6 +206,7 @@ async def _post_bash_tool_call(
             "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": command}}],
         },
     )
+
     assert resp.status_code == 200
 
 
@@ -210,14 +218,17 @@ async def test_all_predictors_run_end_to_end_through_proxy(
 ) -> None:
     thresholds_path = _write_thresholds(tmp_path / "thresholds.yaml")
 
-    async with _proxy_pair(
+    _context_3 = _proxy_pair(
         cfg_factory,
         tmp_path,
         predictor_name=predictor_name,
         thresholds_path=thresholds_path,
         min_history=0,
-    ) as (client, _p, _d, log_path):
+    )
+
+    async with _context_3 as (client, _p, _d, log_path):
         prefix0 = await _run_initial(client, sid="s0")
+
         await _post_bash_tool_call(client, sid="s0", turn_idx=0, prefix=prefix0, command="cat logs/full_trace.log")
 
         resume_prompt = prefix0 + [7000] * 32
@@ -252,7 +263,7 @@ async def test_checkpoint_arg_predictor_differentiates_staging_decisions(
     trained.fit_offline(_make_training_turns(n_pairs=60))
     trained.save_checkpoint(ckpt_path)
 
-    async with _proxy_pair(
+    _context_4 = _proxy_pair(
         cfg_factory,
         tmp_path,
         predictor_name=predictor_name,
@@ -260,8 +271,11 @@ async def test_checkpoint_arg_predictor_differentiates_staging_decisions(
         min_history=20,
         checkpoint_file=ckpt_path,
         online_adapt=False,
-    ) as (client, _p, _d, log_path):
+    )
+
+    async with _context_4 as (client, _p, _d, log_path):
         short_prefix = await _run_initial(client, sid="s_short")
+
         await _post_bash_tool_call(client, sid="s_short", turn_idx=0, prefix=short_prefix, command="ls -a")
 
         long_prefix = await _run_initial(client, sid="s_long")
@@ -288,14 +302,17 @@ async def test_proxy_preload_and_rich_turn_context_threading(
     thresholds_path = _write_thresholds(tmp_path / "thresholds.yaml")
     hist_path = tmp_path / "history.jsonl"
     turns = _make_training_turns(n_pairs=10, benchmark="tracelab-claude")
-    write_jsonl(
-        hist_path,
+
+    _items = [
+        {
+            "benchmark": "tracelab-claude",
+            "source_sha256": "b" * 64,
+            "train_session_ids": list(dict.fromkeys(t.features.session_id for t in turns)),
+        }
+    ]
+
+    _items.extend(
         [
-            {
-                "benchmark": "tracelab-claude",
-                "source_sha256": "b" * 64,
-                "train_session_ids": list(dict.fromkeys(t.features.session_id for t in turns)),
-            },
             *[
                 {
                     "session_id": t.features.session_id,
@@ -308,9 +325,11 @@ async def test_proxy_preload_and_rich_turn_context_threading(
                     "assistant_tokens": t.features.assistant_tokens,
                 }
                 for t in turns
-            ],
-        ],
+            ]
+        ]
     )
+
+    write_jsonl(hist_path, _items)
 
     seen_predict: list[TurnContext] = []
     seen_update: list[TurnContext] = []
@@ -338,6 +357,7 @@ async def test_proxy_preload_and_rich_turn_context_threading(
     p_port, d_port = 8120, 8220
     cfg = cfg_factory("pd", {"P": p_port, "D": d_port}, policy="predictive", latency_scale=0.5)
     cfg["cost"]["thresholds_file"] = str(thresholds_path)
+
     cfg["predictor"] = {
         "name": "hybrid_arg_session_linear",
         "min_history": 0,
@@ -360,13 +380,15 @@ async def test_proxy_preload_and_rich_turn_context_threading(
     log_path = tmp_path / "preload_proxy.jsonl"
     app = server.create_app(cfg, log_path, transport=httpx.MockTransport(workers))
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+    _context_5 = app.router.lifespan_context(app)
+
+    _context_6 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_5, _context_6 as client:
         prefix = await _run_initial(client, sid="rich_s0", maximum=48)
         await _post_bash_tool_call(client, sid="rich_s0", turn_idx=0, prefix=prefix, command="pytest -vv tests/")
         resp = await client.post("/v1/completions", json=_completion_body(prefix + [7002] * 40, 1, 40, sid="rich_s0"))
+
         assert resp.status_code == 200
 
     records = list(read_jsonl(log_path))
@@ -383,6 +405,7 @@ async def test_proxy_preload_and_rich_turn_context_threading(
         assert ctx.benchmark == "tracelab-claude"
         assert ctx.categories == ("bash",)
         assert ctx.prefix_tokens == len(prefix)
+
         assert ctx.assistant_tokens == 48
         assert ctx.tool_calls[0]["args"] == {"command": "pytest -vv tests/"}
 

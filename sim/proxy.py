@@ -86,6 +86,7 @@ class Completion:
     new_tokens: int
     max_tokens: int
     observations: tuple[tuple[str, str | None], ...] = ()
+
     cache_salt: str | None = None
 
 
@@ -108,6 +109,8 @@ class CompletionResult:
 
 @dataclass
 class _MatchedToolEvent:
+    """Track Matched Tool Event state."""
+
     received_at: float
     categories: tuple[str | None, ...]
     observations: tuple[tuple[str, str | None], ...]
@@ -129,27 +132,35 @@ class _Warmup:
     request: Request | None = None
     unstaged_miss: tuple[int, int] | None = None
     logged: bool = False
+
     waiter: Callable[[float], Events] | None = None
 
     @property
     def settled(self) -> bool:
+        """Return whether any condition holds."""
         return self.fields.status is not None or self.fields.final_state is not None
 
     @property
     def progress(self) -> StageState:
+        """Compute the progress."""
         match self.fields.status:
             case None:
                 return StageState.INFLIGHT
+
             case "ready":
                 return StageState.READY
+
             case "failed":
                 return StageState.FAILED
+
             case _:
                 return StageState.SKIPPED
 
 
 @dataclass
 class _Turn:
+    """Track Turn state."""
+
     idx: int
     succeeded: bool = False
     tool_event: _MatchedToolEvent | None = None
@@ -169,6 +180,7 @@ class _Session:
     turn: _Turn
     context_tokens: int
     prefix_tokens: int = 0
+
     p_len: int = 0
     prefill_len: int = 0
     cache_epoch: int = 0
@@ -178,6 +190,12 @@ class _Session:
         """Return missing prefix tokens; without handles all of them are recomputed.
 
         ``warmups=False`` ignores P coverage added by warm-ups, giving the miss an unstaged policy would see.
+
+        Args:
+            warmups: Whether warmups is enabled.
+
+        Returns:
+            Zero and the difference.
         """
         covered = self.p_len if warmups else self.prefill_len
         return 0, self.prefix_tokens - min(self.prefix_tokens, covered)
@@ -195,16 +213,27 @@ class _Request:
     snapshot: ValidatedRequest | None = None
     warmup: _Warmup | None = None
     matched_event: _MatchedToolEvent | None = None
+
     wait_started_at: float = 0.0
     prefill: Request | None = None
     phases: dict[str, WorkerPhase] = field(default_factory=dict)
 
 
 class SimProxy(BaseGlobalScheduler):
-    """Route completions, stage during tool waits and log decisions."""
+    """Route completions, stage during tool waits and log decisions.
+
+    Load the policy and its routing table, and start with no sessions.
+
+    Args:
+        settings: Settings whose policy is read.
+        cluster: Cluster whose configuration is read.
+        log: Log used by this function.
+
+    Raises:
+        ValueError: The cost table's theta_r_tokens must match kv_recompute_threshold.
+    """
 
     def __init__(self, settings: SimSettings, cluster: Cluster, log: DecisionLog) -> None:
-        """Load the policy and its routing table, and start with no sessions."""
         self.settings = settings
         self.cluster = cluster
         self.log = log
@@ -235,6 +264,14 @@ class SimProxy(BaseGlobalScheduler):
 
     def _predictor(self, cfg: dict[str, Any]) -> PredictorProtocol:
         # Follows _Service.__init__ for the predictive policy.
+        """Compute the predictor.
+
+        Args:
+            cfg: Configuration used by this function.
+
+        Returns:
+            The predictor.
+        """
         settings = cfg.get("predictor") or {}
         online = bool(settings.get("online_adapt", True))
         predictor = make_predictor(
@@ -243,6 +280,7 @@ class SimProxy(BaseGlobalScheduler):
             float(settings.get("default_p_long", 0.0)),
             online_adapt=online,
         )
+
         scale = (cfg.get("replay") or {}).get("latency_scale", 1.0)
         if checkpoint := resolve_path(settings.get("checkpoint_file")):
             predictor.load_checkpoint(checkpoint, online_adapt=online, latency_scale=scale)
@@ -253,19 +291,47 @@ class SimProxy(BaseGlobalScheduler):
     # Engine callbacks
 
     def on_first_token(self, request: Request, time: float) -> Events:
-        """Dispatch to the handler of the request's phase."""
+        """Dispatch to the handler of the request's phase.
+
+        Args:
+            request: Request whose identifier is read.
+            time: Time passed to first.
+
+        Returns:
+            The on first token.
+        """
         first, _ = self._handlers[request.id]
         return first(time) if first is not None else []
 
     def on_request_finished(self, request: Request, time: float) -> Events:
-        """Dispatch to the handler of the request's phase."""
+        """Dispatch to the handler of the request's phase.
+
+        Args:
+            request: Request whose identifier is read.
+            time: Time passed to finished.
+
+        Returns:
+            The finished.
+        """
         _, finished = self._handlers.pop(request.id)
         return finished(time)
 
     # Client events
 
     def complete(self, time: float, meta: Completion, on_done: Callable[[CompletionResult, float], Events]) -> Events:
-        """Receive a completion and route it, following ``_Service.complete``."""
+        """Receive a completion and route it, following ``_Service.complete``.
+
+        Args:
+            time: Time passed to Request Record.
+            meta: Meta whose session identifier is read.
+            on_done: On done passed to Request.
+
+        Returns:
+            The complete.
+
+        Raises:
+            ValueError: Turn does not follow a committed turn.
+        """
         session = self.sessions.get(meta.session_id)
         previous = session.turn if session is not None else None
         if meta.request_kind != "initial" and (session is None or previous is None or not previous.succeeded):
@@ -278,6 +344,7 @@ class SimProxy(BaseGlobalScheduler):
             decoder = replayed[0]
         else:
             decoder = self._least_loaded(self.settings.decoders, "decode_worker")
+
         entry = RequestRecord(
             request_id=f"sim-{next(self._ids)}",
             turn_idx=meta.turn_idx,
@@ -295,6 +362,7 @@ class SimProxy(BaseGlobalScheduler):
                 replayed[1] if replayed is not None else self._least_loaded(self.settings.prefills, "prefill_worker")
             )
             session = _Session(meta.session_id, meta.source, cache_key, decoder, prefill, turn, meta.prompt_len)
+
             self.sessions[meta.session_id] = session
         else:
             session.turn = turn
@@ -314,6 +382,7 @@ class SimProxy(BaseGlobalScheduler):
             unstaged_miss = req.warmup.unstaged_miss
         elif resume:
             unstaged_miss = session.missing(warmups=False)
+
         req.snapshot = ValidatedRequest(
             meta.request_kind,
             meta.new_tokens,
@@ -325,6 +394,7 @@ class SimProxy(BaseGlobalScheduler):
             False,
             unstaged_miss,
         )
+
         entry.b, entry.m_h, entry.m_r, entry.handle_state = req.snapshot.b, m_h, m_r, HandleState.ABSENT
 
         plan = self.policy.route(req.snapshot)
@@ -341,7 +411,19 @@ class SimProxy(BaseGlobalScheduler):
         tool_calls: list[dict[str, Any]],
         truth: OracleTruth,
     ) -> Events:
-        """Match a tool event to its turn and consider staging, following ``_Service.tool_call``."""
+        """Match a tool event to its turn and consider staging, following ``_Service.tool_call``.
+
+        Args:
+            time: Time passed to Matched Tool Event.
+            session_id: Session identifier passed to write.
+            turn_idx: Turn index passed to Tool Call Record.
+            prefix_len: Prefix len passed to Tool Call Record.
+            tool_calls: Tool calls used by this function.
+            truth: Truth whose new tokens is read.
+
+        Returns:
+            The events.
+        """
         session = self.sessions.get(session_id)
         source = session.source if session is not None else ""
         calls = tuple(tool_calls)
@@ -357,8 +439,10 @@ class SimProxy(BaseGlobalScheduler):
             log.reason = Reason.STALE_EVENT
         elif not turn.succeeded:
             log.reason = Reason.RESPONSE_NOT_READY
+
         elif session.prefix_tokens != prefix_len:
             log.reason = Reason.PREFIX_MISMATCH
+
         else:
             turn.tool_event = _MatchedToolEvent(
                 time,
@@ -369,6 +453,7 @@ class SimProxy(BaseGlobalScheduler):
                 source,
                 turn.assistant_tokens,
             )
+
             if self.settings.staging is not None:
                 events = self._stage_tool(time, session, turn, truth, log)
 
@@ -376,18 +461,35 @@ class SimProxy(BaseGlobalScheduler):
         return events
 
     def session_end(self, time: float, session_id: str, status: str) -> Events:
-        """Close a session and its open warm-ups, following ``_Service.end``."""
+        """Close a session and its open warm-ups, following ``_Service.end``.
+
+        Args:
+            time: Time passed to abandon.
+            session_id: Session identifier passed to pop.
+            status: Status passed to Session End.
+
+        Returns:
+            The session end.
+        """
         session = self.sessions.pop(session_id, None)
         count_open = self._abandon(time, session) if session is not None else 0
         self.log.write(SessionEnd(status, session is not None, count_open), session_id)
         return []
 
     def sample_load(self, time: float) -> None:
-        """Write one load record, following ``_Service.sample_load``."""
+        """Write one load record, following ``_Service.sample_load``.
+
+        Args:
+            time: Time as a number.
+        """
         self.log.write(Load(mean(self.active.values()), sum(self.p_inflight.values())))
 
     def drain(self, time: float) -> None:
-        """Close every open session at the end of the run, following ``_Service.stop``."""
+        """Close every open session at the end of the run, following ``_Service.stop``.
+
+        Args:
+            time: Time passed to abandon.
+        """
         for session in list(self.sessions.values()):
             self._abandon(time, session)
         for warmup in list(self._running_warmups.values()):
@@ -398,6 +500,15 @@ class SimProxy(BaseGlobalScheduler):
 
     def _least_loaded(self, workers: tuple[str, ...], attribute: str) -> str:
         # Open context per worker, where attribute names the session's worker of that role.
+        """Compute the least loaded.
+
+        Args:
+            workers: Workers passed to fromkeys.
+            attribute: Attribute passed to getattr.
+
+        Returns:
+            The least loaded.
+        """
         tokens = dict.fromkeys(workers, 0)
         for session in self.sessions.values():
             if not session.ended:
@@ -406,6 +517,16 @@ class SimProxy(BaseGlobalScheduler):
 
     def _settle_staging(self, time: float, req: _Request, plan: RoutePlan) -> Events:
         # Follows _Service._settle_staging up to the wait.
+        """Compute the settle staging.
+
+        Args:
+            time: Time passed to after wait.
+            req: Request whose warmup is read.
+            plan: Plan whose label is read.
+
+        Returns:
+            The after wait.
+        """
         warmup = req.warmup
         assert warmup is not None and req.snapshot is not None
         if plan.label != "Pstaged>D" or warmup.settled:
@@ -418,6 +539,15 @@ class SimProxy(BaseGlobalScheduler):
         done = False
 
         def resume(t: float, settled: bool) -> Events:
+            """Compute the resume.
+
+            Args:
+                t: T passed to after wait.
+                settled: Settled passed to after wait.
+
+            Returns:
+                The after wait.
+            """
             nonlocal done
             if done:
                 return []
@@ -429,17 +559,32 @@ class SimProxy(BaseGlobalScheduler):
         return [ControllerEvent(time + limit_s, lambda t: resume(t, False))]
 
     def _after_wait(self, time: float, req: _Request, plan: RoutePlan, *, settled: bool) -> Events:
+        """Compute the after wait.
+
+        Args:
+            time: Time passed to close.
+            req: Request whose warmup is read.
+            plan: Plan whose label is read.
+            settled: When true, override the following value.
+
+        Returns:
+            The sum.
+        """
         warmup, snapshot = req.warmup, req.snapshot
         assert warmup is not None and snapshot is not None
         events: Events = []
 
         if plan.label == "Pstaged>D":
             req.entry.late_wait_s = time - req.wait_started_at if req.wait_started_at else 0.0
+
             if not settled:
                 unstaged = self.policy.route(replace(snapshot, staging_state=StageState.SKIPPED))
+
                 plan = RoutePlan(unstaged.label, Reason.WARMUP_LATE, unstaged.thresholds)
+
             elif warmup.progress == StageState.FAILED:
                 plan = RoutePlan("P>D", Reason.WARMUP_FAILED, plan.thresholds)
+
             elif warmup.progress == StageState.SKIPPED:
                 plan = self.policy.route(replace(snapshot, staging_state=StageState.SKIPPED))
 
@@ -451,10 +596,21 @@ class SimProxy(BaseGlobalScheduler):
             else:
                 disposition = StageState.FALLBACK
             events += self._close(time, warmup, disposition, cancel=plan.reason == Reason.WARMUP_LATE)
+
         req.entry.staging_state = warmup.fields.final_state
         return events + self._dispatch(time, req, plan)
 
     def _dispatch(self, time: float, req: _Request, plan: RoutePlan) -> Events:
+        """Compute the dispatch.
+
+        Args:
+            time: Time passed to update predictor.
+            req: Request whose entry is read.
+            plan: Plan whose thresholds is read.
+
+        Returns:
+            The dispatch.
+        """
         entry = req.entry
         if plan.thresholds is not None:
             entry.l_star_0, entry.l_star_m = plan.thresholds
@@ -468,10 +624,17 @@ class SimProxy(BaseGlobalScheduler):
 
     def _update_predictor(self, time: float, req: _Request) -> None:
         # Follows _Service._update.
+        """Update the predictor.
+
+        Args:
+            time: Time as a number.
+            req: Request whose matched event is read.
+        """
         event = req.matched_event
         if self.predictor is None or event is None:
             return
         wait_s = max(0.0, time - event.received_at)
+
         turn = TurnContext(
             session_id=req.meta.session_id,
             turn_idx=req.meta.turn_idx - 1,
@@ -481,12 +644,22 @@ class SimProxy(BaseGlobalScheduler):
             prefix_tokens=event.prefix_len,
             assistant_tokens=event.assistant_tokens,
         )
+
         self.predictor.update_turn(turn, req.meta.new_tokens, wait_s)
         record = PredictorUpdate(req.meta.turn_idx - 1, list(event.categories), req.meta.new_tokens, wait_s)
         self.log.write(record, req.meta.session_id)
 
     def _send_prefill(self, time: float, req: _Request) -> Events:
         # Follows _Service._prefill_for_decode.
+        """Compute the send prefill.
+
+        Args:
+            time: Time passed to stop worker.
+            req: Request whose session is read.
+
+        Returns:
+            The sum.
+        """
         events: Events = []
         staging = self.settings.staging
         worker = req.session.prefill_worker
@@ -503,10 +676,20 @@ class SimProxy(BaseGlobalScheduler):
         req.entry.phases.append(req.phases["prefill"])
         self.p_inflight[worker] += 1
         self._handlers[prefill.id] = (None, lambda t: self._prefill_done(t, req))
+
         arrival = time + request_delay_s(self.settings, prefill.prompt_tokens)
         return events + [RequestArrivalEvent(arrival, worker, prefill)]
 
     def _prefill_done(self, time: float, req: _Request) -> Events:
+        """Compute the prefill done.
+
+        Args:
+            time: Time as a number.
+            req: Request whose prefill is read.
+
+        Returns:
+            The prefill done.
+        """
         prefill = req.prefill
         assert prefill is not None
         self.p_inflight[req.session.prefill_worker] -= 1
@@ -517,6 +700,7 @@ class SimProxy(BaseGlobalScheduler):
         if req.entry.route == "Pstaged>D":
             req.entry.reuse_expected = req.session.prefix_tokens // self.block_size * self.block_size
             req.entry.reuse_cached = prefill.num_cached_tokens
+
             req.entry.reuse_miss = (prefill.num_cached_tokens or 0) < req.entry.reuse_expected
         req.session.p_len = req.session.prefill_len = req.meta.prompt_len
 
@@ -524,6 +708,15 @@ class SimProxy(BaseGlobalScheduler):
         return [ControllerEvent(start, lambda t: self._send_decode(t, req))]
 
     def _send_decode(self, time: float, req: _Request) -> Events:
+        """Compute the send decode.
+
+        Args:
+            time: Time passed to Worker Phase.
+            req: Request whose session is read.
+
+        Returns:
+            The send decode.
+        """
         decoder = req.session.decode_worker
         decode = Request(
             cache_key=req.session.cache_key,
@@ -532,10 +725,19 @@ class SimProxy(BaseGlobalScheduler):
             kv_import=req.prefill,
         )
         phase = WorkerPhase(decoder, "decode", t_send=time)
+
         req.phases["decode"] = phase
         req.entry.phases.append(phase)
 
         def first(t: float) -> Events:
+            """Compute the first.
+
+            Args:
+                t: T as a number.
+
+            Returns:
+                The first.
+            """
             self.active[decoder] += 1
             phase.t_first_chunk = t
             return []
@@ -545,6 +747,16 @@ class SimProxy(BaseGlobalScheduler):
 
     def _decode_done(self, time: float, req: _Request, decode: Request) -> Events:
         # Follows _Service._commit_decode and _finish.
+        """Decode the done.
+
+        Args:
+            time: Time passed to on done.
+            req: Request whose session is read.
+            decode: Decode whose prompt tokens is read.
+
+        Returns:
+            The on done.
+        """
         decoder = req.session.decode_worker
         self.active[decoder] -= 1
         phase = req.phases["decode"]
@@ -570,6 +782,18 @@ class SimProxy(BaseGlobalScheduler):
         self, time: float, session: _Session, turn: _Turn, truth: OracleTruth, log: ToolCallRecord
     ) -> Events:
         # Follows _Service._stage_tool and StagingManager.admission_reason and start.
+        """Stage the tool.
+
+        Args:
+            time: Time passed to skip.
+            session: Session whose missing is read.
+            turn: Turn whose tool event is read.
+            truth: Truth used by this function.
+            log: Log whose reason is read.
+
+        Returns:
+            The start warmup.
+        """
         staging = self.settings.staging
         event = turn.tool_event
         assert staging is not None and event is not None
@@ -581,6 +805,7 @@ class SimProxy(BaseGlobalScheduler):
         log.m_h, log.m_r = session.missing()
         unstaged_miss = session.missing(warmups=False)
         mode = effective_stage_mode(staging.mode, log.m_h, self.settings.theta_r_tokens)
+
         inputs = ToolEvent(
             categories=event.categories,
             b=self.active[session.decode_worker],
@@ -597,6 +822,7 @@ class SimProxy(BaseGlobalScheduler):
             assistant_tokens=event.assistant_tokens,
             unstaged_miss=unstaged_miss,
         )
+
         decision = self.policy.decide_staging(inputs)
 
         log.decode_worker, log.b, log.l_star_0 = session.decode_worker, inputs.b, decision.l_star_0
@@ -618,12 +844,31 @@ class SimProxy(BaseGlobalScheduler):
         return self._start_warmup(time, session, turn, decision.mode or mode, unstaged_miss)
 
     def _record(self, time: float, session: _Session, turn: _Turn, mode: str) -> _Warmup:
+        """Record.
+
+        Args:
+            time: Time passed to Staging Log.
+            session: Session whose session identifier is read.
+            turn: Turn whose index is read.
+            mode: Mode passed to Staging Log.
+
+        Returns:
+            The warmup.
+        """
         log = StagingLog(f"stage-sim-{next(self._ids)}", turn.idx, mode, time)
         warmup = _Warmup(session.session_id, session.prefill_worker, log)
         turn.staging = warmup
         return warmup
 
     def _skip(self, time: float, session: _Session, turn: _Turn, mode: str) -> None:
+        """Compute the skip.
+
+        Args:
+            time: Time passed to record.
+            session: Session passed to record.
+            turn: Turn passed to record.
+            mode: Mode passed to record.
+        """
         warmup = self._record(time, session, turn, mode)
         warmup.fields.status = "skipped"
         self._close(time, warmup, StageState.SKIPPED)
@@ -631,6 +876,18 @@ class SimProxy(BaseGlobalScheduler):
     def _start_warmup(
         self, time: float, session: _Session, turn: _Turn, mode: str, unstaged_miss: tuple[int, int]
     ) -> Events:
+        """Compute the start warmup.
+
+        Args:
+            time: Time passed to record.
+            session: Session whose prefix tokens is read.
+            turn: Turn passed to record.
+            mode: Mode passed to record.
+            unstaged_miss: Unstaged miss used by this function.
+
+        Returns:
+            The start warmup.
+        """
         staging = self.settings.staging
         assert staging is not None
         warmup = self._record(time, session, turn, mode)
@@ -646,6 +903,7 @@ class SimProxy(BaseGlobalScheduler):
         )
         warmup.request = request
         self.p_inflight[warmup.worker] += 1
+
         self._running_warmups[request.id] = warmup
         self._handlers[request.id] = (None, lambda t: self._warmup_done(t, session, warmup))
         arrival = time + request_delay_s(self.settings, request.prompt_tokens)
@@ -653,6 +911,16 @@ class SimProxy(BaseGlobalScheduler):
 
     def _warmup_done(self, time: float, session: _Session, warmup: _Warmup) -> Events:
         # Follows StagingManager._run after the worker responds.
+        """Compute the warmup done.
+
+        Args:
+            time: Time passed to waiter.
+            session: Session whose ended is read.
+            warmup: Warmup whose request is read.
+
+        Returns:
+            The warmup done.
+        """
         request = warmup.request
         assert request is not None
         self.p_inflight[warmup.worker] -= 1
@@ -665,6 +933,7 @@ class SimProxy(BaseGlobalScheduler):
             200,
         )
         fields.status = "ready"
+
         if (
             fields.final_state != StageState.ABANDONED
             and not session.ended
@@ -678,6 +947,16 @@ class SimProxy(BaseGlobalScheduler):
 
     def _stop_worker(self, time: float, warmup: _Warmup, status: str) -> Events:
         # Follows StagingManager.preempt_active and a cancelled _run: the worker request is aborted.
+        """Compute the stop worker.
+
+        Args:
+            time: Time passed to abort.
+            warmup: Warmup whose request is read.
+            status: Status text.
+
+        Returns:
+            The events.
+        """
         request = warmup.request
         if request is None or request.id not in self._running_warmups:
             return []
@@ -697,6 +976,17 @@ class SimProxy(BaseGlobalScheduler):
 
     def _close(self, time: float, warmup: _Warmup, disposition: StageState, *, cancel: bool = False) -> Events:
         # Follows StagingManager.close.
+        """Close.
+
+        Args:
+            time: Time passed to stop worker.
+            warmup: Warmup whose fields is read.
+            disposition: Disposition used by this function.
+            cancel: When true, override the following value.
+
+        Returns:
+            The events.
+        """
         fields = warmup.fields
         if fields.final_state is not None:
             return []
@@ -712,6 +1002,11 @@ class SimProxy(BaseGlobalScheduler):
 
     def _write_closed(self, warmup: _Warmup) -> None:
         # Follows StagingManager._write_closed.
+        """Write the closed.
+
+        Args:
+            warmup: Warmup whose fields is read.
+        """
         fields = warmup.fields
         if warmup.logged or fields.final_state is None or (fields.t_send is not None and fields.t_done is None):
             return
@@ -720,10 +1015,20 @@ class SimProxy(BaseGlobalScheduler):
                 max(0, warmup.prefix_tokens - fields.cached_tokens) if fields.cached_tokens is not None else None
             )
         warmup.logged = True
+
         self.log.write(fields, warmup.session_id)
 
     def _abandon(self, time: float, session: _Session) -> int:
         # Follows _Service._abandon.
+        """Compute the abandon.
+
+        Args:
+            time: Time passed to close.
+            session: Session whose ended is read.
+
+        Returns:
+            The open count.
+        """
         session.ended = True
         open_count = 0
         warmup = session.turn.staging

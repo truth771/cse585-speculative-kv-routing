@@ -48,7 +48,11 @@ class ConversionReport:
     invalid: dict[str, str] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
-        """Count an excluded attempt by reason."""
+        """Count an excluded attempt by reason.
+
+        Args:
+            reason: Reason text.
+        """
         self.n_skipped += 1
         self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
 
@@ -95,6 +99,9 @@ class RawAttempt:
         Args:
             path: Directory holding one attempt's raw artifacts.
 
+        Returns:
+            The attempt.
+
         Raises:
             SkipSession: If the attempt was interrupted, failed in infrastructure,
                 or made no successful model call.
@@ -105,6 +112,7 @@ class RawAttempt:
         if result["termination"] in {"interrupted", "infra_failed"}:
             raise SkipSession(result["termination"])
         events = list(read_jsonl(path / "events.jsonl"))
+
         if (
             len(events) < 2
             or events[0]["event"] != "attempt_start"
@@ -113,10 +121,22 @@ class RawAttempt:
             or any(row["event_version"] != 1 for row in events)
         ):
             raise ValueError(f"{path}: invalid event journal boundaries")
+
         if {key: value for key, value in events[-1].items() if key not in {"event", "event_version"}} != result:
             raise ValueError(f"{path}: terminal event differs from result")
 
         def indexed(event: str) -> dict[int, dict[str, Any]]:
+            """Compute the indexed.
+
+            Args:
+                event: Event text.
+
+            Returns:
+                The index.
+
+            Raises:
+                ValueError: : multiple rows for one call.
+            """
             rows = [row for row in events if row["event"] == event]
             index = {row["call_index"]: row for row in rows}
             if len(index) != len(rows):
@@ -132,6 +152,7 @@ class RawAttempt:
             messages=json.loads((path / "traj.json").read_text())["messages"],
             result=result,
         )
+
         calls = attempt.calls
         if not calls:
             raise SkipSession("no_successful_model_call")
@@ -143,10 +164,16 @@ class RawAttempt:
 
 
 class MiniSweAgentConverter:
-    """Convert attempts with the tokenizer and sampling configuration of their run."""
+    """Convert attempts with the tokenizer and sampling configuration of their run.
+
+    Load a run's manifest and initialize its pinned tokenizer.
+
+    Args:
+        run_dir: Filesystem path of the run directory.
+        benchmark: Benchmark text.
+    """
 
     def __init__(self, run_dir: Path, benchmark: str) -> None:
-        """Load a run's manifest and initialize its pinned tokenizer."""
         self.run_dir = run_dir
         self.manifest = json.loads((run_dir / "manifest.json").read_text())
         self.benchmark = benchmark
@@ -173,10 +200,21 @@ class MiniSweAgentConverter:
         Excluded and malformed records are reported separately and do not stop
         conversion. If scanning or staging fails, both published files are left
         untouched. Once staging succeeds, each file is replaced separately.
+
+        Args:
+            out_path: Out path whose parent is read.
+
+        Returns:
+            The report.
         """
         report = ConversionReport(source=self.source, tokenizer=self.tokenizer_name)
 
         def sessions() -> Iterator[Session]:
+            """Compute the sessions.
+
+            Yields:
+                The convert one.
+            """
             for path in self._closed_attempt_paths():
                 report.n_raw += 1
                 try:
@@ -201,6 +239,11 @@ class MiniSweAgentConverter:
         return report
 
     def _closed_attempt_paths(self) -> Iterator[Path]:
+        """Compute the closed attempt paths.
+
+        Yields:
+            The scaled value.
+        """
         rows = sorted(
             (
                 row
@@ -209,11 +252,19 @@ class MiniSweAgentConverter:
             ),
             key=lambda row: (row["task_id"], int(row["attempt_id"][1:])),
         )
+
         for row in rows:
             yield self.run_dir / "attempts" / self.benchmark / row["task_id"] / row["attempt_id"]
 
     def assistant_tokens(self, call: dict[str, Any]) -> tuple[int, bool]:
-        """Return assistant length excluding the end marker and whether it was clamped."""
+        """Return assistant length excluding the end marker and whether it was clamped.
+
+        Args:
+            call: Call used by this function.
+
+        Returns:
+            The assistant tokens.
+        """
         ids = call["token_ids"]
         if ids is None:
             raw_len = call["usage"]["completion_tokens"] - (call["finish_reason"] == "stop")
@@ -222,6 +273,15 @@ class MiniSweAgentConverter:
         return max(1, raw_len), raw_len < 1
 
     def _observation(self, attempt: RawAttempt, idx: int) -> Observation:
+        """Compute the observation.
+
+        Args:
+            attempt: Attempt whose observations is read.
+            idx: Index as a number.
+
+        Returns:
+            The Observation.
+        """
         delivered = attempt.observations[idx]
         content = delivered["content"]
         kind: ObservationKind
@@ -230,6 +290,7 @@ class MiniSweAgentConverter:
             name, command, latency, is_error = "format_error", None, 0.0, None
         else:
             tool = attempt.tools[idx]
+
             command = tool["command"]
             kind = "tool"
             name = next(iter(command.split()), "(empty)")
@@ -256,6 +317,13 @@ class MiniSweAgentConverter:
         Replay keeps prior empty think blocks and malformed assistant messages
         that the live template or agent omits. The total can also include
         differences from re-encoding assistant text.
+
+        Args:
+            session: Session whose turns is read.
+            calls: Calls used by this function.
+
+        Returns:
+            The drift.
         """
         replay_tokens = len(self.tok.initial_prompt_ids(session))
         think_blocks = format_errors = 0
@@ -263,10 +331,12 @@ class MiniSweAgentConverter:
         for turn, next_call in zip(session.turns, calls[1:], strict=True):
             segment = self.tok.observation_segment_ids(turn.observations, (session.session_id, turn.turn_idx))
             replay_tokens += turn.assistant_len_tokens + len(segment)
+
             if turn.observations[0].kind == "scaffold":
                 format_errors += turn.assistant_len_tokens + self.malformed_wrapper_tokens
             else:
                 think_blocks += self.think_tokens
+
             drift.append(
                 {
                     "total": replay_tokens - next_call["usage"]["prompt_tokens"],
@@ -274,41 +344,72 @@ class MiniSweAgentConverter:
                     "format_errors": format_errors,
                 }
             )
+
         return drift
 
     def _capture_metadata(self, attempt: RawAttempt, calls: list[dict[str, Any]], n_clamped: int) -> dict[str, Any]:
+        """Compute the capture metadata.
+
+        Args:
+            attempt: Attempt whose start is read.
+            calls: Calls used by this function.
+            n_clamped: Number of clamped.
+
+        Returns:
+            The fields.
+        """
         start = attempt.start
         pins = self.manifest["pins"]
         submission = attempt.result.get("submission", "")
 
-        return {
+        _fields = {
             # Attempt identity and outcome.
             **{key: start[key] for key in ("run_id", "benchmark", "task_id", "attempt_id", "stage")},
             "host_profile": start["host_label"],
             "termination": attempt.result["termination"],
             "n_model_calls": len(calls),
             "n_format_error_turns": sum(row["kind"] == "format_error" for row in attempt.observations.values()),
-            "n_length_finishes": sum(call["finish_reason"] == "length" for call in calls),
-            "n_clamped_empty_turns": n_clamped,
-            "submission_chars": len(submission),
-            "submission_sha256": hashlib.sha256(submission.encode()).hexdigest(),
-            # Capture settings and token-accounting provenance.
-            "tokenizer_revision": self.revision,
-            "chat_template_sha256": pins["chat_template_sha256"],
-            "vllm_version": pins["vllm_version"],
-            "harness": pins["harness"],
-            "seed": pins["seed"],
-            "sampling": self.manifest["sampling"],
-            "token_ids_verified": all(
-                call["token_ids"] is not None and call["prompt_token_ids"] is not None for call in calls
-            ),
-            "outputs_contain_reasoning": any(
-                "<think>" in call["content"] or "</think>" in call["content"] for call in calls
-            ),
         }
 
+        _fields.update(
+            {
+                "n_length_finishes": sum(call["finish_reason"] == "length" for call in calls),
+                "n_clamped_empty_turns": n_clamped,
+                "submission_chars": len(submission),
+                "submission_sha256": hashlib.sha256(submission.encode()).hexdigest(),
+                # Capture settings and token-accounting provenance.
+                "tokenizer_revision": self.revision,
+                "chat_template_sha256": pins["chat_template_sha256"],
+            }
+        )
+
+        _fields.update(
+            {
+                "vllm_version": pins["vllm_version"],
+                "harness": pins["harness"],
+                "seed": pins["seed"],
+                "sampling": self.manifest["sampling"],
+                "token_ids_verified": all(
+                    call["token_ids"] is not None and call["prompt_token_ids"] is not None for call in calls
+                ),
+                "outputs_contain_reasoning": any(
+                    "<think>" in call["content"] or "</think>" in call["content"] for call in calls
+                ),
+            }
+        )
+
+        return _fields
+
     def _trailing_observation(self, attempt: RawAttempt, call_index: int) -> dict[str, str | int | float] | None:
-        """Summarize a final tool execution that has no following successful call."""
+        """Summarize a final tool execution that has no following successful call.
+
+        Args:
+            attempt: Attempt whose tools is read.
+            call_index: Call index as a number.
+
+        Returns:
+            Name, output len tokens, and latency s, or nothing when it is absent.
+        """
         tool = attempt.tools.get(call_index)
         if not tool:
             return None
@@ -322,13 +423,21 @@ class MiniSweAgentConverter:
         }
 
     def convert_one(self, attempt: RawAttempt) -> Session:
-        """Convert an already loaded closed attempt into a candidate session."""
+        """Convert an already loaded closed attempt into a candidate session.
+
+        Args:
+            attempt: Attempt whose calls is read.
+
+        Returns:
+            The session.
+        """
         calls = attempt.calls
         turns = []
         n_clamped = 0
         for i, (call, next_call) in enumerate(pairwise(calls)):
             length, clamped = self.assistant_tokens(call)
             n_clamped += clamped
+
             turns.append(
                 Turn(
                     turn_idx=i,
@@ -341,6 +450,7 @@ class MiniSweAgentConverter:
 
         final_len, final_clamped = self.assistant_tokens(calls[-1])
         session_id = ":".join(attempt.start[key] for key in ("host_label", "benchmark", "task_id", "attempt_id"))
+
         session = Session(
             session_id=session_id,
             source=self.source,

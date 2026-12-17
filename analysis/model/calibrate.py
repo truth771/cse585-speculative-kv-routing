@@ -37,6 +37,7 @@ import csv
 import json
 import statistics
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -67,11 +68,31 @@ A100_SXM_80GB = Hardware("a100", 312e12, 2.039e12, 626_624)
 
 
 def _rows(path: Path) -> list[dict[str, str]]:
+    """Compute the rows.
+
+    Args:
+        path: Path whose open is read.
+
+    Returns:
+        The rows.
+    """
     with path.open(newline="") as f:
         return list(csv.DictReader(f))
 
 
-def _median_by(rows: list[dict[str, str]], keys: tuple[str, ...], value) -> dict[tuple, float]:
+def _median_by(
+    rows: list[dict[str, str]], keys: tuple[str, ...], value: Callable[[dict[str, str]], float]
+) -> dict[tuple, float]:
+    """Compute the median by.
+
+    Args:
+        rows: Rows walked one row at a time.
+        keys: Keys used by this function.
+        value: Value used by this function.
+
+    Returns:
+        The median by.
+    """
     groups: dict[tuple, list[float]] = defaultdict(list)
     for row in rows:
         groups[tuple(row[k] for k in keys)].append(value(row))
@@ -79,7 +100,15 @@ def _median_by(rows: list[dict[str, str]], keys: tuple[str, ...], value) -> dict
 
 
 def _resume_prefix(m_h: int, m_r: int) -> int:
-    """Return the session prefix that ``bench.micro.resume`` builds for a point."""
+    """Return the session prefix that ``bench.micro.resume`` builds for a point.
+
+    Args:
+        m_h: M h as a number.
+        m_r: M r as a number.
+
+    Returns:
+        The sum.
+    """
     if m_r == 0:
         return max(m_h, 4 * K) + SEED_GEN
     return m_h + SEED_GEN + m_r + SEED_GEN
@@ -92,6 +121,10 @@ def fit_prefill(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, 
     which the iteration model does not price. It is reported, not used,
     because the offload round trip absorbs it.
 
+    Args:
+        p: P used by this function.
+        rows: Rows passed to median by.
+
     Returns:
         ``(eta_p, overhead_s, request_s, rms_relative_error)``.
     """
@@ -100,24 +133,39 @@ def fit_prefill(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, 
         ("context_tokens", "append_tokens"),
         lambda r: json.loads(r["server_metrics"])["time_to_first_token_ms"] / 1000,
     )
+
     measured = np.array(list(points.values()))
+
     best = (1.0, 0.0, 0.0, float("inf"))
+
     for eta in np.linspace(0.2, 1.0, 81):
         for overhead in np.linspace(0.0, 0.008, 33):
             q = replace(p, eta_p=float(eta), overhead_s=float(overhead))
+
             model = np.array([cost.prefill_s(q, int(n), int(x)) for (x, n) in points])
+
             request = max(0.0, float(np.mean(measured - model)))
+
             rms = float(np.sqrt(np.mean(np.square((model + request) / measured - 1))))
+
             if rms < best[3]:
                 best = (float(eta), float(overhead), request, rms)
+
     return best
 
 
 def fit_decode(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, float, float]:
     """Fit D's effective memory bandwidth to control gaps and ``eta_d`` to inline victim gaps.
 
+    Args:
+        p: P whose model is read.
+        rows: Rows passed to median by.
+
     Returns:
         ``(memory_bytes_per_s, eta_d, rms_relative_error_of_victim_gaps)``.
+
+    Raises:
+        ValueError: Decode control gap is below the fitted iteration overhead.
     """
     b = int(rows[0]["b"])
     control = statistics.median(float(r["control_gap_mean_s"]) for r in rows)
@@ -136,6 +184,7 @@ def fit_decode(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, f
         for (x, n), measured in gaps.items():
             r = cost.Resume(int(n), int(x), b, VICTIM_CONTEXT)
             errors.append(cost.decode_slowdown(d, r) * cost.decode_s(d, r) / measured - 1)
+
         rms = float(np.sqrt(np.mean(np.square(errors))))
         if rms < best[1]:
             best = (float(eta), rms)
@@ -144,6 +193,13 @@ def fit_decode(p: cost.Parameters, rows: list[dict[str, str]]) -> tuple[float, f
 
 def fit_link(p: cost.Parameters, transfer: list[dict[str, str]]) -> tuple[float, float]:
     """Fit ``(transfer_overhead_s, link_bytes_per_s)`` to unloaded whole-request transfer times.
+
+    Args:
+        p: P whose model is read.
+        transfer: Transfer used by this function.
+
+    Returns:
+        The fit link.
 
     Raises:
         ValueError: If fewer than two transfer sizes were measured without victims.
@@ -162,6 +218,16 @@ def fit_transfer_slowdown(victims: list[dict[str, str]], control_gap_s: float) -
 
     The slowdown is the median victim token gap during transfers relative to the
     no-transfer decode gap, minus one, clipped to [0, 1] for the pull.
+
+    Args:
+        victims: Victims walked one r at a time.
+        control_gap_s: Control gap s as a number.
+
+    Returns:
+        The pull and the pushes.
+
+    Raises:
+        ValueError: The slowdown fit needs D-to-P transfers with victims.
     """
     gaps: dict[tuple[str, int], list[float]] = defaultdict(list)
     for r in victims:
@@ -178,6 +244,14 @@ def fit_transfer_slowdown(victims: list[dict[str, str]], control_gap_s: float) -
 
 
 def _resume_cells(rows: list[dict[str, str]]) -> Cells:
+    """Compute the resume cells.
+
+    Args:
+        rows: Rows walked one r at a time.
+
+    Returns:
+        The cells.
+    """
     cells: Cells = defaultdict(lambda: defaultdict(list))
     for r in rows:
         route = r["route"] + (f"/{r['stage_mode']}" if r["stage_mode"] else "")
@@ -186,11 +260,27 @@ def _resume_cells(rows: list[dict[str, str]]) -> Cells:
 
 
 def _ttft(rows: list[dict[str, str]]) -> float:
+    """Compute the ttft.
+
+    Args:
+        rows: Rows used by this function.
+
+    Returns:
+        The ttft.
+    """
     return statistics.median(float(r["resume_ttft_s"]) for r in rows)
 
 
 def fit_round_trip(p: cost.Parameters, cells: Cells) -> tuple[float, list[dict[str, Any]]]:
-    """Fit the offload round trip to (staged offload - inline) TTFT at ready prefixes."""
+    """Fit the offload round trip to (staged offload - inline) TTFT at ready prefixes.
+
+    Args:
+        p: P whose round trip s is read.
+        cells: Cells used by this function.
+
+    Returns:
+        The round trip and the pairs.
+    """
     pairs = []
     for (m_h, m_r, n, b), routes in cells.items():
         x = _resume_prefix(m_h, m_r)
@@ -199,6 +289,7 @@ def fit_round_trip(p: cost.Parameters, cells: Cells) -> tuple[float, list[dict[s
         for route in ("staged/pull", "staged/recompute"):
             if route in routes and "inline" in routes:
                 measured_gap = _ttft(routes[route]) - _ttft(routes["inline"])
+
                 pairs.append(
                     {"cell": (m_h, m_r, n), "route": route, "measured_gap_s": measured_gap, "model_gap_s": model_gap}
                 )
@@ -207,7 +298,15 @@ def fit_round_trip(p: cost.Parameters, cells: Cells) -> tuple[float, list[dict[s
 
 
 def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
-    """Compare predictions with held-out measurements."""
+    """Compare predictions with held-out measurements.
+
+    Args:
+        p: P passed to inline cost.
+        cells: Cells used by this function.
+
+    Returns:
+        The check.
+    """
     out = []
     for (m_h, m_r, n, b), routes in sorted(cells.items()):
         x = _resume_prefix(m_h, m_r)
@@ -216,7 +315,9 @@ def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
         if "staged/recompute" in routes and routes["staged/recompute"][0]["warmup_s"]:
             missing = m_h + m_r + (SEED_GEN if m_r else 0)
             work = cost.prefix_work(p, x, 0, missing)
+
             measured = statistics.median(float(q["warmup_s"]) for q in routes["staged/recompute"])
+
             out.append(
                 {
                     "check": "recompute warm-up",
@@ -225,10 +326,12 @@ def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
                     "measured_s": measured,
                 }
             )
+
         if "pull_on_return" in routes and "inline" in routes:
             work = cost.prefix_work(p, x, m_h if m_r else m_h - 1, m_r + (SEED_GEN if m_r else 0))
             model_gap = cost.offload_cost(p, r, work.total_s, prefix_transfer_s=work.transfer_s).resume_s - inline
             measured_gap = _ttft(routes["pull_on_return"]) - _ttft(routes["inline"])
+
             out.append(
                 {
                     "check": "unstaged offload - inline",
@@ -237,13 +340,22 @@ def check(p: cost.Parameters, cells: Cells) -> list[dict[str, Any]]:
                     "measured_s": measured_gap,
                 }
             )
+
     for row in out:
         row["error"] = row["model_s"] / row["measured_s"] - 1
     return out
 
 
 def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
-    """Fit parameters for one machine and return them with fit errors and held-out checks."""
+    """Fit parameters for one machine and return them with fit errors and held-out checks.
+
+    Args:
+        micro_dir: Micro directory whose glob is read.
+        hw: Hw whose peak flops per s is read.
+
+    Returns:
+        Label, parameters, waste, fit, and checks.
+    """
     p = replace(
         spec.spec_parameters(),
         peak_flops_per_s=hw.peak_flops_per_s,
@@ -252,6 +364,7 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
     )
     eta_p, overhead, request, prefill_rms = fit_prefill(p, _rows(micro_dir / "prefill/prefill.csv"))
     p = replace(p, eta_p=eta_p, overhead_s=overhead)
+
     interference = _rows(micro_dir / "interference/interference.csv")
     memory, eta_d, decode_rms = fit_decode(p, interference)
     p = replace(p, memory_bytes_per_s=memory, eta_d=eta_d)
@@ -272,6 +385,7 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
 
     params = asdict(p)
     params["model"] = asdict(p.model)
+
     return {
         "label": hw.label,
         "parameters": params,
@@ -288,12 +402,26 @@ def calibrate(micro_dir: Path, hw: Hardware = A100_SXM_80GB) -> dict[str, Any]:
 
 
 def waste_from(result: dict[str, Any]) -> spec.WasteAssumptions:
-    """Read staging-waste assumptions, using spec values for older results."""
+    """Read staging-waste assumptions, using spec values for older results.
+
+    Args:
+        result: Result used by this function.
+
+    Returns:
+        The Waste Assumptions when the guard holds, otherwise the spec SPEC WASTE.
+    """
     return spec.WasteAssumptions(**result["waste"]) if "waste" in result else spec.SPEC_WASTE
 
 
 def parameters_from(result: dict[str, Any]) -> cost.Parameters:
-    """Rebuild ``cost.Parameters`` from a calibration result."""
+    """Rebuild ``cost.Parameters`` from a calibration result.
+
+    Args:
+        result: Result used by this function.
+
+    Returns:
+        The Parameters.
+    """
     values = dict(result["parameters"])
     values["model"] = cost.Model(**values["model"])
     return cost.Parameters(**values)
@@ -317,16 +445,19 @@ def main() -> None:
         f"xfer_overhead={p['transfer_overhead_s'] * 1e3:.2f} ms round_trip={p['round_trip_s'] * 1e3:.1f} ms"
     )
     fit = result["fit"]
+
     print(
         f"fit rms: prefill {fit['prefill_rms']:.1%} (+{fit['prefill_request_s'] * 1e3:.1f} ms per request), "
         f"victim gaps {fit['victim_gap_rms']:.1%}"
     )
+
     for pair in fit["round_trip_pairs"]:
         print(
             f"  round-trip pair {pair['cell']} {pair['route']}: "
             f"measured offload-inline {pair['measured_gap_s'] * 1e3:.0f} ms, "
             f"model without round trip {pair['model_gap_s'] * 1e3:.0f} ms"
         )
+
     for row in result["checks"]:
         print(
             f"  {row['check']:26} {row['cell']}: model {row['model_s'] * 1e3:6.0f} ms, "

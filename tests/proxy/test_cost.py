@@ -32,6 +32,9 @@ recompute:
 t_miss_grid_s: [0.0, 0.029, 0.252]
 by_b:
   - b: 0
+"""
+
+_SMALL_TABLE += """\
     l_star_tokens: [.inf, .inf, .inf]
     c_w_x: 0.02
     c_w_rc: 0.31
@@ -44,6 +47,7 @@ by_b:
     c_w_x: 0.76
     c_w_rc: 0.31
 """
+
 _TRANSFER_S_PER_TOKEN = 114688 / 3.2e10
 _PUBLISHED_TABLE = REPO_ROOT / "analysis" / "model" / "thresholds.yaml"
 
@@ -152,6 +156,7 @@ def test_recompute_warmup_must_beat_the_faster_reactive_pull(cost: CostModel) ->
     inputs = StageInputs(4, 8192, 0, 1.0, (recompute_s - 2 * pull_s,), mode="recompute")
     assert cost.should_stage(inputs) == (False, "wait_too_short")
     assert cost.should_stage(replace(inputs, waits_s=(recompute_s - 0.5 * pull_s,))) == (True, "staged")
+
     assert cost.should_stage(replace(inputs, waits_s=(recompute_s,), p_long=0.5)) == (False, "below_threshold")
 
 
@@ -173,6 +178,7 @@ def test_oracle_stages_at_staged_threshold_with_exposed_warmup(cost: CostModel) 
     assert decision.p_long == 1 and decision.wait_cover_prob == 0
     req = ValidatedRequest("resume", truth.new_tokens, m_h=m_h, b=4)
     assert oracle.route(req).label == "D"
+
     assert oracle.route(replace(req, staging_state=StageState.INFLIGHT)).label == "Pstaged>D"
 
 

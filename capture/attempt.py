@@ -39,7 +39,14 @@ _OUTCOMES = {
 
 
 def request_sampling(pins: dict[str, Any]) -> dict[str, float | int]:
-    """Return the model card's non-thinking sampling with the pinned run seed."""
+    """Return the model card's non-thinking sampling with the pinned run seed.
+
+    Args:
+        pins: Pins.
+
+    Returns:
+        The computed result.
+    """
     return {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "seed": pins["seed"]}
 
 
@@ -48,17 +55,24 @@ def merged_config(benchmark: str, pins: dict[str, Any]) -> dict[str, Any]:
 
     The sandbox inherits its pinned image environment. The capture overlay
     does not use the stock harness's per-command pager and progress settings.
+
+    Args:
+        benchmark: Benchmark.
+        pins: Pins.
+
+    Returns:
+        The computed result.
     """
     stock = yaml.safe_load((builtin_config_dir / "benchmarks/swebench_backticks.yaml").read_text())
     stock["environment"].pop("env", None)
     stock["environment"].pop("forward_env", None)
-
     common = yaml.safe_load((CONFIGS / "common.yaml").read_text())
     overlay = yaml.safe_load((CONFIGS / f"{benchmark.replace('-', '_')}.yaml").read_text())
     config = recursive_merge(stock, common, overlay)
-
     sampling = request_sampling(pins)
+
     config["model"]["model_name"] = f"hosted_vllm/{pins['model']['repo']}"
+
     config["model"]["model_kwargs"] = {
         "temperature": sampling["temperature"],
         "top_p": sampling["top_p"],
@@ -78,6 +92,16 @@ def sandbox_config(
 ) -> dict[str, Any]:
     """Build the sandbox options shared by preflight and task attempts.
 
+    Args:
+        config: Config.
+        profile: Profile.
+        benchmark: Benchmark.
+        image: Image.
+        owner: Owner.
+
+    Returns:
+        The computed result.
+
     Raises:
         ValueError: If the overlay injects or forwards command environment variables.
     """
@@ -85,8 +109,101 @@ def sandbox_config(
     options.pop("environment_class")
     if options.get("env") or options.get("forward_env"):
         raise ValueError("the task execution environment must not inject or forward variables")
-
     return options
+
+
+def _attempt_try_body(
+    state: dict[str, Any],
+    benchmark: str,
+    retrieval: str | None,
+    image: str,
+    config: dict[str, Any],
+    profile: dict[str, Any],
+    owner: str,
+    events: AttemptEvents,
+    api_base: str,
+    stopped: Event | None,
+    path: Path,
+    prompt: str,
+) -> None:
+    """Start the sandbox and run the agent, recording progress before any failure.
+
+    Args:
+        state: State.
+        benchmark: Benchmark.
+        retrieval: Retrieval.
+        image: Image.
+        config: Config.
+        profile: Profile.
+        owner: Owner.
+        events: Events.
+        api_base: Api base.
+        stopped: Stopped.
+        path: Path.
+        prompt: Prompt.
+
+    Raises:
+        RetrievalUnavailable: Raised when this operation fails.
+        RuntimeError: Raised when this operation fails.
+    """
+    on_tool_error = None
+    if benchmark == BCP:
+        if not retrieval or not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
+            raise RetrievalUnavailable("BrowseComp-Plus retrieval service is missing")
+
+        on_tool_error = partial(check_retrieval, retrieval)
+
+    elif not swe_image_is_local(image):
+        docker("pull", image)
+
+    state["phase"] = "sandbox_start"
+    env_config = sandbox_config(config, profile, benchmark, image, owner)
+    state["env"] = InstrumentedDockerEnvironment(events=events, on_tool_error=on_tool_error, **env_config)
+    assert_isolated(state["env"].inspect, benchmark, profile, state["env"].image_env)
+    state["phase"] = "agent"
+    model_config = config["model"].copy()
+    model_config.pop("model_class")
+
+    state["model"] = InstrumentedTextModel(api_base=api_base, events=events, stopped=stopped, **model_config)
+    agent = DefaultAgent(state["model"], state["env"], **(config["agent"] | {"output_path": path / "traj.json"}))
+    state["result"] = agent.run(task=prompt)
+    state["termination"] = _OUTCOMES[state["result"]["exit_status"]]
+
+    if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
+        raise RetrievalUnavailable("BrowseComp-Plus retrieval service stopped during the attempt")
+    if not docker("ps", "-q", "--filter", f"id={state['env'].container_id}").strip():
+        raise RuntimeError("task sandbox stopped during the attempt")
+
+
+def _record_attempt_failure(state: dict[str, Any], error: Exception, stopped: Event | None) -> None:
+    """Store an infrastructure failure and flag a retrieval outage.
+
+    Args:
+        state: State.
+        error: Error.
+        stopped: Stopped.
+    """
+    if isinstance(error, RetrievalUnavailable):
+        state["outage"] = error
+        if stopped is not None:
+            stopped.set()
+    state["termination"] = "infra_failed"
+
+    state["result"] = {
+        "exit_status": type(error).__name__,
+        "error": str(error),
+        "failure_phase": state["phase"],
+        "submission": "",
+    }
+
+    if state["phase"] == "sandbox_start" and isinstance(
+        error, subprocess.CalledProcessError | subprocess.TimeoutExpired
+    ):
+        stderr = error.stderr
+        if stderr:
+            state["result"]["docker_stderr"] = (
+                stderr[-4096:].decode(errors="replace") if isinstance(stderr, bytes) else stderr[-4096:]
+            )
 
 
 def run_attempt(
@@ -120,84 +237,53 @@ def run_attempt(
         The termination reason written to ``result.json``.
 
     Raises:
-        RetrievalUnavailable: After persisting an infrastructure failure due to
-            a shared retrieval outage. The caller still closes the ledger entry.
+        outage: Raised when this operation fails.
     """
     benchmark = identity["benchmark"]
     events = AttemptEvents(path / "events.jsonl")
     events.record("attempt_start", **identity, wall_clock_ns=time.time_ns(), image_digest=image)
 
-    env = None
-    model = None
-    termination = "infra_failed"
-    result: dict[str, Any] = {}
-    outage = None
-    phase = "retrieval_check" if benchmark == BCP else "image_pull"
+    state: dict[str, Any] = {
+        "env": None,
+        "model": None,
+        "termination": "infra_failed",
+        "result": {},
+        "outage": None,
+        "phase": "retrieval_check" if benchmark == BCP else "image_pull",
+    }
 
     try:
-        on_tool_error = None
-        if benchmark == BCP:
-            if not retrieval or not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
-                raise RetrievalUnavailable("BrowseComp-Plus retrieval service is missing")
-            on_tool_error = partial(check_retrieval, retrieval)
-        elif not swe_image_is_local(image):
-            docker("pull", image)
-
-        phase = "sandbox_start"
-        env_config = sandbox_config(config, profile, benchmark, image, owner)
-        env = InstrumentedDockerEnvironment(events=events, on_tool_error=on_tool_error, **env_config)
-        assert_isolated(env.inspect, benchmark, profile, env.image_env)
-
-        phase = "agent"
-        model_config = config["model"].copy()
-        model_config.pop("model_class")
-        model = InstrumentedTextModel(api_base=api_base, events=events, stopped=stopped, **model_config)
-
-        agent = DefaultAgent(model, env, **(config["agent"] | {"output_path": path / "traj.json"}))
-        result = agent.run(task=prompt)
-        termination = _OUTCOMES[result["exit_status"]]
-
-        if benchmark == BCP and not docker("ps", "-q", "--filter", f"id={retrieval}").strip():
-            raise RetrievalUnavailable("BrowseComp-Plus retrieval service stopped during the attempt")
-        if not docker("ps", "-q", "--filter", f"id={env.container_id}").strip():
-            raise RuntimeError("task sandbox stopped during the attempt")
-
+        _attempt_try_body(
+            state, benchmark, retrieval, image, config, profile, owner, events, api_base, stopped, path, prompt
+        )
     except ContextWindowExceededError as error:
-        termination = "context_exhausted"
-        result = {"exit_status": type(error).__name__, "submission": ""}
-    except CaptureStopped as error:
-        termination = "interrupted"
-        result = {"exit_status": type(error).__name__, "submission": ""}
-    except Exception as error:
-        if isinstance(error, RetrievalUnavailable):
-            outage = error
-            if stopped is not None:
-                stopped.set()
-        termination = "infra_failed"
-        result = {
-            "exit_status": type(error).__name__,
-            "error": str(error),
-            "failure_phase": phase,
-            "submission": "",
-        }
+        state["termination"] = "context_exhausted"
+        state["result"] = {"exit_status": type(error).__name__, "submission": ""}
 
-        if phase == "sandbox_start" and isinstance(error, subprocess.CalledProcessError | subprocess.TimeoutExpired):
-            stderr = error.stderr
-            if stderr:
-                result["docker_stderr"] = (
-                    stderr[-4096:].decode(errors="replace") if isinstance(stderr, bytes) else stderr[-4096:]
-                )
+    except CaptureStopped as error:
+        state["termination"] = "interrupted"
+
+        state["result"] = {"exit_status": type(error).__name__, "submission": ""}
+
+    except Exception as error:
+        _record_attempt_failure(state, error, stopped)
 
     finally:
-        if env is not None:
-            env.cleanup()
-        if model is not None:
-            model.client.close()
+        if state["env"] is not None:
+            state["env"].cleanup()
 
-        events.record("attempt_end", termination=termination, **result)
+        if state["model"] is not None:
+            state["model"].client.close()
+
+        events.record("attempt_end", termination=state["termination"], **state["result"])
+
         events.close()
 
-    write_json(path / "result.json", result | {"termination": termination})
+    write_json(path / "result.json", state["result"] | {"termination": state["termination"]})
+
+    outage = state["outage"]
+
     if outage is not None:
         raise outage
-    return termination
+
+    return state["termination"]

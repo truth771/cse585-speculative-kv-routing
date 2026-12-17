@@ -11,17 +11,29 @@ class KvLink:
     A transfer starts when the link is free, then takes a fixed overhead plus
     its bytes at the configured rate. Durations are known at start, so the link
     tracks only when it next becomes free.
+
+    Bind the link's cost parameters and the model's KV size.
+
+    Args:
+        config: Configuration used by this function.
+        kv_bytes_per_token: Kv bytes per token as a number.
     """
 
     def __init__(self, config: LinkConfig, kv_bytes_per_token: int) -> None:
-        """Bind the link's cost parameters and the model's KV size."""
         self.config = config
         self._kv_bytes_per_token = kv_bytes_per_token
         self._free_at = 0.0
         self.bytes_transferred = 0
 
     def duration_s(self, num_tokens: int) -> float:
-        """Return the unqueued time to move ``num_tokens`` tokens of KV."""
+        """Return the unqueued time to move ``num_tokens`` tokens of KV.
+
+        Args:
+            num_tokens: Number tokens as a number.
+
+        Returns:
+            The sum.
+        """
         return self.config.overhead_s + num_tokens * self._kv_bytes_per_token / self.config.bytes_per_s
 
     def start(self, time: float, num_tokens: int) -> float:

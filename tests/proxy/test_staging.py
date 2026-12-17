@@ -122,6 +122,7 @@ async def _pair(
     cfg["proxy"]["inline_d_handles"] = request_inline_handle
     cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = d_handles
     cfg["staging"].update({"mode": mode, **settings})
+
     if cfg["staging"]["warmup_priority"]:
         cfg["deployments"]["pd"]["instances"]["P"]["serve_args"] = {"scheduling-policy": "priority"}
     if policy == "predictive":
@@ -129,6 +130,7 @@ async def _pair(
         predictor.fit_offline([LabeledTurn(TurnContext("training", 0, "browsecomp-plus", ("search",)), 32, 2.0)])
         checkpoint = tmp_path / "session_markov.npz"
         predictor.save_checkpoint(checkpoint)
+
         cfg["predictor"].update(name="session_markov", min_history=0, checkpoint_file=str(checkpoint))
 
     fabric = MockFabric(direct_returns_handle=direct_handle)
@@ -153,10 +155,11 @@ async def _pair(
 
         await app(scope, receive, send_and_observe)
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=observe)) as client,
-    ):
+    _context = app.router.lifespan_context(app)
+
+    _context_2 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=observe))
+
+    async with _context, _context_2 as client:
         yield client, fabric, p, d, path
 
 
@@ -206,6 +209,7 @@ async def _event(
             "oracle": {"new_tokens": n, "wait_s": 1},
         },
     )
+
     assert response.status_code == 200
 
 
@@ -239,10 +243,11 @@ async def test_long_resume_waits_and_checks_unaligned_warmup_reuse(
         prompt = prefix + [6000] * 24
 
         async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
-            with (
-                fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as warmup_gate,
-                fabric.gate_next_prefill(lambda body: body["prompt"] == prompt) as resume_gate,
-            ):
+            _context_8 = fabric.gate_next_prefill(lambda body: body["prompt"] == prefix)
+
+            _context_9 = fabric.gate_next_prefill(lambda body: body["prompt"] == prompt)
+
+            with _context_8 as warmup_gate, _context_9 as resume_gate:
                 await _event(client, prefix)
                 await warmup_gate.wait_for_arrival()
 
@@ -285,6 +290,7 @@ async def test_warmup_failure_routes_using_actual_length(
     [stage] = _records(path, "staging")
     assert stage["final_state"] == final
     assert stage["status"] == "failed" and stage["http_status"] == 500
+
     assert stage["handle_consumed"] == (mode == "pull")
 
 
@@ -298,6 +304,7 @@ async def test_short_resume_never_waits_for_sent_warmup(cfg_factory: ConfigFacto
             assert await asyncio.wait_for(_resume(client, prefix, 1), timeout=2) == "D"
             assert _records(path, "request")[-1]["late_wait_s"] == 0
             assert not _records(path, "staging")
+
     [stage] = _records(path, "staging")
     assert stage["final_state"] == "UNUSED"
     if mode == "pull":
@@ -306,6 +313,7 @@ async def test_short_resume_never_waits_for_sent_warmup(cfg_factory: ConfigFacto
         assert stage["wasted_transfer_tokens"] is None
     else:
         assert stage["wasted_compute_tokens"] == 96
+
         assert stage["wasted_transfer_tokens"] == 0
     assert stage["t_done"] > stage["t_send"]
 
@@ -328,6 +336,7 @@ async def test_session_end_and_shutdown_drain_sent_warmup(
         with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
             await _event(client, prefix)
             await gate.wait_for_arrival()
+
             response = await client.post("/agentic/session_end", json={"session_id": "s", "status": "ok"})
             assert response.status_code == 200
             assert _records(path, "session_end")[-1]["open_staging"] == 1
@@ -365,6 +374,7 @@ async def test_session_end_releases_waiting_resume_without_cancelling_p(
             with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
                 await _event(client, prefix)
                 await gate.wait_for_arrival()
+
                 resume = tasks.create_task(client.post("/v1/completions", json=_body(prefix + [6000] * 24, 1, 24)))
                 await waiting.wait()
 
@@ -423,14 +433,19 @@ async def test_turn_is_committed_before_sending_done(cfg_factory: ConfigFactory,
         assert request["error"] is None
         observed_turns.append(request["turn_idx"])
 
-    async with _pair(cfg_factory, tmp_path, policy="upstream_offload", observe_terminal=observe) as (
-        client,
-        _,
-        _,
-        _,
-        _,
+    _context_3 = _pair(cfg_factory, tmp_path, policy="upstream_offload", observe_terminal=observe)
+
+    async with (
+        _context_3 as (
+            client,
+            _,
+            _,
+            _,
+            _,
+        )
     ):
         prefix = await _initial(client)
+
         assert await _resume(client, prefix, 1) == "D>P>D"
     assert observed_turns == [0, 1]
 
@@ -474,6 +489,7 @@ async def test_p_cap_counts_existing_prefills(cfg_factory: ConfigFactory, tmp_pa
                 await gate.wait_for_arrival()
                 await _event(client, prefix)
                 assert _records(path, "tool_call")[-1]["reason"] == "p_inflight_cap"
+
         assert len(p.requests) == 2
 
 
@@ -501,6 +517,7 @@ async def test_competing_tool_calls_cannot_overbook_one_p_slot(cfg_factory: Conf
                 asyncio.gather(_event(client, first, sid="first"), _event(client, second, sid="second")), timeout=2
             )
             await gate.wait_for_arrival()
+
             assert sorted(row["reason"] for row in _records(path, "tool_call")) == ["p_inflight_cap", "staged"]
             assert len(p.requests) == 3
 
@@ -543,14 +560,20 @@ async def test_cancellation_drops_an_unsent_warmup(tmp_path: Path) -> None:
     manager = StagingManager(executor, log, StagingConfig("pull", 1), 1, 64)
 
     turn = Turn(0)
+
     session = SessionState("s", "qwen", None, turn, decode_worker="D", prefix=list(range(128)))
+
     try:
         warmup = manager.start(session, turn, "pull", (0, 0))
+
         manager.close(warmup, StageState.ABANDONED)
+
         await manager.aclose()
+
         assert warmup.dispatched.is_set() and warmup.progress == StageState.SKIPPED
     finally:
         log.close()
+
         await executor.aclose()
 
     [stage] = _records(path, "staging")
@@ -567,6 +590,7 @@ async def test_tool_event_times_out_waiting_for_commit(cfg_factory: ConfigFactor
                 await gate.wait_for_arrival()
                 await _event(client, list(range(128)))
                 assert _records(path, "tool_call")[-1]["reason"] == "response_not_ready"
+
                 assert not initial.done()
                 assert len(p.requests) == 1
 
@@ -595,6 +619,7 @@ async def test_tool_events_racing_prefix_commit_match_only_once(
         async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
             with fabric.gate_next_prefill(lambda body: body["prompt"] == prompt) as gate:
                 initial = tasks.create_task(_initial(client))
+
                 await gate.wait_for_arrival()
                 first = tasks.create_task(_event(client, prefix))
                 second = tasks.create_task(_event(client, prefix))
@@ -663,7 +688,8 @@ async def test_truth_is_logged_but_not_visible_to_other_policies(
 async def test_late_warmup_wait_times_out_and_routes_unstaged(
     cfg_factory: ConfigFactory, tmp_path: Path, actual: int, route: str, final: str, policy: str
 ) -> None:
-    async with _pair(
+
+    _context_4 = _pair(
         cfg_factory,
         tmp_path,
         policy=policy,
@@ -671,15 +697,24 @@ async def test_late_warmup_wait_times_out_and_routes_unstaged(
         d_handles=False,
         warmup_priority=1,
         warmup_overhead_s=0.05,
-    ) as (client, fabric, p, _, path):
+    )
+
+    async with _context_4 as (client, fabric, p, _, path):
         prefix = await _initial(client)
+
         with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
             await _event(client, prefix, n=actual)
+
             await gate.wait_for_arrival()
+
             assert await asyncio.wait_for(_resume(client, prefix, actual), timeout=2) == route
+
             request = _records(path, "request")[-1]
+
             assert request["route_reason"] == Reason.WARMUP_LATE
+
             assert request["late_wait_s"] > 0
+
             assert request["staging_state"] == final
             gate.release.set()
 
@@ -715,7 +750,8 @@ async def test_warmup_priority_requires_priority_scheduling_on_p(cfg_factory: Co
 
 @pytest.mark.parametrize("policy", ["oracle", "predictive"])
 async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, tmp_path: Path, policy: str) -> None:
-    async with _pair(
+
+    _context_5 = _pair(
         cfg_factory,
         tmp_path,
         policy=policy,
@@ -723,9 +759,13 @@ async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, 
         d_handles=False,
         warmup_priority=1,
         warmup_overhead_s=0.05,
-    ) as (client, _, p, _, path):
+    )
+
+    async with _context_5 as (client, _, p, _, path):
         prefix = await _initial(client)
+
         await _event(client, prefix)
+
         assert await _resume(client, prefix, 24) == "Pstaged>D"
 
     [stage] = _records(path, "staging")
@@ -739,14 +779,20 @@ async def test_warmup_priority_sent_only_on_warmups(cfg_factory: ConfigFactory, 
 async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
     cfg_factory: ConfigFactory, tmp_path: Path
 ) -> None:
-    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preempt_on_p_arrival=True) as (
-        client,
-        fabric,
-        _,
-        _,
-        path,
+
+    _context_6 = _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preempt_on_p_arrival=True)
+
+    async with (
+        _context_6 as (
+            client,
+            fabric,
+            _,
+            _,
+            path,
+        )
     ):
         prefix = await _initial(client, sid="s1")
+
         with fabric.gate_next_prefill(lambda body: body["prompt"] == prefix) as gate:
             await _event(client, prefix, sid="s1", n=24)
             await gate.wait_for_arrival()
@@ -761,15 +807,21 @@ async def test_preempt_on_p_arrival_cancels_other_sessions_active_warmup(
 
 
 async def test_preserve_reactive_routing_uses_unstaged_cutoff(cfg_factory: ConfigFactory, tmp_path: Path) -> None:
-    async with _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preserve_reactive_routing=True) as (
-        client,
-        _,
-        p,
-        _,
-        path,
+
+    _context_7 = _pair(cfg_factory, tmp_path, mode="recompute", d_handles=False, preserve_reactive_routing=True)
+
+    async with (
+        _context_7 as (
+            client,
+            _,
+            p,
+            _,
+            path,
+        )
     ):
         prefix = await _initial(client)
         # l_star_0=8, l_star_m=9: n=8 would stage/offload under l_star_0, but stays inline on D under l_star_m.
+
         await _event(client, prefix, n=8)
         assert await _resume(client, prefix, 8) == "D"
         assert _records(path, "tool_call")[-1]["reason"] == Reason.BELOW_THRESHOLD

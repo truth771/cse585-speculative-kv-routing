@@ -1,3 +1,5 @@
+"""Tests for the neural length predictors."""
+
 from __future__ import annotations
 
 import math
@@ -29,6 +31,7 @@ def _make_turn(
 ) -> TurnFeatures:
     categories = (category,)
     tool_calls = ({"name": name, "args": {"command": command}},) if category is not None else ()
+
     return TurnFeatures(
         session_id=session_id,
         turn_idx=turn_idx,
@@ -188,6 +191,7 @@ def test_session_gru_finite_difference_gradients() -> None:
         lambda: model.sequence_loss_and_grads(tool_ids, nums, targets, mask),
         model.params,
     )
+
     assert set(errors.keys()) == {
         "E_tool",
         "W_xz",
@@ -276,11 +280,17 @@ def test_batch_predictors_predict_does_not_mutate_state(factory: Callable[[], _B
 
     for key, arr in params_snap.items():
         assert np.array_equal(model.params[key], arr)
+
     assert model.n_seen == n_seen_snap
+
     assert list(model._online_buf) == buf_snap
+
     assert list(model.waits.global_waits) == global_waits_snap
+
     assert {k: list(v) for k, v in model.waits.cat_waits.items()} == cat_waits_snap
+
     assert model.opt.t == opt_t_snap
+
     for key, arr in opt_m_snap.items():
         assert np.array_equal(model.opt.m[key], arr)
 
@@ -367,6 +377,7 @@ def test_fit_offline_decreases_loss_and_separates_short_vs_long(factory: Callabl
     else:
         batch_model = cast(_BatchNeuralBase, model)
         x_all = np.stack([batch_model._encode_turn(t.features) for t in turns])
+
         y_all = np.array([0 if t.append_tokens < 100 else 9 for t in turns], dtype=np.int64)
         loss_before, _ = batch_model.batch_loss_and_grads(x_all, y_all)
         batch_model.fit_offline(turns)

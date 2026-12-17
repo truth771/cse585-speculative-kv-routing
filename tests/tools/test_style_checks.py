@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 from scripts import check_layout, check_python, check_writing
+from scripts.check_density import code_blocks
 
 
 def test_python_layout_counts_statements_and_respects_blank_lines() -> None:
@@ -54,6 +56,7 @@ def test_python_writing_uses_tokens_and_checks_comment_rules() -> None:
         "other = 42  # This needs a full explanation above the statement.\n"
         "ignored = 42  # ruff: noqa\n"
     )
+
     findings = list(check_writing.python_writing(source, ast.parse(source)))
     assert sorted((line, rule) for line, rule, _ in findings) == [
         (3, "CMT001"),
@@ -83,12 +86,14 @@ def test_docstring_reports_section_order_at_the_source_line() -> None:
         '    """\n'
         "    return value\n"
     )
+
     findings = list(check_writing.python_writing(source, ast.parse(source)))
     assert [(line, rule) for line, rule, _ in findings] == [(8, "DOC001")]
 
 
 def test_docstring_checks_each_argument_description_independently() -> None:
     description = " ".join(["word"] * 30)
+
     source = (
         "def example(first, second):\n"
         '    """Return both values.\n'
@@ -99,6 +104,7 @@ def test_docstring_checks_each_argument_description_independently() -> None:
         '    """\n'
         "    return first, second\n"
     )
+
     assert list(check_writing.python_writing(source, ast.parse(source))) == []
 
 
@@ -111,6 +117,7 @@ def test_annotation_check_distinguishes_method_receivers_and_parameters() -> Non
         "    def _helper(self, value): pass\n"
         "def read(source: str, /, *args: int, **kwargs: str) -> None: pass\n"
     )
+
     findings = list(check_python.public_annotations(tree))
     assert [(line, rule) for line, rule, _ in findings] == [(2, "PY002"), (4, "PY002"), (4, "PY003")]
 
@@ -123,3 +130,44 @@ def test_portability_check_flags_home_literals_and_allows_repo_relative_paths() 
     )
     findings = list(check_python.local_paths(tree))
     assert [(line, rule) for line, rule, _ in findings] == [(1, "PY004"), (2, "PY004")]
+
+
+def test_density_limits_long_blocks_and_exempts_imports_and_single_statements(tmp_path: Path) -> None:
+    dense = tmp_path / "dense.py"
+    dense.write_text("\n".join(f"value_{i} = {i}" for i in range(9)) + "\n")
+    blocks = code_blocks(dense)
+    assert [(block.lines, block.statements) for block in blocks] == [(9, 9)]
+    assert blocks[0].is_dense(8, 400)
+
+    split = tmp_path / "split.py"
+    first = "\n".join(f"value_{i} = {i}" for i in range(4))
+    second = "\n".join(f"other_{i} = {i}" for i in range(4))
+    split.write_text(f"{first}\n\n{second}\n")
+    assert all(not block.is_dense(8, 400) for block in code_blocks(split))
+
+    imports = tmp_path / "imports.py"
+    imports.write_text("\n".join(f"import module_{i}" for i in range(12)) + "\n")
+    assert code_blocks(imports) == []
+
+    literal = tmp_path / "literal.py"
+    rows = ["values = {", *[f"    {i}: {i}," for i in range(20)], "}"]
+    literal.write_text("\n".join(rows) + "\n")
+    [only] = code_blocks(literal)
+    assert only.statements == 1
+    assert not only.is_dense(8, 400)
+
+    huge = tmp_path / "huge.py"
+    huge.write_text("value = '" + ("x" * 401) + "'\n")
+    assert code_blocks(huge)[0].is_dense(8, 400)
+
+    decorated = tmp_path / "decorated.py"
+
+    decorated.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        '    ("value", "expected"),\n' + "".join(f"    ({i}, {i}),\n" for i in range(12)) + ")\n"
+        "def test_values(value: int, expected: int) -> None:\n"
+        "    assert value == expected\n"
+    )
+
+    assert all(not block.is_dense(8, 400) for block in code_blocks(decorated))

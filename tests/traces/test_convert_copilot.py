@@ -29,6 +29,7 @@ def _call(
         metadata = [
             {"type": "History", "role": role, "sequenceId": i, "token_len": n} for i, (role, n) in enumerate(segments)
         ]
+
     return {
         "message_id": message_id,
         "timestamp": timestamp,
@@ -49,19 +50,21 @@ def _batch(request_id: str, duration_ms: float, names: list[str]) -> dict[str, A
 
 
 def _session(**overrides: Any) -> dict[str, Any]:
-    session = {
-        "session_id": "abc",
-        "date": "2026-06-06",
-        "turns": [
-            {
-                "turn_id": "t0",
-                "llm_calls": [
-                    _call("m0", prompt=10_000, completion=100, cached=0, initiator="user"),
-                    _call("m1", prompt=12_100, completion=50, cached=10_000),
-                    _call("m2", prompt=12_400, completion=80, cached=500),
-                ],
-                "tool_batches": [_batch("m0", 3_500, ["read_file", "grep"]), _batch("m1", 90_000, ["run_in_terminal"])],
-            },
+
+    _items = [
+        {
+            "turn_id": "t0",
+            "llm_calls": [
+                _call("m0", prompt=10_000, completion=100, cached=0, initiator="user"),
+                _call("m1", prompt=12_100, completion=50, cached=10_000),
+                _call("m2", prompt=12_400, completion=80, cached=500),
+            ],
+            "tool_batches": [_batch("m0", 3_500, ["read_file", "grep"]), _batch("m1", 90_000, ["run_in_terminal"])],
+        }
+    ]
+
+    _items.extend(
+        [
             {
                 "turn_id": "t1",
                 "llm_calls": [
@@ -75,9 +78,12 @@ def _session(**overrides: Any) -> dict[str, Any]:
                     ),
                 ],
                 "tool_batches": [],
-            },
-        ],
-    }
+            }
+        ]
+    )
+
+    session = {"session_id": "abc", "date": "2026-06-06", "turns": _items}
+
     session.update(overrides)
     return session
 
@@ -89,6 +95,7 @@ def test_tool_results_come_from_new_prompt_segments() -> None:
         "message_metadata"
     ]
     # m1 adds the re-sent response (60 tokens) and one result per tool call.
+
     calls[1]["message_metadata"] = _call(
         "x", 0, 1, 0, segments=[("system", 9_000), ("user", 1_000), ("assistant", 60), ("tool", 1_500), ("tool", 40)]
     )["message_metadata"]
@@ -202,6 +209,7 @@ def test_malformed_lines_are_recorded_and_conversion_continues(tmp_path: Path) -
     with gzip.open(shard, "wt") as handle:
         handle.write(json.dumps(_session()) + "\n")
         handle.write("{not json}\n")
+
         handle.write(json.dumps(missing_id) + "\n")
         handle.write(json.dumps(bad_tokens) + "\n")
         handle.write("\n")

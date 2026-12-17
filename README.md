@@ -25,6 +25,7 @@ Experiments are `smoke`, `pilot`, `pilot-full`, `core` (30 runs) and `full` (72 
 uv sync
 uv run --locked pytest -q
 uv run --locked python -m scripts.check_style
+uv run --locked python -m scripts.check_density .
 uv run --locked --group capture ty check
 ```
 

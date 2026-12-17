@@ -1,3 +1,5 @@
+"""Tests for prefetch decision metrics."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -47,6 +49,7 @@ def test_victim_gaps_compare_overlapping_gaps_with_the_rest_of_the_stream() -> N
             {"session_id": "app", "turn_idx": 1, "t_send": 0.25, "t_first_token": 0.6, "token_times": [0.35, 0.6]},
         ]
     )
+
     events = [
         {
             **proxy_event("request", turn_idx=1, route="D", n=4096, phases=[{"role": "decode", "t_send": 0.3}]),

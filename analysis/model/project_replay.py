@@ -39,6 +39,7 @@ from analysis.model.tracelab import ReplayWindow, ToolResume
 EXPORT_MAX_MODEL_LEN = 40960
 WINDOW_START_S = 1_000_000.0
 HANDLE_POLICIES = ("reactive", "predictive", "stage_always", "oracle")
+
 SUMMARY_COLUMNS = (
     "cost_s",
     "resume_s",
@@ -49,6 +50,7 @@ SUMMARY_COLUMNS = (
     "n_sessions",
     "long_missing_ms",
 )
+
 KEY_COLUMNS = ("setup", "benchmark", "wait_scale", "b", "policy")
 
 
@@ -65,8 +67,6 @@ def export_turns(eval_paths: Sequence[Path]) -> list[dict[str, Any]]:
     Returns:
         One row per planned session, in the schema of the module docstring.
 
-    Raises:
-        ValueError: If a file mixes tokenizers or lacks a recorded wait.
     """
     from analysis import _predictor_traces as traces
     from proxy import category
@@ -81,6 +81,7 @@ def export_turns(eval_paths: Sequence[Path]) -> list[dict[str, Any]]:
         filler_seed=0,
     )
     rows = []
+
     for path in eval_paths:
         sessions = schema.load_sessions(path)
         identity = traces._trace_tokenizer(sessions)
@@ -94,19 +95,23 @@ def export_turns(eval_paths: Sequence[Path]) -> list[dict[str, Any]]:
             revision=identity["revision"],
             chat_template_kwargs=identity["chat_template_kwargs"],
         )
+
         for trace_session in sessions:
             try:
                 plan = session.plan_session(trace_session, tokenizer, settings.max_model_len, settings.margin_tokens)
             except session.DroppedSession:
                 continue
 
-            rows.append(
+            _fields = {
+                "session_id": trace_session.session_id,
+                "benchmark": category.source_benchmark(trace_session.source),
+                "initial_tokens": len(plan.initial_ids),
+                "final_max_tokens": plan.final_max_tokens,
+                "truncated": plan.truncated,
+            }
+
+            _fields.update(
                 {
-                    "session_id": trace_session.session_id,
-                    "benchmark": category.source_benchmark(trace_session.source),
-                    "initial_tokens": len(plan.initial_ids),
-                    "final_max_tokens": plan.final_max_tokens,
-                    "truncated": plan.truncated,
                     "turns": [
                         {
                             "turn_idx": turn.turn_idx,
@@ -119,9 +124,12 @@ def export_turns(eval_paths: Sequence[Path]) -> list[dict[str, Any]]:
                             ],
                         }
                         for turn in plan.turns
-                    ],
+                    ]
                 }
             )
+
+            rows.append(_fields)
+
     return rows
 
 
@@ -167,6 +175,7 @@ def windows(
             resumes = []
             for k, turn in enumerate(turns):
                 output = turns[k + 1]["output_tokens"] if k + 1 < len(turns) else row["final_max_tokens"]
+
                 resumes.append(
                     ToolResume(
                         prefix,
@@ -176,6 +185,7 @@ def windows(
                         tuple(turn["tools"]) or ("tool",),
                     )
                 )
+
                 prefix += turn["append_tokens"] + output
         except (KeyError, TypeError) as error:
             raise ValueError(f"malformed session row {row.get('session_id', i)!r}: {error!r}") from error
@@ -214,6 +224,7 @@ def replay_policies(
     for name, handles in runs:
         df = gap.replay(p, windows, b, name, prediction_s=prediction_s, inline_handles=handles, waste=waste)
         long = df[df["long"]]
+
         rows.append(
             {
                 "policy": name + ("+handles" if handles else ""),
@@ -227,6 +238,7 @@ def replay_policies(
                 "long_missing_ms": 1000 * long["missing_s"].mean() if len(long) else 0.0,
             }
         )
+
     return rows
 
 
@@ -239,6 +251,9 @@ def setups(params_path: Path | None, link_gbps: Sequence[float]) -> dict[str, Se
     Args:
         params_path: Calibration JSON, or ``None`` for the spec comparison points.
         link_gbps: With a calibration, extra variants with this link rate in GB/s.
+
+    Returns:
+        The points.
     """
     if params_path is None:
         return {name: (p, spec.SPEC_WASTE) for name, p in spec.comparison_points(spec.spec_parameters()).items()}
@@ -258,7 +273,18 @@ def run(
     victims: Sequence[int],
     prediction_s: float,
 ) -> pd.DataFrame:
-    """Replay every setup, benchmark, wait scale and victim count."""
+    """Replay every setup, benchmark, wait scale and victim count.
+
+    Args:
+        sessions: Sessions passed to windows.
+        points: Points used by this function.
+        wait_scales: Wait scales walked one scale at a time.
+        victims: Victims walked one b at a time.
+        prediction_s: Prediction s passed to replay policies.
+
+    Returns:
+        The run.
+    """
     benchmarks = list(dict.fromkeys(s["benchmark"] for s in sessions))
     rows = []
     for setup, (p, waste) in points.items():
@@ -267,6 +293,7 @@ def run(
                 benchmark_windows = windows(sessions, benchmark, scale)
                 if not benchmark_windows:
                     continue
+
                 for b in victims:
                     key = {"setup": setup, "benchmark": benchmark, "wait_scale": scale, "b": b}
                     for row in replay_policies(p, benchmark_windows, b, prediction_s=prediction_s, waste=waste):
@@ -275,6 +302,11 @@ def run(
 
 
 def _parser() -> argparse.ArgumentParser:
+    """Compute the parser.
+
+    Returns:
+        The parser.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -288,13 +320,18 @@ def _parser() -> argparse.ArgumentParser:
     replay.add_argument("--params", type=Path, help="calibration JSON; default is the spec points")
     replay.add_argument("--wait-scale", type=float, nargs="+", default=[1.0])
     replay.add_argument("--b", type=int, nargs="+", default=[4, 16])
+
     replay.add_argument("--prediction-s", type=float, default=0.0)
     replay.add_argument("--link-gbps", type=float, nargs="*", default=[], help="link variants of --params")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the ``export`` or ``run`` subcommand."""
+    """Run the ``export`` or ``run`` subcommand.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+    """
     args = _parser().parse_args(argv)
     if args.command == "export":
         rows = export_turns(args.eval_paths)

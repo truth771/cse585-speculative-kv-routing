@@ -27,6 +27,7 @@ def write_study(tmp_path: Path, **changes) -> Path:
             node = node[key]
         node[leaf] = value
     out = tmp_path / "study.yaml"
+
     out.write_text(yaml.safe_dump(raw))
     return out
 
@@ -102,6 +103,7 @@ def test_run_config_builds_the_layout_workers(tmp_path):
         "P2": inputs.layout.cap_p,
         "D": inputs.layout.cap_d,
     }
+
     assert cfg["replay"]["max_in_flight"] == 32
     assert cfg["proxy"]["policy"] == "oracle"
 
@@ -123,6 +125,7 @@ def rows(ttft: float, staged_gain: float, n: int = 40) -> tuple[list[list], list
             oracle.append(["s", i, t, ttft - staged_gain, "Pstaged>D", 0.2 - staged_gain, 0.1, 0])
         else:
             reactive.append(["s", i, t, ttft / 2, "D", 0.0, ttft / 2, None])
+
             oracle.append(["s", i, t, ttft / 2, "D", 0.0, ttft / 2, None])
     return reactive, oracle
 
@@ -135,6 +138,7 @@ def test_staged_turns_are_offloaded_by_reactive_and_staged_by_oracle_inside_the_
     oracle.append(["s", 98, 300.0, 0.9, "Pstaged>D", 0.1, 0.1, 0])
     reactive.append(["s", 97, 300.0, 1.0, "P>D", 0.5, 0.1, 9000])
     oracle.append(["s", 97, 300.0, 2.0, "Pstaged>D", 1.5, 0.1, 9000])
+
     result = pair_seed(fake_run(tmp_path / "r", reactive), fake_run(tmp_path / "o", oracle), (180.0, 600.0))
 
     assert result.n_pairs == 42
@@ -180,6 +184,7 @@ def test_verdicts_need_a_staged_turn_interval_clear_of_zero_on_a_healthy_baselin
     assert verdicts[layout, 16] == ("gain", None)
     assert verdicts[layout, 32] == ("no clear effect", None)
     assert verdicts[layout, 48] == ("excluded", "overloaded")
+
     assert verdicts[REFERENCE_LABEL, 8] == ("excluded", "decoder KV")
 
 
@@ -218,6 +223,7 @@ def test_an_overloaded_lightest_load_is_excluded_by_its_growing_queue(tmp_path):
         for row in reactive:
             row[3] *= 1 + 4 * (row[2] > 390)  # the second half of the window is five times slower
         fake_run(runs / layout / "base" / f"c16-reactive-s{seed}", reactive)
+
         fake_run(runs / layout / "base" / f"c16-oracle-s{seed}", oracle)
 
     points = analyze(runs, study.gpus_by_label(), study.window_s)

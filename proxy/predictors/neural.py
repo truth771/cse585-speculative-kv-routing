@@ -50,12 +50,31 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]+|[|><&;]+")
 
 
 def _hash_idx(text: str, mod: int) -> int:
+    """Hash idx.
+
+    Args:
+        text: Text to parse.
+        mod: Mod.
+
+    Returns:
+        Result of hash idx.
+    """
     return zlib.crc32(text.encode("utf-8")) % mod
 
 
 def _validate_turn_input(
     turn: TurnContext, append_tokens: int, wait_s: float | None
 ) -> tuple[list[str | None], int, float | None]:
+    """Validate turn input.
+
+    Args:
+        turn: Turn being updated, if any.
+        append_tokens: Append tokens.
+        wait_s: Observed tool wait in seconds.
+
+    Returns:
+        Result of validate turn input.
+    """
     wait_check = 0.0 if wait_s is None else wait_s
     cats, tokens_val, _ = validate_turn(turn.categories, append_tokens, wait_check)
     valid_wait = None if wait_s is None else validate_wait(wait_s)
@@ -63,6 +82,14 @@ def _validate_turn_input(
 
 
 def _normalize_exe(exe: str) -> str:
+    """Normalize exe.
+
+    Args:
+        exe: Exe.
+
+    Returns:
+        Result of normalize exe.
+    """
     base = basename(exe.strip("'\"")).lower()
     if base.startswith("python3") or base in ("python2", "python"):
         return "python"
@@ -74,6 +101,14 @@ def _normalize_exe(exe: str) -> str:
 
 
 def _first_non_assign_word(segment: str) -> list[str]:
+    """First non assign word.
+
+    Args:
+        segment: Segment.
+
+    Returns:
+        Result of first non assign word.
+    """
     words = segment.strip().split()
     pos = 0
     while pos < len(words) and _ENV_ASSIGN.match(words[pos]):
@@ -82,17 +117,30 @@ def _first_non_assign_word(segment: str) -> list[str]:
 
 
 def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
+    """Primary bash tokens.
+
+    Args:
+        command: Shell command text.
+
+    Returns:
+        Result of primary bash tokens.
+    """
     segments = [seg.strip() for seg in _SEGMENT_SPLIT.split(command) if seg.strip()]
     chosen_words: list[str] = []
     chosen_seg = ""
 
     for seg in segments:
         words = _first_non_assign_word(seg)
+
         if not words:
             continue
+
         exe = _normalize_exe(words[0])
+
         chosen_words = words
+
         chosen_seg = seg
+
         if exe not in _SETUP_CMDS and not (exe == "echo" and len(segments) > 1):
             break
 
@@ -102,6 +150,14 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
 
 
 def _bash_modifier(command: str) -> str:
+    """Bash modifier.
+
+    Args:
+        command: Shell command text.
+
+    Returns:
+        Result of bash modifier.
+    """
     lower = command.lower()
     if "<<" in lower:
         return "|heredoc"
@@ -116,10 +172,19 @@ def _bash_modifier(command: str) -> str:
         return "|grep"
     if _REDIRECT_OUT.search(lower):
         return ">file"
+
     return ""
 
 
 def _command_string(call: Mapping[str, Any]) -> str | None:
+    """Command string.
+
+    Args:
+        call: Call.
+
+    Returns:
+        Result of command string.
+    """
     args = call.get("args")
     if isinstance(args, Mapping) and isinstance(args.get("command"), str) and args["command"]:
         return args["command"]
@@ -130,7 +195,14 @@ def _command_string(call: Mapping[str, Any]) -> str | None:
 
 
 def _improved_category_key(turn: TurnContext) -> str | None:
-    """Compute a normalized tool key resolving compound bash wrappers."""
+    """Compute a normalized tool key resolving compound bash wrappers.
+
+    Args:
+        turn: Turn being updated, if any.
+
+    Returns:
+        Result of improved category key.
+    """
     if not turn.tool_calls:
         cats = [c for c in turn.categories if c is not None]
         return cats[0] if cats else None
@@ -155,7 +227,14 @@ def _improved_category_key(turn: TurnContext) -> str | None:
 
 
 def _subcommand_key(turn: TurnContext) -> str | None:
-    """Extract a fine-grained subcommand key for the primary tool call."""
+    """Extract a fine-grained subcommand key for the primary tool call.
+
+    Args:
+        turn: Turn being updated, if any.
+
+    Returns:
+        Result of subcommand key.
+    """
     if not turn.tool_calls:
         cats = [c for c in turn.categories if c is not None]
         return cats[0] if cats else None
@@ -177,11 +256,24 @@ def _subcommand_key(turn: TurnContext) -> str | None:
                 return f"{name}:{val}"
         if args:
             keys_sig = ",".join(sorted(str(k) for k in args)[:3])
+
             return f"{name}:{keys_sig}"
     return name
 
 
 def _bash_subcommand_key(exe: str, sub: str, words: list[str], lower_seg: str, cmd: str) -> str:
+    """Bash subcommand key.
+
+    Args:
+        exe: Exe.
+        sub: Sub.
+        words: Words.
+        lower_seg: Lower seg.
+        cmd: Cmd.
+
+    Returns:
+        Result of bash subcommand key.
+    """
     if exe == "git":
         mode = sub if sub in {"diff", "log", "show", "status", "add", "commit", "checkout"} else "other"
         return f"{exe}:{mode}"
@@ -190,17 +282,23 @@ def _bash_subcommand_key(exe: str, sub: str, words: list[str], lower_seg: str, c
         return f"{exe}:{mode}"
     if exe == "cat":
         mode = "heredoc" if "<<" in lower_seg else "redirect" if _REDIRECT_OUT.search(lower_seg) else "read"
+
         return f"{exe}:{mode}"
 
     if exe == "python":
         if any(k in lower_seg for k in ("pytest", "unittest", "manage.py", "setup.py")):
             return "python:test"
+
         return "python:inline" if "-c" in words[1:3] else "python:script"
+
     if exe == "ls":
         mode = "long" if any(w.startswith("-") and ("l" in w or "R" in w) for w in words[1:4]) else "plain"
+
         return f"{exe}:{mode}"
+
     if exe == "pip":
         mode = sub if sub in {"install", "list", "show", "freeze", "uninstall"} else "other"
+
         return f"{exe}:{mode}"
 
     if exe == "sed":
@@ -212,45 +310,135 @@ def _bash_subcommand_key(exe: str, sub: str, words: list[str], lower_seg: str, c
     return f"{exe}:{_bash_modifier(cmd) or 'plain'}"
 
 
-def _classify_output_cap(turn: TurnContext) -> str:
-    """Classify a tool call by explicit output bounds or stdout suppression."""
-    if not turn.tool_calls:
-        return "unbounded"
+def _editor_or_view_cap(call: Mapping[str, Any], args: Mapping[str, Any]) -> str | None:
+    """Return a cap from an editor command or an explicit view range.
 
-    call = turn.tool_calls[0]
-    raw_args = call.get("args")
-    args: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
-    cmd = _command_string(call) or ""
-    lower = cmd.lower()
+    Args:
+        call: Tool call mapping.
+        args: Argument mapping from that call.
 
-    if args:
-        sub_cmd = str(args.get("command") or "").lower()
-        if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
-            return "suppressed"
-        if "view_range" in args:
-            nums = [int(x) for x in re.findall(r"\d+", str(args["view_range"]))]
-            if len(nums) >= 2 and nums[1] >= nums[0]:
-                return _cap_bucket(nums[1] - nums[0] + 1, small=25, medium=120)
-        for key in ("limit", "top_k", "max_results", "n"):
-            val = args.get(key)
-            if isinstance(val, (int, str)) and str(val).isdigit():
-                return _cap_bucket(int(val), small=3, medium=15)
-
-    if "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower):
+    Returns:
+        A cap label, or None when these fields do not decide one.
+    """
+    sub_cmd = str(args.get("command") or "").lower()
+    if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
         return "suppressed"
-    if "| wc" in lower or "|wc" in lower:
-        return "cap_tiny"
+    if "view_range" not in args:
+        return None
+
+    nums = [int(x) for x in re.findall(r"\d+", str(args["view_range"]))]
+    if len(nums) >= 2 and nums[1] >= nums[0]:
+        return _cap_bucket(nums[1] - nums[0] + 1, small=25, medium=120)
+    return None
+
+
+def _numeric_limit_cap(args: Mapping[str, Any]) -> str | None:
+    """Return a cap from the first explicit numeric result limit.
+
+    Args:
+        args: Argument mapping from the tool call.
+
+    Returns:
+        A cap label, or None when no supported limit is set.
+    """
+    for key in ("limit", "top_k", "max_results", "n"):
+        val = args.get(key)
+        if isinstance(val, (int, str)) and str(val).isdigit():
+            return _cap_bucket(int(val), small=3, medium=15)
+    return None
+
+
+def _shell_output_is_suppressed(lower: str) -> bool:
+    """Return whether a shell command discards or redirects stdout.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        True when stdout is suppressed.
+    """
+    return "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower) is not None
+
+
+def _shell_span_cap(lower: str) -> str | None:
+    """Return a cap from a numeric head, tail, or sed range.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        A cap label, or None when no numeric span is present.
+    """
     if m := _HEAD_TAIL_CAP.search(lower):
         return _cap_bucket(int(m.group(1) or m.group(2)), small=25, medium=120)
     if m := _SED_RANGE.search(lower):
         span = max(1, int(m.group(2)) - int(m.group(1)) + 1)
         return _cap_bucket(span, small=25, medium=120)
-    if "| head" in lower or "|head" in lower or "| tail" in lower or "|tail" in lower:
+    return None
+
+
+def _shell_pipe_is_tiny(lower: str) -> bool:
+    """Return whether a shell pipeline keeps only a tiny text summary.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        True for head or tail pipelines without an explicit count.
+    """
+    return "| head" in lower or "|head" in lower or "| tail" in lower or "|tail" in lower
+
+
+def _classify_output_cap(turn: TurnContext) -> str:
+    """Classify a tool call by explicit output bounds or stdout suppression.
+
+    Args:
+        turn: Pre-return turn context.
+
+    Returns:
+        One of ``suppressed``, ``cap_tiny``, ``cap_medium``, ``cap_large``, or ``unbounded``.
+    """
+    if not turn.tool_calls:
+        return "unbounded"
+
+    call = turn.tool_calls[0]
+
+    raw_args = call.get("args")
+
+    args: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
+
+    lower = (_command_string(call) or "").lower()
+
+    if args:
+        if (label := _editor_or_view_cap(call, args)) is not None:
+            return label
+
+        if (label := _numeric_limit_cap(args)) is not None:
+            return label
+
+    if _shell_output_is_suppressed(lower):
+        return "suppressed"
+    if "| wc" in lower or "|wc" in lower:
         return "cap_tiny"
+    if (label := _shell_span_cap(lower)) is not None:
+        return label
+    if _shell_pipe_is_tiny(lower):
+        return "cap_tiny"
+
     return "unbounded"
 
 
 def _cap_bucket(count: int, *, small: int, medium: int) -> str:
+    """Cap bucket.
+
+    Args:
+        count: Item count.
+        small: Small.
+        medium: Medium.
+
+    Returns:
+        Result of cap bucket.
+    """
     if count <= small:
         return "cap_tiny"
     if count <= medium:
@@ -259,7 +447,12 @@ def _cap_bucket(count: int, *, small: int, medium: int) -> str:
 
 
 class _EmpiricalBinPrior:
-    """Bounded global and per-category 12-bin Dirichlet empirical fallback."""
+    """Bounded global and per-category 12-bin Dirichlet empirical fallback.
+
+    Args:
+        prior_strength: Prior strength.
+        max_categories: Max categories.
+    """
 
     def __init__(self, prior_strength: float = 5.0, max_categories: int = 4096) -> None:
         self.prior_strength = prior_strength
@@ -268,10 +461,17 @@ class _EmpiricalBinPrior:
         self.cat_bins: OrderedDict[str, np.ndarray] = OrderedDict()
 
     def clear(self) -> None:
+        """Clear."""
         self.global_bins.fill(0.0)
         self.cat_bins.clear()
 
     def update(self, categories: Sequence[str | None], append_tokens: int) -> None:
+        """Update.
+
+        Args:
+            categories: Tool categories.
+            append_tokens: Append tokens.
+        """
         tool_cats = [c for c in categories if c is not None]
         if not tool_cats:
             return
@@ -282,17 +482,31 @@ class _EmpiricalBinPrior:
             return
 
         cat = tool_cats[0]
+
         counts = self.cat_bins.get(cat)
+
         if counts is None:
             counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
+
             self.cat_bins[cat] = counts
+
             while len(self.cat_bins) > self.max_categories:
                 self.cat_bins.popitem(last=False)
         else:
             self.cat_bins.move_to_end(cat)
+
         counts[b] += 1.0
 
     def predict_p_long(self, categories: Sequence[str | None], threshold_tokens: float) -> tuple[float, Source]:
+        """Predict p long.
+
+        Args:
+            categories: Tool categories.
+            threshold_tokens: Threshold tokens.
+
+        Returns:
+            Result of predict p long.
+        """
         n_global = float(self.global_bins.sum())
         if n_global <= 0.0:
             return (1.0 if threshold_tokens <= 0.0 else 0.0), "default"
@@ -309,6 +523,7 @@ class _EmpiricalBinPrior:
             if counts is not None:
                 n_cat = float(counts.sum())
                 dist = (counts + self.prior_strength * p_global) / (n_cat + self.prior_strength)
+
                 src: Source = "category"
             else:
                 dist = p_global
@@ -324,6 +539,11 @@ class _EmpiricalBinPrior:
         return best_p, best_source
 
     def to_npz_arrays(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """To npz arrays.
+
+        Returns:
+            Result of to npz arrays.
+        """
         keys = list(self.cat_bins.keys())
         if keys:
             cat_matrix = np.stack([self.cat_bins[k] for k in keys]).astype(np.float64, copy=False)
@@ -334,6 +554,15 @@ class _EmpiricalBinPrior:
         return meta, arrays
 
     def load_npz_arrays(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
+        """Load npz arrays.
+
+        Args:
+            meta: Agentic metadata, if present.
+            arrays: Arrays.
+
+        Raises:
+            ValueError: If the operation fails.
+        """
         if "fb_global_bins" not in arrays or "fb_cat_bins" not in arrays:
             raise ValueError("checkpoint missing empirical fallback counts")
 
@@ -412,12 +641,29 @@ def extract_dense_features(turn: TurnContext) -> np.ndarray:
 
 
 def _softmax_batch(logits: np.ndarray) -> np.ndarray:
+    """Softmax batch.
+
+    Args:
+        logits: Logits.
+
+    Returns:
+        Result of softmax batch.
+    """
     shifted = logits - np.max(logits, axis=1, keepdims=True)
     exps = np.exp(shifted)
     return exps / np.sum(exps, axis=1, keepdims=True)
 
 
 def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[float, np.ndarray]:
+    """Cross entropy and grad.
+
+    Args:
+        logits: Logits.
+        targets: Targets.
+
+    Returns:
+        Result of cross entropy and grad.
+    """
     probs = _softmax_batch(logits)
     n = logits.shape[0]
     chosen = np.clip(probs[np.arange(n), targets], 1e-12, 1.0)
@@ -430,6 +676,12 @@ def _cross_entropy_and_grad(logits: np.ndarray, targets: np.ndarray) -> tuple[fl
 
 
 def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
+    """Clip grads.
+
+    Args:
+        grads: Gradients.
+        max_norm: Max norm.
+    """
     total_sq = sum(float(np.sum(g * g)) for g in grads.values())
     norm = math.sqrt(total_sq)
     if norm > max_norm:
@@ -439,6 +691,14 @@ def _clip_grads(grads: dict[str, np.ndarray], max_norm: float = 5.0) -> None:
 
 
 def _train_val_session_indices(session_ids: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    """Train val session indices.
+
+    Args:
+        session_ids: Session ids.
+
+    Returns:
+        Result of train val session indices.
+    """
     if len(session_ids) < 512:
         return np.arange(len(session_ids), dtype=np.int64), np.empty(0, dtype=np.int64)
 
@@ -456,7 +716,12 @@ def _train_val_session_indices(session_ids: Sequence[str]) -> tuple[np.ndarray, 
 
 
 class _Adam:
-    """Minimal Adam optimizer over named NumPy parameter arrays."""
+    """Minimal Adam optimizer over named NumPy parameter arrays.
+
+    Args:
+        params: KV transfer parameters.
+        lr: Learning rate.
+    """
 
     def __init__(self, params: dict[str, np.ndarray], lr: float = 3e-3) -> None:
         self.lr = lr
@@ -465,6 +730,12 @@ class _Adam:
         self.v = {k: np.zeros_like(v) for k, v in params.items()}
 
     def step(self, params: dict[str, np.ndarray], grads: dict[str, np.ndarray]) -> None:
+        """Step.
+
+        Args:
+            params: KV transfer parameters.
+            grads: Gradients.
+        """
         _clip_grads(grads)
         self.t += 1
         b1, b2, eps = 0.9, 0.999, 1e-8
@@ -481,7 +752,25 @@ class _Adam:
 
 
 class FeatureMlpPredictor(ProxyPredictor):
-    """Pure-NumPy 3-layer MLP over 48 dense features with empirical cold-start fallback."""
+    """Pure-NumPy 3-layer MLP over 48 dense features with empirical cold-start fallback.
+
+    Initialize the 48 -> hidden1 -> hidden2 -> 12 MLP and fallback state.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during initial cold start.
+        hidden1: Width of the first hidden ReLU layer.
+        hidden2: Width of the second hidden ReLU layer.
+        lr: Adam learning rate for offline and cold-start batch training.
+        online_lr: SGD step size for online adaptation updates.
+        epochs: Maximum number of offline Adam training epochs.
+        l2: L2 weight regularization coefficient on weight matrices.
+        seed: Random seed for initialization and deterministic batching.
+        online_adapt: Whether ``update_turn`` adapts model weights.
+
+    Raises:
+        ValueError: If any architectural or optimization hyperparameter is invalid.
+    """
 
     name = "nn_feature_mlp"
     family = "neural"
@@ -501,30 +790,17 @@ class FeatureMlpPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize the 48 -> hidden1 -> hidden2 -> 12 MLP and fallback state.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during initial cold start.
-            hidden1: Width of the first hidden ReLU layer.
-            hidden2: Width of the second hidden ReLU layer.
-            lr: Adam learning rate for offline and cold-start batch training.
-            online_lr: SGD step size for online adaptation updates.
-            epochs: Maximum number of offline Adam training epochs.
-            l2: L2 weight regularization coefficient on weight matrices.
-            seed: Random seed for initialization and deterministic batching.
-            online_adapt: Whether ``update_turn`` adapts model weights.
-
-        Raises:
-            ValueError: If any architectural or optimization hyperparameter is invalid.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+
         if type(hidden1) is not int or hidden1 <= 0 or type(hidden2) is not int or hidden2 <= 0:
             raise ValueError("hidden1 and hidden2 must be positive integers")
+
         if type(epochs) is not int or epochs <= 0:
             raise ValueError("epochs must be a positive integer")
+
         if not math.isfinite(lr) or lr < 0.0 or not math.isfinite(online_lr) or online_lr < 0.0:
             raise ValueError("lr and online_lr must be finite and nonnegative")
+
         if not math.isfinite(l2) or l2 < 0.0:
             raise ValueError("l2 must be finite and nonnegative")
 
@@ -548,7 +824,13 @@ class FeatureMlpPredictor(ProxyPredictor):
         self._cold_sids: list[str] = []
 
     def _init_params(self) -> dict[str, np.ndarray]:
+        """Init params.
+
+        Returns:
+            Result of init params.
+        """
         rng = np.random.default_rng(self.seed)
+
         return {
             "w1": rng.normal(0.0, math.sqrt(2.0 / DENSE_FEATURE_DIM), (DENSE_FEATURE_DIM, self.hidden1)),
             "b1": np.zeros(self.hidden1, dtype=np.float64),
@@ -559,9 +841,25 @@ class FeatureMlpPredictor(ProxyPredictor):
         }
 
     def _standardize_batch(self, x_raw: np.ndarray) -> np.ndarray:
+        """Standardize batch.
+
+        Args:
+            x_raw: X raw.
+
+        Returns:
+            Result of standardize batch.
+        """
         return np.clip((x_raw - self._feat_mean) / self._feat_std, -10.0, 10.0)
 
     def _forward_cache(self, x_norm: np.ndarray) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Forward cache.
+
+        Args:
+            x_norm: X norm.
+
+        Returns:
+            Result of forward cache.
+        """
         p = self._params
         z1 = x_norm @ p["w1"] + p["b1"]
         a1 = np.maximum(0.0, z1)
@@ -571,6 +869,15 @@ class FeatureMlpPredictor(ProxyPredictor):
         return logits, {"x": x_norm, "z1": z1, "a1": a1, "z2": z2, "a2": a2}
 
     def _loss_and_grads(self, x_norm: np.ndarray, y_bins: np.ndarray) -> tuple[float, dict[str, np.ndarray]]:
+        """Loss and grads.
+
+        Args:
+            x_norm: X norm.
+            y_bins: Y bins.
+
+        Returns:
+            Result of loss and grads.
+        """
         logits, cache = self._forward_cache(x_norm)
         ce_loss, grad_logits = _cross_entropy_and_grad(logits, y_bins)
         p = self._params
@@ -591,6 +898,13 @@ class FeatureMlpPredictor(ProxyPredictor):
         return ce_loss + reg, {"w1": dw1, "b1": db1, "w2": dw2, "b2": db2, "w3": dw3, "b3": db3}
 
     def _fit_mlp_arrays(self, x_raw: np.ndarray, y_bins: np.ndarray, session_ids: Sequence[str]) -> None:
+        """Fit mlp arrays.
+
+        Args:
+            x_raw: X raw.
+            y_bins: Y bins.
+            session_ids: Session ids.
+        """
         if len(y_bins) == 0:
             return
 
@@ -629,6 +943,7 @@ class FeatureMlpPredictor(ProxyPredictor):
                 patience = 0
             else:
                 patience += 1
+
                 if patience >= 4:
                     break
 
@@ -746,6 +1061,7 @@ class FeatureMlpPredictor(ProxyPredictor):
                 self._fit_mlp_arrays(np.stack(self._cold_x), np.array(self._cold_y, dtype=np.int64), self._cold_sids)
             if self._n_seen >= _COLD_MILESTONES[-1]:
                 self._cold_x.clear()
+
                 self._cold_y.clear()
                 self._cold_sids.clear()
 
@@ -812,6 +1128,7 @@ class FeatureMlpPredictor(ProxyPredictor):
 
         h1 = int(meta.get("hidden1", w1.shape[1] if w1.ndim == 2 else 0))
         h2 = int(meta.get("hidden2", w2.shape[1] if w2.ndim == 2 else 0))
+
         expected = {
             "w1": (DENSE_FEATURE_DIM, h1),
             "b1": (h1,),
@@ -822,6 +1139,7 @@ class FeatureMlpPredictor(ProxyPredictor):
             "feat_mean": (DENSE_FEATURE_DIM,),
             "feat_std": (DENSE_FEATURE_DIM,),
         }
+
         loaded_vecs = {
             "w1": w1,
             "b1": b1,
@@ -832,6 +1150,7 @@ class FeatureMlpPredictor(ProxyPredictor):
             "feat_mean": feat_mean,
             "feat_std": feat_std,
         }
+
         for key, exp_shape in expected.items():
             arr = loaded_vecs[key]
             if arr.shape != exp_shape or not np.all(np.isfinite(arr)):

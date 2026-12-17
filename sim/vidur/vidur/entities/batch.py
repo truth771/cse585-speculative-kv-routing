@@ -26,15 +26,24 @@ class BatchItem:
 class Batch(BaseEntity):
     """Group the requests computed together in one iteration.
 
+    Create a nonempty batch.
+
     Attributes:
         id: Unique batch ID.
         replica: Worker name.
         items: Scheduled requests in schedule order.
         scheduled_at: Iteration start time.
+
+    Args:
+        replica: Replica text.
+        items: Items used by this function.
+        scheduled_at: Scheduled at as a number.
+
+    Raises:
+        ValueError: A batch needs at least one request.
     """
 
     def __init__(self, replica: str, items: list[BatchItem], scheduled_at: float) -> None:
-        """Create a nonempty batch."""
         if not items:
             raise ValueError("a batch needs at least one request")
         self.id = Batch.generate_id()

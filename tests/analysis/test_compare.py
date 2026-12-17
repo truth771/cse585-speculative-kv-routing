@@ -1,3 +1,5 @@
+"""Tests for paired run comparison."""
+
 from __future__ import annotations
 
 import json
@@ -50,6 +52,7 @@ def test_capped_comparison_uses_resumes_within_both_windows(tmp_path: Path) -> N
             config.write("  duration_s: 12\n")
         path = run / "requests.jsonl"
         rows = list(read_jsonl(path))
+
         for row, t in zip(rows, return_times, strict=True):
             row.update(t_tool_return=t, t_send=t, t_first_token=t + 0.5, t_last_token=t + 1.5)
         write_jsonl(path, rows)

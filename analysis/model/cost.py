@@ -14,12 +14,30 @@ from numbers import Real
 
 
 def _require_counts(minimum: int, **counts: int) -> None:
+    """Reject invalid require counts.
+
+    Args:
+        minimum: Minimum as a number.
+        **counts: Extra keyword arguments accepted by this function.
+
+    Raises:
+        ValueError: Must be an integer >=.
+    """
     for name, count in counts.items():
         if not isinstance(count, int) or isinstance(count, bool) or count < minimum:
             raise ValueError(f"{name} must be an integer >= {minimum}")
 
 
 def _is_real_number(value: object, *, allow_positive_infinity: bool = False) -> bool:
+    """Return whether this is real number.
+
+    Args:
+        value: Value used by this function.
+        allow_positive_infinity: Whether allow positive infinity is enabled.
+
+    Returns:
+        The is real number.
+    """
     if not isinstance(value, Real) or isinstance(value, bool):
         return False
     try:
@@ -61,7 +79,11 @@ class Model:
     element_bytes: int = 2
 
     def __post_init__(self) -> None:
-        """Validate the positive integer dimensions and attention head grouping."""
+        """Validate the positive integer dimensions and attention head grouping.
+
+        Raises:
+            ValueError: Query_heads must be a multiple of kv_heads.
+        """
         _require_counts(
             1,
             parameters=self.parameters,
@@ -71,6 +93,7 @@ class Model:
             head_dim=self.head_dim,
             element_bytes=self.element_bytes,
         )
+
         if self.query_heads % self.kv_heads:
             raise ValueError("query_heads must be a multiple of kv_heads")
 
@@ -135,7 +158,11 @@ class Parameters:
     queue_s: float = 0.0
 
     def __post_init__(self) -> None:
-        """Validate rates, durations, fractions and token limits."""
+        """Validate rates, durations, fractions and token limits.
+
+        Raises:
+            ValueError: Model must be a Model.
+        """
         if not isinstance(self.model, Model):
             raise ValueError("model must be a Model")
 
@@ -163,6 +190,7 @@ class Parameters:
             context_limit_tokens=self.context_limit_tokens,
             block_tokens=self.block_tokens,
         )
+
         _require_counts(
             0, recompute_threshold_tokens=self.recompute_threshold_tokens, p_capacity_tokens=self.p_capacity_tokens
         )
@@ -187,7 +215,11 @@ class Resume:
     victim_context_tokens: float
 
     def __post_init__(self) -> None:
-        """Validate counts and mean victim context before checking serving limits."""
+        """Validate counts and mean victim context before checking serving limits.
+
+        Raises:
+            ValueError: Victim context must be finite and nonnegative.
+        """
         _require_counts(0, append_tokens=self.append_tokens, prefix_tokens=self.prefix_tokens, victims=self.victims)
         if not _is_real_number(self.victim_context_tokens) or self.victim_context_tokens < 0:
             raise ValueError("victim context must be finite and nonnegative")
@@ -206,7 +238,11 @@ class Cost:
     victim_s: float
 
     def __post_init__(self) -> None:
-        """Validate the two objective components in seconds."""
+        """Validate the two objective components in seconds.
+
+        Raises:
+            ValueError: Cost components must be finite real numbers.
+        """
         if not all(_is_real_number(value) for value in (self.resume_s, self.victim_s)):
             raise ValueError("cost components must be finite real numbers")
 
@@ -231,7 +267,11 @@ class PrefixWork:
     recompute_s: float
 
     def __post_init__(self) -> None:
-        """Validate prefix work before it can enter the staging calculations."""
+        """Validate prefix work before it can enter the staging calculations.
+
+        Raises:
+            ValueError: Prefix work durations must be finite and nonnegative.
+        """
         _require_counts(0, pulled_tokens=self.pulled_tokens)
         if any(not _is_real_number(value) or value < 0 for value in (self.transfer_s, self.recompute_s)):
             raise ValueError("prefix work durations must be finite and nonnegative")
@@ -243,6 +283,15 @@ class PrefixWork:
 
 
 def _validate_context(p: Parameters, context_tokens: float) -> None:
+    """Reject invalid validate context.
+
+    Args:
+        p: P whose context limit tokens is read.
+        context_tokens: Context tokens as a number.
+
+    Raises:
+        ValueError: Context exceeds the serving limit.
+    """
     if context_tokens > p.context_limit_tokens:
         raise ValueError("context exceeds the serving limit")
 
@@ -258,8 +307,6 @@ def max_append_tokens(p: Parameters, prefix_tokens: int) -> int:
         Maximum append length in tokens, or -1 if a full-context prefix
         leaves no room even for the first output token.
 
-    Raises:
-        ValueError: If the prefix is not a nonnegative integer within the limit.
     """
     _require_counts(0, prefix_tokens=prefix_tokens)
     _validate_context(p, prefix_tokens)
@@ -267,21 +314,58 @@ def max_append_tokens(p: Parameters, prefix_tokens: int) -> int:
 
 
 def _validate_work_context(p: Parameters, r: Resume) -> None:
+    """Validate the work context.
+
+    Args:
+        p: P passed to validate context.
+        r: R whose prefix tokens is read.
+    """
     _validate_context(p, max(r.prefix_tokens + r.append_tokens, r.victim_context_tokens))
 
 
 def _validate_ttft_context(p: Parameters, r: Resume) -> None:
+    """Reject invalid validate ttft context.
+
+    Args:
+        p: P passed to max append tokens.
+        r: R whose append tokens is read.
+
+    Raises:
+        ValueError: Resume context must leave room for the first output token.
+    """
     if r.append_tokens > max_append_tokens(p, r.prefix_tokens):
         raise ValueError("resume context must leave room for the first output token")
     _validate_context(p, r.victim_context_tokens)
 
 
 def _require_prefill_room(p: Parameters, victims: int) -> None:
+    """Reject invalid require prefill room.
+
+    Args:
+        p: P whose budget tokens is read.
+        victims: Victims as a number.
+
+    Raises:
+        ValueError: Decode victims leave no room in the inline prefill budget.
+    """
     if victims == p.budget_tokens:
         raise ValueError("decode victims leave no room in the inline prefill budget")
 
 
 def _iteration(p: Parameters, n: int, x: int, b: int, mean_x: float, eta: float) -> float:
+    """Compute the iteration.
+
+    Args:
+        p: P whose model is read.
+        n: Number of.
+        x: X as a number.
+        b: B as a number.
+        mean_x: Mean x as a number.
+        eta: Eta as a number.
+
+    Returns:
+        The sum.
+    """
     m = p.model
     compute = (2 * m.parameters * (n + b) + m.attention_flops_per_pair * n * (x + n / 2)) / (eta * p.peak_flops_per_s)
 
@@ -315,6 +399,18 @@ def iteration_s(p: Parameters, r: Resume, *, on_prefill: bool = False) -> float:
 
 
 def _decode_baseline_s(p: Parameters, r: Resume) -> float:
+    """Decode the baseline s.
+
+    Args:
+        p: P whose budget tokens is read.
+        r: R whose victims is read.
+
+    Returns:
+        The iteration.
+
+    Raises:
+        ValueError: Decode victims exceed the iteration budget.
+    """
     if r.victims > p.budget_tokens:
         raise ValueError("decode victims exceed the iteration budget")
     return _iteration(p, 0, r.prefix_tokens, r.victims, r.victim_context_tokens, p.eta_d)
@@ -332,8 +428,6 @@ def decode_s(p: Parameters, r: Resume) -> float:
     Returns:
         Baseline iteration time in seconds.
 
-    Raises:
-        ValueError: If the context or decode budget is exceeded.
     """
     _validate_work_context(p, r)
     return _decode_baseline_s(p, r)
@@ -349,8 +443,6 @@ def free_tokens(p: Parameters, r: Resume) -> float:
     Returns:
         Nonnegative estimate in tokens, not capped by the remaining iteration budget.
 
-    Raises:
-        ValueError: If the context or decode budget is exceeded.
     """
     # Linearize attention compute at the original prefix.
     headroom = p.eta_d * p.peak_flops_per_s * (decode_s(p, r) - p.overhead_s) - 2 * p.model.parameters * r.victims
@@ -358,11 +450,33 @@ def free_tokens(p: Parameters, r: Resume) -> float:
 
 
 def _chunks(p: Parameters, n: int, x: int, b: int, mean_x: float, eta: float) -> list[float]:
+    """Compute the chunks.
+
+    Args:
+        p: P whose budget tokens is read.
+        n: Number of.
+        x: X as a number.
+        b: B passed to iteration.
+        mean_x: Mean x passed to iteration.
+        eta: Eta passed to iteration.
+
+    Returns:
+        The chunks.
+    """
     budget = p.budget_tokens - b
     return [_iteration(p, min(n - offset, budget), x + offset, b, mean_x, eta) for offset in range(0, n, budget)]
 
 
 def _inline_chunks(p: Parameters, r: Resume) -> list[float]:
+    """Compute the inline chunks.
+
+    Args:
+        p: P whose eta d is read.
+        r: R whose append tokens is read.
+
+    Returns:
+        The chunks.
+    """
     if not r.append_tokens:
         return []
     _require_prefill_room(p, r.victims)
@@ -381,9 +495,6 @@ def inline_cost(p: Parameters, r: Resume) -> Cost:
         TTFT and total victim delay in seconds. With no append, TTFT is
         the decode baseline and there is no victim delay.
 
-    Raises:
-        ValueError: If context or decode budget is exceeded, or a positive
-            append has no remaining D iteration budget.
     """
     # Use one decode baseline so the growing prefix counts toward victim delay.
     _validate_ttft_context(p, r)
@@ -403,9 +514,6 @@ def decode_slowdown(p: Parameters, r: Resume) -> float:
     Returns:
         Dimensionless slowdown, or 1.0 when there is no append.
 
-    Raises:
-        ValueError: If context or decode budget is exceeded, or a positive
-            append has no remaining D iteration budget.
     """
     baseline = decode_s(p, r)
     chunks = _inline_chunks(p, r)
@@ -413,6 +521,15 @@ def decode_slowdown(p: Parameters, r: Resume) -> float:
 
 
 def _transfer_s(p: Parameters, tokens: int) -> float:
+    """Compute the transfer s.
+
+    Args:
+        p: P whose transfer overhead s is read.
+        tokens: Tokens as a number.
+
+    Returns:
+        The sum when the guard holds, otherwise zero.
+    """
     return p.transfer_overhead_s + p.model.kv_bytes_per_token * tokens / p.link_bytes_per_s if tokens else 0.0
 
 
@@ -426,14 +543,22 @@ def transfer_s(p: Parameters, tokens: int) -> float:
     Returns:
         Transfer time in seconds, zero for an empty transfer.
 
-    Raises:
-        ValueError: If the token count is not a nonnegative integer.
     """
     _require_counts(0, tokens=tokens)
     return _transfer_s(p, tokens)
 
 
 def _prefill_s(p: Parameters, tokens: int, prefix_tokens: int) -> float:
+    """Compute the prefill s.
+
+    Args:
+        p: P whose eta p is read.
+        tokens: Tokens passed to chunks.
+        prefix_tokens: Prefix tokens passed to chunks.
+
+    Returns:
+        The prefill s.
+    """
     return sum(_chunks(p, tokens, prefix_tokens, 0, 0, p.eta_p))
 
 
@@ -448,9 +573,6 @@ def prefill_s(p: Parameters, tokens: int, prefix_tokens: int) -> float:
     Returns:
         Prefill time in seconds, zero for an empty append.
 
-    Raises:
-        ValueError: If either count is not a nonnegative integer or their
-            sum exceeds the serving context limit.
     """
     _require_counts(0, tokens=tokens, prefix_tokens=prefix_tokens)
     _validate_context(p, prefix_tokens + tokens)
@@ -498,6 +620,7 @@ def prefix_work(
     _validate_context(p, prefix_tokens)
     if handle_tokens + recompute_tokens > prefix_tokens:
         raise ValueError("missing tokens must fit inside the prefix")
+
     pulled = handle_tokens if not force_recompute and handle_tokens >= p.recompute_threshold_tokens else 0
     recomputed = recompute_tokens + handle_tokens - pulled
     return PrefixWork(pulled, _transfer_s(p, pulled), _prefill_s(p, recomputed, prefix_tokens - recomputed))
@@ -545,9 +668,11 @@ def offload_cost(
     baseline_s = _decode_baseline_s(p, r)
     append_transfer_s = _transfer_s(p, r.append_tokens)
     prefill_time_s = _prefill_s(p, r.append_tokens, r.prefix_tokens)
+
     if prefill_tail_tokens:
         # Rechunking can shift attention work into a memory-bound iteration.
         # A cache miss must not receive that saving over the fully cached baseline.
+
         with_tail_s = _prefill_s(p, r.append_tokens + prefill_tail_tokens, r.prefix_tokens - prefill_tail_tokens)
         prefill_time_s = max(prefill_time_s, with_tail_s)
 
@@ -597,6 +722,7 @@ def waste_coefficients(
     """
     # The recompute coefficient is the M/G/1 queue sensitivity to added work.
     _require_counts(0, victims=victims)
+
     if (
         not (_is_real_number(transfer_slowdown) and 0 <= transfer_slowdown <= 1)
         or not (_is_real_number(link_utilization) and 0 <= link_utilization <= 1)
@@ -604,6 +730,7 @@ def waste_coefficients(
         or not (_is_real_number(service_cv) and service_cv >= 0)
     ):
         raise ValueError("invalid load, slowdown or service variation")
+
     return victims * transfer_slowdown + link_utilization, utilization * (1 + service_cv**2) / (
         2 * (1 - utilization) ** 2
     )
@@ -679,9 +806,6 @@ def offload_advantages(p: Parameters, prefix_tokens: int, victims: int, victim_c
         Each append leaves one slot for the first output token. The list is
         empty if no positive append fits.
 
-    Raises:
-        ValueError: If context or decode budget is exceeded, counts are invalid,
-            or a positive append has no remaining D iteration budget.
     """
     # P and D can start chunks at different lengths, making their cost difference nonmonotone.
     append_limit_tokens = max_append_tokens(p, prefix_tokens)

@@ -1,3 +1,5 @@
+"""Tests for the vendored Vidur engine and prefill-decode handoff."""
+
 import math
 
 import pytest
@@ -32,15 +34,19 @@ def replica(name="W", blocks=64, budget=64, policy=SchedulingPolicy.FCFS) -> Rep
 
 
 class Recorder(BaseGlobalScheduler):
+    """Record first-token and completion times without scheduling work."""
+
     def __init__(self) -> None:
         self.first: list[tuple[int, float]] = []
         self.finished: list[tuple[int, float]] = []
 
     def on_first_token(self, request: Request, time: float) -> list[BaseEvent]:
+        """Store the first-token time and schedule nothing."""
         self.first.append((request.id, time))
         return []
 
     def on_request_finished(self, request: Request, time: float) -> list[BaseEvent]:
+        """Store the completion time and schedule nothing."""
         self.finished.append((request.id, time))
         return []
 
@@ -235,6 +241,7 @@ class PdController(Recorder):
         self.decodes: list[Request] = []
 
     def on_request_finished(self, request: Request, time: float) -> list[BaseEvent]:
+        """Record completion and enqueue the decode import after prefill."""
         super().on_request_finished(request, time)
         if request.replica != "P":
             return []
@@ -292,6 +299,7 @@ def test_transfers_on_one_link_queue_in_order():
 
 def test_roofline_matches_the_project_cost_model_iteration():
     shape = cost.Model(parameters=1_720_000_000, layers=28, query_heads=16, kv_heads=8, head_dim=128)
+
     params = cost.Parameters(
         model=shape,
         peak_flops_per_s=312e12,
@@ -306,6 +314,7 @@ def test_roofline_matches_the_project_cost_model_iteration():
         p_capacity_tokens=100_000,
         eta_p=0.6,
     )
+
     model = ModelConfig(shape.parameters, shape.layers, shape.query_heads, shape.kv_heads, shape.head_dim)
     predictor = RooflineExecutionTimePredictor(model, RooflineConfig(312e12, 1.9e12, 0.6, 0.002))
 
@@ -343,6 +352,7 @@ def test_experts_count_active_flops_and_touched_weights():
         experts=8,
         active_experts=2,
     )
+
     assert moe.active_parameters == 6_000 + 24_000 * 2 / 8
     assert moe.weight_bytes_read(1) == pytest.approx(2 * (6_000 + 24_000 * 2 / 8))
     assert moe.weight_bytes_read(1000) == pytest.approx(2 * 30_000)
@@ -361,6 +371,7 @@ def test_attention_runs_at_its_own_peak():
     request = Request(cache_key="s", prompt_tokens=200, max_tokens=1)
     batch = Batch("W", [BatchItem(request, 100, 50)], 0.0)
     expected = 2 * 1_000_000 * 100 / 2e12 + model.attention_flops_per_pair * 100 * (50 + 50) / 1e12
+
     assert RooflineExecutionTimePredictor(model, timing).batch_time_s(batch) == pytest.approx(expected)
 
 

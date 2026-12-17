@@ -36,6 +36,15 @@ _DOC_FIELD = re.compile(r"^ {4}\S[^:]*:\s")
 
 
 def _long_prose(text: str, line: int) -> Iterator[Finding]:
+    """Flag a paragraph or sentence that exceeds the writing limits.
+
+    Args:
+        text: Prose block with inline markup still present.
+        line: Source line where the block starts.
+
+    Yields:
+        WRT001 when the paragraph is too long and WRT002 when a sentence is.
+    """
     prose = _INLINE_MARKUP.sub(" ", text)
     count = len(_WORD.findall(prose))
     if count > MAX_PARAGRAPH_WORDS:
@@ -46,21 +55,71 @@ def _long_prose(text: str, line: int) -> Iterator[Finding]:
         yield line, "WRT002", f"A sentence in this block has about {longest} words. Consider shortening it."
 
 
+def _closed_region(line: str, fence: str, in_comment: bool) -> tuple[bool, str, bool]:
+    """Advance fenced-code and HTML-comment state, and say whether the line is hidden.
+
+    Args:
+        line: Stripped Markdown line.
+        fence: Active fence marker, or an empty string when none is open.
+        in_comment: Whether an HTML comment is still open.
+
+    Returns:
+        Whether the line is inside a skipped region, the fence marker, and the comment flag.
+    """
+    if fence:
+        if line.startswith(fence) and not line.strip(fence[0]).strip():
+            fence = ""
+
+        return True, fence, in_comment
+
+    if in_comment:
+        return True, fence, "-->" not in line
+
+    return False, fence, in_comment
+
+
+def _open_skip_region(line: str, marker: re.Match[str] | None) -> tuple[bool, str, bool]:
+    """Open a fence or HTML comment when this line starts one.
+
+    Args:
+        line: Stripped Markdown line.
+        marker: Fence match, or None when the line is not a fence.
+
+    Returns:
+        Whether the line was consumed, the fence marker, and the comment flag.
+    """
+    if marker and not (marker[1] == "$$" and line.endswith("$$") and len(line) > 4):
+        return True, marker[1], False
+
+    if line.startswith("<!--"):
+        return True, "", "-->" not in line
+
+    return False, "", False
+
+
 def markdown_writing(source: str) -> Iterator[Finding]:
-    """Check Markdown prose blocks while skipping markup, tables, and fences."""
+    """Check Markdown prose blocks while skipping markup, tables, and fences.
+
+    Args:
+        source: Markdown text to scan.
+
+    Yields:
+        Writing findings for prose that exceeds the length limits.
+    """
     paragraph: list[str] = []
+
     start = 1
+
     fence = ""
+
     in_comment = False
+
     for number, raw in enumerate(source.splitlines(), 1):
         line = raw.strip().lstrip(">").strip()
+
         marker = _FENCE.match(line)
-        if fence:
-            if line.startswith(fence) and not line.strip(fence[0]).strip():
-                fence = ""
-            continue
-        if in_comment:
-            in_comment = "-->" not in line
+        skip, fence, in_comment = _closed_region(line, fence, in_comment)
+        if skip:
             continue
 
         item = _LIST_ITEM.match(line)
@@ -73,16 +132,20 @@ def markdown_writing(source: str) -> Iterator[Finding]:
             yield from _long_prose(" ".join(paragraph), start)
             paragraph = []
 
-        if marker and not (marker[1] == "$$" and line.endswith("$$") and len(line) > 4):
-            fence = marker[1]
-        elif line.startswith("<!--"):
-            in_comment = "-->" not in line
-        elif item:
+        opened, opened_fence, opened_comment = _open_skip_region(line, marker)
+        if opened:
+            fence, in_comment = opened_fence, opened_comment
+            continue
+
+        if item:
             start = number
+
             paragraph = [line[item.end() :]]
+
         elif not boundary and (len(raw) - len(raw.lstrip()) < 4 or paragraph):
             if not paragraph:
                 start = number
+
             paragraph.append(line)
 
     if paragraph:
@@ -90,6 +153,14 @@ def markdown_writing(source: str) -> Iterator[Finding]:
 
 
 def _looks_like_code(text: str) -> bool:
+    """Return whether a comment body parses as commented-out Python.
+
+    Args:
+        text: Comment text with the leading hash already removed.
+
+    Returns:
+        True when the text is an assignment, import, or call, or a def or class header.
+    """
     try:
         body = ast.parse(text).body
     except SyntaxError:
@@ -104,6 +175,15 @@ def _looks_like_code(text: str) -> bool:
 
 
 def _comments(rows: Iterable[tuple[int, int, bool, str]], *, python: bool) -> Iterator[Finding]:
+    """Check comment paragraphs, TODOs, and comments that look like code.
+
+    Args:
+        rows: Line, column, inline flag, and comment text.
+        python: When true, also flag comments that parse as Python statements.
+
+    Yields:
+        CMT001 through CMT004 findings, plus length findings for standalone comments.
+    """
     paragraph: list[str] = []
     previous = (0, 0)
     for line, column, inline, text in rows:
@@ -112,18 +192,23 @@ def _comments(rows: Iterable[tuple[int, int, bool, str]], *, python: bool) -> It
         if paragraph and (directive or follow_up or inline or previous != (line - 1, column)):
             yield from _comment_paragraph(paragraph, previous[0] - len(paragraph) + 1)
             paragraph = []
+
         if directive:
             continue
+
         if follow_up:
             if not _OWNED_TODO.match(text):
                 yield line, "CMT001", "Name an owner and action with TODO(owner): action."
+
         elif python and _looks_like_code(text):
             yield line, "CMT002", "Review this possible commented-out Python code."
+
         elif inline:
             if len(_WORD.findall(text)) > MAX_INLINE_COMMENT_WORDS:
                 yield line, "CMT003", "Move this explanation above the statement."
         else:
             paragraph.append(text)
+
             previous = (line, column)
 
     if paragraph:
@@ -131,6 +216,15 @@ def _comments(rows: Iterable[tuple[int, int, bool, str]], *, python: bool) -> It
 
 
 def _comment_paragraph(lines: list[str], start: int) -> Iterator[Finding]:
+    """Require a standalone comment paragraph to be a complete, short sentence.
+
+    Args:
+        lines: Consecutive comment lines that form one paragraph.
+        start: Source line of the first comment in the paragraph.
+
+    Yields:
+        CMT004 when the paragraph does not end with sentence punctuation, then length findings.
+    """
     text = " ".join(lines)
     if text[-1] not in ".?!":
         yield start, "CMT004", "Use a complete sentence for this standalone comment."
@@ -138,7 +232,15 @@ def _comment_paragraph(lines: list[str], start: int) -> Iterator[Finding]:
 
 
 def python_writing(source: str, tree: ast.Module) -> Iterator[Finding]:
-    """Check actual Python comments and the writing in docstrings."""
+    """Check actual Python comments and the writing in docstrings.
+
+    Args:
+        source: Python source, tokenized so comment text can be separated from code.
+        tree: Parsed module whose module, class, and function docstrings are scanned.
+
+    Yields:
+        Comment findings and docstring section-order or length findings.
+    """
     comments = (
         (token.start[0], token.start[1], bool(token.line[: token.start[1]].strip()), token.string[1:].strip())
         for token in tokenize.generate_tokens(io.StringIO(source).readline)
@@ -152,6 +254,14 @@ def python_writing(source: str, tree: ast.Module) -> Iterator[Finding]:
 
 
 def _docstring(node: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[Finding]:
+    """Check docstring prose length and Google section order.
+
+    Args:
+        node: Module, class, or function that may carry a docstring.
+
+    Yields:
+        DOC001 when a section is out of order, and length findings for the prose.
+    """
     doc = ast.get_docstring(node)
     if not doc:
         return
@@ -169,6 +279,7 @@ def _docstring(node: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunc
         field = _DOC_FIELD.match(line) if name in {"Args", "Raises", "Attributes"} else None
         if (not line.strip() or section or field) and paragraph:
             yield from _long_prose(" ".join(paragraph), paragraph_start)
+
             paragraph = []
         if section:
             name = section[1]
@@ -177,6 +288,7 @@ def _docstring(node: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunc
                     yield start + offset, "DOC001", "Use Args, Returns or Yields, Raises, then Example."
                 order = max(order, section_order)
             continue
+
         if line.strip() and name not in {"Example", "Examples"}:
             if not paragraph:
                 paragraph_start = start + offset
@@ -186,7 +298,14 @@ def _docstring(node: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunc
 
 
 def hash_comment_writing(source: str) -> Iterator[Finding]:
-    """Check standalone hash comments in configuration and shell files."""
+    """Check standalone hash comments in configuration and shell files.
+
+    Args:
+        source: Configuration or shell text whose hash comments are scanned.
+
+    Yields:
+        The same comment findings used for Python, without the commented-out-code check.
+    """
     rows = (
         (number, len(line) - len(line.lstrip()), False, line.lstrip()[1:].strip())
         for number, line in enumerate(source.splitlines(), 1)

@@ -29,12 +29,36 @@ _SESSION_HISTORY_MAXLEN = 64
 
 
 def _validate_nonneg_float(value: float, name: str) -> float:
+    """Validate nonneg float.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate nonneg float.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and nonnegative")
     return float(value)
 
 
 def _validate_nonneg_int(value: int, name: str) -> int:
+    """Validate nonneg int.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate nonneg int.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer")
     return value
@@ -46,6 +70,14 @@ def _record_lru_bin(
     target_bin: int,
     max_keys: int,
 ) -> None:
+    """Record lru bin.
+
+    Args:
+        buckets: Buckets.
+        key: Lookup key.
+        target_bin: Target bin.
+        max_keys: Max keys.
+    """
     counts = buckets.get(key)
     if counts is None:
         counts = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
@@ -54,6 +86,7 @@ def _record_lru_bin(
             buckets.popitem(last=False)
     else:
         buckets.move_to_end(key)
+
     counts[target_bin] += 1.0
 
 
@@ -61,15 +94,26 @@ def _serialize_bin_table(
     global_bins: np.ndarray,
     cat_bins: OrderedDict[str, np.ndarray],
 ) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Serialize bin table.
+
+    Args:
+        global_bins: Global bins.
+        cat_bins: Cat bins.
+
+    Returns:
+        Result of serialize bin table.
+    """
     keys = list(cat_bins.keys())
     if keys:
         matrix = np.stack([cat_bins[k] for k in keys], axis=0).astype(np.float64)
     else:
         matrix = np.zeros((0, NUM_LENGTH_BINS), dtype=np.float64)
+
     arrays = {
         "global_bins": np.asarray(global_bins, dtype=np.float64),
         "cat_bins": matrix,
     }
+
     return keys, arrays
 
 
@@ -78,6 +122,19 @@ def _deserialize_bin_table(
     arrays: Mapping[str, np.ndarray],
     max_keys: int,
 ) -> tuple[np.ndarray, OrderedDict[str, np.ndarray]]:
+    """Deserialize bin table.
+
+    Args:
+        meta: Agentic metadata, if present.
+        arrays: Arrays.
+        max_keys: Max keys.
+
+    Returns:
+        Result of deserialize bin table.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if "global_bins" not in arrays or "cat_bins" not in arrays:
         raise ValueError("checkpoint missing global_bins or cat_bins")
 
@@ -103,20 +160,21 @@ def _deserialize_bin_table(
 
 
 class BaselineEmpiricalPredictor(ProxyPredictor):
-    """Wrap ``proxy.predictor.Predictor`` with offline fitting and checkpoints."""
+    """Wrap ``proxy.predictor.Predictor`` with offline fitting and checkpoints.
+
+    Initialize the empirical baseline wrapper.
+
+    Args:
+        min_history: Cold-start threshold matching ``proxy.predictor.Predictor``.
+        default_p_long: Default probability returned during cold start.
+        online_adapt: Whether live updates adapt after loading a checkpoint.
+    """
 
     name = "baseline_empirical"
     family = "statistical"
     supports_args = False
 
     def __init__(self, min_history: int = 20, default_p_long: float = 0.0, *, online_adapt: bool = True) -> None:
-        """Initialize the empirical baseline wrapper.
-
-        Args:
-            min_history: Cold-start threshold matching ``proxy.predictor.Predictor``.
-            default_p_long: Default probability returned during cold start.
-            online_adapt: Whether live updates adapt after loading a checkpoint.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self._predictor = Predictor(min_history=min_history, default_p_long=default_p_long)
 
@@ -133,6 +191,11 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
                 self._n_seen += 1
 
     def _apply_preloaded_turns(self, turns: Sequence[LabeledTurn]) -> None:
+        """Apply preloaded turns.
+
+        Args:
+            turns: Labeled turns to fit.
+        """
         if not self._pretrained_loaded:
             self.fit_offline(turns)
             return
@@ -208,12 +271,14 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
             "cat_len_counts": cat_len_counts,
             "cat_wait_counts": cat_wait_counts,
         }
+
         arrays = {
             "global_lengths": np.asarray(self._predictor._global.append_lengths_tokens, dtype=np.int64),
             "global_waits": np.asarray(self._predictor._global.waits_s, dtype=np.float64),
             "cat_lengths": np.asarray(flat_cat_lens, dtype=np.int64),
             "cat_waits": np.asarray(flat_cat_waits, dtype=np.float64),
         }
+
         save_npz_checkpoint(path, meta, arrays)
 
     def load_checkpoint(
@@ -258,9 +323,11 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
             n_len = int(n_len_raw)
             n_wait = int(n_wait_raw)
             hist = new_pred._categories[str(key)]
+
             hist.append_lengths_tokens = [
                 _validate_nonneg_int(int(v), "append_tokens") for v in cat_lengths[len_offset : len_offset + n_len]
             ]
+
             hist.waits_s = [validate_wait(float(v) * scale) for v in cat_waits[wait_offset : wait_offset + n_wait]]
             len_offset += n_len
             wait_offset += n_wait
@@ -273,7 +340,17 @@ class BaselineEmpiricalPredictor(ProxyPredictor):
 
 
 class BetaShrinkagePredictor(ProxyPredictor):
-    """Empirical Bayes Dirichlet/Beta shrinkage across the 12 ``LENGTH_BINS``."""
+    """Empirical Bayes Dirichlet/Beta shrinkage across the 12 ``LENGTH_BINS``.
+
+    Initialize conjugate shrinkage hyperparameters and bounded bin tables.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        prior_strength: Pseudo-count weight pulling categories toward the global prior.
+        min_cat_waits: Minimum category wait samples before preferring category waits.
+        online_adapt: Whether ``update_turn`` mutates state.
+    """
 
     name = "beta_shrinkage"
     family = "statistical"
@@ -288,15 +365,6 @@ class BetaShrinkagePredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize conjugate shrinkage hyperparameters and bounded bin tables.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            prior_strength: Pseudo-count weight pulling categories toward the global prior.
-            min_cat_waits: Minimum category wait samples before preferring category waits.
-            online_adapt: Whether ``update_turn`` mutates state.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
         self.prior_strength = _validate_nonneg_float(prior_strength, "prior_strength")
         self.min_cat_waits = _validate_nonneg_int(min_cat_waits, "min_cat_waits")
@@ -305,11 +373,25 @@ class BetaShrinkagePredictor(ProxyPredictor):
         self._cat_bins: OrderedDict[str, np.ndarray] = OrderedDict()
 
     def _global_probs(self) -> np.ndarray:
+        """Global probs.
+
+        Returns:
+            Result of global probs.
+        """
         uniform = np.full(NUM_LENGTH_BINS, 1.0 / NUM_LENGTH_BINS, dtype=np.float64)
         n_global = float(self._global_bins.sum())
         return (self._global_bins + uniform) / (n_global + 1.0)
 
     def _category_probs(self, category: str, p_global: np.ndarray) -> tuple[np.ndarray, float]:
+        """Category probs.
+
+        Args:
+            category: Category.
+            p_global: P global.
+
+        Returns:
+            Result of category probs.
+        """
         counts = self._cat_bins.get(category)
         n_cat = float(counts.sum()) if counts is not None else 0.0
         if counts is None or n_cat <= 0.0:
@@ -339,6 +421,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
             expected_len = float(np.dot(p_cat, bins_arr))
             if expected_len > best_score:
                 best_score = expected_len
+
                 best_probs = p_cat
         return (best_probs if best_probs is not None else p_global).copy()
 
@@ -363,12 +446,17 @@ class BetaShrinkagePredictor(ProxyPredictor):
         for cat in dict.fromkeys(turn.categories):
             if cat is None:
                 continue
+
             p_cat, n_cat = self._category_probs(cat, p_global)
+
             expected_len = float(np.dot(p_cat, bins_arr))
+
             if n_cat > 0.0:
                 has_cat_history = True
+
             if expected_len > best_score:
                 best_score = expected_len
+
                 best_n = n_cat
 
         if has_cat_history and best_n > 0.0:
@@ -376,6 +464,13 @@ class BetaShrinkagePredictor(ProxyPredictor):
         return "global", int(round(float(self._global_bins.sum())))
 
     def _record_turn(self, categories: Sequence[str | None], append_tokens: int, wait_s: float | None) -> None:
+        """Record turn.
+
+        Args:
+            categories: Tool categories.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
         self._waits.record(categories, wait_s)
         if not any(cat is not None for cat in categories):
             return
@@ -430,6 +525,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
             if p_long > best_p:
                 best_p = p_long
                 best_cat = cat
+
                 best_source = "category" if n_cat > 0.0 else "global"
                 best_n = int(round(n_cat)) if n_cat > 0.0 else n_global
 
@@ -460,6 +556,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
         """
         meta, wait_arrays = self._base_checkpoint_state()
         cat_keys, bin_arrays = _serialize_bin_table(self._global_bins, self._cat_bins)
+
         meta.update(
             {
                 "cat_keys": cat_keys,
@@ -467,6 +564,7 @@ class BetaShrinkagePredictor(ProxyPredictor):
                 "min_cat_waits": int(self.min_cat_waits),
             }
         )
+
         save_npz_checkpoint(path, meta, {**wait_arrays, **bin_arrays})
 
     def load_checkpoint(
@@ -478,9 +576,6 @@ class BetaShrinkagePredictor(ProxyPredictor):
             path: Checkpoint path created by ``save_checkpoint``.
             online_adapt: Optional override for live adaptation after loading.
             latency_scale: Finite, nonnegative multiplier applied to restored waits.
-
-        Raises:
-            ValueError: If the checkpoint or parameters are invalid.
         """
         scale = validate_wait(latency_scale)
         meta, arrays = load_npz_checkpoint(path, self.name)
@@ -502,7 +597,22 @@ class BetaShrinkagePredictor(ProxyPredictor):
 
 
 class SessionMarkovPredictor(ProxyPredictor):
-    """Combine Beta-shrunk priors with within-session recency-weighted 12-bin transitions."""
+    """Combine Beta-shrunk priors with within-session recency-weighted 12-bin transitions.
+
+    Initialize cross-session Beta prior and within-session Markov decay.
+
+    Args:
+        min_history: Minimum tool turns before non-pretrained predictions activate.
+        default_p_long: Default probability returned during cold start.
+        session_decay: Exponential decay factor per earlier turn in the session.
+        session_prior_weight: Weight placed on the cross-session Beta prior.
+        same_cat_boost: Multiplier for earlier turns matching the pending category.
+        max_sessions: Maximum distinct session trajectories kept in LRU cache.
+        online_adapt: Whether ``update_turn`` mutates state.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
 
     name = "session_markov"
     family = "statistical"
@@ -519,23 +629,17 @@ class SessionMarkovPredictor(ProxyPredictor):
         *,
         online_adapt: bool = True,
     ) -> None:
-        """Initialize cross-session Beta prior and within-session Markov decay.
-
-        Args:
-            min_history: Minimum tool turns before non-pretrained predictions activate.
-            default_p_long: Default probability returned during cold start.
-            session_decay: Exponential decay factor per earlier turn in the session.
-            session_prior_weight: Weight placed on the cross-session Beta prior.
-            same_cat_boost: Multiplier for earlier turns matching the pending category.
-            max_sessions: Maximum distinct session trajectories kept in LRU cache.
-            online_adapt: Whether ``update_turn`` mutates state.
-        """
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
+
         self.session_decay = _validate_nonneg_float(session_decay, "session_decay")
+
         self.session_prior_weight = _validate_nonneg_float(session_prior_weight, "session_prior_weight")
+
         self.same_cat_boost = _validate_nonneg_float(same_cat_boost, "same_cat_boost")
+
         if type(max_sessions) is not int or max_sessions < 1:
             raise ValueError("max_sessions must be a positive integer")
+
         self.max_sessions = max_sessions
 
         self._base = BetaShrinkagePredictor(
@@ -553,6 +657,14 @@ class SessionMarkovPredictor(ProxyPredictor):
         append_tokens: int,
         wait_s: float | None,
     ) -> None:
+        """Record turn.
+
+        Args:
+            turn: Turn being updated, if any.
+            categories: Tool categories.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
         self._waits.record(categories, wait_s)
         self._base._record_turn(categories, append_tokens, wait_s)
         self._n_seen = self._base._n_seen
@@ -561,14 +673,19 @@ class SessionMarkovPredictor(ProxyPredictor):
             return
 
         cat = categories[0] if len(categories) == 1 and categories[0] is not None else None
+
         history = self._session_history.get(turn.session_id)
+
         if history is None:
             history = deque(maxlen=_SESSION_HISTORY_MAXLEN)
+
             self._session_history[turn.session_id] = history
+
             while len(self._session_history) > self.max_sessions:
                 self._session_history.popitem(last=False)
         else:
             self._session_history.move_to_end(turn.session_id)
+
         history.append((cat, bin_index(append_tokens)))
 
     def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
@@ -650,6 +767,7 @@ class SessionMarkovPredictor(ProxyPredictor):
         """
         meta, wait_arrays = self._base_checkpoint_state()
         cat_keys, bin_arrays = _serialize_bin_table(self._base._global_bins, self._base._cat_bins)
+
         meta.update(
             {
                 "cat_keys": cat_keys,
@@ -661,6 +779,7 @@ class SessionMarkovPredictor(ProxyPredictor):
                 "max_sessions": int(self.max_sessions),
             }
         )
+
         save_npz_checkpoint(path, meta, {**wait_arrays, **bin_arrays})
 
     def load_checkpoint(
@@ -688,6 +807,7 @@ class SessionMarkovPredictor(ProxyPredictor):
             int(meta.get("min_cat_waits", self._base.min_cat_waits)),
             "min_cat_waits",
         )
+
         session_decay = _validate_nonneg_float(
             float(meta.get("session_decay", self.session_decay)),
             "session_decay",
@@ -696,6 +816,7 @@ class SessionMarkovPredictor(ProxyPredictor):
             float(meta.get("session_prior_weight", self.session_prior_weight)),
             "session_prior_weight",
         )
+
         same_cat_boost = _validate_nonneg_float(
             float(meta.get("same_cat_boost", self.same_cat_boost)),
             "same_cat_boost",

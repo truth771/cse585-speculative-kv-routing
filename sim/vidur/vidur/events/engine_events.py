@@ -14,34 +14,61 @@ if TYPE_CHECKING:
 
 
 class RequestArrivalEvent(BaseEvent):
-    """Submit a request to a worker's waiting queue."""
+    """Submit a request to a worker's waiting queue.
+
+    Target ``request`` at worker ``replica``.
+
+    Args:
+        time: Time passed to initial.
+        replica: Replica text.
+        request: Request used by this function.
+    """
 
     event_type = EventType.REQUEST_ARRIVAL
 
     def __init__(self, time: float, replica: str, request: Request) -> None:
-        """Target ``request`` at worker ``replica``."""
         super().__init__(time)
         self.replica = replica
         self.request = request
 
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Queue the request and wake the worker."""
+        """Queue the request and wake the worker.
+
+        Args:
+            sim: Sim whose cluster is read.
+
+        Returns:
+            The handle.
+        """
         sim.cluster.replicas[self.replica].submit(self.request, self.time)
         return [ReplicaScheduleEvent(self.time, self.replica)]
 
 
 class ReplicaScheduleEvent(BaseEvent):
-    """Start a worker's next iteration and any KV imports it admits."""
+    """Start a worker's next iteration and any KV imports it admits.
+
+    Target worker ``replica``.
+
+    Args:
+        time: Time passed to initial.
+        replica: Replica text.
+    """
 
     event_type = EventType.REPLICA_SCHEDULE
 
     def __init__(self, time: float, replica: str) -> None:
-        """Target worker ``replica``."""
         super().__init__(time)
         self.replica = replica
 
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Do nothing if the worker is busy; otherwise schedule and time its iteration."""
+        """Do nothing if the worker is busy; otherwise schedule and time its iteration.
+
+        Args:
+            sim: Sim whose cluster is read.
+
+        Returns:
+            The events.
+        """
         scheduler = sim.cluster.replicas[self.replica]
         plan = scheduler.schedule(self.time)
 
@@ -56,18 +83,32 @@ class ReplicaScheduleEvent(BaseEvent):
 
 
 class BatchEndEvent(BaseEvent):
-    """Apply an iteration's results, notify the controller and schedule the next iteration."""
+    """Apply an iteration's results, notify the controller and schedule the next iteration.
+
+    Target the running ``batch`` of worker ``replica``.
+
+    Args:
+        time: Time passed to initial.
+        replica: Replica text.
+        batch: Batch used by this function.
+    """
 
     event_type = EventType.BATCH_END
 
     def __init__(self, time: float, replica: str, batch: Batch) -> None:
-        """Target the running ``batch`` of worker ``replica``."""
         super().__init__(time)
         self.replica = replica
         self.batch = batch
 
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Advance the batch's requests and report their milestones."""
+        """Advance the batch's requests and report their milestones.
+
+        Args:
+            sim: Sim whose cluster is read.
+
+        Returns:
+            The events.
+        """
         outcome = sim.cluster.replicas[self.replica].on_batch_end(self.batch, self.time)
 
         events: list[BaseEvent] = []
@@ -80,17 +121,30 @@ class BatchEndEvent(BaseEvent):
 
 
 class KvTransferEndEvent(BaseEvent):
-    """Complete an import: the source frees its KV and the consumer becomes runnable."""
+    """Complete an import: the source frees its KV and the consumer becomes runnable.
+
+    Target the importing ``request``.
+
+    Args:
+        time: Time passed to initial.
+        request: Request used by this function.
+    """
 
     event_type = EventType.KV_TRANSFER_END
 
     def __init__(self, time: float, request: Request) -> None:
-        """Target the importing ``request``."""
         super().__init__(time)
         self.request = request
 
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Release the exporter's blocks and wake both workers."""
+        """Release the exporter's blocks and wake both workers.
+
+        Args:
+            sim: Sim whose cluster is read.
+
+        Returns:
+            The handle.
+        """
         source = self.request.kv_import
         assert source is not None and source.replica is not None and self.request.replica is not None
 
@@ -103,15 +157,28 @@ class KvTransferEndEvent(BaseEvent):
 
 
 class ControllerEvent(BaseEvent):
-    """Run a controller action at a given time, such as a client request or a timeout."""
+    """Run a controller action at a given time, such as a client request or a timeout.
+
+    Run ``action(time)`` when the event fires.
+
+    Args:
+        time: Time passed to initial.
+        action: Action used by this function.
+    """
 
     event_type = EventType.CONTROLLER
 
     def __init__(self, time: float, action: Callable[[float], list[BaseEvent]]) -> None:
-        """Run ``action(time)`` when the event fires."""
         super().__init__(time)
         self.action = action
 
     def handle(self, sim: Simulator) -> list[BaseEvent]:
-        """Return the events the action creates."""
+        """Return the events the action creates.
+
+        Args:
+            sim: Sim used by this function.
+
+        Returns:
+            The action.
+        """
         return self.action(self.time)

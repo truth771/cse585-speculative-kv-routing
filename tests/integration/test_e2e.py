@@ -65,11 +65,14 @@ def run_with_proxy(
     cfg["vllm"]["kv_transfer"]["kv_connector_extra_config"]["bidirectional_kv_xfer"] = True
     (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg))
     app = create_app(cfg, log_path=run_dir / "proxy.jsonl", run_id="test")
-    with (
-        ServerThread(create_mock(states["P"]), ports["P"]),
-        ServerThread(create_mock(states["D"]), ports["D"]),
-        ServerThread(app, proxy_port),
-    ):
+
+    _context = ServerThread(create_mock(states["P"]), ports["P"])
+
+    _context_2 = ServerThread(create_mock(states["D"]), ports["D"])
+
+    _context_3 = ServerThread(app, proxy_port)
+
+    with _context, _context_2, _context_3:
         summary = asyncio.run(replay(cfg, run_dir, "test"))
     return summary, states
 
@@ -137,6 +140,7 @@ def test_decode_inline_flow(cfg_factory: ConfigFactory, run_dir: Path) -> None:
         prefill = prefill_by_id.pop(rec["request_id"])
         assert rec["prompt"] == prefill["prompt"]
         assert rec["kv_in"] == {**prefill["kv_out"], "remote_host": "127.0.0.1"}
+
         assert rec["pulled_from"] == p.engine_id
     assert not prefill_by_id
     assert len([r for r in d.requests if not r["kv_in"]]) == N_REQUESTS - N_SESSIONS
@@ -151,16 +155,25 @@ def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> Non
     assert summary["n_failed"] == 0
 
     p, d = st["P"], st["D"]
+
     reqs = _by_session(_events(run_dir, "request"))
+
     prefill_by_id = {r["request_id"]: r for r in p.requests}
+
     decode_by_id = {r["request_id"]: r for r in d.requests}
+
     for rows in reqs.values():
         assert rows[0]["route"] == "P>D"
+
         assert all(r["route"] == "D>P>D" for r in rows[1:])
+
         for previous, current in zip(rows[:-1], rows[1:], strict=True):
             previous_id = previous["request_id"]
+
             prefill = prefill_by_id[current["request_id"]]
+
             assert prefill["kv_in"] == {**decode_by_id[previous_id]["kv_out"], "remote_host": "127.0.0.1"}
+
             assert previous_id not in d.held
 
     assert len(p.requests) == N_REQUESTS
@@ -175,6 +188,7 @@ def test_upstream_offload_flow(cfg_factory: ConfigFactory, run_dir: Path) -> Non
     for rec in d.requests:
         prefill = prefill_by_id.pop(rec["request_id"])
         assert rec["prompt"] == prefill["prompt"]
+
         assert rec["kv_in"] == {**prefill["kv_out"], "remote_host": "127.0.0.1"}
         assert rec["pulled_from"] == p.engine_id
     assert not prefill_by_id
@@ -226,5 +240,6 @@ def test_equivalence_check_across_policies(cfg_factory: ConfigFactory, tmp_path:
         assert summary["n_failed"] == 0
         dirs[policy] = d
     r = compare(dirs["upstream_offload"], dirs["decode_inline"])
+
     assert r["sessions"] == N_SESSIONS and r["identical"] == N_SESSIONS and r["verdict"] == "ok"
     assert (r["reference_policy"], r["other_policy"]) == ("upstream_offload", "decode_inline")

@@ -29,18 +29,35 @@ from deploy.workers import reset_succeeded
 from proxy.executor import fresh_remote_decode_params, pull_from_d_params
 
 # Ordinary Qwen3 token IDs; special and added tokens start at 151643.
+
 TOKEN_ID_RANGE = (1000, 150000)
 SOURCE_LABELS = ("local_compute", "local_cache_hit", "external_kv_transfer")
 
 
 def random_prompt(n_tokens: int, seed: int) -> list[int]:
-    """Return ``n_tokens`` deterministic ordinary token IDs for one seed."""
+    """Return ``n_tokens`` deterministic ordinary token IDs for one seed.
+
+    Args:
+        n_tokens: N tokens.
+        seed: Seed.
+
+    Returns:
+        The computed result.
+    """
     rng = np.random.default_rng(seed)
     return rng.integers(*TOKEN_ID_RANGE, size=n_tokens).tolist()
 
 
 @cache
 def _text_corpus() -> tuple[int, ...]:
+    """Text corpus.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        RuntimeError: Raised when this operation fails.
+    """
     from transformers import AutoTokenizer
 
     model, revision = read_model_pin()
@@ -57,6 +74,13 @@ def text_prompt(n_tokens: int, seed: int) -> list[int]:
     Natural text gives the model confident next-token choices, so greedy
     outputs compared across deployments are not decided by near-tied logits,
     as they often are for uniformly random token IDs.
+
+    Args:
+        n_tokens: N tokens.
+        seed: Seed.
+
+    Returns:
+        The computed result.
     """
     corpus = _text_corpus()
     start = int(np.random.default_rng(seed).integers(0, max(1, len(corpus) - n_tokens)))
@@ -85,15 +109,16 @@ class Completion:
     """
 
     token_ids: list[int]
+
     kv_transfer_params: dict[str, Any] | None
     prompt_tokens: int | None
     cached_tokens: int | None
     t_send: float
-
     t_first_token: float | None
     t_done: float
     token_times: list[float] = field(default_factory=list)
     server_metrics: dict[str, Any] | None = None
+
     top2_margins: list[float] = field(default_factory=list)
 
     @property
@@ -111,19 +136,34 @@ class CounterDelta:
     """Difference between two Prometheus snapshots of one worker."""
 
     before: PromSamples
+
     after: PromSamples
 
     def value(self, name: str, **labels: str) -> float:
-        """Return the change of a metric summed over matching labels, zero if absent."""
+        """Return the change of a metric summed over matching labels, zero if absent.
+
+        Args:
+            name: Name.
+            **labels: Extra keyword arguments.
+
+        Returns:
+            The computed result.
+        """
         return (prom_value(self.after, name, **labels) or 0.0) - (prom_value(self.before, name, **labels) or 0.0)
 
     def sources(self) -> dict[str, float]:
-        """Return prompt-token deltas by source label."""
+        """Return prompt-token deltas by source label.
+
+        Returns:
+            The computed result.
+        """
         return {source: self.value("vllm:prompt_tokens_by_source_total", source=source) for source in SOURCE_LABELS}
 
 
 class WorkerClient:
     """Own an async HTTP client for one worker.
+
+    Open the connection pool for the worker.
 
     Args:
         url: Worker base URL.
@@ -132,7 +172,6 @@ class WorkerClient:
     """
 
     def __init__(self, url: str, model: str, timeout_s: float = 900.0) -> None:
-        """Open the connection pool for the worker."""
         self.url = url.rstrip("/")
         self.host = httpx.URL(url).host
         self.model = model
@@ -146,7 +185,11 @@ class WorkerClient:
         await self.http.aclose()
 
     async def counters(self) -> PromSamples:
-        """Read and parse the worker's Prometheus metrics."""
+        """Read and parse the worker's Prometheus metrics.
+
+        Returns:
+            The computed result.
+        """
         response = await self.http.get(f"{self.url}/metrics")
         response.raise_for_status()
         return prom_samples(response.text)
@@ -155,6 +198,9 @@ class WorkerClient:
         """Clear the worker's prefix cache, retrying while blocks are still held.
 
         The retry contract matches ``deploy.workers.reset_prefix_caches``.
+
+        Args:
+            timeout_s: Timeout s.
 
         Returns:
             Seconds spent waiting for the reset to succeed.
@@ -169,8 +215,10 @@ class WorkerClient:
                 raise WorkerError(f"reset_prefix_cache on {self.url}: HTTP {response.status_code}")
             if reset_succeeded(response):
                 return time.monotonic() - start
+
             if time.monotonic() - start > timeout_s:
                 raise WorkerError(f"reset_prefix_cache on {self.url} did not succeed in {timeout_s:.0f}s")
+
             await asyncio.sleep(1.0)
 
     async def complete(
@@ -196,8 +244,8 @@ class WorkerClient:
             cache_salt: Prefix-cache namespace for this request.
             ignore_eos: Generate exactly ``max_tokens`` tokens.
             request_id: ``X-Request-Id`` header, if set.
-            on_chunk: Called with the client time and token count of each streamed
-                chunk that carries tokens, as it arrives.
+            on_chunk: Called with the client time and token count of each streamed chunk that carries tokens,
+                as it arrives.
             logprobs: Number of top logprobs to request, to record ``top2_margins``.
 
         Returns:
@@ -215,6 +263,7 @@ class WorkerClient:
             "stream": stream,
             "return_token_ids": True,
         }
+
         if stream:
             body["stream_options"] = {"include_usage": True}
         if kv_params is not None:
@@ -223,8 +272,8 @@ class WorkerClient:
             body["cache_salt"] = cache_salt
         if logprobs is not None:
             body["logprobs"] = logprobs
-        headers = {"X-Request-Id": request_id} if request_id else {}
 
+        headers = {"X-Request-Id": request_id} if request_id else {}
         t_send = time.time()
         if not stream:
             response = await self.http.post(f"{self.url}/v1/completions", json=body, headers=headers)
@@ -232,6 +281,7 @@ class WorkerClient:
                 raise WorkerError(f"{self.url}: HTTP {response.status_code} {response.text[:500]}")
             data = response.json()
             choice = (data.get("choices") or [{}])[0]
+
             return Completion(
                 token_ids=list(choice.get("token_ids") or []),
                 kv_transfer_params=data.get("kv_transfer_params"),
@@ -243,6 +293,7 @@ class WorkerClient:
                 server_metrics=data.get("metrics"),
                 top2_margins=_margins(choice.get("logprobs")),
             )
+
         return await self._stream(body, headers, t_send, on_chunk)
 
     async def _stream(
@@ -252,10 +303,28 @@ class WorkerClient:
         t_send: float,
         on_chunk: Callable[[float, int], None] | None,
     ) -> Completion:
+        """Stream.
+
+        Args:
+            body: Body.
+            headers: Headers.
+            t_send: T send.
+            on_chunk: On chunk.
+
+        Returns:
+            The computed result.
+
+        Raises:
+            WorkerError: Raised when this operation fails.
+        """
         token_ids: list[int] = []
+
         token_times: list[float] = []
+
         margins: list[float] = []
+
         params = usage = metrics = None
+
         async with self.http.stream("POST", f"{self.url}/v1/completions", json=body, headers=headers) as response:
             if response.status_code != 200:
                 raise WorkerError(f"{self.url}: HTTP {response.status_code} {(await response.aread())[:500]!r}")
@@ -267,19 +336,21 @@ class WorkerClient:
 
                 if "error" in chunk and "choices" not in chunk:
                     raise WorkerError(f"{self.url}: stream error {chunk['error']}")
-
                 for choice in chunk.get("choices") or []:
                     margins += _margins(choice.get("logprobs"))
                     if ids := choice.get("token_ids"):
                         token_ids.extend(ids)
                         token_times.append(t)
+
                         if on_chunk is not None:
                             on_chunk(t, len(ids))
 
                 params = chunk.get("kv_transfer_params") or params
                 usage = chunk.get("usage") or usage
                 metrics = chunk.get("metrics") or metrics
+
         details = (usage or {}).get("prompt_tokens_details") or {}
+
         return Completion(
             token_ids=token_ids,
             kv_transfer_params=params,
@@ -295,7 +366,14 @@ class WorkerClient:
 
 
 def _margins(logprobs: dict[str, Any] | None) -> list[float]:
-    """Return the top-2 logprob gap per token from a completion's ``logprobs`` object."""
+    """Return the top-2 logprob gap per token from a completion's ``logprobs`` object.
+
+    Args:
+        logprobs: Logprobs.
+
+    Returns:
+        The computed result.
+    """
     out = []
     for top in (logprobs or {}).get("top_logprobs") or []:
         values = sorted((v for v in (top or {}).values() if v is not None), reverse=True)
@@ -319,17 +397,32 @@ class PDResult:
 
 
 class PDPair:
-    """Drive one producer and one consumer the way the proxy does."""
+    """Drive one producer and one consumer the way the proxy does.
+
+    Bind the producer and consumer clients.
+
+    Args:
+        p: P.
+        d: D.
+    """
 
     def __init__(self, p: WorkerClient, d: WorkerClient) -> None:
-        """Bind the producer and consumer clients."""
         self.p = p
         self.d = d
 
     async def prefill(
         self, prompt: list[int], *, pull_handle: dict[str, Any] | None = None, cache_salt: str | None = None
     ) -> Completion:
-        """Run a one-token P prefill that exports KV for D, optionally pulling D's handle first."""
+        """Run a one-token P prefill that exports KV for D, optionally pulling D's handle first.
+
+        Args:
+            prompt: Prompt.
+            pull_handle: Pull handle.
+            cache_salt: Cache salt.
+
+        Returns:
+            The computed result.
+        """
         params = pull_from_d_params(pull_handle) if pull_handle else fresh_remote_decode_params()
         return await self.p.complete(prompt, 1, kv_params=params, stream=False, cache_salt=cache_salt)
 
@@ -343,6 +436,15 @@ class PDPair:
     ) -> PDResult:
         """Prefill on P, then decode on D using P's export; return D's handle.
 
+        Args:
+            prompt: Prompt.
+            max_tokens: Max tokens.
+            pull_handle: Pull handle.
+            cache_salt: Cache salt.
+
+        Returns:
+            The computed result.
+
         Raises:
             WorkerError: If P returns no export or either worker fails.
         """
@@ -351,5 +453,6 @@ class PDPair:
             raise WorkerError("P returned no kv_transfer_params for D")
         p_params = {**prefill.kv_transfer_params, "remote_host": self.p.host}
         decode = await self.d.complete(prompt, max_tokens, kv_params=p_params, cache_salt=cache_salt)
+
         handle = {**decode.kv_transfer_params, "remote_host": self.d.host} if decode.kv_transfer_params else None
         return PDResult(prefill, decode, handle)

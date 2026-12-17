@@ -32,13 +32,15 @@ from replayer.planning import build_plans
 from traces.schema import write_sessions
 
 FIXTURE_SESSIONS = REPO_ROOT / "traces" / "fixtures" / "sample_sessions.jsonl"
-
-
 FUNCTIONAL_THRESHOLDS = REPO_ROOT / "bench" / "functional_thresholds.yaml"
 
 
 def policy_order() -> list[str]:
-    """Return every policy, with ``upstream_offload`` first and repeated last for the noise floor."""
+    """Return every policy, with ``upstream_offload`` first and repeated last for the noise floor.
+
+    Returns:
+        The computed result.
+    """
     names = ["upstream_offload", *[name for name in POLICIES if name != "upstream_offload"]]
     return [*names, "upstream_offload"]
 
@@ -53,7 +55,20 @@ def replay_policy(
     *,
     reuse_servers: bool,
 ) -> dict[str, Any]:
-    """Replay one sessions file through the proxy with ``deploy.run`` and return its status."""
+    """Replay one sessions file through the proxy with ``deploy.run`` and return its status.
+
+    Args:
+        env: Env.
+        policy: Policy.
+        sessions: Sessions.
+        runs_dir: Runs dir.
+        run_id: Run id.
+        overrides: Overrides.
+        reuse_servers: Reuse servers.
+
+    Returns:
+        The computed result.
+    """
     from deploy import run as deploy_run
 
     argv = [
@@ -69,6 +84,9 @@ def replay_policy(
         f"paths.runs_dir={runs_dir}",
         "--set",
         f"cost.thresholds_file={FUNCTIONAL_THRESHOLDS}",
+    ]
+
+    argv += [
         "--set",
         "replay.mode=closed",
         "--set",
@@ -85,10 +103,12 @@ def replay_policy(
         "replay.temperature=0.0",
         *[item for override in overrides for item in ("--set", override)],
     ]
+
     if env:
         argv += ["--env", env]
     if reuse_servers:
         argv.append("--reuse-servers")
+
     try:
         code = deploy_run.main(argv)
     except Exception as exc:  # noqa: BLE001 - the status file records the failure
@@ -100,7 +120,14 @@ def replay_policy(
 
 
 def validate_decision_log(run_dir: Path) -> dict[str, Any]:
-    """Validate every ``proxy.jsonl`` row and look for ``reuse_miss`` on staged resumes."""
+    """Validate every ``proxy.jsonl`` row and look for ``reuse_miss`` on staged resumes.
+
+    Args:
+        run_dir: Run dir.
+
+    Returns:
+        The computed result.
+    """
     problems: list[str] = []
     staged = misses = 0
     path = run_dir / "proxy.jsonl"
@@ -109,7 +136,9 @@ def validate_decision_log(run_dir: Path) -> dict[str, Any]:
         problems += [f"row {i}: {p}" for p in validate_row(row)]
         if row.get("event") == "request" and row.get("route") == "Pstaged>D":
             staged += 1
+
             misses += bool(row.get("reuse_miss"))
+
     return {
         "n_rows": len(rows),
         "problems": problems[:50],
@@ -126,16 +155,22 @@ def equivalence_verdict(runs: dict[str, list[Path]]) -> tuple[bool, dict[str, An
     Passes when no comparison has an early first divergence and each policy's
     share of sessions with a late divergence is at most that of the repeated
     ``upstream_offload`` run.
+
+    Args:
+        runs: Runs.
+
+    Returns:
+        The computed result.
     """
     reference, repeat = runs["upstream_offload"][0], runs["upstream_offload"][1]
     noise = equivalence.compare(reference, repeat)
     noise_share = noise["diverged"] / noise["sessions"]
     comparisons = {"upstream_offload (repeat)": noise}
     ok = noise["diverged_in_first_tokens"] == 0
-
     for policy, dirs in runs.items():
         if policy == "upstream_offload":
             continue
+
         result = equivalence.compare(reference, dirs[0])
         comparisons[policy] = result
         late_share = (result["diverged"] - result["diverged_in_first_tokens"]) / result["sessions"]
@@ -145,7 +180,6 @@ def equivalence_verdict(runs: dict[str, list[Path]]) -> tuple[bool, dict[str, An
         name: {k: c[k] for k in ("sessions", "identical", "diverged", "diverged_in_first_tokens", "verdict")}
         for name, c in comparisons.items()
     }
-
     return ok, {"noise_late_share": noise_share, "comparisons": summary}
 
 
@@ -155,6 +189,14 @@ def functional_worker_ttl(env: str | None, sessions_files: list[Path], overrides
     Each reused-worker replay waits for the previous run's handles to expire
     before its prefix-cache reset succeeds (see ``deploy.workers``), so the
     shortest valid TTL keeps runs isolated without restarting the workers.
+
+    Args:
+        env: Env.
+        sessions_files: Sessions files.
+        overrides: Overrides.
+
+    Returns:
+        The computed result.
     """
     longest = 0.0
     for path in sessions_files:
@@ -163,16 +205,31 @@ def functional_worker_ttl(env: str | None, sessions_files: list[Path], overrides
             "pd",
             [*overrides, f"replay.sessions_file={path}", "replay.num_sessions=null", "replay.margin_tokens=0"],
         )
+
         plans, _ = build_plans(ReplayOptions.from_config(cfg, "ttl"))
+
         scale = float(cfg["replay"]["latency_scale"])
+
         longest = max([longest, *(turn.wait_s * scale for plan in plans for turn in plan.turns)])
+
     return f"vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl={math.ceil(longest) + 61}"
 
 
 def run_policy_replays(
     env: str | None, inputs: dict[str, Path], run_root: Path, overrides: list[str], policies: list[str]
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    """Launch P/D once and replay every input under every listed policy."""
+    """Launch P/D once and replay every input under every listed policy.
+
+    Args:
+        env: Env.
+        inputs: Inputs.
+        run_root: Run root.
+        overrides: Overrides.
+        policies: Policies.
+
+    Returns:
+        The computed result.
+    """
     overrides = [*overrides, functional_worker_ttl(env, list(inputs.values()), overrides)]
     pd = gate_config(env, "pd", overrides)
     runs_dir = run_root / "runs"
@@ -181,14 +238,25 @@ def run_policy_replays(
         for name, sessions in inputs.items():
             for i, policy in enumerate(policies):
                 run_id = f"{name}-{i:02d}-{policy}"
+
                 out[name].setdefault(policy, []).append(
                     replay_policy(env, policy, sessions, runs_dir, run_id, overrides, reuse_servers=True)
                 )
+
     return out
 
 
 def run_output_equivalence(env: str | None, run_root: Path, overrides: list[str]) -> tuple[str, dict[str, Any]]:
-    """Check output equivalence across all policies on fixture and gate sessions."""
+    """Check output equivalence across all policies on fixture and gate sessions.
+
+    Args:
+        env: Env.
+        run_root: Run root.
+        overrides: Overrides.
+
+    Returns:
+        The computed result.
+    """
     run_root.mkdir(parents=True, exist_ok=True)
     gate_file = run_root / "gate_sessions.jsonl"
     write_sessions(gate_file, gate_sessions())
@@ -196,15 +264,19 @@ def run_output_equivalence(env: str | None, run_root: Path, overrides: list[str]
     runs = run_policy_replays(env, inputs, run_root, overrides, policy_order())
 
     results: dict[str, Any] = {}
+
     ok = True
+
     for name, by_policy in runs.items():
         failed = [r["run_id"] for rs in by_policy.values() for r in rs if not r["status"].get("ok")]
+
         try:
             equal, detail = equivalence_verdict({p: [r["run_dir"] for r in rs] for p, rs in by_policy.items()})
         except (OSError, ValueError) as exc:
             equal, detail = False, {"error": str(exc)}
         results[name] = {"runs": by_policy, "failed_runs": failed, "equivalence": detail, "ok": equal and not failed}
         ok &= results[name]["ok"]
+
     payload = {
         "env": env,
         "run_root": run_root,
@@ -214,17 +286,26 @@ def run_output_equivalence(env: str | None, run_root: Path, overrides: list[str]
         "results": results,
         "blocking": False,
     }
+
     return ("pass" if ok else "fail"), payload
 
 
 def functional_verdict(runs: dict[str, list[dict[str, Any]]]) -> tuple[bool, dict[str, Any]]:
-    """Apply the functional-run criteria to one input: zero failed requests, valid logs, no staged reuse miss."""
+    """Apply the functional-run criteria to one input: zero failed requests, valid logs, no staged reuse miss.
+
+    Args:
+        runs: Runs.
+
+    Returns:
+        The computed result.
+    """
     detail = {}
     ok = True
     for policy, rs in runs.items():
         for r in rs:
             log = validate_decision_log(Path(r["run_dir"]))
             status = r["status"]
+
             passed = (
                 status.get("n_failed") == 0
                 and status.get("drained") is True
@@ -233,6 +314,7 @@ def functional_verdict(runs: dict[str, list[dict[str, Any]]]) -> tuple[bool, dic
             )
             detail[r["run_id"]] = {"policy": policy, "n_failed": status.get("n_failed"), "log": log, "ok": passed}
             ok &= passed
+
     return ok, detail
 
 
@@ -253,8 +335,8 @@ def run_functional_runs(
         overrides: Extra ``--set`` overrides.
         samples: Trace sample files by workload name.
         sample_sessions: Sessions replayed from each sample.
-        samples_only: Validate only the samples, for a host where the fixture
-            runs passed elsewhere. The verdict records the choice.
+        samples_only: Validate only the samples, for a host where the fixture runs passed elsewhere. The
+            verdict records the choice.
 
     Returns:
         The verdict and the per-input results.
@@ -266,10 +348,13 @@ def run_functional_runs(
         equivalence = json.loads(equivalence_path.read_text())
         for name, result in (equivalence.get("results") or {}).items():
             passed, detail = functional_verdict(result["runs"])
+
             payload["inputs"][name] = {"source": "output_equivalence", "ok": passed, "runs": detail}
             ok &= passed
+
     elif not samples_only:
         payload["inputs"]["fixtures"] = {"ok": False, "error": "run bench.gates output_equivalence first"}
+
         ok = False
 
     if samples:
@@ -278,6 +363,7 @@ def run_functional_runs(
         runs = run_policy_replays(env, samples, run_root, sample_overrides, policies)
         for name, by_policy in runs.items():
             passed, detail = functional_verdict(by_policy)
+
             payload["inputs"][name] = {
                 "source": "sample",
                 "path": samples[name],
@@ -286,6 +372,8 @@ def run_functional_runs(
                 "ok": passed,
                 "runs": detail,
             }
+
             ok &= passed
+
     payload["workload_sample"] = bool(samples)
     return ("pass" if ok else "fail"), payload

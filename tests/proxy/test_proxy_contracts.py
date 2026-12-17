@@ -28,6 +28,7 @@ TOKEN = b'data: {"choices":[{"text":"x","token_ids":[2]}]}\n\n'
 FINISH = b'data: {"choices":[{"index":0,"text":"","finish_reason":"stop"}]}\n\n'
 USAGE = b'data: {"choices":[],"usage":{"prompt_tokens":1}}\n\n'
 DONE = b"data: [DONE]\n\n"
+
 P_EXPORT = {
     "do_remote_prefill": True,
     "do_remote_decode": False,
@@ -84,6 +85,7 @@ async def test_one_prefill_and_three_decoders_keep_session_affinity(cfg_factory:
             "remote_num_tokens": 2,
         }
         tail = {"choices": [{"finish_reason": "stop"}], "kv_transfer_params": handle}
+
         return httpx.Response(200, content=TOKEN + f"data: {json.dumps(tail)}\n\n".encode() + DONE)
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
@@ -94,6 +96,7 @@ async def test_one_prefill_and_three_decoders_keep_session_affinity(cfg_factory:
             for sid in ("c", "a", "b"):
                 body = _initial(sid)
                 body["prompt"] = [1, 2, 3]
+
                 body["agentic"].update(turn_idx=1, prompt_len=3, request_kind="resume")
                 response = await client.post("/v1/completions", json=body)
                 assert response.status_code == 200, response.text
@@ -124,15 +127,19 @@ async def test_new_sessions_go_to_the_decoder_holding_the_least_context(cfg_fact
         return body
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
             # A long session fills D; short sessions spread over D2 and D3 until they outweigh it.
+
             for sid, tokens in (("long", 100), ("s1", 40), ("s2", 40), ("s3", 40), ("s4", 40)):
                 assert (await client.post("/v1/completions", json=initial(sid, tokens))).status_code == 200
             # An ended session stops counting toward its decoder.
+
             assert (
                 await client.post("/agentic/session_end", json={"session_id": "long", "status": "ok"})
             ).status_code == 200
+
             assert (await client.post("/v1/completions", json=initial("after", 10))).status_code == 200
 
     assert decode_ports == [8200, 8201, 8202, 8201, 8202, 8200]
@@ -182,10 +189,15 @@ async def test_existing_replayer_raises_request_failed_for_unsuccessful_stream(
         return httpx.Response(200, content=stream)
 
     path = tmp_path / "decisions.jsonl"
+
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
+
     replay = CompletionClient(ReplayOptions.from_config(cfg, "test"))
+
     await replay.http.aclose()
+
     replay.http = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
     try:
         async with app.router.lifespan_context(app):
             with pytest.raises(RequestFailed, match=f"stream error: .*{error}"):
@@ -234,14 +246,16 @@ async def test_completed_choice_accepts_usage_chunk_and_returns_ids_only_for_age
     if not agentic:
         body.pop("agentic")
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+    _context = app.router.lifespan_context(app)
+
+    _context_2 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context, _context_2 as client:
         response = await client.post("/v1/completions", json=body)
         assert response.content == stream
         if agentic:
             body["agentic"] = _meta("json")
+
         response = await client.post("/v1/completions", json={**body, "stream": False})
         assert response.status_code == 200
 
@@ -271,10 +285,12 @@ async def test_invalid_decode_does_not_commit_a_reusable_prefix(cfg_factory: Con
         return httpx.Response(200, content=output)
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_3 = app.router.lifespan_context(app)
+
+    _context_4 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_3, _context_4 as client:
         response = await client.post("/v1/completions", json=_initial())
         assert b'"error"' in response.content
 
@@ -299,6 +315,7 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
     instances["D3"] = {**instances["D"], "port": 8202}
     thresholds = tmp_path / "thresholds.yaml"
     base = (REPO_ROOT / "tests/fixtures/staging_thresholds.yaml").read_text(encoding="utf-8")
+
     thresholds.write_text(base + "  - {b: 1, l_star_tokens: [16, 26], c_w_x: 0.2, c_w_rc: 0.3}\n", encoding="utf-8")
     cfg["cost"]["thresholds_file"] = str(thresholds)
     cfg["predictor"]["name"] = predictor_name
@@ -306,6 +323,7 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
         predictor = make_predictor(predictor_name, min_history=0)
         predictor.fit_offline([LabeledTurn(TurnContext("training", 0, "test", ("search",)), 32, 2.0)])
         checkpoint = tmp_path / "predictor.npz"
+
         predictor.save_checkpoint(checkpoint)
         cfg["predictor"]["checkpoint_file"] = str(checkpoint)
         cfg["predictor"]["min_history"] = 0
@@ -331,14 +349,18 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
     path = tmp_path / "proxy.jsonl"
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
 
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-        asyncio.timeout(2),
-        asyncio.TaskGroup() as tasks,
-    ):
+    _context_5 = app.router.lifespan_context(app)
+
+    _context_6 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    _context_7 = asyncio.timeout(2)
+
+    _context_8 = asyncio.TaskGroup()
+
+    async with _context_5, _context_6 as client, _context_7, _context_8 as tasks:
         assert (await client.post("/v1/completions", json=_initial("first"))).content == TOKEN + FINISH + DONE
         other = tasks.create_task(client.post("/v1/completions", json={"prompt": "holds decode load", "stream": True}))
+
         await decoding.wait()
 
         initial = _initial()
@@ -358,6 +380,7 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
         # The replay append includes a template token beyond the tool output.
         append = [42] * (32 if pretrained else 1)
         prompt = [1, 2] + append
+
         meta = {
             **initial["agentic"],
             "turn_idx": 1,
@@ -366,6 +389,7 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
             "new_tokens": len(append),
             "observations": [{**tool, "output_len_tokens": len(append) - 1}],
         }
+
         response = await client.post("/v1/completions", json={**initial, "prompt": prompt, "agentic": meta})
         assert response.content == TOKEN + FINISH + DONE
         assert response.headers[ROUTE_HEADER] == ("Pstaged>D" if pretrained else "D")
@@ -378,6 +402,7 @@ async def test_predictive_balances_sessions_and_uses_the_assigned_decoder_load(
     [decision] = [row for row in rows if row["event"] == "tool_call"]
     [resume] = [row for row in rows if row["event"] == "request" and row["turn_idx"] == 1]
     [update] = [row for row in rows if row["event"] == "predictor_update"]
+
     assert update["append_tokens"] == resume["n"] == len(append)
 
     assert (decision["decode_worker"], decision["b"], decision["l_star_0"]) == ("D2", 1, 16)
@@ -403,12 +428,15 @@ async def test_prompt_truncation_is_rejected_only_for_agentic_requests(
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
     body = {**_initial(), "truncate_prompt_tokens": truncate_tokens}
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_9 = app.router.lifespan_context(app)
+
+    _context_10 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_9, _context_10 as client:
         response = await client.post("/v1/completions", json=body)
         assert response.status_code == 400
+
         assert "truncate_prompt_tokens" in response.json()["error"]
         assert not payloads
 
@@ -468,6 +496,7 @@ async def test_client_disconnect_during_worker_read_shields_transport_close(
         "headers": [(b"content-type", b"application/json")],
         "query_string": b"",
     }
+
     async with app.router.lifespan_context(app), asyncio.timeout(2):
         await app(scope, receive, send)
         assert stream.closed and stream.close_calls == 1
@@ -501,10 +530,12 @@ async def test_worker_disconnect_after_valid_text_emits_framed_error_and_closes_
         return httpx.Response(200, stream=stream)
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_11 = app.router.lifespan_context(app)
+
+    _context_12 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_11, _context_12 as client:
         response = await client.post("/v1/completions", json={"model": "qwen", "prompt": "hello", "stream": True})
 
     assert response.content == (
@@ -535,10 +566,12 @@ async def test_prefill_handoff_distinguishes_absence_from_malformed_export(
         return httpx.Response(200, content=TOKEN + FINISH + DONE)
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_13 = app.router.lifespan_context(app)
+
+    _context_14 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_13, _context_14 as client:
         response = await client.post("/v1/completions", json=_initial())
 
     assert response.status_code == expected_status
@@ -607,6 +640,7 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
             await release.wait()
             assert not transport.closed and not log_closed
             return httpx.Response(200, json={})
+
         return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
 
     path = tmp_path / "decisions.jsonl"
@@ -615,11 +649,14 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
     sid = "会話-🧪"
 
     async def run_lifespan() -> None:
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-        ):
+
+        _context_21 = app.router.lifespan_context(app)
+
+        _context_22 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+        async with _context_21, _context_22 as client:
             assert (await client.post("/v1/completions", json=_initial(sid))).content == TOKEN + FINISH + DONE
+
             response = await client.post(
                 "/agentic/tool_call",
                 json={
@@ -629,6 +666,7 @@ async def test_sampler_failure_drains_unicode_warmup_before_closing(
                     "tool_calls": [{"kind": "tool", "name": "search"}],
                 },
             )
+
             assert response.status_code == 200
             await warmup_sent.wait()
             await sampled.wait()
@@ -666,6 +704,7 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
     monkeypatch.setattr(server, "monotonic", lambda: clock)
     monkeypatch.setattr(executor, "monotonic", lambda: clock)
     p_payloads: list[dict[str, Any]] = []
+
     d_export = {
         **P_EXPORT,
         "do_remote_prefill": False,
@@ -686,6 +725,7 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
                 clock = 161.0 if expired else 159.0
                 return httpx.Response(500, json={"error": {"message": "Internal server error"}})
             return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
+
         finish = (
             b"data: " + json.dumps({"choices": [{"finish_reason": "stop"}], "kv_transfer_params": d_export}).encode()
         )
@@ -694,11 +734,14 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
     path = tmp_path / "decisions.jsonl"
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
     first = _initial()
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_15 = app.router.lifespan_context(app)
+
+    _context_16 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_15, _context_16 as client:
         initial = await client.post("/v1/completions", json=first)
+
         assert initial.status_code == 200
         resume = {
             **first,
@@ -715,6 +758,7 @@ async def test_failed_pull_only_retries_after_worker_lease_expires(
         assert p_payloads[-1]["kv_transfer_params"]["remote_engine_id"] is None
         assert p_payloads[-1]["prompt"] == [1, 2, 7]
         assert response.headers[ROUTE_HEADER] == "P>D"
+
         assert row["route_reason"] == "handle_expired" and row["error"] is None
     else:
         assert row["route_reason"] == "handle_valid" and row["error"]
@@ -746,6 +790,7 @@ async def test_admission_holds_reservation_until_decode_stream_finishes(
             return httpx.Response(200, json={"kv_transfer_params": P_EXPORT})
         if prefill_count == 1:
             return httpx.Response(200, stream=HeldDecode())
+
         return httpx.Response(200, content=TOKEN + FINISH + DONE)
 
     real_acquire = server.Admission.acquire
@@ -761,18 +806,28 @@ async def test_admission_holds_reservation_until_decode_stream_finishes(
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(server.Admission, "acquire", check_acquire)
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-            asyncio.timeout(3),
-            asyncio.TaskGroup() as tasks,
-        ):
+
+        _context_23 = app.router.lifespan_context(app)
+
+        _context_24 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+        _context_25 = asyncio.timeout(3)
+
+        _context_26 = asyncio.TaskGroup()
+
+        async with _context_23, _context_24 as client, _context_25, _context_26 as tasks:
             first = tasks.create_task(client.post("/v1/completions", json={**_initial("one"), "max_tokens": 1}))
+
             await decoding.wait()
+
             second = tasks.create_task(client.post("/v1/completions", json={**_initial("two"), "max_tokens": 1}))
+
             await queue_checks.wait()
+
             assert prefill_count == 1
+
             finish.set()
+
         assert first.result().content == second.result().content == TOKEN + FINISH + DONE
 
     rows = [row for row in read_jsonl(path) if row["event"] == "decode_admission"]
@@ -793,13 +848,17 @@ async def test_admission_rejects_a_request_that_does_not_fit(
         raise AssertionError(f"rejected requests must not reach a worker: {request.url}")
 
     app = server.create_app(cfg, transport=httpx.MockTransport(workers))
+
     body = _initial()
+
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_17 = app.router.lifespan_context(app)
+
+    _context_18 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_17, _context_18 as client:
         response = await client.post("/v1/completions", json=body)
 
     assert response.status_code == 400
@@ -819,12 +878,15 @@ async def test_inline_decode_without_kv_coverage_is_rejected(cfg_factory: Config
 
     path = tmp_path / "proxy.jsonl"
     app = server.create_app(cfg, path, transport=httpx.MockTransport(workers))
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app)) as client,
-    ):
+
+    _context_19 = app.router.lifespan_context(app)
+
+    _context_20 = httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+
+    async with _context_19, _context_20 as client:
         initial = await client.post("/v1/completions", json=_initial())
         assert initial.status_code == 200
+
         body = _initial()
         meta = {**body["agentic"], "turn_idx": 1, "request_kind": "final", "prompt_len": 3, "new_tokens": 1}
         resumed = await client.post("/v1/completions", json={**body, "prompt": [1, 2, 42], "agentic": meta})

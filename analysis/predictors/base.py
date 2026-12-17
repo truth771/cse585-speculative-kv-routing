@@ -182,6 +182,7 @@ def cdf_tail_prob(bin_probs: Sequence[float] | np.ndarray, threshold_tokens: flo
         if threshold_tokens < hi:
             above = float(probs[idx + 1 :].sum())
             span = math.log1p(hi) - math.log1p(lo)
+
             frac = (math.log1p(hi) - math.log1p(threshold_tokens)) / max(1e-9, span)
             return float(min(1.0, max(0.0, above + float(probs[idx]) * frac)))
 
@@ -220,19 +221,27 @@ def command_signature(turn: TurnFeatures) -> str:
         Deterministic string key combining categories, names, and raw arguments.
     """
     parts: list[str] = []
+
     for idx, call in enumerate(turn.tool_calls):
         cat = turn.categories[idx] if idx < len(turn.categories) else None
+
         name = str(call.get("name") or cat or "")
+
         args_raw = call.get("args_raw")
+
         if not isinstance(args_raw, str) or not args_raw:
             args = call.get("args")
+
             if isinstance(args, dict):
                 args_raw = json.dumps(args, sort_keys=True, ensure_ascii=True)
             else:
                 args_raw = str(call.get("command_skeleton") or "")
+
         parts.append(f"{name}:{args_raw.strip()}")
+
     if not parts:
         return ":".join(str(cat or "") for cat in turn.categories)
+
     return "|".join(parts)
 
 
@@ -252,12 +261,16 @@ def extract_primary_raw_text(turn: TurnFeatures) -> str:
             chunks.append(str(name))
 
         args = call.get("args")
+
         if isinstance(args, dict) and isinstance(args.get("command"), str):
             chunks.append(args["command"])
+
         elif isinstance(call.get("args_raw"), str) and call["args_raw"]:
             chunks.append(call["args_raw"])
+
         elif isinstance(args, dict) and args:
             chunks.append(json.dumps(args, sort_keys=True, ensure_ascii=True))
+
         elif isinstance(call.get("command_skeleton"), str) and call["command_skeleton"]:
             chunks.append(call["command_skeleton"])
 
@@ -271,29 +284,55 @@ def extract_primary_raw_text(turn: TurnFeatures) -> str:
 
 
 def session_to_dict(session: SessionRecord) -> dict[str, Any]:
-    """Serialize one ``SessionRecord`` into a JSON-compatible dictionary."""
+    """Serialize one ``SessionRecord`` into a JSON-compatible dictionary.
+
+    Args:
+        session: Session passed to asdict.
+
+    Returns:
+        The asdict.
+    """
     return asdict(session)
 
 
 def session_from_dict(payload: dict[str, Any]) -> SessionRecord:
-    """Deserialize one ``SessionRecord`` from a JSON dictionary."""
-    turns = tuple(
-        LabeledTurn(
-            features=TurnFeatures(
-                session_id=row["features"]["session_id"],
-                turn_idx=int(row["features"]["turn_idx"]),
-                benchmark=row["features"]["benchmark"],
-                categories=tuple(row["features"]["categories"]),
-                tool_calls=tuple(row["features"]["tool_calls"]),
-                prefix_tokens=row["features"].get("prefix_tokens"),
-                assistant_tokens=row["features"].get("assistant_tokens"),
-                assistant_text=row["features"].get("assistant_text"),
-            ),
-            append_tokens=int(row["append_tokens"]),
-            wait_s=None if row.get("wait_s") is None else float(row["wait_s"]),
+    """Deserialize one ``SessionRecord`` from a JSON dictionary.
+
+    Args:
+        payload: Payload used by this function.
+
+    Returns:
+        The Session Record.
+    """
+    _built = []
+
+    for row in payload["turns"]:
+        _fields = {"session_id": row["features"]["session_id"]}
+
+        _fields.update({"turn_idx": int(row["features"]["turn_idx"])})
+
+        _fields.update({"benchmark": row["features"]["benchmark"]})
+
+        _fields.update({"categories": tuple(row["features"]["categories"])})
+
+        _fields.update({"tool_calls": tuple(row["features"]["tool_calls"])})
+
+        _fields.update({"prefix_tokens": row["features"].get("prefix_tokens")})
+
+        _fields.update({"assistant_tokens": row["features"].get("assistant_tokens")})
+
+        _fields.update({"assistant_text": row["features"].get("assistant_text")})
+
+        _built.append(
+            LabeledTurn(
+                features=TurnFeatures(**_fields),
+                append_tokens=int(row["append_tokens"]),
+                wait_s=None if row.get("wait_s") is None else float(row["wait_s"]),
+            )
         )
-        for row in payload["turns"]
-    )
+
+    turns = tuple(_built)
+
     return SessionRecord(
         session_id=payload["session_id"],
         benchmark=payload["benchmark"],

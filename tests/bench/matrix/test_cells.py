@@ -29,6 +29,7 @@ def test_policy_order_rotates_with_the_seed_and_inputs_are_shared(tmp_path: Path
     assert orders[0] == POLICIES5 and orders[1] == POLICIES5[1:] + POLICIES5[:1] and orders[0] != orders[2]
     for seed in (0, 1, 2):
         group = [c for c in swe if c.seed == seed]
+
         shared = [
             {
                 o
@@ -37,6 +38,7 @@ def test_policy_order_rotates_with_the_seed_and_inputs_are_shared(tmp_path: Path
             }
             for c in group
         ]
+
         assert all(s == shared[0] for s in shared)
 
 

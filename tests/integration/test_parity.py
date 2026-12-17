@@ -36,6 +36,7 @@ class _WorkerTransport(httpx.AsyncBaseTransport):
             return missing_export_turn is not None and len(body["prompt"]) == 128 + 100 * missing_export_turn
 
         self.transports: dict[str, httpx.ASGITransport] = {}
+
         for i, (host, name, role) in enumerate(((P_HOST, "P", "producer"), (D_HOST, "D", "consumer"))):
             state = MockState(
                 name,
@@ -46,6 +47,7 @@ class _WorkerTransport(httpx.AsyncBaseTransport):
                 report_decode_coverage=report_decode_coverage,
                 omit_kv_export=omit_kv_export,
             )
+
             self.transports[host] = httpx.ASGITransport(app=mock_worker(state))
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -60,6 +62,7 @@ def _reference(monkeypatch: pytest.MonkeyPatch, p_client: httpx.AsyncClient, d_c
         worker = upstream.ServiceClient(client, host, port, 0)
         monkeypatch.setattr(upstream.app.state, f"{role}_clients", [worker], raising=False)
         monkeypatch.setattr(upstream.app.state, f"{role}_iter", itertools.cycle([0]), raising=False)
+
     return upstream.app
 
 
@@ -67,13 +70,17 @@ async def _reference_case(
     monkeypatch: pytest.MonkeyPatch, report_decode_coverage: bool = True, missing_export_turn: int | None = None
 ) -> tuple[MockFabric, list[str | dict[str, Any]]]:
     fabric = MockFabric(clock=lambda: 0.0)
+
     transport = _WorkerTransport(fabric, "reference", report_decode_coverage, missing_export_turn)
     # The reference's internal endpoints are "/completions" and its client base URL ends in "/v1".
-    async with (
-        httpx.AsyncClient(base_url=f"{P_URL}/v1", transport=transport) as p_client,
-        httpx.AsyncClient(base_url=f"{D_URL}/v1", transport=transport) as d_client,
-    ):
+
+    _context = httpx.AsyncClient(base_url=f"{P_URL}/v1", transport=transport)
+
+    _context_2 = httpx.AsyncClient(base_url=f"{D_URL}/v1", transport=transport)
+
+    async with _context as p_client, _context_2 as d_client:
         responses = await _drive(_reference(monkeypatch, p_client, d_client), reference=True)
+
     return fabric, responses
 
 
@@ -92,6 +99,7 @@ async def _drive(app: FastAPI, *, reference: bool) -> list[str | dict[str, Any]]
                 "new_tokens": new_tokens,
                 "observations": [],
             }
+
             metadata = {"conversation_id": meta["session_id"]} if reference else {"agentic": meta}
 
             response = await client.post(
@@ -109,6 +117,7 @@ async def _drive(app: FastAPI, *, reference: bool) -> list[str | dict[str, Any]]
                     **metadata,
                 },
             )
+
             response.raise_for_status()
             responses.append(response.text if stream else response.json())
 
@@ -136,6 +145,7 @@ def _normalize(
                 # The host, unlike IDs and ports, must match exactly.
                 params["remote_engine_id"] = params["remote_engine_id"].rsplit("-", 1)[-1]
                 params["remote_request_id"] = request_ids[params["remote_request_id"]]
+
                 params["remote_port"] = "<side-channel>"
         bodies.append((rec["instance"], rec["endpoint"], body))
 
@@ -145,6 +155,7 @@ def _normalize(
             for rid, label in ids.items():
                 # Preserve raw SSE framing, order and all JSON fields other than IDs.
                 response = response.replace(f'"id":"{rid}"', f'"id":"{label}"')
+
                 response = response.replace(
                     f'"remote_request_id":"{rid.removeprefix("cmpl-")}"',
                     f'"remote_request_id":"{label.removeprefix("cmpl-")}"',
@@ -153,9 +164,12 @@ def _normalize(
             # The final SSE chunk carries the same transport-generated engine ID.
             for rec in fabric.requests:
                 params = rec["kv_in"]
+
                 if params and params.get("remote_engine_id") and params["do_remote_decode"]:
                     engine = params["remote_engine_id"]
+
                     response = response.replace(f'"remote_engine_id":"{engine}"', '"remote_engine_id":"D"')
+
             normalized_responses.append(response)
         else:
             normalized_responses.append({**response, "id": ids[response["id"]]})
@@ -187,6 +201,7 @@ def test_upstream_offload_parity(
         reference_fabric, reference_responses = await _reference_case(
             monkeypatch, report_decode_coverage, missing_export_turn
         )
+
         cfg = load_config(
             overrides=[
                 "deployment=pd",
@@ -196,6 +211,7 @@ def test_upstream_offload_parity(
                 "vllm.kv_transfer.kv_connector_extra_config.bidirectional_kv_xfer=true",
             ]
         )
+
         proxy_fabric = MockFabric(clock=lambda: 0.0)
         proxy = create_app(
             cfg, transport=_WorkerTransport(proxy_fabric, "extended", report_decode_coverage, missing_export_turn)

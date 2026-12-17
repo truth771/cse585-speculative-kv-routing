@@ -27,6 +27,17 @@ _DEFAULT_MARGIN_TOKENS = 512
 
 
 def _detect_format(path: Path) -> str:
+    """Detect format.
+
+    Args:
+        path: Path to the file.
+
+    Returns:
+        Result of detect format.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     first_row = next(read_jsonl(path), None)
     if first_row is None:
         raise ValueError(f"{path}: empty JSONL file")
@@ -55,6 +66,18 @@ def _detect_format(path: Path) -> str:
 
 
 def _validate_optional_int(value: object, name: str) -> int | None:
+    """Validate optional int.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate optional int.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if value is None:
         return None
     if type(value) is not int or value < 0:
@@ -63,6 +86,18 @@ def _validate_optional_int(value: object, name: str) -> int | None:
 
 
 def _validate_optional_str(value: object, name: str) -> str | None:
+    """Validate optional str.
+
+    Args:
+        value: Value to validate.
+        name: Object name.
+
+    Returns:
+        Result of validate optional str.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if value is None:
         return None
     if not isinstance(value, str):
@@ -77,6 +112,21 @@ def _parse_normalized_turn(
     latency_scale: float,
     path: Path,
 ) -> LabeledTurn:
+    """Parse normalized turn.
+
+    Args:
+        session_row: Session row.
+        turn_row: Turn row.
+        fallback_idx: Fallback idx.
+        latency_scale: Latency scale applied to recorded waits.
+        path: Path to the file.
+
+    Returns:
+        Result of parse normalized turn.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if not isinstance(turn_row, Mapping):
         raise ValueError(f"{path}: normalized turn must be an object")
     feat = turn_row.get("features")
@@ -98,16 +148,23 @@ def _parse_normalized_turn(
     if type(turn_idx_raw) is not int or turn_idx_raw < 0:
         raise ValueError(f"{path}: features.turn_idx must be a nonnegative integer")
 
-    turn_ctx = TurnContext(
-        session_id=str(feat.get("session_id") or session_row.get("session_id") or ""),
-        turn_idx=turn_idx_raw,
-        benchmark=str(feat.get("benchmark") or session_row.get("benchmark") or ""),
-        categories=tuple(raw_cats),
-        tool_calls=tuple(dict(call) for call in raw_calls),
-        prefix_tokens=_validate_optional_int(feat.get("prefix_tokens"), "prefix_tokens"),
-        assistant_tokens=_validate_optional_int(feat.get("assistant_tokens"), "assistant_tokens"),
-        assistant_text=_validate_optional_str(feat.get("assistant_text"), "assistant_text"),
+    _fields = {
+        "session_id": str(feat.get("session_id") or session_row.get("session_id") or ""),
+        "turn_idx": turn_idx_raw,
+        "benchmark": str(feat.get("benchmark") or session_row.get("benchmark") or ""),
+        "categories": tuple(raw_cats),
+        "tool_calls": tuple(dict(call) for call in raw_calls),
+        "prefix_tokens": _validate_optional_int(feat.get("prefix_tokens"), "prefix_tokens"),
+    }
+
+    _fields.update(
+        {
+            "assistant_tokens": _validate_optional_int(feat.get("assistant_tokens"), "assistant_tokens"),
+            "assistant_text": _validate_optional_str(feat.get("assistant_text"), "assistant_text"),
+        }
     )
+
+    turn_ctx = TurnContext(**_fields)
 
     append_raw = turn_row.get("append_tokens")
     if type(append_raw) is not int or append_raw < 0:
@@ -119,20 +176,47 @@ def _parse_normalized_turn(
 
 
 def _load_normalized_turns(path: Path, latency_scale: float) -> list[LabeledTurn]:
+    """Load normalized turns.
+
+    Args:
+        path: Path to the file.
+        latency_scale: Latency scale applied to recorded waits.
+
+    Returns:
+        Result of load normalized turns.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     turns: list[LabeledTurn] = []
+
     for session_row in read_jsonl(path):
         if not isinstance(session_row, Mapping):
             raise ValueError(f"{path}: expected session object")
+
         raw_turns = session_row.get("turns")
+
         if not isinstance(raw_turns, list):
             raise ValueError(f"{path}: session missing turns list")
+
         for idx, turn_row in enumerate(raw_turns):
             turns.append(_parse_normalized_turn(session_row, turn_row, idx, latency_scale, path))
+
     return turns
 
 
 def _load_history_turns(path: Path, latency_scale: float) -> list[LabeledTurn]:
+    """Load history turns.
+
+    Args:
+        path: Path to the file.
+        latency_scale: Latency scale applied to recorded waits.
+
+    Returns:
+        Result of load history turns.
+    """
     validated = validate_history_file(path, latency_scale)
+
     return [
         LabeledTurn(
             features=TurnContext(
@@ -160,6 +244,18 @@ def _load_trace_turns(
     max_model_len: int,
     margin_tokens: int,
 ) -> list[LabeledTurn]:
+    """Load trace turns.
+
+    Args:
+        path: Path to the file.
+        latency_scale: Latency scale applied to recorded waits.
+        tokenizer: Tokenizer.
+        max_model_len: Max model len.
+        margin_tokens: Margin tokens.
+
+    Returns:
+        Result of load trace turns.
+    """
     sessions = load_sessions(path)
     if not sessions:
         return []
@@ -192,6 +288,7 @@ def _load_trace_turns(
         for turn_plan, raw_turn in zip(plan.turns, sess.turns, strict=False):
             prefix += turn_plan.max_tokens
             cats = tuple(category_key(sess.source, call) for call in turn_plan.tool_calls)
+
             calls = tuple(
                 {
                     "kind": obs.kind,
@@ -204,6 +301,7 @@ def _load_trace_turns(
                 }
                 for obs in raw_turn.observations
             )
+
             feat = TurnContext(
                 session_id=sess.session_id,
                 turn_idx=turn_plan.turn_idx,
@@ -267,8 +365,10 @@ def load_pretrain_turns(
         fmt = _detect_format(path)
         if fmt == "normalized":
             turns.extend(_load_normalized_turns(path, scale))
+
         elif fmt == "history":
             turns.extend(_load_history_turns(path, scale))
+
         else:
             turns.extend(
                 _load_trace_turns(
@@ -288,6 +388,11 @@ def load_pretrain_turns(
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    """Build parser.
+
+    Returns:
+        Result of build parser.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument(
@@ -295,6 +400,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=sorted(PREDICTORS.keys()),
         help="Registered predictor name to pretrain.",
     )
+
     target.add_argument(
         "--all",
         action="store_true",
@@ -309,12 +415,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output checkpoint directory (required with --all).",
     )
+
     parser.add_argument("--min-history", type=int, default=20, help="Cold-start turn cutoff.")
     parser.add_argument("--default-p-long", type=float, default=0.0, help="Cold-start default probability.")
 
     parser.add_argument("--max-turns", type=int, default=None, help="Optional maximum turns via strided subsampling.")
     parser.add_argument("--latency-scale", type=float, default=1.0, help="Multiplier applied to input waits.")
     parser.add_argument("--tokenizer", type=str, default=None, help="Tokenizer override for trace-schema inputs.")
+
     parser.add_argument("--max-model-len", type=int, default=None, help="Context limit for trace-schema planning.")
     parser.add_argument("--margin-tokens", type=int, default=None, help="Reserved margin for trace-schema planning.")
     return parser
@@ -340,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if args.out_dir is None:
             parser.error("--out-dir is required with --all")
+
         if args.out is not None:
             parser.error("--out cannot be used with --all")
 
@@ -365,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             online_adapt=True,
         )
         predictor.fit_offline(turns)
+
         predictor.save_checkpoint(out_path)
         print(json.dumps({"predictor": name, "n_turns": len(turns), "checkpoint": str(out_path)}), flush=True)
 

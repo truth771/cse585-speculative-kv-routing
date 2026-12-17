@@ -31,9 +31,11 @@ def experiment_spec(tmp_path: Path, **experiments: dict[str, Any]) -> dict[str, 
     spec["thresholds"] = str(calibrated_table(tmp_path))
     spec["load_points_file"] = str(tmp_path / "load_points.yaml")
     spec["experiments"].update(experiments)
+
     (tmp_path / "load_points.yaml").write_text(
         yaml.safe_dump({"workloads": {w: {"b16": {"rate": 0.5}, "b4": {"rate": 0.2}} for w in ("swe", "bcp")}})
     )
+
     return spec
 
 

@@ -121,6 +121,7 @@ def test_failed_append_blocks_further_writes_until_resume(
                 patch.setattr(os, "fsync", fail_fsync)
             else:
                 patch.setattr(os, "write", partial_write)
+
             with pytest.raises(OSError, match=message):
                 ledger.end(attempt, "infra_failed")
 
@@ -173,10 +174,11 @@ def test_rejected_resume_does_not_recover_open_attempt(tmp_path: Path) -> None:
     def check_manifest() -> None:
         verify_resume(tmp_path, {"code_sha256": "changed"})
 
-    with (
-        pytest.raises(ValueError, match="source or images changed"),
-        Ledger(tmp_path, resume=True, verify_resume=check_manifest),
-    ):
+    _context = pytest.raises(ValueError, match="source or images changed")
+
+    _context_2 = Ledger(tmp_path, resume=True, verify_resume=check_manifest)
+
+    with _context, _context_2:
         pytest.fail("accepted incompatible resume")
 
     assert ledger.path.read_bytes() == original
@@ -209,6 +211,7 @@ with Ledger(Path(sys.argv[1])) as ledger:
         check=False,
     )
     assert child.returncode == -signal.SIGKILL
+
     with Ledger(tmp_path, resume=True) as ledger:
         retry = ledger.start("browsecomp-plus", "task", "smoke")
         assert retry is not None

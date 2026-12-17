@@ -13,18 +13,42 @@ from math import isfinite
 
 
 def _require_positive_ints(**values: int) -> None:
+    """Reject invalid require positive ints.
+
+    Args:
+        **values: Extra keyword arguments accepted by this function.
+
+    Raises:
+        ValueError: Must be a positive integer.
+    """
     for name, value in values.items():
         if type(value) is not int or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
 
 
 def _require_positive(**values: float) -> None:
+    """Reject invalid require positive.
+
+    Args:
+        **values: Extra keyword arguments accepted by this function.
+
+    Raises:
+        ValueError: Must be a positive finite number.
+    """
     for name, value in values.items():
         if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be a positive finite number")
 
 
 def _require_nonnegative(**values: float) -> None:
+    """Reject invalid require nonnegative.
+
+    Args:
+        **values: Extra keyword arguments accepted by this function.
+
+    Raises:
+        ValueError: Must be a nonnegative finite number.
+    """
     for name, value in values.items():
         if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value) or value < 0:
             raise ValueError(f"{name} must be a nonnegative finite number")
@@ -64,12 +88,17 @@ class ModelConfig:
     element_bytes: int = 2
     hidden_size: int | None = None
     weight_element_bytes: float | None = None
+
     expert_parameters: int = 0
     experts: int = 0
     active_experts: int = 0
 
     def __post_init__(self) -> None:
-        """Reject nonpositive dimensions and uneven head grouping."""
+        """Reject nonpositive dimensions and uneven head grouping.
+
+        Raises:
+            ValueError: Query_heads must be a multiple of kv_heads.
+        """
         _require_positive_ints(
             parameters=self.parameters,
             layers=self.layers,
@@ -78,16 +107,21 @@ class ModelConfig:
             head_dim=self.head_dim,
             element_bytes=self.element_bytes,
         )
+
         if self.query_heads % self.kv_heads:
             raise ValueError("query_heads must be a multiple of kv_heads")
+
         if self.hidden_size is not None:
             _require_positive_ints(hidden_size=self.hidden_size)
+
         if self.weight_element_bytes is not None:
             _require_positive(weight_element_bytes=self.weight_element_bytes)
+
         if self.expert_parameters or self.experts or self.active_experts:
             _require_positive_ints(
                 expert_parameters=self.expert_parameters, experts=self.experts, active_experts=self.active_experts
             )
+
             if self.active_experts > self.experts or self.expert_parameters >= self.parameters:
                 raise ValueError("experts must satisfy active_experts <= experts and expert_parameters < parameters")
 
@@ -99,7 +133,14 @@ class ModelConfig:
         return self.parameters - self.expert_parameters * (1 - self.active_experts / self.experts)
 
     def weight_bytes_read(self, num_tokens: int) -> float:
-        """Return the expected weight bytes one iteration of ``num_tokens`` tokens reads."""
+        """Return the expected weight bytes one iteration of ``num_tokens`` tokens reads.
+
+        Args:
+            num_tokens: Number tokens as a number.
+
+        Returns:
+            The scaled value.
+        """
         elements = float(self.parameters)
         if self.experts:
             untouched = (1 - self.active_experts / self.experts) ** max(num_tokens, 1)
@@ -157,7 +198,11 @@ class RooflineConfig:
     attention_flops_per_s: float | None = None
 
     def __post_init__(self) -> None:
-        """Reject nonpositive rates, an efficiency above one and a negative overhead."""
+        """Reject nonpositive rates, an efficiency above one and a negative overhead.
+
+        Raises:
+            ValueError: Eta must be at most one.
+        """
         _require_positive(peak_flops_per_s=self.peak_flops_per_s, memory_bytes_per_s=self.memory_bytes_per_s)
         _require_positive(eta=self.eta)
         _require_nonnegative(overhead_s=self.overhead_s)
@@ -166,6 +211,7 @@ class RooflineConfig:
         _require_positive_ints(tensor_parallel=self.tensor_parallel)
         if self.attention_flops_per_s is not None:
             _require_positive(attention_flops_per_s=self.attention_flops_per_s)
+
         _require_nonnegative(allreduce_latency_s=self.allreduce_latency_s)
         if self.tensor_parallel > 1:
             if self.allreduce_bytes_per_s is None:
@@ -203,7 +249,11 @@ class ReplicaConfig:
     scheduling_policy: SchedulingPolicy = SchedulingPolicy.FCFS
 
     def __post_init__(self) -> None:
-        """Reject an empty name and nonpositive limits."""
+        """Reject an empty name and nonpositive limits.
+
+        Raises:
+            ValueError: Replica name must be nonempty.
+        """
         if not self.name:
             raise ValueError("replica name must be nonempty")
         _require_positive_ints(
@@ -212,6 +262,7 @@ class ReplicaConfig:
             max_num_batched_tokens=self.max_num_batched_tokens,
             max_num_seqs=self.max_num_seqs,
         )
+
         if not isinstance(self.scheduling_policy, SchedulingPolicy):
             raise ValueError("scheduling_policy must be a SchedulingPolicy")
 
@@ -238,7 +289,11 @@ class LinkConfig:
     bytes_per_s: float
 
     def __post_init__(self) -> None:
-        """Reject a loop and invalid costs."""
+        """Reject a loop and invalid costs.
+
+        Raises:
+            ValueError: A link must join two different workers.
+        """
         if self.src == self.dst:
             raise ValueError("a link must join two different workers")
         _require_nonnegative(overhead_s=self.overhead_s)
@@ -260,7 +315,11 @@ class ClusterConfig:
     links: tuple[LinkConfig, ...] = ()
 
     def __post_init__(self) -> None:
-        """Reject duplicate workers and links to unknown or duplicate endpoints."""
+        """Reject duplicate workers and links to unknown or duplicate endpoints.
+
+        Raises:
+            ValueError: Replica names must be unique and nonempty.
+        """
         names = [replica.name for replica in self.replicas]
         if not names or len(set(names)) != len(names):
             raise ValueError("replica names must be unique and nonempty")

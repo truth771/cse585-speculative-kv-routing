@@ -41,27 +41,119 @@ _WS_RE = re.compile(r"\s+")
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
+    """Compute the valid wait.
+
+    Args:
+        wait_s: Wait s as a number.
+
+    Returns:
+        The valid wait, or nothing when it is absent.
+    """
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
 
 
 def _has_tool(turn: TurnFeatures) -> bool:
+    """Return whether this has a tool.
+
+    Args:
+        turn: Turn whose categories is read.
+
+    Returns:
+        The has tool.
+    """
     return any(cat is not None for cat in turn.categories)
 
 
 def _hash_idx(token: str, mod: int) -> int:
+    """Hash the idx.
+
+    Args:
+        token: Token whose encode is read.
+        mod: Mod as a number.
+
+    Returns:
+        The hash index.
+    """
     return zlib.crc32(token.encode("utf-8")) % mod
 
 
 def _category_key(turn: TurnFeatures) -> str | None:
+    """Compute the category key.
+
+    Args:
+        turn: Turn whose categories is read.
+
+    Returns:
+        The key.
+    """
     key = improved_category_key(turn)
     if key is not None:
         return key
     return next((cat for cat in turn.categories if cat is not None), None)
 
 
+def _surface_tokens(word: str) -> list[str]:
+    """Return the word token plus flag and extension tokens when present.
+
+    Args:
+        word: Lowercased command word.
+
+    Returns:
+        Feature tokens derived from this word alone.
+    """
+    tokens = [f"tok:{word}"]
+    if word.startswith("-"):
+        tokens.append(f"flag:{word}")
+
+    if "." in word and len(word) < 32:
+        ext = word.rsplit(".", 1)[-1]
+        if ext.isalnum():
+            tokens.append(f"ext:{ext}")
+
+    return tokens
+
+
+def _subword_tokens(word: str) -> list[str]:
+    """Return subword tokens for a path or snake-case word.
+
+    Args:
+        word: Lowercased command word.
+
+    Returns:
+        Subword feature tokens, or an empty list when the word does not split.
+    """
+    if "/" not in word and "_" not in word:
+        return []
+
+    return [f"sub:{part}" for part in _SUBWORD_RE.findall(word) if len(part) >= 2]
+
+
+def _char4_tokens(raw: str) -> list[str]:
+    """Return character four-grams from the compacted command text.
+
+    Args:
+        raw: Lowercased command text, already truncated.
+
+    Returns:
+        Four-character feature tokens.
+    """
+    compact = _WS_RE.sub(" ", raw)[:160]
+    return [f"c4:{compact[idx : idx + 4]}" for idx in range(max(0, len(compact) - 3))]
+
+
 def _arg_tokens(turn: TurnFeatures, *, include_char4: bool, include_bigrams: bool) -> list[str]:
+    """Build category, token, and length features for one tool turn.
+
+    Args:
+        turn: Tool turn whose command text and categories are featurized.
+        include_char4: Include character four-grams from the compacted command.
+        include_bigrams: Include subword pieces and adjacent word pairs.
+
+    Returns:
+        Feature tokens in a stable order.
+    """
     tokens: list[str] = []
     for cat in turn.categories:
         if cat is not None:
@@ -75,26 +167,16 @@ def _arg_tokens(turn: TurnFeatures, *, include_char4: bool, include_bigrams: boo
     raw = extract_primary_raw_text(turn)[:300].lower()
     words = _TOKEN_RE.findall(raw)
     for word in words:
-        tokens.append(f"tok:{word}")
-        if word.startswith("-"):
-            tokens.append(f"flag:{word}")
-        if "." in word and len(word) < 32:
-            ext = word.rsplit(".", 1)[-1]
-            if ext.isalnum():
-                tokens.append(f"ext:{ext}")
-        if include_bigrams and ("/" in word or "_" in word):
-            for part in _SUBWORD_RE.findall(word):
-                if len(part) >= 2:
-                    tokens.append(f"sub:{part}")
+        tokens.extend(_surface_tokens(word))
+        if include_bigrams:
+            tokens.extend(_subword_tokens(word))
 
     if include_bigrams:
         for idx in range(len(words) - 1):
             tokens.append(f"bg:{words[idx]}_{words[idx + 1]}")
 
     if include_char4:
-        compact = _WS_RE.sub(" ", raw)[:160]
-        for idx in range(max(0, len(compact) - 3)):
-            tokens.append(f"c4:{compact[idx : idx + 4]}")
+        tokens.extend(_char4_tokens(raw))
 
     in_chars = sum(int(call.get("input_chars") or 0) for call in turn.tool_calls)
     tokens.append(f"lenb:{int(math.log1p(max(0, in_chars)))}")
@@ -109,7 +191,12 @@ class _WaitTracker:
         self.cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def record(self, turn: TurnFeatures, wait_s: float | None) -> None:
-        """Record one valid wait observation into global and single-tool buffers."""
+        """Record one valid wait observation into global and single-tool buffers.
+
+        Args:
+            turn: Turn whose categories is read.
+            wait_s: Wait s passed to valid wait.
+        """
         valid = _valid_wait(wait_s)
         if valid is None:
             return
@@ -120,7 +207,14 @@ class _WaitTracker:
             self.cat_waits[cats[0]].append(valid)
 
     def waits_for(self, turn: TurnFeatures) -> tuple[float, ...]:
-        """Return empirical waits for the turn's tool category or global fallback."""
+        """Return empirical waits for the turn's tool category or global fallback.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The waits for.
+        """
         cats = [c for c in turn.categories if c is not None]
         if cats:
             c_waits = self.cat_waits.get(cats[0])
@@ -130,7 +224,15 @@ class _WaitTracker:
 
 
 class PrequentialFeatureTracker:
-    """Extract 54 causal features combining dense turn features and session/category priors."""
+    """Extract 54 causal features combining dense turn features and session/category priors.
+
+    Initialize bounded session and category prequential statistics.
+
+    Args:
+        max_sessions: Maximum number of sessions retained in LRU order.
+        session_decay: Exponential decay factor for within-session statistics.
+        cat_decay: Exponential decay factor for per-category statistics.
+    """
 
     def __init__(
         self,
@@ -138,13 +240,6 @@ class PrequentialFeatureTracker:
         session_decay: float = 0.65,
         cat_decay: float = 0.90,
     ) -> None:
-        """Initialize bounded session and category prequential statistics.
-
-        Args:
-            max_sessions: Maximum number of sessions retained in LRU order.
-            session_decay: Exponential decay factor for within-session statistics.
-            cat_decay: Exponential decay factor for per-category statistics.
-        """
         self.max_sessions = max_sessions
         self.session_decay = session_decay
         self.cat_decay = cat_decay
@@ -182,6 +277,7 @@ class PrequentialFeatureTracker:
             cat_long = (c_lsum + 2.0 * global_long) / (c_wsum + 2.0)
         else:
             c_count = 0.0
+
             cat_ewma = global_mean
             cat_long = global_long
 
@@ -193,6 +289,7 @@ class PrequentialFeatureTracker:
             sess_long = (s_lsum + cat_long) / (s_wsum + 1.0)
         else:
             sess_prev = cat_ewma
+
             sess_ewma = cat_ewma
             sess_long = cat_long
 
@@ -228,6 +325,7 @@ class PrequentialFeatureTracker:
             else:
                 c_stats[0] += 1.0
                 c_stats[1] = self.cat_decay * c_stats[1] + 1.0
+
                 c_stats[2] = self.cat_decay * c_stats[2] + y_log
                 c_stats[3] = self.cat_decay * c_stats[3] + is_long
 
@@ -239,6 +337,7 @@ class PrequentialFeatureTracker:
             s_stats[1] = self.session_decay * s_stats[1] + 1.0
             s_stats[2] = self.session_decay * s_stats[2] + y_log
             s_stats[3] = self.session_decay * s_stats[3] + is_long
+
             self._sessions.move_to_end(turn.session_id)
 
         while len(self._sessions) > self.max_sessions:
@@ -257,6 +356,15 @@ class _FlatTree:
 
 
 def _traverse_flat_tree(tree: _FlatTree, xv: list[float]) -> int:
+    """Compute the traverse flat tree.
+
+    Args:
+        tree: Tree whose feat is read.
+        xv: Xv used by this function.
+
+    Returns:
+        The node.
+    """
     node = 0
     feat = tree.feat
     thresh = tree.thresh
@@ -271,6 +379,15 @@ def _traverse_flat_tree(tree: _FlatTree, xv: list[float]) -> int:
 
 
 def _eval_tree_batch(tree: _FlatTree, x_mat: np.ndarray) -> np.ndarray:
+    """Compute the eval tree batch.
+
+    Args:
+        tree: Tree whose values is read.
+        x_mat: X mat whose shape is read.
+
+    Returns:
+        The eval tree batch.
+    """
     n_rows = x_mat.shape[0]
     if tree.values.ndim == 1:
         out = np.empty(n_rows, dtype=tree.values.dtype)
@@ -294,6 +411,15 @@ def _eval_tree_batch(tree: _FlatTree, x_mat: np.ndarray) -> np.ndarray:
 
 
 def _compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
+    """Compute the bin edges.
+
+    Args:
+        x: X whose shape is read.
+        n_bins: Number of bins.
+
+    Returns:
+        The edges.
+    """
     n_features = x.shape[1]
     n_edges = n_bins - 1
     edges = np.full((n_features, n_edges), np.inf, dtype=np.float64)
@@ -306,18 +432,31 @@ def _compute_bin_edges(x: np.ndarray, n_bins: int = 16) -> np.ndarray:
             continue
         if len(uniq) <= n_bins:
             mids = 0.5 * (uniq[:-1] + uniq[1:])
+
             edges[f, : len(mids)] = mids
         else:
             cand = np.unique(np.quantile(col, qs))
+
             cand = cand[cand < float(uniq[-1])]
+
             if len(cand) == 0:
                 edges[f, 0] = 0.5 * (float(uniq[0]) + float(uniq[-1]))
             else:
                 edges[f, : len(cand)] = cand
+
     return edges
 
 
 def _bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Compute the bin matrix.
+
+    Args:
+        x: X whose shape is read.
+        edges: Numeric edges.
+
+    Returns:
+        The binned.
+    """
     n_rows, n_features = x.shape
     binned = np.empty((n_rows, n_features), dtype=np.uint8)
     for f in range(n_features):
@@ -326,6 +465,16 @@ def _bin_matrix(x: np.ndarray, edges: np.ndarray) -> np.ndarray:
 
 
 def _subsample_rows(n_rows: int, max_rows: int, rng: np.random.Generator) -> np.ndarray:
+    """Compute the subsample rows.
+
+    Args:
+        n_rows: Number of rows passed to arange.
+        max_rows: Max rows passed to choice.
+        rng: Rng whose choice is read.
+
+    Returns:
+        The arange.
+    """
     if n_rows <= max_rows:
         return np.arange(n_rows, dtype=np.int64)
     chosen = rng.choice(n_rows, size=max_rows, replace=False)
@@ -333,20 +482,21 @@ def _subsample_rows(n_rows: int, max_rows: int, rng: np.random.Generator) -> np.
 
 
 class NaiveBayesArgPredictor(BasePredictor):
-    """Multinomial Naive Bayes over hashed argument tokens with temperature damping."""
+    """Multinomial Naive Bayes over hashed argument tokens with temperature damping.
+
+    Initialize token count tables and smoothing hyperparameters.
+
+    Args:
+        dim: Hash bucket count for deduplicated argument features.
+        alpha: Additive Laplace smoothing pseudocount per bucket.
+        temp: Temperature multiplier applied to log-likelihood sums.
+    """
 
     name = "classic_naive_bayes"
     family = "classical"
     supports_args = True
 
     def __init__(self, dim: int = 2048, alpha: float = 0.5, temp: float = 0.35) -> None:
-        """Initialize token count tables and smoothing hyperparameters.
-
-        Args:
-            dim: Hash bucket count for deduplicated argument features.
-            alpha: Additive Laplace smoothing pseudocount per bucket.
-            temp: Temperature multiplier applied to log-likelihood sums.
-        """
         self.dim = dim
         self.alpha = alpha
         self.temp = temp
@@ -358,6 +508,14 @@ class NaiveBayesArgPredictor(BasePredictor):
         self._waits = _WaitTracker()
 
     def _indices(self, turn: TurnFeatures) -> np.ndarray:
+        """Compute the indices.
+
+        Args:
+            turn: Turn passed to arg tokens.
+
+        Returns:
+            The fromiter.
+        """
         raw_tokens = _arg_tokens(turn, include_char4=True, include_bigrams=False)
         hashed = {_hash_idx(tok, self.dim) for tok in raw_tokens}
         return np.fromiter(sorted(hashed), dtype=np.int64)
@@ -382,6 +540,7 @@ class NaiveBayesArgPredictor(BasePredictor):
             denom = (self._total_tokens + self.alpha * self.dim)[:, None]
             sub = self._token_counts[:, idx]
             log_lik = np.log((sub + self.alpha) / denom).sum(axis=1)
+
             logits = log_prior + self.temp * log_lik
 
         shifted = logits - float(np.max(logits))
@@ -427,19 +586,20 @@ class NaiveBayesArgPredictor(BasePredictor):
 
 
 class RidgeLogLengthPredictor(BasePredictor):
-    """Closed-form L2 Ridge regression predicting log1p append length with Gaussian tail."""
+    """Closed-form L2 Ridge regression predicting log1p append length with Gaussian tail.
+
+    Initialize Ridge normal-equation buffers and fallback prior.
+
+    Args:
+        l2: L2 penalty applied to the 54 feature weights (intercept unpenalized).
+        online_refit_every: Number of online updates between closed-form solves.
+    """
 
     name = "classic_ridge_loglen"
     family = "classical"
     supports_args = True
 
     def __init__(self, l2: float = 10.0, online_refit_every: int = 128) -> None:
-        """Initialize Ridge normal-equation buffers and fallback prior.
-
-        Args:
-            l2: L2 penalty applied to the 54 feature weights (intercept unpenalized).
-            online_refit_every: Number of online updates between closed-form solves.
-        """
         self.l2 = l2
         self.online_refit_every = max(1, int(online_refit_every))
         self._dim = NUM_CLASSICAL_FEATURES + 1
@@ -461,6 +621,12 @@ class RidgeLogLengthPredictor(BasePredictor):
         self._fallback = BetaShrinkagePredictor(prior_strength=5.0)
 
     def _solve(self, x_aug: np.ndarray | None = None, y_log: np.ndarray | None = None) -> None:
+        """Store beta and resid var.
+
+        Args:
+            x_aug: Numeric x aug.
+            y_log: Numeric y log.
+        """
         system = self.XtX + self._reg
         beta = np.linalg.solve(system, self.Xty)
         self.beta = beta
@@ -563,8 +729,68 @@ class RidgeLogLengthPredictor(BasePredictor):
             self._solve()
 
 
+def _best_histogram_split(
+    xb_sub: np.ndarray,
+    r_sub: np.ndarray,
+    offsets: np.ndarray,
+    n_node: int,
+    n_features: int,
+    n_bins: int,
+    sum_r: float,
+    eff_min_leaf: int,
+) -> tuple[int, int, float, float, np.ndarray]:
+    """Return the best feature, bin, score, parent score, and valid split mask.
+
+    Args:
+        xb_sub: Binned features for the rows in this node.
+        r_sub: Residuals for those rows.
+        offsets: Flat-bin offsets for each feature.
+        n_node: Number of rows in the node.
+        n_features: Number of feature columns.
+        n_bins: Histogram bins per feature.
+        sum_r: Sum of residuals in the node.
+        eff_min_leaf: Minimum rows required on each side of a split.
+
+    Returns:
+        Best feature index, best bin, best score, parent score, and the valid-split mask.
+    """
+    flat_bins = (xb_sub + offsets).ravel()
+    repeated = np.broadcast_to(r_sub[:, None], (n_node, n_features)).ravel()
+    counts = np.bincount(flat_bins, minlength=n_features * n_bins).reshape(n_features, n_bins)
+    sums = np.bincount(flat_bins, weights=repeated, minlength=n_features * n_bins).reshape(n_features, n_bins)
+
+    count_left = np.cumsum(counts[:, :-1], axis=1)
+    sum_left = np.cumsum(sums[:, :-1], axis=1)
+
+    count_right = n_node - count_left
+    sum_right = sum_r - sum_left
+
+    valid = (count_left >= eff_min_leaf) & (count_right >= eff_min_leaf)
+    parent_score = (sum_r * sum_r) / float(n_node)
+
+    scores = np.where(
+        valid,
+        (sum_left * sum_left) / np.maximum(count_left, 1) + (sum_right * sum_right) / np.maximum(count_right, 1),
+        -np.inf,
+    )
+
+    best_flat = int(np.argmax(scores))
+    best_feat, best_bin = divmod(best_flat, n_bins - 1)
+    return best_feat, best_bin, float(scores[best_feat, best_bin]), parent_score, valid
+
+
 class GbdtResidualPredictor(BasePredictor):
-    """Histogram MSE gradient-boosted trees with non-parametric empirical residual tails."""
+    """Histogram MSE gradient-boosted trees with non-parametric empirical residual tails.
+
+    Initialize GBDT hyperparameters and empirical residual calibration state.
+
+    Args:
+        n_trees: Number of boosting rounds.
+        max_depth: Maximum depth of each regression tree.
+        lr: Shrinkage learning rate per tree.
+        min_leaf: Minimum training rows per leaf node.
+        seed: Seed controlling deterministic row subsampling.
+    """
 
     name = "classic_gbdt"
     family = "classical"
@@ -578,15 +804,6 @@ class GbdtResidualPredictor(BasePredictor):
         min_leaf: int = 20,
         seed: int = 17,
     ) -> None:
-        """Initialize GBDT hyperparameters and empirical residual calibration state.
-
-        Args:
-            n_trees: Number of boosting rounds.
-            max_depth: Maximum depth of each regression tree.
-            lr: Shrinkage learning rate per tree.
-            min_leaf: Minimum training rows per leaf node.
-            seed: Seed controlling deterministic row subsampling.
-        """
         self.n_trees = n_trees
         self.max_depth = max_depth
         self.lr = lr
@@ -617,8 +834,20 @@ class GbdtResidualPredictor(BasePredictor):
         eff_min_leaf: int,
         tree_idx: int,
     ) -> _FlatTree:
-        n_rows, n_features = xb.shape
-        n_bins = 16
+        """Fit one gradient-boosting tree on the current residuals.
+
+        Args:
+            xb: Binned training features, one row per example.
+            edges: Bin edges used to place the split threshold.
+            resid: Current residual for each training row.
+            pred_train: Training predictions updated when a leaf is added.
+            eff_min_leaf: Minimum rows required on each side of a split.
+            tree_idx: Index of this tree, used to break a root-level tie.
+
+        Returns:
+            The fitted flat tree.
+        """
+        n_rows, n_features, n_bins = xb.shape[0], xb.shape[1], 16
         offsets = (np.arange(n_features, dtype=np.int32) * n_bins)[None, :]
 
         feat_list: list[int] = []
@@ -628,6 +857,15 @@ class GbdtResidualPredictor(BasePredictor):
         vals_list: list[float] = []
 
         def build(rows: np.ndarray, depth: int) -> int:
+            """Append one node, split it when the residual still varies, and return its index.
+
+            Args:
+                rows: Training-row indexes that reach this node.
+                depth: Depth of this node, starting at zero for the root.
+
+            Returns:
+                Index of the node in the flat tree arrays.
+            """
             node_id = len(feat_list)
             feat_list.append(-1)
             thresh_list.append(0.0)
@@ -648,28 +886,9 @@ class GbdtResidualPredictor(BasePredictor):
                 return node_id
 
             xb_sub = xb[rows].astype(np.int32)
-            flat_bins = (xb_sub + offsets).ravel()
-            r_rep = np.broadcast_to(r_sub[:, None], (n_node, n_features)).ravel()
-
-            cnt_hist = np.bincount(flat_bins, minlength=n_features * n_bins).reshape(n_features, n_bins)
-            sum_hist = np.bincount(flat_bins, weights=r_rep, minlength=n_features * n_bins).reshape(n_features, n_bins)
-
-            c_left = np.cumsum(cnt_hist[:, :-1], axis=1)
-            s_left = np.cumsum(sum_hist[:, :-1], axis=1)
-            c_right = n_node - c_left
-            s_right = sum_r - s_left
-
-            valid = (c_left >= eff_min_leaf) & (c_right >= eff_min_leaf)
-            parent_score = (sum_r * sum_r) / float(n_node)
-            scores = np.where(
-                valid,
-                (s_left * s_left) / np.maximum(c_left, 1) + (s_right * s_right) / np.maximum(c_right, 1),
-                -np.inf,
+            best_feat, best_bin, best_score, parent_score, valid = _best_histogram_split(
+                xb_sub, r_sub, offsets, n_node, n_features, n_bins, sum_r, eff_min_leaf
             )
-
-            best_flat = int(np.argmax(scores))
-            best_feat, best_bin = divmod(best_flat, n_bins - 1)
-            best_score = float(scores[best_feat, best_bin])
 
             # Break exact XOR saddle symmetry at the root on impure nodes.
             if not math.isfinite(best_score) or best_score <= parent_score + 1e-9:
@@ -679,6 +898,7 @@ class GbdtResidualPredictor(BasePredictor):
                     if len(row_valid) > 0:
                         best_feat = fallback_feat
                         best_bin = int(row_valid[len(row_valid) // 2])
+
                         best_score = parent_score + 1.0
                 if not math.isfinite(best_score) or best_score <= parent_score + 1e-9:
                     leaf_val = self.lr * mean_r
@@ -725,13 +945,18 @@ class GbdtResidualPredictor(BasePredictor):
 
         if val_mask is not None:
             mask = np.asarray(val_mask, dtype=bool)
+
             train_idx = np.flatnonzero(~mask)
+
             val_idx = np.flatnonzero(mask)
+
             if len(train_idx) == 0:
                 train_idx = np.arange(n_total, dtype=np.int64)
+
                 val_idx = np.empty(0, dtype=np.int64)
         else:
             train_idx = np.arange(n_total, dtype=np.int64)
+
             val_idx = np.empty(0, dtype=np.int64)
 
         rng = np.random.default_rng(self.seed)
@@ -760,6 +985,7 @@ class GbdtResidualPredictor(BasePredictor):
             pred_cal = np.full(len(y_cal), base_pred, dtype=np.float64)
             for tree in trees:
                 pred_cal += _eval_tree_batch(tree, x_cal)
+
             cal_res = y_cal - pred_cal
         else:
             cal_sub = _subsample_rows(len(y_train), 2048, rng)
@@ -902,7 +1128,16 @@ class GbdtResidualPredictor(BasePredictor):
 
 
 class RandomForestBinsPredictor(BasePredictor):
-    """Histogram Gini random forest outputting Laplace-smoothed 12-bin distributions."""
+    """Histogram Gini random forest outputting Laplace-smoothed 12-bin distributions.
+
+    Initialize Random Forest hyperparameters and fallback prior.
+
+    Args:
+        n_trees: Number of bootstrap trees in the forest.
+        max_depth: Maximum depth of each classification tree.
+        min_leaf: Minimum training rows per leaf node.
+        seed: Seed controlling bootstrap sampling and feature selection.
+    """
 
     name = "classic_random_forest"
     family = "classical"
@@ -915,14 +1150,6 @@ class RandomForestBinsPredictor(BasePredictor):
         min_leaf: int = 15,
         seed: int = 17,
     ) -> None:
-        """Initialize Random Forest hyperparameters and fallback prior.
-
-        Args:
-            n_trees: Number of bootstrap trees in the forest.
-            max_depth: Maximum depth of each classification tree.
-            min_leaf: Minimum training rows per leaf node.
-            seed: Seed controlling bootstrap sampling and feature selection.
-        """
         self.n_trees = n_trees
         self.max_depth = max_depth
         self.min_leaf = min_leaf
@@ -948,6 +1175,19 @@ class RandomForestBinsPredictor(BasePredictor):
         eff_min_leaf: int,
         rng: np.random.Generator,
     ) -> _FlatTree:
+        """Fit the one tree.
+
+        Args:
+            xb: Xb whose shape is read.
+            edges: Numeric edges.
+            y_bins: Numeric y bins.
+            boot_rows: Boot rows passed to build.
+            eff_min_leaf: Eff min leaf as a number.
+            rng: Rng used by this function.
+
+        Returns:
+            The Flat Tree.
+        """
         n_features = xb.shape[1]
         n_bins = 16
         m_try = max(1, min(n_features, math.isqrt(n_features)))
@@ -960,6 +1200,15 @@ class RandomForestBinsPredictor(BasePredictor):
         vals_list: list[np.ndarray] = []
 
         def build(rows: np.ndarray, depth: int) -> int:
+            """Append one node, split it when the residual still varies, and return its index.
+
+            Args:
+                rows: Training-row indexes that reach this node.
+                depth: Depth of this node, starting at zero for the root.
+
+            Returns:
+                Index of the node in the flat tree arrays.
+            """
             node_id = len(feat_list)
             feat_list.append(-1)
             thresh_list.append(0.0)
@@ -1025,6 +1274,12 @@ class RandomForestBinsPredictor(BasePredictor):
         )
 
     def _fit_forest(self, x_all: np.ndarray, y_bins: np.ndarray) -> None:
+        """Store trees and fitted.
+
+        Args:
+            x_all: Numeric x all.
+            y_bins: Numeric y bins.
+        """
         rng = np.random.default_rng(self.seed)
         sub_idx = _subsample_rows(len(y_bins), 20_000, rng)
         x_train = x_all[sub_idx]
@@ -1120,7 +1375,16 @@ class RandomForestBinsPredictor(BasePredictor):
 
 
 class KnnTfidfPredictor(BasePredictor):
-    """IDF-weighted signed random projection cosine k-NN blended with Beta shrinkage."""
+    """IDF-weighted signed random projection cosine k-NN blended with Beta shrinkage.
+
+    Initialize projection matrix, circular item buffer, and statistical prior.
+
+    Args:
+        proj_dim: Random projection dimensionality.
+        max_items: Circular buffer capacity of stored historical turns.
+        k: Number of nearest neighbors averaged per query.
+        seed: Seed generating the fixed signed random projection matrix.
+    """
 
     name = "classic_knn_tfidf"
     family = "classical"
@@ -1133,14 +1397,6 @@ class KnnTfidfPredictor(BasePredictor):
         k: int = 15,
         seed: int = 17,
     ) -> None:
-        """Initialize projection matrix, circular item buffer, and statistical prior.
-
-        Args:
-            proj_dim: Random projection dimensionality.
-            max_items: Circular buffer capacity of stored historical turns.
-            k: Number of nearest neighbors averaged per query.
-            seed: Seed generating the fixed signed random projection matrix.
-        """
         self.proj_dim = proj_dim
         self.max_items = max_items
         self.k = k
@@ -1163,11 +1419,27 @@ class KnnTfidfPredictor(BasePredictor):
         self._prior_weight = 0.5
 
     def _token_indices(self, turn: TurnFeatures) -> np.ndarray:
+        """Compute the token indices.
+
+        Args:
+            turn: Turn passed to arg tokens.
+
+        Returns:
+            The fromiter.
+        """
         raw_tokens = _arg_tokens(turn, include_char4=False, include_bigrams=True)
         hashed = {_hash_idx(tok, self._vocab_dim) for tok in raw_tokens}
         return np.fromiter(sorted(hashed), dtype=np.int64)
 
     def _embed(self, idx: np.ndarray) -> np.ndarray | None:
+        """Compute the embed.
+
+        Args:
+            idx: Numeric index.
+
+        Returns:
+            The scaled value, or nothing when it is absent.
+        """
         if len(idx) == 0:
             return None
         idf = np.log((1.0 + float(self._n_docs)) / (1.0 + self._df[idx].astype(np.float32))) + 1.0
@@ -1178,6 +1450,13 @@ class KnnTfidfPredictor(BasePredictor):
         return vec / norm
 
     def _store_item(self, vec: np.ndarray | None, append_tokens: int, wait_s: float | None) -> None:
+        """Compute the store item.
+
+        Args:
+            vec: Numeric vec.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s passed to valid wait.
+        """
         if vec is None:
             return
         pos = self._cursor

@@ -28,6 +28,7 @@ def test_resume_grid_keeps_only_legal_route_combinations() -> None:
     assert {p["route"] for p in points if p["m_h"] == p["m_r"] == 0} == {"inline", "offload_ready"}
     assert {p["route"] for p in points if p["m_h"] + p["m_r"]} == {"inline", "pull_on_return", "staged"}
     assert {p["stage_mode"] for p in points if p["route"] == "staged"} == {"pull", "recompute"}
+
     assert not [p for p in points if p["m_h"] == 32 * 1024 and p["append_tokens"] == 16 * 1024]
 
 
@@ -37,4 +38,5 @@ def test_capacity_check_counts_victims_and_held_blocks() -> None:
     assert grids.exclusion("decode", {"b": 4, "context_tokens": 2048}, CAPS) is None
     resume = {"retention": False, "m_h": 8192, "m_r": 0, "append_tokens": 16384, "b": 16}
     assert (grids.exclusion("resume", resume, {"P": 10**6, "D": 50_000}) or "").startswith("D needs")
+
     assert grids.exclusion("transfer", {"n_tokens": 39 * 1024, "b": 0}, CAPS) is None

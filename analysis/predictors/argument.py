@@ -43,12 +43,29 @@ _WAIT_WINDOW = 512
 
 
 def _valid_wait(wait_s: float | None) -> float | None:
+    """Compute the valid wait.
+
+    Args:
+        wait_s: Wait s as a number.
+
+    Returns:
+        The valid wait, or nothing when it is absent.
+    """
     if wait_s is None or not math.isfinite(wait_s) or wait_s < 0:
         return None
     return float(wait_s)
 
 
 def _tail_count(lengths: list[int], threshold_tokens: float) -> int:
+    """Compute the tail count.
+
+    Args:
+        lengths: Lengths passed to bisect left.
+        threshold_tokens: Threshold tokens passed to isinf.
+
+    Returns:
+        The tail count.
+    """
     if not lengths or (math.isinf(threshold_tokens) and threshold_tokens > 0):
         return 0
     if math.isinf(threshold_tokens):
@@ -57,19 +74,40 @@ def _tail_count(lengths: list[int], threshold_tokens: float) -> int:
 
 
 def _normalize_exe(exe: str) -> str:
+    """Normalize the exe.
+
+    Args:
+        exe: Exe whose strip is read.
+
+    Returns:
+        The normalize exe.
+    """
     base = basename(exe.strip("'\"")).lower()
+
     if base.startswith("python3"):
         return "python"
+
     if base in ("python2", "python"):
         return "python"
+
     if base in ("pip3", "pip"):
         return "pip"
+
     if base in ("egrep", "fgrep", "rg", "grep"):
         return "grep"
+
     return base
 
 
 def _first_non_assign_word(segment: str) -> list[str]:
+    """Compute the first non assign word.
+
+    Args:
+        segment: Segment whose strip is read.
+
+    Returns:
+        The first non assign word.
+    """
     words = segment.strip().split()
     pos = 0
     while pos < len(words) and _ENV_ASSIGN.match(words[pos]):
@@ -78,6 +116,14 @@ def _first_non_assign_word(segment: str) -> list[str]:
 
 
 def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
+    """Compute the primary bash tokens.
+
+    Args:
+        command: Command text.
+
+    Returns:
+        The normalize exe, the chosen words, and the chosen seg.
+    """
     segments = [seg.strip() for seg in _SEGMENT_SPLIT.split(command) if seg.strip()]
     chosen_words: list[str] = []
     chosen_seg = ""
@@ -86,6 +132,7 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
         if not words:
             continue
         exe = _normalize_exe(words[0])
+
         chosen_words = words
         chosen_seg = seg
         if exe not in _SETUP_CMDS and not (exe == "echo" and len(segments) > 1):
@@ -97,6 +144,14 @@ def _primary_bash_tokens(command: str) -> tuple[str, list[str], str]:
 
 
 def _bash_modifier(command: str) -> str:
+    """Compute the bash modifier.
+
+    Args:
+        command: Command whose lower is read.
+
+    Returns:
+        The bash modifier.
+    """
     lower = command.lower()
 
     if "<<" in lower:
@@ -107,6 +162,7 @@ def _bash_modifier(command: str) -> str:
         return "|head"
     if "| tail" in lower or "|tail" in lower:
         return "|tail"
+
     if "| grep" in lower or "|grep" in lower:
         return "|grep"
     if _REDIRECT_OUT.search(lower):
@@ -116,6 +172,14 @@ def _bash_modifier(command: str) -> str:
 
 
 def _command_string(call: dict[str, Any]) -> str | None:
+    """Compute the command string.
+
+    Args:
+        call: Call used by this function.
+
+    Returns:
+        The skel, or nothing when it is absent.
+    """
     args = call.get("args")
     if isinstance(args, dict) and isinstance(args.get("command"), str) and args["command"]:
         return args["command"]
@@ -159,6 +223,96 @@ def improved_category_key(turn: TurnFeatures) -> str | None:
     return str(name)
 
 
+def _file_bash_mode(exe: str, words: list[str], seg: str) -> tuple[str, str] | None:
+    """Classify git, grep, cat, and python commands.
+
+    Args:
+        exe: Primary executable name.
+        words: Tokenized command words.
+        seg: Command text used for heredoc and inline-script checks.
+
+    Returns:
+        A coarse and fine key, or None when this executable is not one of the four.
+    """
+    sub = words[1].lower() if len(words) > 1 else ""
+    lower_seg = seg.lower()
+    if exe == "git":
+        mode = sub if sub in {"diff", "log", "show", "status", "add", "commit", "checkout"} else "other"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "grep":
+        mode = "recursive" if any(flag in words[1:4] for flag in ("-r", "-R", "-rn", "-nr")) else "local"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "cat":
+        mode = "heredoc" if "<<" in lower_seg else "redirect" if _REDIRECT_OUT.search(lower_seg) else "read"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "python":
+        if any(key in lower_seg for key in ("pytest", "unittest", "manage.py", "setup.py")):
+            return exe, "python:test"
+        if "-c" in words[1:3]:
+            return exe, "python:inline"
+        return exe, "python:script"
+
+    return None
+
+
+def _process_bash_mode(exe: str, words: list[str], seg: str) -> tuple[str, str] | None:
+    """Classify ls, pip, sed, and find commands.
+
+    Args:
+        exe: Primary executable name.
+        words: Tokenized command words.
+        seg: Command text used for find and sed checks.
+
+    Returns:
+        A coarse and fine key, or None when this executable is not one of the four.
+    """
+    sub = words[1].lower() if len(words) > 1 else ""
+    lower_seg = seg.lower()
+    if exe == "ls":
+        mode = "long" if any(word.startswith("-") and ("l" in word or "R" in word) for word in words[1:4]) else "plain"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "pip":
+        mode = sub if sub in {"install", "list", "show", "freeze", "uninstall"} else "other"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "sed":
+        mode = "inplace" if "-i" in words[1:4] else "range" if "-n" in words[1:4] else "stream"
+        return exe, f"{exe}:{mode}"
+
+    if exe == "find":
+        mode = "exec" if "-exec" in lower_seg else "list"
+        return exe, f"{exe}:{mode}"
+
+    return None
+
+
+def _bash_mode(exe: str, words: list[str], seg: str, cmd: str) -> tuple[str, str]:
+    """Return the coarse and fine key for one bash command.
+
+    Args:
+        exe: Primary executable name.
+        words: Tokenized command words.
+        seg: Command text passed to the specialized classifiers.
+        cmd: Original command string used for the generic modifier.
+
+    Returns:
+        The executable and a fine key that names its mode.
+    """
+    specialized = _file_bash_mode(exe, words, seg)
+    if specialized is not None:
+        return specialized
+
+    specialized = _process_bash_mode(exe, words, seg)
+    if specialized is not None:
+        return specialized
+
+    return exe, f"{exe}:{_bash_modifier(cmd) or 'plain'}"
+
+
 def subcommand_hierarchy(turn: TurnFeatures) -> tuple[str, str] | None:
     """Extract ``(coarse_key, fine_key)`` from a tool call's subcommand or parameters.
 
@@ -177,39 +331,7 @@ def subcommand_hierarchy(turn: TurnFeatures) -> tuple[str, str] | None:
     cmd = _command_string(call)
     if cmd is not None and name in ("shell", "bash", "Bash", "execute_bash", "exec_command"):
         exe, words, seg = _primary_bash_tokens(cmd)
-        sub = words[1].lower() if len(words) > 1 else ""
-        lower_seg = seg.lower()
-
-        if exe == "git":
-            mode = sub if sub in {"diff", "log", "show", "status", "add", "commit", "checkout"} else "other"
-            return exe, f"{exe}:{mode}"
-        if exe == "grep":
-            mode = "recursive" if any(f in words[1:4] for f in ("-r", "-R", "-rn", "-nr")) else "local"
-            return exe, f"{exe}:{mode}"
-        if exe == "cat":
-            mode = "heredoc" if "<<" in lower_seg else "redirect" if _REDIRECT_OUT.search(lower_seg) else "read"
-            return exe, f"{exe}:{mode}"
-        if exe == "python":
-            if any(k in lower_seg for k in ("pytest", "unittest", "manage.py", "setup.py")):
-                return exe, "python:test"
-            if "-c" in words[1:3]:
-                return exe, "python:inline"
-            return exe, "python:script"
-
-        if exe == "ls":
-            mode = "long" if any(w.startswith("-") and ("l" in w or "R" in w) for w in words[1:4]) else "plain"
-            return exe, f"{exe}:{mode}"
-        if exe == "pip":
-            mode = sub if sub in {"install", "list", "show", "freeze", "uninstall"} else "other"
-            return exe, f"{exe}:{mode}"
-        if exe == "sed":
-            mode = "inplace" if "-i" in words[1:4] else "range" if "-n" in words[1:4] else "stream"
-            return exe, f"{exe}:{mode}"
-        if exe == "find":
-            mode = "exec" if "-exec" in lower_seg else "list"
-            return exe, f"{exe}:{mode}"
-
-        return exe, f"{exe}:{_bash_modifier(cmd) or 'plain'}"
+        return _bash_mode(exe, words, seg, cmd)
 
     args = call.get("args")
     if isinstance(args, dict):
@@ -219,7 +341,84 @@ def subcommand_hierarchy(turn: TurnFeatures) -> tuple[str, str] | None:
         if args:
             keys_sig = ",".join(sorted(str(k) for k in args)[:3])
             return name, f"{name}:{keys_sig}"
+
     return name, name
+
+
+def _span_cap(span: int) -> str:
+    """Map a line span to a named output cap.
+
+    Args:
+        span: Inclusive line or row count.
+
+    Returns:
+        ``cap_tiny``, ``cap_medium``, or ``cap_large``.
+    """
+    if span <= 25:
+        return "cap_tiny"
+    if span <= 120:
+        return "cap_medium"
+    return "cap_large"
+
+
+def _cap_from_args(call: dict[str, Any], args: dict[str, Any]) -> str | None:
+    """Read an explicit cap from structured tool arguments.
+
+    Args:
+        call: First tool call on the turn.
+        args: Argument mapping from that call.
+
+    Returns:
+        A cap name, or None when the arguments do not bound the output.
+    """
+    sub_cmd = str(args.get("command") or "").lower()
+    if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
+        return "suppressed"
+
+    if "view_range" in args:
+        nums = [int(piece) for piece in re.findall(r"\d+", str(args["view_range"]))]
+        if len(nums) >= 2 and nums[1] >= nums[0]:
+            return _span_cap(nums[1] - nums[0] + 1)
+
+    for key in ("limit", "top_k", "max_results", "n"):
+        val = args.get(key)
+
+        if isinstance(val, (int, str)) and str(val).isdigit():
+            k = int(val)
+
+            if k <= 3:
+                return "cap_tiny"
+
+            if k <= 15:
+                return "cap_medium"
+
+            return "cap_large"
+
+    return None
+
+
+def _cap_from_command(lower: str) -> str | None:
+    """Read an output cap from a shell command.
+
+    Args:
+        lower: Lowercased command text.
+
+    Returns:
+        A cap name, or None when the command does not bound its output.
+    """
+    if "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower):
+        return "suppressed"
+    if "| wc" in lower or "|wc" in lower:
+        return "cap_tiny"
+
+    if match := _HEAD_TAIL_CAP.search(lower):
+        return _span_cap(int(match.group(1) or match.group(2)))
+    if match := _SED_RANGE.search(lower):
+        return _span_cap(max(1, int(match.group(2)) - int(match.group(1)) + 1))
+    if "| head" in lower or "|head" in lower or "| tail" in lower or "|tail" in lower:
+        return "cap_tiny"
+
+    return None
 
 
 def classify_output_cap(turn: TurnFeatures) -> str:
@@ -241,55 +440,31 @@ def classify_output_cap(turn: TurnFeatures) -> str:
     lower = cmd.lower()
 
     if isinstance(args, dict):
-        sub_cmd = str(args.get("command") or "").lower()
-        if call.get("name") == "str_replace_editor" and sub_cmd in {"str_replace", "create", "insert"}:
-            return "suppressed"
-        if "view_range" in args:
-            vr = str(args["view_range"])
-            nums = [int(x) for x in re.findall(r"\d+", vr)]
-            if len(nums) >= 2 and nums[1] >= nums[0]:
-                span = nums[1] - nums[0] + 1
-                if span <= 25:
-                    return "cap_tiny"
-                if span <= 120:
-                    return "cap_medium"
-                return "cap_large"
-        for key in ("limit", "top_k", "max_results", "n"):
-            val = args.get(key)
-            if isinstance(val, (int, str)) and str(val).isdigit():
-                k = int(val)
-                if k <= 3:
-                    return "cap_tiny"
-                if k <= 15:
-                    return "cap_medium"
-                return "cap_large"
+        capped = _cap_from_args(call, args)
+        if capped is not None:
+            return capped
 
-    if "<<" in lower or "/dev/null" in lower or _REDIRECT_OUT.search(lower):
-        return "suppressed"
-    if "| wc" in lower or "|wc" in lower:
-        return "cap_tiny"
-
-    if m := _HEAD_TAIL_CAP.search(lower):
-        k = int(m.group(1) or m.group(2))
-        return "cap_tiny" if k <= 25 else "cap_medium" if k <= 120 else "cap_large"
-    if m := _SED_RANGE.search(lower):
-        span = max(1, int(m.group(2)) - int(m.group(1)) + 1)
-        return "cap_tiny" if span <= 25 else "cap_medium" if span <= 120 else "cap_large"
-    if "| head" in lower or "|head" in lower or "| tail" in lower or "|tail" in lower:
-        return "cap_tiny"
+    capped = _cap_from_command(lower)
+    if capped is not None:
+        return capped
 
     return "unbounded"
 
 
 class CompoundKeyPredictor(BasePredictor):
-    """Beta-shrunk predictor keyed by normalized compound bash commands."""
+    """Beta-shrunk predictor keyed by normalized compound bash commands.
+
+    Initialize shrinkage strength and history containers.
+
+    Args:
+        prior_strength: Prior strength as a number.
+    """
 
     name = "arg_compound_key"
     family = "argument"
     supports_args = True
 
     def __init__(self, prior_strength: float = 5.0) -> None:
-        """Initialize shrinkage strength and history containers."""
         self.prior_strength = prior_strength
         self._global_lengths: list[int] = []
         self._global_waits: deque[float] = deque(maxlen=_WAIT_WINDOW)
@@ -297,7 +472,15 @@ class CompoundKeyPredictor(BasePredictor):
         self._key_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Estimate tail probability using the compound-normalized command key."""
+        """Estimate tail probability using the compound-normalized command key.
+
+        Args:
+            turn: Turn passed to improved category key.
+            threshold_tokens: Threshold tokens passed to tail count.
+
+        Returns:
+            The Estimate.
+        """
         key = improved_category_key(turn)
         n_global = len(self._global_lengths)
         if n_global == 0 or key is None:
@@ -316,7 +499,13 @@ class CompoundKeyPredictor(BasePredictor):
         return Estimate(p_long, tuple(selected_waits), source, n_key if n_key > 0 else n_global)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Record outcome under the normalized compound key."""
+        """Record outcome under the normalized compound key.
+
+        Args:
+            turn: Turn passed to improved category key.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s passed to valid wait.
+        """
         valid_wait = _valid_wait(wait_s)
         if valid_wait is not None:
             self._global_waits.append(valid_wait)
@@ -331,14 +520,20 @@ class CompoundKeyPredictor(BasePredictor):
 
 
 class SubcommandHierarchyPredictor(BasePredictor):
-    """Three-level hierarchical Beta shrinkage: fine subcommand -> coarse tool -> global."""
+    """Three-level hierarchical Beta shrinkage: fine subcommand -> coarse tool -> global.
+
+    Initialize coarse and fine Bayesian shrinkage pseudo-counts.
+
+    Args:
+        m_coarse: M coarse as a number.
+        m_fine: M fine as a number.
+    """
 
     name = "arg_subcommand_hierarchy"
     family = "argument"
     supports_args = True
 
     def __init__(self, m_coarse: float = 5.0, m_fine: float = 4.0) -> None:
-        """Initialize coarse and fine Bayesian shrinkage pseudo-counts."""
         self.m_coarse = m_coarse
         self.m_fine = m_fine
         self._global_lengths: list[int] = []
@@ -348,7 +543,15 @@ class SubcommandHierarchyPredictor(BasePredictor):
         self._coarse_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Estimate tail probability via 3-level hierarchical Empirical Bayes."""
+        """Estimate tail probability via 3-level hierarchical Empirical Bayes.
+
+        Args:
+            turn: Turn passed to subcommand hierarchy.
+            threshold_tokens: Threshold tokens passed to tail count.
+
+        Returns:
+            The Estimate.
+        """
         hier = subcommand_hierarchy(turn)
         n_global = len(self._global_lengths)
         if n_global == 0 or hier is None:
@@ -374,31 +577,49 @@ class SubcommandHierarchyPredictor(BasePredictor):
         return Estimate(p_f, tuple(waits), source, n_f or n_c or n_global)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Update global, coarse, and fine length histories."""
+        """Update global, coarse, and fine length histories.
+
+        Args:
+            turn: Turn passed to subcommand hierarchy.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s passed to valid wait.
+        """
         valid_wait = _valid_wait(wait_s)
         if valid_wait is not None:
             self._global_waits.append(valid_wait)
 
         hier = subcommand_hierarchy(turn)
+
         if hier is None:
             return
+
         coarse, fine = hier
+
         bisect.insort(self._global_lengths, int(append_tokens))
+
         bisect.insort(self._coarse_lengths[coarse], int(append_tokens))
+
         bisect.insort(self._fine_lengths[fine], int(append_tokens))
+
         if valid_wait is not None:
             self._coarse_waits[coarse].append(valid_wait)
 
 
 class ArgumentCapPredictor(BasePredictor):
-    """Predict output size using explicit line caps, view ranges, and redirections."""
+    """Predict output size using explicit line caps, view ranges, and redirections.
+
+    Initialize shrinkage weights for cap classes and (tool, cap) pairs.
+
+    Args:
+        m_cap: M cap as a number.
+        m_pair: M pair as a number.
+    """
 
     name = "arg_caps_heuristic"
     family = "argument"
     supports_args = True
 
     def __init__(self, m_cap: float = 4.0, m_pair: float = 4.0) -> None:
-        """Initialize shrinkage weights for cap classes and (tool, cap) pairs."""
         self.m_cap = m_cap
         self.m_pair = m_pair
         self._global_lengths: list[int] = []
@@ -408,7 +629,15 @@ class ArgumentCapPredictor(BasePredictor):
         self._cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Back off from (category, cap_class) to cap_class to global rate."""
+        """Back off from (category, cap_class) to cap_class to global rate.
+
+        Args:
+            turn: Turn whose categories is read.
+            threshold_tokens: Threshold tokens passed to tail count.
+
+        Returns:
+            The Estimate.
+        """
         cats = [c for c in turn.categories if c is not None]
         n_global = len(self._global_lengths)
         if n_global == 0 or not cats:
@@ -438,7 +667,13 @@ class ArgumentCapPredictor(BasePredictor):
         return Estimate(p_pair, tuple(waits), source, n_pair or n_cap or n_global)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Record observed length under global, cap_class, and (category, cap_class)."""
+        """Record observed length under global, cap_class, and (category, cap_class).
+
+        Args:
+            turn: Turn whose categories is read.
+            append_tokens: Append tokens as a number.
+            wait_s: Wait s passed to valid wait.
+        """
         valid_wait = _valid_wait(wait_s)
         if valid_wait is not None:
             self._global_waits.append(valid_wait)
@@ -458,17 +693,40 @@ class ArgumentCapPredictor(BasePredictor):
 
 
 def _hash_feature(token: str, dim: int) -> int:
+    """Hash the feature.
+
+    Args:
+        token: Token whose encode is read.
+        dim: Dim as a number.
+
+    Returns:
+        The hash feature.
+    """
     return zlib.crc32(token.encode("utf-8")) % dim
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
+    """Compute the softmax.
+
+    Args:
+        logits: Numeric logits.
+
+    Returns:
+        The scaled value.
+    """
     shifted = logits - np.max(logits)
     exps = np.exp(shifted)
     return exps / np.sum(exps)
 
 
 class _OnlineHashedSoftmax:
-    """Shared AdaGrad multi-bin softmax linear classifier over hashed string tokens."""
+    """Shared AdaGrad multi-bin softmax linear classifier over hashed string tokens.
+
+    Args:
+        dim: Dim as a number.
+        lr: Lr as a number.
+        l2: L2 as a number.
+    """
 
     def __init__(self, dim: int = 2048, lr: float = 0.2, l2: float = 1e-4) -> None:
         self.dim = dim
@@ -485,14 +743,28 @@ class _OnlineHashedSoftmax:
         self._cat_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
 
     def predict_probs(self, indices: list[int]) -> np.ndarray:
-        """Compute the 12-bin probability vector for a sparse active feature index list."""
+        """Compute the 12-bin probability vector for a sparse active feature index list.
+
+        Args:
+            indices: Indices used by this function.
+
+        Returns:
+            The softmax.
+        """
         logits = self.bias.copy()
         if indices:
             logits += self.weights[indices].sum(axis=0)
         return _softmax(logits)
 
     def step(self, indices: list[int], append_tokens: int, wait_s: float | None, cat: str | None) -> None:
-        """Perform one online AdaGrad softmax cross-entropy update."""
+        """Perform one online AdaGrad softmax cross-entropy update.
+
+        Args:
+            indices: Indices passed to predict probs.
+            append_tokens: Append tokens passed to bin index.
+            wait_s: Wait s passed to valid wait.
+            cat: Cat text.
+        """
         valid_wait = _valid_wait(wait_s)
         if valid_wait is not None:
             self._global_waits.append(valid_wait)
@@ -518,30 +790,49 @@ class _OnlineHashedSoftmax:
 
 
 class HashedLinearArgPredictor(BasePredictor):
-    """Rule-free online AdaGrad 12-bin softmax over hashed argument tokens and n-grams."""
+    """Rule-free online AdaGrad 12-bin softmax over hashed argument tokens and n-grams.
+
+    Initialize the hashed feature linear classifier.
+
+    Args:
+        dim: Dim passed to Online Hashed Softmax.
+        lr: Lr passed to Online Hashed Softmax.
+        l2: L2 passed to Online Hashed Softmax.
+    """
 
     name = "arg_hashed_linear"
     family = "argument"
     supports_args = True
 
     def __init__(self, dim: int = 2048, lr: float = 0.2, l2: float = 1e-4) -> None:
-        """Initialize the hashed feature linear classifier."""
         self.dim = dim
         self._model = _OnlineHashedSoftmax(dim=dim, lr=lr, l2=l2)
 
     def _indices(self, turn: TurnFeatures) -> list[int]:
+        """Compute the indices.
+
+        Args:
+            turn: Turn whose categories is read.
+
+        Returns:
+            The indices.
+        """
         tokens: list[str] = []
         for cat in turn.categories:
             if cat is not None:
                 tokens.append(f"cat:{cat}")
 
         raw = extract_primary_raw_text(turn)[:300]
+
         for tok in _TOKEN_RE.findall(raw.lower()):
             tokens.append(f"tok:{tok}")
+
             if tok.startswith("-"):
                 tokens.append(f"flag:{tok}")
+
             if "." in tok and len(tok) < 32:
                 ext = tok.rsplit(".", 1)[-1]
+
                 if ext.isalnum():
                     tokens.append(f"ext:{ext}")
 
@@ -554,7 +845,15 @@ class HashedLinearArgPredictor(BasePredictor):
         return [_hash_feature(t, self.dim) for t in tokens]
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Predict tail probability from the learned hashed linear logits."""
+        """Predict tail probability from the learned hashed linear logits.
+
+        Args:
+            turn: Turn whose categories is read.
+            threshold_tokens: Threshold tokens passed to cdf tail prob.
+
+        Returns:
+            The Estimate.
+        """
         if self._model.n_seen == 0 or not any(c is not None for c in turn.categories):
             return Estimate(0.0, (), "default", self._model.n_seen)
 
@@ -566,7 +865,13 @@ class HashedLinearArgPredictor(BasePredictor):
         return Estimate(p_long, tuple(waits), "category" if cats else "global", self._model.n_seen)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Update hashed linear weights with one observed turn."""
+        """Update hashed linear weights with one observed turn.
+
+        Args:
+            turn: Turn whose categories is read.
+            append_tokens: Append tokens passed to step.
+            wait_s: Wait s passed to step.
+        """
         cats = [c for c in turn.categories if c is not None]
         if not cats:
             return
@@ -575,18 +880,33 @@ class HashedLinearArgPredictor(BasePredictor):
 
 
 class AssistantTextLinearPredictor(BasePredictor):
-    """Online AdaGrad 12-bin softmax using only pre-call assistant text."""
+    """Online AdaGrad 12-bin softmax using only pre-call assistant text.
+
+    Initialize the assistant-text linear classifier.
+
+    Args:
+        dim: Dim passed to Online Hashed Softmax.
+        lr: Lr passed to Online Hashed Softmax.
+        l2: L2 passed to Online Hashed Softmax.
+    """
 
     name = "assistant_text_linear"
     family = "argument"
     supports_assistant_text = True
 
     def __init__(self, dim: int = 2048, lr: float = 0.2, l2: float = 1e-4) -> None:
-        """Initialize the assistant-text linear classifier."""
         self.dim = dim
         self._model = _OnlineHashedSoftmax(dim=dim, lr=lr, l2=l2)
 
     def _indices(self, turn: TurnFeatures) -> list[int]:
+        """Compute the indices.
+
+        Args:
+            turn: Turn whose assistant text is read.
+
+        Returns:
+            The indices.
+        """
         text = (turn.assistant_text or "").strip().lower()[:500]
         if not text:
             return []
@@ -597,7 +917,15 @@ class AssistantTextLinearPredictor(BasePredictor):
         return [_hash_feature(t, self.dim) for t in tokens]
 
     def predict(self, turn: TurnFeatures, threshold_tokens: float) -> Estimate:
-        """Predict tail probability solely from pre-call assistant reasoning text."""
+        """Predict tail probability solely from pre-call assistant reasoning text.
+
+        Args:
+            turn: Turn whose categories is read.
+            threshold_tokens: Threshold tokens passed to cdf tail prob.
+
+        Returns:
+            The Estimate.
+        """
         if self._model.n_seen == 0 or not any(c is not None for c in turn.categories):
             return Estimate(0.0, (), "default", self._model.n_seen)
 
@@ -609,7 +937,13 @@ class AssistantTextLinearPredictor(BasePredictor):
         return Estimate(p_long, tuple(waits), "category" if turn.assistant_text else "global", self._model.n_seen)
 
     def update(self, turn: TurnFeatures, append_tokens: int, wait_s: float | None) -> None:
-        """Update assistant-text linear weights after observing append length."""
+        """Update assistant-text linear weights after observing append length.
+
+        Args:
+            turn: Turn whose categories is read.
+            append_tokens: Append tokens passed to step.
+            wait_s: Wait s passed to step.
+        """
         cats = [c for c in turn.categories if c is not None]
         if not cats:
             return

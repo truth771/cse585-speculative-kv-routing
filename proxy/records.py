@@ -349,6 +349,7 @@ _Record = (
     | SessionEnd
     | ProxyDrained
 )
+
 _EVENTS: dict[type[_Record], str] = {
     RequestRecord: "request",
     ToolCallRecord: "tool_call",
@@ -363,17 +364,18 @@ _EVENTS: dict[type[_Record], str] = {
 
 
 class DecisionLog:
-    """Write typed records with common run and session metadata."""
+    """Write typed records with common run and session metadata.
+
+    Open an optional append-only log for one run and policy.
+
+    Args:
+        path: Log file, or None to discard records.
+        run_id: Run correlation ID.
+        policy: Policy name written with each record.
+        clock: Source of the ``t`` timestamp; the simulator passes its simulated clock.
+    """
 
     def __init__(self, path: str | Path | None, run_id: str, policy: str, clock: Callable[[], float] = now) -> None:
-        """Open an optional append-only log for one run and policy.
-
-        Args:
-            path: Log file, or None to discard records.
-            run_id: Run correlation ID.
-            policy: Policy name written with each record.
-            clock: Source of the ``t`` timestamp; the simulator passes its simulated clock.
-        """
         self._writer = JsonlWriter(path)
         self._run_id = run_id
         self._policy = policy
@@ -390,6 +392,7 @@ class DecisionLog:
         for key in ("l_star_0", "l_star_m"):
             if (value := fields.get(key)) is not None and isinf(value):
                 fields[key] = None
+
         self._writer.write(
             {
                 "event": _EVENTS[type(record)],
@@ -444,6 +447,7 @@ def validate_row(row: object) -> list[str]:
         problems.append(f"{row['event']}: unexpected {extra}")
     for key, enum in _ENUM_FIELDS.items():
         value = row.get(key)
+
         if key in expected and value is not None and value not in {member.value for member in enum}:
             problems.append(f"{row['event']}: {key}={value!r} is not a {enum.__name__}")
     return problems

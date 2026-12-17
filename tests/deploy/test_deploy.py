@@ -240,6 +240,7 @@ def test_unconfirmed_proxy_does_not_snapshot_and_still_stops_workers(
     monkeypatch.setattr(run, "capture", lambda run_dir, env=None: {"version_mismatches": {}})
     monkeypatch.setattr(run.workers, "prepare_fresh", lambda *args, **kwargs: run.workers.IsolationCheck("prepare"))
     monkeypatch.setattr(run, "replay", replay)
+
     monkeypatch.setattr(run, "snapshot_metrics", lambda *args: pytest.fail("must not scrape after failed drain"))
 
     monkeypatch.setattr(launch, "up", lambda *args: workers)
@@ -292,6 +293,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
 
     async def send_warmup(rep, plans):
         prompt = list(range(32))
+
         meta = {
             "session_id": "s",
             "source": "browsecomp-plus",
@@ -300,6 +302,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
             "new_tokens": len(prompt),
             "request_kind": "initial",
         }
+
         result = await rep.client.generate(prompt, 8, meta, 0, None)
 
         event = {
@@ -310,6 +313,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
         }
         http = rep.client.http
         (await http.post("/agentic/tool_call", json=event)).raise_for_status()
+
         assert await asyncio.to_thread(arrived.wait, 10)
         (await http.post("/agentic/session_end", json={"session_id": "s", "status": "ok"})).raise_for_status()
         return {"n_failed": 0}
@@ -339,13 +343,18 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
 
     with p_server, d_server, ThreadPoolExecutor(max_workers=1) as pool:
         finished = pool.submit(main, ["--config", str(config_path), "--run-id", "drain"])
+
         try:
             assert proxy_stopping.wait(10)
+
             assert arrived.is_set()
+
             assert not finished.done()
+
             assert not list((run_dir / "metrics").glob("*_after.prom"))
         finally:
             release.set()
+
         assert finished.result(timeout=15) == 0
 
     # Two fixed isolation warm-ups per worker precede the initial counters.
@@ -353,6 +362,7 @@ def test_final_metrics_include_a_warmup_drained_by_proxy_shutdown(
     status = json.loads((run_dir / "run_status.json").read_text())
     assert status["ok"] and status["drained"] and status["isolation"]["prepare"]["warmup_requests"] == 2
     [stage] = [row for row in read_jsonl(run_dir / "proxy.jsonl") if row["event"] == "staging"]
+
     assert stage["status"] == "ready" and stage["final_state"] == "ABANDONED"
 
 

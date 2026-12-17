@@ -25,19 +25,29 @@ from collections import OrderedDict
 
 
 def _ceil_div(a: int, b: int) -> int:
+    """Compute the ceil div.
+
+    Args:
+        a: A as a number.
+        b: B as a number.
+
+    Returns:
+        The ceil div.
+    """
     return -(-a // b)
 
 
 class KvCacheManager:
-    """Allocate, reuse, release and evict a fixed pool of KV blocks."""
+    """Allocate, reuse, release and evict a fixed pool of KV blocks.
+
+    Create an empty pool.
+
+    Args:
+        num_blocks: Blocks on the worker.
+        block_size: Tokens per block.
+    """
 
     def __init__(self, num_blocks: int, block_size: int) -> None:
-        """Create an empty pool.
-
-        Args:
-            num_blocks: Blocks on the worker.
-            block_size: Tokens per block.
-        """
         self.num_blocks = num_blocks
         self.block_size = block_size
 
@@ -68,15 +78,36 @@ class KvCacheManager:
         return self._num_held / self.num_blocks
 
     def cached_tokens(self, cache_key: str) -> int:
-        """Return the tokens of the cached prefix for a key."""
+        """Return the tokens of the cached prefix for a key.
+
+        Args:
+            cache_key: Cache key text.
+
+        Returns:
+            The scaled value.
+        """
         return self._cached.get(cache_key, 0) * self.block_size
 
     def holds(self, request_id: int) -> bool:
-        """Return whether a request owns an allocation, possibly of zero blocks."""
+        """Return whether a request owns an allocation, possibly of zero blocks.
+
+        Args:
+            request_id: Request identifier as a number.
+
+        Returns:
+            Whether request id is in held.
+        """
         return request_id in self._held
 
     def held_blocks(self, request_id: int) -> int:
-        """Return the blocks a request holds."""
+        """Return the blocks a request holds.
+
+        Args:
+            request_id: Request identifier as a number.
+
+        Returns:
+            The held blocks.
+        """
         return self._held.get(request_id, 0)
 
     def prefix_hit_tokens(self, cache_key: str, prompt_tokens: int) -> int:
@@ -84,6 +115,13 @@ class KvCacheManager:
 
         A hit covers whole cached blocks and leaves at least the last prompt
         token to compute, so the request can sample.
+
+        Args:
+            cache_key: Cache key text.
+            prompt_tokens: Prompt tokens as a number.
+
+        Returns:
+            The scaled value.
         """
         usable_blocks = (prompt_tokens - 1) // self.block_size
         return min(self._cached.get(cache_key, 0), usable_blocks) * self.block_size
@@ -98,6 +136,9 @@ class KvCacheManager:
             request_id: Request that will hold the blocks; it must hold none yet.
             cache_key: Prefix-cache namespace.
             hit_tokens: Result of ``prefix_hit_tokens`` for this request.
+
+        Raises:
+            ValueError: Request already holds blocks.
         """
         if request_id in self._held:
             raise ValueError(f"request {request_id} already holds blocks")
@@ -157,6 +198,11 @@ class KvCacheManager:
             self._cached[cache_key] = kept
 
     def _evict(self, num_blocks: int) -> None:
+        """Drop cached blocks until the requested number are free.
+
+        Args:
+            num_blocks: Number blocks as a number.
+        """
         while num_blocks > 0:
             key, cached = next(iter(self._cached.items()))
             evicted = min(cached, num_blocks)

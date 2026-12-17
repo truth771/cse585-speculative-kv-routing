@@ -174,6 +174,7 @@ def test_subcommand_hierarchy_predictor_three_level_backoff() -> None:
     for _ in range(6):
         predictor.update(view_turn, append_tokens=1500, wait_s=0.2)
         predictor.update(edit_turn, append_tokens=30, wait_s=0.2)
+
     assert predictor.predict(view_turn, 500.0).p_long > predictor.predict(edit_turn, 500.0).p_long
 
 
@@ -212,6 +213,7 @@ def test_argument_cap_predictor_separates_capped_vs_unbounded_calls() -> None:
         _bash_turn("sed -n '1,20p' app.log"),
         _tool_turn("str_replace_editor", {"command": "view", "view_range": [1, 15]}),
     ]
+
     unbounded_calls = [
         _bash_turn("cat app.log"),
         _bash_turn("grep pattern app.log"),
@@ -289,11 +291,13 @@ def test_assistant_text_linear_predictor_converges_and_handles_none() -> None:
         category="bash",
         assistant_text="Quickly verify exit status with a tiny check.",
     )
+
     long_turn = _bash_turn(
         "run",
         category="bash",
         assistant_text="Inspect the full verbose stack trace and dump all failing test logs.",
     )
+
     none_turn = _bash_turn("run", category="bash", assistant_text=None)
 
     assert predictor.predict(none_turn, 500.0) == Estimate(0.0, (), "default", 0)

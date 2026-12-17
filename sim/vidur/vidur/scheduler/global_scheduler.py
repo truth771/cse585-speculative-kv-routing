@@ -23,8 +23,24 @@ class BaseGlobalScheduler(ABC):
 
     @abstractmethod
     def on_first_token(self, request: Request, time: float) -> list[BaseEvent]:
-        """React to a request's first output token."""
+        """React to a request's first output token.
+
+        Args:
+            request: Request used by this function.
+            time: Time as a number.
+
+        Returns:
+            Nothing.
+        """
 
     @abstractmethod
     def on_request_finished(self, request: Request, time: float) -> list[BaseEvent]:
-        """React to a request's last output token; called after ``on_first_token`` for one-token requests."""
+        """React to a request's last output token; called after ``on_first_token`` for one-token requests.
+
+        Args:
+            request: Request used by this function.
+            time: Time as a number.
+
+        Returns:
+            Nothing.
+        """

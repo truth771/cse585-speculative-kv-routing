@@ -50,14 +50,29 @@ def read_model_pin(path: Path = VERSIONS_LOCK) -> tuple[str, str]:
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
-    """Read a YAML configuration, using an empty mapping for an empty file."""
+    """Read a YAML configuration, using an empty mapping for an empty file.
+
+    Args:
+        path: Path to the file.
+
+    Returns:
+        Result of load yaml.
+    """
     with open(path) as f:
         data = yaml.safe_load(f)
     return data or {}
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy with nested mappings merged and other values replaced."""
+    """Return a copy with nested mappings merged and other values replaced.
+
+    Args:
+        base: Base.
+        override: Override.
+
+    Returns:
+        Result of deep merge.
+    """
     out = copy.deepcopy(base)
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
@@ -68,7 +83,13 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 
 def set_dotted(cfg: dict[str, Any], dotted: str, value: Any) -> None:
-    """Set a dotted configuration key, replacing non-mapping parents as needed."""
+    """Set a dotted configuration key, replacing non-mapping parents as needed.
+
+    Args:
+        cfg: Deployment configuration.
+        dotted: Dotted.
+        value: Value to validate.
+    """
     keys = dotted.split(".")
     node = cfg
     for key in keys[:-1]:
@@ -79,7 +100,16 @@ def set_dotted(cfg: dict[str, Any], dotted: str, value: Any) -> None:
 
 
 def get_dotted(cfg: dict[str, Any], dotted: str, default: Any = None) -> Any:
-    """Look up a dotted configuration key or return its fallback value."""
+    """Look up a dotted configuration key or return its fallback value.
+
+    Args:
+        cfg: Deployment configuration.
+        dotted: Dotted.
+        default: Default.
+
+    Returns:
+        Result of get dotted.
+    """
     node: Any = cfg
     for key in dotted.split("."):
         if not isinstance(node, dict) or key not in node:
@@ -89,7 +119,18 @@ def get_dotted(cfg: dict[str, Any], dotted: str, default: Any = None) -> Any:
 
 
 def apply_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[str, Any]:
-    """Apply ``key.path=value`` overrides; values are parsed as YAML scalars."""
+    """Apply ``key.path=value`` overrides; values are parsed as YAML scalars.
+
+    Args:
+        cfg: Deployment configuration.
+        overrides: Config overrides.
+
+    Returns:
+        Result of apply overrides.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     out = copy.deepcopy(cfg)
     for item in overrides or []:
         if "=" not in item:
@@ -100,12 +141,22 @@ def apply_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[st
 
 
 def env_names() -> list[str]:
-    """Return the environment overlays shipped in ``deploy/env``."""
+    """Return the environment overlays shipped in ``deploy/env``.
+
+    Returns:
+        Result of env names.
+    """
     return sorted(path.stem for path in ENV_DIR.glob("*.yaml"))
 
 
 def load_env_overlay(name: str) -> dict[str, Any]:
     """Read one environment overlay by name.
+
+    Args:
+        name: Object name.
+
+    Returns:
+        Result of load env overlay.
 
     Raises:
         ValueError: If no overlay of that name exists.
@@ -128,10 +179,6 @@ def load_config(
 
     Returns:
         The resolved configuration, with ``env`` set when an overlay was applied.
-
-    Raises:
-        ValueError: If the overlay is unknown, an override is malformed, or the
-            model identity or instance settings are invalid.
     """
     cfg = load_yaml(path or DEFAULT_CONFIG)
     if env is not None:
@@ -141,7 +188,17 @@ def load_config(
 
 
 def resolve(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Apply the model lock and validate the model identity in resolved configs."""
+    """Apply the model lock and validate the model identity in resolved configs.
+
+    Args:
+        cfg: Deployment configuration.
+
+    Returns:
+        Result of resolve.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     out = copy.deepcopy(cfg)
     model = out.get("model")
     if not isinstance(model, dict):
@@ -174,7 +231,7 @@ def instance_serve_args(cfg: dict[str, Any], inst: dict[str, Any]) -> dict[str, 
 
     Raises:
         ValueError: If either mapping is malformed or the instance overrides a
-            shared setting such as the block size.
+                    shared setting such as the block size.
     """
     base = (cfg.get("vllm") or {}).get("serve_args") or {}
     local = inst.get("serve_args") or {}
@@ -188,7 +245,17 @@ def instance_serve_args(cfg: dict[str, Any], inst: dict[str, Any]) -> dict[str, 
 
 
 def deployment_instances(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Instances of the active deployment (cfg['deployment'])."""
+    """Instances of the active deployment (cfg['deployment']).
+
+    Args:
+        cfg: Deployment configuration.
+
+    Returns:
+        Result of deployment instances.
+
+    Raises:
+        KeyError: If the operation fails.
+    """
     name = cfg.get("deployment")
     deps = cfg.get("deployments", {})
     if name not in deps:
@@ -197,7 +264,17 @@ def deployment_instances(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def pd_worker_names(instances: dict[str, dict[str, Any]]) -> tuple[str, list[str]]:
-    """Validate P/D roles and return the prefill name and ordered decode names."""
+    """Validate P/D roles and return the prefill name and ordered decode names.
+
+    Args:
+        instances: Instances.
+
+    Returns:
+        Result of pd worker names.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     prefill = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_producer"]
     decode = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
     if len(prefill) != 1 or not decode or len(instances) != len(decode) + 1:
@@ -206,23 +283,53 @@ def pd_worker_names(instances: dict[str, dict[str, Any]]) -> tuple[str, list[str
 
 
 def instance_host(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
-    """Resolve a worker-specific host, falling back to the deployment host."""
+    """Resolve a worker-specific host, falling back to the deployment host.
+
+    Args:
+        cfg: Deployment configuration.
+        inst: Inst.
+
+    Returns:
+        Result of instance host.
+    """
     return inst.get("host") or cfg.get("network", {}).get("host", "127.0.0.1")
 
 
 def instance_url(cfg: dict[str, Any], inst: dict[str, Any]) -> str:
-    """Build the worker's HTTP base URL from its resolved host and port."""
+    """Build the worker's HTTP base URL from its resolved host and port.
+
+    Args:
+        cfg: Deployment configuration.
+        inst: Inst.
+
+    Returns:
+        Result of instance url.
+    """
     return f"http://{instance_host(cfg, inst)}:{inst['port']}"
 
 
 def proxy_url(cfg: dict[str, Any]) -> str:
-    """Return the proxy's HTTP base URL."""
+    """Return the proxy's HTTP base URL.
+
+    Args:
+        cfg: Deployment configuration.
+
+    Returns:
+        Result of proxy url.
+    """
     proxy = cfg["proxy"]
     return f"http://{proxy.get('host', '127.0.0.1')}:{proxy['port']}"
 
 
 def resolve_path(p: str | Path | None) -> Path | None:
-    """Relative paths in the config are relative to the repo root."""
+    """Relative paths in the config are relative to the repo root.
+
+    Args:
+        p: P.
+
+    Returns:
+        Result of resolve path.
+    """
     if p is None:
         return None
     path = Path(p).expanduser()
@@ -231,6 +338,12 @@ def resolve_path(p: str | Path | None) -> Path | None:
 
 def resolve_runs_dir(cfg: dict[str, Any]) -> Path:
     """Return the run output directory, defaulting to the repository's runs directory.
+
+    Args:
+        cfg: Deployment configuration.
+
+    Returns:
+        Result of resolve runs dir.
 
     Raises:
         ValueError: If the configuration explicitly sets the run directory to null.

@@ -58,11 +58,25 @@ class Task:
 
 
 def _validate_id(value: object, seen: set[str]) -> str:
+    """Validate id.
+
+    Args:
+        value: Value.
+        seen: Seen.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        ValueError: Raised when this operation fails.
+    """
     if not isinstance(value, str) or not _TASK_ID.fullmatch(value):
         raise ValueError(f"task IDs must be safe path components; got {value!r}")
     if value in seen:
         raise ValueError(f"task IDs must be unique; duplicate {value!r}")
+
     seen.add(value)
+
     return value
 
 
@@ -71,8 +85,8 @@ def freeze(benchmark: str, task_ids: Iterable[str], salt: str) -> list[Task]:
 
     Args:
         benchmark: One of the two capture benchmarks.
-        task_ids: Unique identifiers using letters, digits, dots, underscores or hyphens,
-            starting with a letter or digit.
+        task_ids: Unique identifiers using letters, digits, dots, underscores or hyphens, starting with a
+            letter or digit.
         salt: Selection salt from the capture pins.
 
     Returns:
@@ -86,19 +100,25 @@ def freeze(benchmark: str, task_ids: Iterable[str], salt: str) -> list[Task]:
     seen: set[str] = set()
     ids = [_validate_id(task_id, seen) for task_id in task_ids]
     ids.sort(key=lambda task_id: (hashlib.sha256(f"{salt}:{benchmark}:{task_id}".encode()).digest(), task_id))
-
     pilot_end = 12 if benchmark == SWE else 22
+
     tasks: list[Task] = []
+
     for i, task_id in enumerate(ids):
         stage: Stage | None
+
         if i < 2:
             stage = "smoke"
+
         elif i < pilot_end:
             stage = "pilot"
+
         elif i < _TASK_CAP:
             stage = "expansion"
+
         else:
             stage = None
+
         tasks.append(Task(task_id, stage))
 
     return tasks
@@ -130,40 +150,47 @@ def supplemental_tasks(
         raise ValueError(f"supplement source must be a completed capture: {source.name}")
     manifest_path = source / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
+
     if manifest["run_id"] != source.name or manifest["host_label"] != source.parent.name:
         raise ValueError("supplement source manifest does not match its run directory")
+
     if manifest["pins"] != inputs["pins"] or manifest["input_sha256"] != inputs["sha256"]:
         raise ValueError("supplement source and current capture use different pinned inputs")
 
     inherited = manifest.get("supplement")
+
     if inherited and inherited["benchmark"] != benchmark:
         raise ValueError("a supplemental source must use the same benchmark")
 
     task_path = source / "tasks" / f"{benchmark}.json"
+
     task_digest = sha256_file(task_path)
+
     if task_digest != manifest["task_list_sha256"][benchmark]:
         raise ValueError("supplement source task list does not match its manifest")
+
     seen: set[str] = set()
     ordered = [
         Task(_validate_id(row["task_id"], seen), None, row["image"]) for row in json.loads(task_path.read_text())
     ]
     if seen != set(task_ids):
         raise ValueError("supplement source task list does not match the current test split")
-
     ledger_path = source / "ledger.jsonl"
     excluded = set(inherited["excluded_task_ids"]) if inherited else set()
+
     excluded.update(
         row["task_id"] for row in read_jsonl(ledger_path) if row["event"] == "start" and row["benchmark"] == benchmark
     )
     if not excluded <= seen:
         raise ValueError("supplement source contains attempts outside its frozen task list")
     remaining = [task.task_id for task in ordered if task.task_id not in excluded]
+
     if not 0 < count <= len(remaining):
         raise ValueError(
             f"requested {count} supplemental tasks; {len(remaining)} unused tasks available for {benchmark}"
         )
-
     selected = set(remaining[:count])
+
     return [replace(task, stage=SUPPLEMENT) if task.task_id in selected else task for task in ordered], {
         "source_manifest_sha256": sha256_file(manifest_path),
         "source_task_list_sha256": task_digest,
@@ -175,14 +202,28 @@ def supplemental_tasks(
 def _prompt_rows(
     rows: Iterable[dict[str, Any]], benchmark: str, id_field: str, prompt_field: str
 ) -> list[tuple[str, str]]:
+    """Prompt rows.
+
+    Args:
+        rows: Rows.
+        benchmark: Benchmark.
+        id_field: Id field.
+        prompt_field: Prompt field.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        ValueError: Raised when this operation fails.
+    """
     entries = []
     seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError(f"{benchmark} task rows must be objects")
-
         value = row.get(id_field)
         # Integer BrowseComp-Plus IDs share a namespace with string IDs.
+
         if benchmark == BCP and type(value) is int:
             value = str(value)
         task_id = _validate_id(value, seen)
@@ -200,8 +241,8 @@ def load_prompts(paths: dict[str, str], benchmarks: tuple[str, ...] = BENCHMARKS
     """Load task text without ordering or selecting tasks.
 
     Args:
-        paths: Verified input paths, including the SWE-bench snapshot and the
-            decrypted BrowseComp-Plus query file.
+        paths: Verified input paths, including the SWE-bench snapshot and the decrypted BrowseComp-Plus
+            query file.
         benchmarks: Benchmarks to load in capture order.
 
     Returns:
@@ -220,11 +261,15 @@ def load_prompts(paths: dict[str, str], benchmarks: tuple[str, ...] = BENCHMARKS
             rows = load_dataset(
                 "parquet", data_files=shards, split="train", columns=["instance_id", "problem_statement"]
             )
+
             prompts[SWE] = dict(_prompt_rows(rows, SWE, "instance_id", "problem_statement"))
+
         elif benchmark == BCP:
             prompts[BCP] = dict(_prompt_rows(read_jsonl(paths["queries"]), BCP, "query_id", "query"))
+
         else:
             raise ValueError(f"unknown benchmark {benchmark!r}")
+
     return prompts
 
 

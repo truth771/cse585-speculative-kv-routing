@@ -44,11 +44,28 @@ def report_paths(out: Path) -> tuple[Path, ...]:
 def _wait_plot_end_s(reactive: pd.DataFrame, prediction_s: float) -> float:
     # Keep far-future predictions from stretching the figures beyond the workload.
     # TraceLab waits come from datetime differences and bound the display only.
+    """Compute the wait plot end s.
+
+    Args:
+        reactive: Reactive table.
+        prediction_s: Prediction s as a number.
+
+    Returns:
+        The wait plot end s.
+    """
     observed_horizon_s = max(30.0, reactive["wait_s"].max())
     return max(30.0, 2 * min(prediction_s, observed_horizon_s))
 
 
 def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int | None], prediction_s: float) -> None:
+    """Compute the cdf.
+
+    Args:
+        out: Filesystem path of the out.
+        reactive: Reactive whose loc is read.
+        reference_thresholds: Reference thresholds used by this function.
+        prediction_s: Prediction s passed to wait plot end s.
+    """
     fig = Figure(figsize=(11, 6), layout="constrained")
     FigureCanvasAgg(fig)
     appends_ax, waits_ax = fig.subplots(1, 2)
@@ -58,6 +75,7 @@ def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int 
         append_tokens, append_counts = np.unique(rows["append_tokens"], return_counts=True)
         waits_s, wait_counts = np.unique(rows["wait_s"], return_counts=True)
         appends_ax.ecdf(append_tokens, weights=append_counts, label=f"{provider} resumes")
+
         appends_ax.ecdf(append_tokens, weights=append_tokens * append_counts, ls=":", label=f"{provider} tokens")
         waits_ax.ecdf(waits_s, weights=wait_counts, label=provider)
 
@@ -69,6 +87,7 @@ def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int 
             long = reactive.loc[(reactive["b"] == b) & reactive["long"]]
             if not long.empty:
                 refresh_s = long["missing_s"].median()
+
                 waits_ax.axvline(prediction_s + refresh_s, ls=linestyle, label=f"Prediction + median refresh, b={b}")
 
     appends_ax.set(xscale="log", xlabel="Net append (tokens)", ylabel="Cumulative share", title="Appends")
@@ -78,6 +97,7 @@ def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int 
         waits_ax.text(0.02, 0.95, f"Launch delay off scale: {prediction_s:g} s", va="top", transform=waits_ax.transAxes)
     for ax in (appends_ax, waits_ax):
         ax.legend(fontsize=8)
+
     fig.suptitle("F-M1: TraceLab reference windows within the context limit")
     fig.savefig(out / _WORKLOAD, dpi=150)
 
@@ -85,6 +105,15 @@ def _cdf(out: Path, reactive: pd.DataFrame, reference_thresholds: dict[int, int 
 def _win_region(
     out: Path, reactive: pd.DataFrame, p: cost.Parameters, prediction_s: float, force_recompute: bool
 ) -> None:
+    """Compute the win region.
+
+    Args:
+        out: Filesystem path of the out.
+        reactive: Reactive whose loc is read.
+        p: P passed to llama h100 parameters.
+        prediction_s: Prediction s passed to wait plot end s.
+        force_recompute: Force recompute passed to prefix work.
+    """
     fig = Figure(figsize=(14, 8), layout="constrained")
     FigureCanvasAgg(fig)
     axes = fig.subplots(len(spec.LOADS), 3, squeeze=False)
@@ -100,14 +129,17 @@ def _win_region(
         )
         reference_source = "Long-resume median" if not long.empty else "Assumed fallback"
 
-        for j, (name, source, point, handle_tokens, recompute_tokens) in enumerate(
+        _group = enumerate(
             (
                 (f"Qwen3 reference, b={b}", reference_source, p, median_handle_tokens, median_recompute_tokens),
                 (f"Qwen3 handle-only, b={b}", "Assumed", p, 8192, 0),
                 (f"Llama-3.1-8B / 400G, b={b}\nRoofline extrapolation", "Assumed", llama, 8192, 0),
             )
-        ):
+        )
+
+        for j, (name, source, point, handle_tokens, recompute_tokens) in _group:
             ax = axes[i, j]
+
             prefix_tokens = max(spec.X_EVAL_TOKENS, handle_tokens + recompute_tokens)
             tail_tokens = prefix_tokens % point.block_tokens
             max_append_tokens = cost.max_append_tokens(point, prefix_tokens)
@@ -126,6 +158,7 @@ def _win_region(
 
             miss = cost.prefix_work(point, prefix_tokens, handle_tokens, recompute_tokens)
             # Remove the partial block from the missing suffix, uncovered tokens first.
+
             warmup = cost.prefix_work(
                 point,
                 prefix_tokens - tail_tokens,
@@ -142,6 +175,7 @@ def _win_region(
                 staged_ready_s = cost.offload_cost(
                     point, r, prefix_transfer_s=warmup.transfer_s, prefill_tail_tokens=tail_tokens
                 ).total_s
+
                 advantage_s.append(reactive_s - staged_ready_s)
 
             exposed_s = np.maximum(0, warmup.total_s - warmup_time_s)
@@ -157,6 +191,7 @@ def _win_region(
             ]
             image = ax.pcolormesh(wait_edges_s, append_edges_tokens, gain_s * 1000, cmap="Blues")
             fig.colorbar(image, ax=ax, label="Gain (ms)")
+
             _plot_workload_density(ax, load_rows, wait_edges_s, append_edges_tokens)
 
     mode = "recompute" if force_recompute else "pull when eligible"
@@ -171,24 +206,38 @@ def _win_region(
 def _plot_workload_density(
     ax: Axes, load_rows: pd.DataFrame, wait_edges_s: np.ndarray, append_edges_tokens: np.ndarray
 ) -> None:
+    """Plot the workload density.
+
+    Args:
+        ax: Ax whose pcolormesh is read.
+        load_rows: Load rows table.
+        wait_edges_s: Numeric wait edges s.
+        append_edges_tokens: Numeric append edges tokens.
+    """
     hist, _, _ = np.histogram2d(
         load_rows["wait_s"], load_rows["append_tokens"], bins=(wait_edges_s, append_edges_tokens)
     )
+
     if hist.max() > 0:
-        ax.pcolormesh(
-            wait_edges_s,
-            append_edges_tokens,
-            np.ma.masked_equal(hist.T, 0),
-            alpha=0.25,
-            cmap="Oranges",
-            norm=LogNorm(vmin=1, vmax=max(2, hist.max())),
-        )
+        _args = (wait_edges_s, append_edges_tokens, np.ma.masked_equal(hist.T, 0))
+
+        _fields = {"alpha": 0.25, "cmap": "Oranges", "norm": LogNorm(vmin=1, vmax=max(2, hist.max()))}
+
+        ax.pcolormesh(*_args, **_fields)
 
     covered_share = hist.sum() / len(load_rows)
     ax.text(0.02, 0.02, f"{covered_share:.0%} of resumes shown", transform=ax.transAxes, fontsize=8)
 
 
 def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losses: tuple[str, ...]) -> None:
+    """Compute the gap plot.
+
+    Args:
+        out: Filesystem path of the out.
+        summary: Summary whose loc is read.
+        policies: Policies passed to reindex.
+        losses: Losses walked one loss at a time.
+    """
     fig = Figure(figsize=(11, 5), layout="constrained")
     FigureCanvasAgg(fig)
     for b, ax in zip(spec.LOADS, fig.subplots(1, len(spec.LOADS), squeeze=False)[0], strict=True):
@@ -196,6 +245,7 @@ def _gap_plot(out: Path, summary: pd.DataFrame, policies: tuple[str, ...], losse
         bottom = np.zeros(len(frame))
         for loss in losses:
             ax.bar(frame.index, frame[loss], bottom=bottom, label=loss.removesuffix("_s"))
+
             bottom += frame[loss].to_numpy()
         ax.tick_params(axis="x", labelrotation=35)
         ax.set(title=f"b = {b}", ylabel="Total gap (s)")
@@ -213,6 +263,17 @@ def _plot_requirement_contours(
     A positive mean benefit defines the normalization. Otherwise, show total
     gain in seconds. A break-even point is an upper precision bound when
     staging hurts target positives but helps target negatives.
+
+    Args:
+        fig: Fig whose colorbar is read.
+        ax: Ax whose text is read.
+        base_rate: Base rate as a number.
+        positive_count: Positive count as a number.
+        benefit_s: Benefit s as a number.
+        waste_s: Waste s as a number.
+
+    Returns:
+        The break even, or nothing when it is absent.
     """
     if not (isfinite(benefit_s) and isfinite(waste_s)):
         ax.text(0.5, 0.5, "Both target classes are required", ha="center", transform=ax.transAxes)
@@ -233,6 +294,7 @@ def _plot_requirement_contours(
         image = ax.contourf(precision, recall, feasible_gain, levels, cmap="Blues")
         label = "Projected net gain / positive-class staging gain"
         break_even = waste_s / (benefit_s + waste_s) if waste_s > 0 else 0.0
+
         ax.axvline(break_even, label=f"Break-even {break_even:.2f}", ls="--", color="black")
     else:
         gain_s = positive_count * recall[:, None] * (benefit_s - false_per_true * waste_s)[None, :]
@@ -240,6 +302,7 @@ def _plot_requirement_contours(
         bound_s = float(np.ma.abs(feasible_gain_s).max()) or 1.0
         levels = np.linspace(-bound_s, bound_s, 11)
         image = ax.contourf(precision, recall, feasible_gain_s, levels, cmap="RdBu")
+
         label = "Projected net gain (s)"
         if benefit_s < 0 and waste_s < 0:
             # False positives help and true positives hurt: precision is capped for a gain.
@@ -254,7 +317,13 @@ def _plot_requirement_contours(
 
 
 def _requirement(out: Path, reactive: pd.DataFrame, predictive: pd.DataFrame) -> None:
-    """Plot fixed-state gains and overlay the stages executed by replay."""
+    """Plot fixed-state gains and overlay the stages executed by replay.
+
+    Args:
+        out: Filesystem path of the out.
+        reactive: Reactive whose loc is read.
+        predictive: Predictive whose loc is read.
+    """
     fig = Figure(figsize=(11, 5), layout="constrained")
     FigureCanvasAgg(fig)
     rows = []
@@ -330,8 +399,6 @@ def write_reports(
         prediction_s: Nonnegative delay before warm-up can start, in seconds.
         force_recompute: Price report warm-ups without pulling from D.
 
-    Raises:
-        OSError: If a report cannot be written.
     """
     frame.to_csv(out / _RESUMES, index=False)
     groups = frame.groupby(["provider", "b", "policy"], sort=False)

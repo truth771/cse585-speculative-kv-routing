@@ -18,6 +18,7 @@ from proxy.predictors.pretrain import load_pretrain_turns
 from proxy.predictors.pretrain import main as pretrain_main
 
 ALL_PREDICTOR_NAMES = tuple(sorted(PREDICTORS.keys()))
+
 ARG_AWARE_NAMES = (
     "arg_subcommand_hierarchy",
     "arg_hashed_linear",
@@ -66,6 +67,7 @@ def _make_arg_dataset(n_pairs: int = 60, *, wait_s: float = 2.0) -> list[Labeled
         sid = f"s{idx % 12}"
         short_cmd = "git status" if idx % 2 == 0 else "ls -a"
         long_cmd = "cat logs/full_trace.log" if idx % 2 == 0 else "pytest -vv tests/integration/"
+
         turns.append(
             LabeledTurn(
                 features=_bash_turn(
@@ -78,6 +80,7 @@ def _make_arg_dataset(n_pairs: int = 60, *, wait_s: float = 2.0) -> list[Labeled
                 wait_s=wait_s,
             )
         )
+
         turns.append(
             LabeledTurn(
                 features=_bash_turn(
@@ -90,6 +93,7 @@ def _make_arg_dataset(n_pairs: int = 60, *, wait_s: float = 2.0) -> list[Labeled
                 wait_s=wait_s + 1.0,
             )
         )
+
     return turns
 
 
@@ -100,12 +104,15 @@ def _write_history_jsonl(
     include_extended: bool = True,
 ) -> None:
     session_ids = list(dict.fromkeys(t.features.session_id for t in turns))
+
     header: dict[str, Any] = {
         "benchmark": turns[0].features.benchmark if turns else "swebench-verified",
         "source_sha256": "a" * 64,
         "train_session_ids": session_ids,
     }
+
     rows: list[dict[str, Any]] = [header]
+
     for labeled in turns:
         row: dict[str, Any] = {
             "session_id": labeled.features.session_id,
@@ -114,12 +121,18 @@ def _write_history_jsonl(
             "append_tokens": labeled.append_tokens,
             "categories": list(labeled.features.categories),
         }
+
         if include_extended:
             row["tool_calls"] = [dict(call) for call in labeled.features.tool_calls]
+
             row["prefix_len"] = labeled.features.prefix_tokens
+
             row["assistant_tokens"] = labeled.features.assistant_tokens
+
             row["assistant_text"] = labeled.features.assistant_text
+
         rows.append(row)
+
     write_jsonl(path, rows)
 
 
@@ -136,6 +149,7 @@ def test_registry_and_factory_validation() -> None:
         "hybrid_gbdt_with_text_oof",
         "hybrid_online_hedge_ensemble",
     }
+
     assert set(PREDICTORS.keys()) == expected
 
     with pytest.raises(ValueError, match="unknown predictor"):
@@ -225,6 +239,7 @@ def test_baseline_empirical_parity_with_core_predictor(tmp_path: Path) -> None:
         ([None], 4000, 4.0),
         (["cat"], 2000, 2.5),
     ]
+
     for cats, tokens, wait_s in events:
         core.update(cats, tokens, wait_s)
         wrapped.update(cats, tokens, wait_s)
@@ -323,6 +338,7 @@ def test_checkpoint_roundtrip_latency_scale_and_freeze_semantics(name: str, tmp_
             orig = model.predict_turn(probe, thr)
             restored = frozen.predict_turn(probe, thr)
             assert restored.p_long == pytest.approx(orig.p_long, abs=1e-9)
+
             assert restored.waits_s == pytest.approx(orig.waits_s, abs=1e-9)
 
     scaled = make_predictor(name, min_history=0, online_adapt=False)
@@ -347,6 +363,7 @@ def test_checkpoint_roundtrip_latency_scale_and_freeze_semantics(name: str, tmp_
     p_before = adaptive.predict_turn(probes[0], 512.0).p_long
     for idx in range(40):
         adaptive.update_turn(_bash_turn("git status", session_id=f"shift_{idx % 4}", turn_idx=idx // 4), 4096, 1.5)
+
     p_after = adaptive.predict_turn(probes[0], 512.0).p_long
     assert p_after > p_before
 
@@ -398,6 +415,7 @@ def test_preload_history_jsonl_and_atomic_error(name: str, tmp_path: Path) -> No
     assert est.source in ("category", "global")
 
     bad_path = tmp_path / "bad_history.jsonl"
+
     write_jsonl(
         bad_path,
         [
@@ -406,6 +424,7 @@ def test_preload_history_jsonl_and_atomic_error(name: str, tmp_path: Path) -> No
             {"session_id": "s0", "turn_idx": 1, "wait_s": -2.0, "append_tokens": 100, "categories": ["bash"]},
         ],
     )
+
     fresh = make_predictor(name, min_history=0)
     with pytest.raises(ValueError, match="wait_s"):
         fresh.preload(bad_path)
@@ -418,47 +437,54 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
     _write_history_jsonl(hist_path, turns, include_extended=True)
 
     norm_path = tmp_path / "normalized.jsonl"
-    write_jsonl(
-        norm_path,
+
+    _items = [
+        {
+            "features": {
+                "session_id": "norm_s0",
+                "turn_idx": 0,
+                "benchmark": "openhands",
+                "categories": ["bash"],
+                "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "ls"}}],
+                "prefix_tokens": 200,
+                "assistant_tokens": 40,
+                "assistant_text": "list files",
+            },
+            "append_tokens": 48,
+            "wait_s": 1.0,
+        }
+    ]
+
+    _items.extend(
         [
             {
-                "session_id": "norm_s0",
-                "benchmark": "openhands",
-                "initial_tokens": 128,
-                "final_tokens": 2500,
-                "turns": [
-                    {
-                        "features": {
-                            "session_id": "norm_s0",
-                            "turn_idx": 0,
-                            "benchmark": "openhands",
-                            "categories": ["bash"],
-                            "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "ls"}}],
-                            "prefix_tokens": 200,
-                            "assistant_tokens": 40,
-                            "assistant_text": "list files",
-                        },
-                        "append_tokens": 48,
-                        "wait_s": 1.0,
-                    },
-                    {
-                        "features": {
-                            "session_id": "norm_s0",
-                            "turn_idx": 1,
-                            "benchmark": "openhands",
-                            "categories": ["bash"],
-                            "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "cat big.log"}}],
-                            "prefix_tokens": 288,
-                            "assistant_tokens": 35,
-                            "assistant_text": "read log",
-                        },
-                        "append_tokens": 2200,
-                        "wait_s": 3.0,
-                    },
-                ],
+                "features": {
+                    "session_id": "norm_s0",
+                    "turn_idx": 1,
+                    "benchmark": "openhands",
+                    "categories": ["bash"],
+                    "tool_calls": [{"kind": "tool", "name": "bash", "args": {"command": "cat big.log"}}],
+                    "prefix_tokens": 288,
+                    "assistant_tokens": 35,
+                    "assistant_text": "read log",
+                },
+                "append_tokens": 2200,
+                "wait_s": 3.0,
             }
-        ],
+        ]
     )
+
+    _fields = {
+        "session_id": "norm_s0",
+        "benchmark": "openhands",
+        "initial_tokens": 128,
+        "final_tokens": 2500,
+        "turns": _items,
+    }
+
+    _items_2 = [_fields]
+
+    write_jsonl(norm_path, _items_2)
 
     loaded = load_pretrain_turns([hist_path, norm_path], latency_scale=0.5)
     assert len(loaded) == 32
@@ -468,6 +494,7 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
     assert len(subsampled) == 10
 
     single_ckpt = tmp_path / "single" / "arg_hashed_linear.npz"
+
     rc = pretrain_main(
         [
             "--predictor",
@@ -479,6 +506,7 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
             str(single_ckpt),
         ]
     )
+
     assert rc == 0
     assert single_ckpt.is_file()
     restored = make_predictor("arg_hashed_linear", min_history=0)
@@ -493,5 +521,6 @@ def test_pretrain_cli_single_all_and_formats(tmp_path: Path) -> None:
         assert ckpt.is_file()
         pred = make_predictor(name, min_history=0)
         pred.load_checkpoint(ckpt)
+
         est = pred.predict_turn(_bash_turn("git status"), 512.0)
         assert 0.0 <= est.p_long <= 1.0

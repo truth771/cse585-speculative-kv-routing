@@ -105,6 +105,7 @@ def test_free_link_makes_reactive_equal_bound(p: cost.Parameters) -> None:
         r = cost.Resume(append_tokens, 16384, 16, 16384)
         missing = cost.prefix_work(p, r.prefix_tokens, 8192, 0)
         reactive = cost.offload_cost(p, r, missing.total_s, prefix_transfer_s=missing.transfer_s)
+
         assert min(cost.inline_cost(p, r).total_s, reactive.total_s) == min(
             cost.inline_cost(p, r).total_s, cost.offload_cost(p, r).total_s
         )
@@ -125,15 +126,19 @@ def test_chunked_cost_is_nondecreasing_in_append_at_fixed_prefix(p: cost.Paramet
 
 
 def test_prefix_cost_is_nondecreasing_within_each_refresh_branch(p: cost.Parameters) -> None:
-    for parts in (
+
+    _group = (
         [(h, 0) for h in (0, 1, 31, 63)],
         [(h, 8) for h in (64, 128, 4096)],
         [(128, m) for m in (0, 1, 2048, 2049, 8192)],
-    ):
+    )
+
+    for parts in _group:
         times_s = [
             cost.prefix_work(p, 16384, handle_tokens, recompute_tokens).total_s
             for handle_tokens, recompute_tokens in parts
         ]
+
         assert times_s == sorted(times_s)
 
 
@@ -209,6 +214,7 @@ def test_offload_prefills_tail_and_append_across_chunk_boundary(p: cost.Paramete
     second = cost.Resume(tail_tokens, first.prefix_tokens + first.append_tokens, 0, 0)
     prefill_s = cost.iteration_s(p, first, on_prefill=True) + cost.iteration_s(p, second, on_prefill=True)
     without_tail = cost.offload_cost(p, r, exposed_s, prefix_transfer_s=pull_s)
+
     offloaded = cost.offload_cost(p, r, exposed_s, prefix_transfer_s=pull_s, prefill_tail_tokens=tail_tokens)
 
     assert without_tail.resume_s == pytest.approx(common_s + cost.prefill_s(p, append_tokens, r.prefix_tokens))
@@ -262,6 +268,7 @@ def test_accumulated_chunks_match_scalar_costs(p: cost.Parameters, transfer_slow
     assert len(curve_s) == append_limit_tokens
     for append_tokens in (1, 2032, 2033, 2048, 2049, 16384, append_limit_tokens):
         r = cost.Resume(append_tokens, prefix_tokens, victims, prefix_tokens)
+
         assert curve_s[append_tokens - 1] == pytest.approx(
             cost.inline_cost(p, r).total_s - cost.offload_cost(p, r).total_s
         )
@@ -278,6 +285,7 @@ def test_only_ttft_bearing_costs_reserve_the_first_output_slot(p: cost.Parameter
     no_append_at_limit = replace(last_legal_resume, append_tokens=0, prefix_tokens=p.context_limit_tokens)
     for price in (cost.inline_cost, cost.offload_cost):
         assert price(p, last_legal_resume).resume_s > 0
+
         assert price(p, replace(last_legal_resume, append_tokens=0, prefix_tokens=prefix_tokens + 1)).resume_s > 0
         for r in (prefill_to_limit, no_append_at_limit):
             with pytest.raises(ValueError, match="room for the first output token"):

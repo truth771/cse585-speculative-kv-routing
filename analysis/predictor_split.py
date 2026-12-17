@@ -47,6 +47,13 @@ class Split(Partition):
 def is_training_session(session_id: str, train_percent: int = DEFAULT_TRAIN_PERCENT) -> bool:
     """Return whether the trace ID hashes into the training split.
 
+    Args:
+        session_id: Session identifier whose encode is read.
+        train_percent: Train percent as a number.
+
+    Returns:
+        Whether the value is less than train percent.
+
     Raises:
         ValueError: If ``train_percent`` is not an integer from 1 to 99.
     """
@@ -104,6 +111,14 @@ def partition_sessions(
 
 
 def _history_row(turn: _predictor_traces.ReplayTurn) -> predictor.HistoryRow:
+    """Compute the history row.
+
+    Args:
+        turn: Turn whose session identifier is read.
+
+    Returns:
+        Session id, turn idx, wait s, append tokens, and categories.
+    """
     return {
         "session_id": turn.session_id,
         "turn_idx": turn.turn_idx,
@@ -137,8 +152,6 @@ def write_split(
     Returns:
         The manifest with the partition, planner provenance, and output digests.
 
-    Raises:
-        ValueError: If inputs are invalid or an output path conflicts.
     """
     history_file = output_dir / "history.jsonl"
     split_file = output_dir / "split.json"
@@ -176,12 +189,20 @@ def write_split(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the split command."""
+    """Run the split command.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        Zero.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", type=Path)
     parser.add_argument("--benchmark", choices=category.BENCHMARKS, required=True)
     parser.add_argument("--output-dir", type=Path, help="Defaults to analysis/predictor/<benchmark>.")
     parser.add_argument("--eval-jsonl", type=Path, help="Write held-out sessions in source order for the replayer.")
+
     parser.add_argument(
         "--train-percent", type=int, default=DEFAULT_TRAIN_PERCENT, help="Share of sessions in the training split."
     )
@@ -192,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = _predictor_traces.replay_settings(args)
+
         write_split(
             args.traces,
             args.benchmark,
@@ -200,8 +222,10 @@ def main(argv: list[str] | None = None) -> int:
             eval_jsonl=args.eval_jsonl,
             train_percent=args.train_percent,
         )
+
     except (OSError, ValueError) as error:
         parser.error(str(error))
+
     return 0
 
 

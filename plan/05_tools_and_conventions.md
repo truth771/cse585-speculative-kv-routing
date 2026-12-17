@@ -11,10 +11,14 @@ This document covers project conventions, the `uv` Python runtime, and access ru
 - `ruff format` formats and `ruff check` lints. `ruff` is in the `dev` dependency group. The configuration lives in `pyproject.toml` under `[tool.ruff]`:
   - `line-length = 120`;
   - `target-version = "py312"`;
-  - lint rules `E`, `F`, `I`, `UP`, `B` and `D`;
+  - lint rules `E`, `F`, `W`, `D`, `I`, `B`, `UP`, `C90` and `PLR0915`;
+  - `D105` and `D107` are ignored, because constructor arguments are documented on the class;
   - `[tool.ruff.lint.pydocstyle] convention = "google"`.
-- Tests are exempt from the `D` rules.
-- Run `uv run --locked --group capture ty check` from the repository root to type-check the project, including the optional capture modules. [ty](https://docs.astral.sh/ty/) is in the `dev` dependency group.
+- Tests ignore `D103` only. A test name states the behavior, so the function docstring is optional. Module and class docstrings still apply.
+- `pydoclint` checks Google docstrings on maintained code outside `tests/`. Argument types stay in the signature, and class attributes are documented under `Attributes:`.
+- `interrogate` requires a docstring on every definition outside `tests/`, including private and nested functions. `__init__`, other magic methods, overloaded functions and setters are exempt. The fail-under is 100.
+- Run `uv run --locked python -m scripts.check_density PATH ...` to flag code blocks that run for more than 8 lines or 400 non-whitespace characters without a blank line. Import-only blocks are exempt, and a single statement is limited only by the character count.
+- Run `uv run --locked --group capture ty check` from the repository root to type-check the project, including the optional capture modules. [ty](https://docs.astral.sh/ty/) uses the project `.venv` and is in the `dev` dependency group.
 - Every module starts with `from __future__ import annotations`.
 - Every public function, method and dataclass field has a type hint. Use built-in generics and unions: `list[int]`, `dict[str, Any]`, `X | None`.
 - Names carry their unit as a suffix: `_s`, `_ms`, `_tokens`, `_bytes`. Examples are `wait_s` and `prefix_tokens`.
@@ -28,7 +32,7 @@ Pass repository-relative paths to narrow the review. Repeat `--only` to select m
 | Check | What it reports |
 |---|---|
 | `--only format` | Ruff lint and formatting diagnostics for Python, including the sandbox's extensionless Python tools. Trailing whitespace and missing final newlines in other maintained text files. |
-| `--only layout` | Dense blocks in Python, configuration and shell files. Also checks for top-level Python test functions outside `tests/`. |
+| `--only layout` | Dense blocks in Python, configuration and shell files, including the character and line limits from `scripts.check_density`. Also checks for top-level Python test functions outside `tests/`. |
 | `--only writing` | Comment conventions, Google docstring section order, decorative Markdown list markers, and long paragraphs and sentences. |
 | `--only code` | Missing annotations on public Python functions and methods, and literal paths inside specific home directories. |
 

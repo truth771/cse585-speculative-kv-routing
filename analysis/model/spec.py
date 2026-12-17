@@ -53,8 +53,6 @@ def staging_waste_coefficients(victims: int, waste: WasteAssumptions = SPEC_WAST
     Returns:
         Transfer and recompute weights, in objective seconds per second of work.
 
-    Raises:
-        ValueError: If the victim count is not a nonnegative integer.
     """
     return waste_coefficients(
         victims, waste.transfer_slowdown, waste.link_utilization, waste.utilization, waste.service_cv
@@ -62,6 +60,18 @@ def staging_waste_coefficients(victims: int, waste: WasteAssumptions = SPEC_WAST
 
 
 def _positive_dimension(config: dict[str, object], name: str) -> int:
+    """Compute the positive dimension.
+
+    Args:
+        config: Configuration used by this function.
+        name: Name text.
+
+    Returns:
+        The positive dimension.
+
+    Raises:
+        ValueError: Must be a positive integer in the Qwen snapshot.
+    """
     value = config.get(name)
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f"{name} must be a positive integer in the Qwen snapshot")
@@ -69,6 +79,17 @@ def _positive_dimension(config: dict[str, object], name: str) -> int:
 
 
 def _model_shape(config: dict[str, object]) -> tuple[Model, int]:
+    """Compute the model shape.
+
+    Args:
+        config: Configuration passed to positive dimension.
+
+    Returns:
+        The Model and the context limit tokens.
+
+    Raises:
+        ValueError: The Qwen snapshot must declare tied BF16 weights and bias-free attention.
+    """
     if (
         config.get("tie_word_embeddings") is not True
         or config.get("attention_bias") is not False
@@ -104,7 +125,6 @@ def load_spec() -> tuple[Parameters, str]:
         their model snapshot revision.
 
     Raises:
-        OSError: If the checked-in snapshot cannot be read.
         ValueError: If the snapshot is malformed or violates the model assumptions.
     """
     config = json.loads(MODEL_SNAPSHOT.read_text(encoding="utf-8"))
@@ -119,6 +139,7 @@ def load_spec() -> tuple[Parameters, str]:
     # Use dense BF16 throughput, HBM bandwidth and per-direction NVLink 3 bandwidth between
     # the two GPUs of one A100 SXM4 80GB HGX board. KV capacity is the reported size at
     # gpu-memory-utilization 0.90.
+
     parameters = Parameters(
         model=model,
         peak_flops_per_s=312e12,
@@ -143,9 +164,6 @@ def spec_parameters() -> Parameters:
     Returns:
         Validated serving parameters with rates in SI units and context in tokens.
 
-    Raises:
-        OSError: If the checked-in snapshot cannot be read.
-        ValueError: If the snapshot is malformed or violates the model assumptions.
     """
     parameters, _ = load_spec()
     return parameters

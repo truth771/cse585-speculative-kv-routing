@@ -20,12 +20,22 @@ def now() -> float:
 
     The proxy and replayer run on one node, so their timestamps are directly
     comparable.
+
+    Returns:
+        Result of now.
     """
     return time.time()
 
 
 def stable_hash(*parts: Any) -> int:
-    """64-bit hash that is stable across processes (unlike ``hash``)."""
+    """64-bit hash that is stable across processes (unlike ``hash``).
+
+    Args:
+        *parts: Positional arguments.
+
+    Returns:
+        Result of stable hash.
+    """
     h = hashlib.blake2b(digest_size=8)
     for part in parts:
         h.update(repr(part).encode())
@@ -34,7 +44,14 @@ def stable_hash(*parts: Any) -> int:
 
 
 def sha256_file(path: str | Path) -> str:
-    """Return the hexadecimal SHA-256 digest of a file read in chunks."""
+    """Return the hexadecimal SHA-256 digest of a file read in chunks.
+
+    Args:
+        path: Path to the file.
+
+    Returns:
+        Result of sha256 file.
+    """
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -43,7 +60,11 @@ def sha256_file(path: str | Path) -> str:
 
 
 def git_commit() -> str | None:
-    """Return the commit with a dirty-tree suffix, or None if Git is unavailable."""
+    """Return the commit with a dirty-tree suffix, or None if Git is unavailable.
+
+    Returns:
+        Result of git commit.
+    """
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
@@ -51,18 +72,31 @@ def git_commit() -> str | None:
         dirty = subprocess.run(
             ["git", "status", "--porcelain"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
         ).stdout.strip()
+
         return out + ("-dirty" if dirty else "")
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
 
 
 def read_jsonl(path: str | Path) -> Generator[dict[str, Any], None, None]:
-    """Yield JSONL rows, closing the file when the generator is closed."""
+    """Yield JSONL rows, closing the file when the generator is closed.
+
+    Args:
+        path: Path to the file.
+
+    Yields:
+        Value yielded by read jsonl.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     with open(path) as f:
         for line_no, line in enumerate(f, 1):
             line = line.strip()
+
             if not line:
                 continue
+
             try:
                 yield json.loads(line)
             except json.JSONDecodeError as e:
@@ -70,7 +104,15 @@ def read_jsonl(path: str | Path) -> Generator[dict[str, Any], None, None]:
 
 
 def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
-    """Replace the JSONL file and return the number of rows written."""
+    """Replace the JSONL file and return the number of rows written.
+
+    Args:
+        path: Path to the file.
+        rows: Table rows.
+
+    Returns:
+        Result of write jsonl.
+    """
     n = 0
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
@@ -81,10 +123,15 @@ def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
 
 
 class JsonlWriter:
-    """Append-only JSONL log, safe to call from asyncio tasks and threads."""
+    """Append-only JSONL log, safe to call from asyncio tasks and threads.
+
+    Open a line-buffered append log, or disable writing when path is None.
+
+    Args:
+        path: Path to the file.
+    """
 
     def __init__(self, path: str | Path | None) -> None:
-        """Open a line-buffered append log, or disable writing when path is None."""
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._f = None
@@ -93,7 +140,11 @@ class JsonlWriter:
             self._f = open(self.path, "a", buffering=1)
 
     def write(self, row: dict[str, Any]) -> None:
-        """Append a serialized row under the writer's thread lock."""
+        """Append a serialized row under the writer's thread lock.
+
+        Args:
+            row: Table row.
+        """
         if self._f is None:
             return
         line = json.dumps(row, separators=(",", ":"), default=str)
@@ -108,7 +159,11 @@ class JsonlWriter:
                 self._f = None
 
     def __enter__(self) -> JsonlWriter:
-        """Return the open writer."""
+        """Return the open writer.
+
+        Returns:
+            Result of enter.
+        """
         return self
 
     def __exit__(
@@ -117,5 +172,11 @@ class JsonlWriter:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Close the log when the caller leaves the block, including on failure."""
+        """Close the log when the caller leaves the block, including on failure.
+
+        Args:
+            exc_type: Exc type.
+            exc: Error being recorded.
+            traceback: Traceback.
+        """
         self.close()

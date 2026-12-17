@@ -58,10 +58,16 @@ class StepOutcome:
 
 
 class ReplicaScheduler:
-    """Own one worker's queues, KV blocks and iteration timing."""
+    """Own one worker's queues, KV blocks and iteration timing.
+
+    Create an idle worker with an empty cache.
+
+    Args:
+        config: Configuration whose number blocks is read.
+        predictor: Predictor used by this function.
+    """
 
     def __init__(self, config: ReplicaConfig, predictor: BaseExecutionTimePredictor) -> None:
-        """Create an idle worker with an empty cache."""
         self.config = config
         self.kv = KvCacheManager(config.num_blocks, config.block_size)
         self._predictor = predictor
@@ -94,7 +100,15 @@ class ReplicaScheduler:
         return len(self._waiting) + len(self._importing)
 
     def submit(self, request: Request, time: float) -> None:
-        """Queue a new request on this worker; a request aborted before it arrived is dropped."""
+        """Queue a new request on this worker; a request aborted before it arrived is dropped.
+
+        Args:
+            request: Request whose state is read.
+            time: Time as a number.
+
+        Raises:
+            ValueError: Was already submitted.
+        """
         if request.state == RequestState.ABORTED and request.replica is None:
             return
         if request.replica is not None:
@@ -111,6 +125,13 @@ class ReplicaScheduler:
 
         A request in the running iteration is released when the iteration ends. A request
         not yet submitted, such as one still in flight to the worker, is dropped on arrival.
+
+        Args:
+            request: Request whose is done is read.
+            time: Time as a number.
+
+        Raises:
+            ValueError: Aborting a request during its KV import is not supported.
         """
         if request.is_done:
             return
@@ -120,6 +141,7 @@ class ReplicaScheduler:
             return
         if request.replica != self.name:
             return
+
         if request.state == RequestState.WAITING_FOR_REMOTE_KV:
             raise ValueError("aborting a request during its KV import is not supported")
 
@@ -160,7 +182,18 @@ class ReplicaScheduler:
         return plan
 
     def on_batch_end(self, batch: Batch, time: float) -> StepOutcome:
-        """Apply an iteration's results and release requests that finished or were aborted."""
+        """Apply an iteration's results and release requests that finished or were aborted.
+
+        Args:
+            batch: Batch used by this function.
+            time: Time passed to on computed.
+
+        Returns:
+            The outcome.
+
+        Raises:
+            ValueError: Batch is not the running iteration.
+        """
         if batch is not self._current:
             raise ValueError("batch is not the running iteration")
         self._current = None
@@ -183,7 +216,14 @@ class ReplicaScheduler:
         return outcome
 
     def on_kv_received(self, request: Request) -> None:
-        """Make an importing request runnable once its KV has arrived."""
+        """Make an importing request runnable once its KV has arrived.
+
+        Args:
+            request: Request whose identifier is read.
+
+        Raises:
+            ValueError: The value is not waiting for KV on.
+        """
         if request.id not in self._importing:
             raise ValueError(f"{request!r} is not waiting for KV on {self.name}")
         self._importing.remove(request.id)
@@ -194,12 +234,28 @@ class ReplicaScheduler:
         self._enqueue(request)
 
     def release_export(self, request: Request) -> None:
-        """Return the blocks of a finished request once its KV has been read."""
+        """Return the blocks of a finished request once its KV has been read.
+
+        Args:
+            request: Request whose identifier is read.
+
+        Raises:
+            ValueError: The value is not exporting KV on.
+        """
         if self._exporting.pop(request.id, None) is None:
             raise ValueError(f"{request!r} is not exporting KV on {self.name}")
         self.kv.release(request.id, request.cache_key, request.num_computed_tokens)
 
     def _schedule_running(self, items: list[BatchItem], budget: int) -> bool:
+        """Schedule the running.
+
+        Args:
+            items: Items walked one item at a time.
+            budget: Budget as a number.
+
+        Returns:
+            The preempted.
+        """
         preempted = False
         index = 0
         while index < len(self._running) and budget > 0:
@@ -214,6 +270,7 @@ class ReplicaScheduler:
                 preempted = True
                 if victim is request:
                     scheduled = False
+
                     break
 
                 # A victim scheduled earlier in this pass gives back its tokens.
@@ -232,6 +289,13 @@ class ReplicaScheduler:
         return preempted
 
     def _admit_waiting(self, items: list[BatchItem], budget: int, imports: list[tuple[Request, int]]) -> None:
+        """Compute the admit waiting.
+
+        Args:
+            items: Items whose append is read.
+            budget: Budget as a number.
+            imports: Imports whose append is read.
+        """
         while self._waiting and budget > 0 and len(self._running) < self.config.max_num_seqs:
             request = self._waiting[0]
             pending_import = request.kv_import is not None and not request.kv_received
@@ -271,11 +335,21 @@ class ReplicaScheduler:
             budget -= num_tokens
 
     def _preemption_victim(self) -> Request:
+        """Compute the preemption victim.
+
+        Returns:
+            The preemption victim.
+        """
         if self.config.scheduling_policy == SchedulingPolicy.PRIORITY:
             return max(self._running, key=lambda r: (r.priority, r.arrived_at, r.id))
         return self._running[-1]
 
     def _preempt(self, request: Request) -> None:
+        """Stop a running request and return it to the waiting queue.
+
+        Args:
+            request: Request whose identifier is read.
+        """
         self._running.remove(request)
         self.kv.release(request.id, request.cache_key, request.num_computed_tokens)
         request.num_computed_tokens = 0
@@ -285,6 +359,12 @@ class ReplicaScheduler:
         self._enqueue(request)
 
     def _finish(self, request: Request, time: float) -> None:
+        """Mark a request finished and release its cache unless an export is pending.
+
+        Args:
+            request: Request whose state is read.
+            time: Time as a number.
+        """
         self._running.remove(request)
         request.state = RequestState.FINISHED
         request.finished_at = time
@@ -294,15 +374,43 @@ class ReplicaScheduler:
             self.kv.release(request.id, request.cache_key, request.num_computed_tokens)
 
     def _release(self, request: Request) -> None:
+        """Release the KV blocks held by a request.
+
+        Args:
+            request: Request whose identifier is read.
+        """
         self.kv.release(request.id, request.cache_key, request.num_computed_tokens)
 
     def _in_current_batch(self, request: Request) -> bool:
+        """Return whether the request is already in the batch being built.
+
+        Args:
+            request: Request to look for in the current batch.
+
+        Returns:
+            Whether the current batch contains the request.
+        """
         return self._current is not None and any(item.request is request for item in self._current.items)
 
     def _enqueue(self, request: Request) -> None:
-        # vLLM keeps FCFS order by arrival, and preempted requests go back to the front.
-        # Under the priority policy the queue is ordered by priority, then arrival.
+        """Insert a request into the waiting queue in scheduler order.
+
+        FCFS keeps arrival order, and a preempted request returns to the front.
+        Priority order uses priority, then arrival.
+
+        Args:
+            request: Request to place in the waiting queue.
+        """
+
         def key(r: Request) -> tuple[int, float, int]:
+            """Compute the key.
+
+            Args:
+                r: R whose priority is read.
+
+            Returns:
+                The priority, the r arrived at, and the r id.
+            """
             priority = r.priority if self.config.scheduling_policy == SchedulingPolicy.PRIORITY else 0
             return priority, r.arrived_at, r.id
 

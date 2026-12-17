@@ -7,14 +7,26 @@ from proxy.policies.base import Policy, RoutePlan, ValidatedRequest, final_route
 
 
 class Reactive(Policy):
-    """Compare actual append lengths with the unstaged offload threshold."""
+    """Compare actual append lengths with the unstaged offload threshold.
+
+    Bind the thresholds used for unstaged resumes.
+
+    Args:
+        cost: Cost model.
+    """
 
     name = "reactive"
 
     def __init__(self, cost: CostModel) -> None:
-        """Bind the thresholds used for unstaged resumes."""
         self.cost = cost
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the lower-cost route under the actual append length."""
+        """Return the lower-cost route under the actual append length.
+
+        Args:
+            req: Req.
+
+        Returns:
+            Result of route.
+        """
         return final_route(self.cost, req, staging=False)

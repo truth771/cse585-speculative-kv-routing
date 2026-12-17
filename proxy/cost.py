@@ -21,7 +21,16 @@ from proxy.records import Reason
 
 
 def effective_stage_mode(requested: str, m_h: int, cutoff: int) -> Literal["pull", "recompute"]:
-    """Return pull only when enough nonzero missing coverage can be read."""
+    """Return pull only when enough nonzero missing coverage can be read.
+
+    Args:
+        requested: Requested.
+        m_h: M h.
+        cutoff: Cutoff.
+
+    Returns:
+        Result of effective stage mode.
+    """
     return "pull" if requested == "pull" and m_h > 0 and m_h >= cutoff else "recompute"
 
 
@@ -67,6 +76,20 @@ class _BatchRow:
 
 def _number(value: Any, key: str, *, allow_inf: bool = False) -> float:
     # PyYAML can read scientific notation without an exponent sign as a string.
+    """Number.
+
+    Args:
+        value: Value to validate.
+        key: Lookup key.
+        allow_inf: Allow inf.
+
+    Returns:
+        Result of number.
+
+    Raises:
+        TypeError: If the operation fails.
+        ValueError: If the operation fails.
+    """
     try:
         if isinstance(value, bool):
             raise TypeError
@@ -75,10 +98,23 @@ def _number(value: Any, key: str, *, allow_inf: bool = False) -> float:
         raise ValueError(f"{key} must be a nonnegative number") from exc
     if not n >= 0 or (not allow_inf and not math.isfinite(n)):
         raise ValueError(f"{key} must be nonnegative and {'not NaN' if allow_inf else 'finite'}")
+
     return n
 
 
 def _count(value: Any, key: str) -> int:
+    """Count.
+
+    Args:
+        value: Value to validate.
+        key: Lookup key.
+
+    Returns:
+        Result of count.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     n = _number(value, key)
     count = int(n)
     if count != n:
@@ -87,11 +123,29 @@ def _count(value: Any, key: str) -> int:
 
 
 def _ordered(values: tuple[int, ...] | tuple[float, ...], key: str) -> None:
+    """Ordered.
+
+    Args:
+        values: Values.
+        key: Lookup key.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if not values or any(lo >= hi for lo, hi in zip(values, values[1:], strict=False)):
         raise ValueError(f"{key} must be nonempty and strictly increasing")
 
 
 def _bracket(grid: tuple[int, ...] | tuple[float, ...], x: float) -> tuple[int, int, float]:
+    """Bracket.
+
+    Args:
+        grid: Grid.
+        x: Feature matrix.
+
+    Returns:
+        Result of bracket.
+    """
     hi = bisect_left(grid, x)
     if hi == len(grid):
         return hi - 1, hi - 1, 0.0
@@ -102,12 +156,149 @@ def _bracket(grid: tuple[int, ...] | tuple[float, ...], x: float) -> tuple[int, 
 
 
 def _lerp(lo: float, hi: float, fraction: float) -> float:
+    """Lerp.
+
+    Args:
+        lo: Lo.
+        hi: Hi.
+        fraction: Fraction.
+
+    Returns:
+        Result of lerp.
+    """
     if fraction == 0 or lo == hi:
         return lo
     # An interior interpolation with an unreachable endpoint is unreachable.
     if math.isinf(lo) or math.isinf(hi):
         return math.inf
     return lo + fraction * (hi - lo)
+
+
+def _read_threshold_document(path: str | Path) -> dict[str, Any]:
+    """Read a completion-time thresholds document.
+
+    Args:
+        path: Path to the published YAML table.
+
+    Returns:
+        Parsed YAML mapping.
+
+    Raises:
+        ValueError: If the file is not YAML or the objective is not completion time.
+    """
+    with Path(path).open(encoding="utf-8") as file:
+        try:
+            data = yaml.safe_load(file)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"invalid thresholds YAML: {path}") from exc
+
+    if not isinstance(data, dict) or data.get("objective") != "completion_time":
+        raise ValueError("thresholds objective must be completion_time")
+    return data
+
+
+def _threshold_lists(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[Any], list[Any]]:
+    """Return the transfer, recompute, grid, and batch sections.
+
+    Args:
+        data: Parsed thresholds document.
+
+    Returns:
+        Transfer mapping, recompute mapping, miss-time grid, and batch rows.
+
+    Raises:
+        ValueError: If a section is missing or has the wrong shape.
+    """
+    transfer = data["transfer"]
+    recompute = data["recompute"]
+    if not isinstance(transfer, dict) or not isinstance(recompute, dict):
+        raise ValueError("transfer and recompute must be mappings")
+
+    grid_values = data["t_miss_grid_s"]
+    batch_rows = data["by_b"]
+    if not isinstance(grid_values, list):
+        raise ValueError("t_miss_grid_s must be a sequence")
+    if not isinstance(batch_rows, list) or any(not isinstance(row, dict) for row in batch_rows):
+        raise ValueError("by_b must be a sequence of mappings")
+    if any(not isinstance(row["l_star_tokens"], list) for row in batch_rows):
+        raise ValueError("l_star_tokens must be a sequence")
+
+    return transfer, recompute, grid_values, batch_rows
+
+
+def _build_threshold_rows(
+    data: dict[str, Any],
+    transfer: dict[str, Any],
+    recompute: dict[str, Any],
+    grid_values: list[Any],
+    batch_rows: list[Any],
+) -> tuple[int, float, float, int, float, float, tuple[float, ...], tuple[_BatchRow, ...]]:
+    """Build numeric fields and batch rows from validated sections.
+
+    Args:
+        data: Parsed thresholds document.
+        transfer: Transfer-cost section.
+        recompute: Recompute-cost section.
+        grid_values: Published miss-time grid.
+        batch_rows: Published rows keyed by decode batch size.
+
+    Returns:
+        Token cutoff, transfer constants, recompute rates, grid, and batch rows.
+
+    Raises:
+        ValueError: If a numeric field is invalid or bandwidth is zero.
+    """
+    theta_r_tokens = _count(transfer["theta_r_tokens"], "theta_r_tokens")
+    tau_x_s = _number(transfer["tau_x_s"], "tau_x_s")
+    bandwidth = _number(transfer["b_x_bytes_per_s"], "b_x_bytes_per_s")
+    if bandwidth == 0:
+        raise ValueError("b_x_bytes_per_s must be positive")
+    kappa = _number(transfer["kappa_bytes_per_token"], "kappa_bytes_per_token")
+
+    x_eval_tokens = _count(data["x_eval_tokens"], "x_eval_tokens")
+    t_rc0 = _number(recompute["t_rc0_s_per_token"], "t_rc0_s_per_token")
+    t_rc1 = _number(recompute["t_rc1_s_per_token_per_context_token"], "t_rc1_s_per_token_per_context_token")
+    grid = tuple(_number(t, "t_miss_grid_s") for t in grid_values)
+
+    rows = tuple(
+        _BatchRow(
+            b=_count(row["b"], "b"),
+            l_star_tokens=tuple(_number(n, "l_star_tokens", allow_inf=True) for n in row["l_star_tokens"]),
+            c_w_x=_number(row["c_w_x"], "c_w_x"),
+            c_w_rc=_number(row["c_w_rc"], "c_w_rc"),
+        )
+        for row in batch_rows
+    )
+
+    t_x_s_per_token = _number(kappa / bandwidth, "transfer seconds per token")
+    return theta_r_tokens, tau_x_s, t_x_s_per_token, x_eval_tokens, t_rc0, t_rc1, grid, rows
+
+
+def _validate_threshold_grid(
+    batch_sizes: tuple[int, ...], grid: tuple[float, ...], rows: tuple[_BatchRow, ...]
+) -> None:
+    """Check that batch sizes and threshold rows follow the published grid.
+
+    Args:
+        batch_sizes: Decode batch sizes in row order.
+        grid: Miss-time grid in seconds.
+        rows: Batch rows aligned with ``grid``.
+
+    Raises:
+        ValueError: If an axis does not start at zero or a row is misaligned.
+    """
+    _ordered(batch_sizes, "by_b batch sizes")
+    if batch_sizes[0] != 0:
+        raise ValueError("by_b must start at b=0 so the table defines idle routing")
+    _ordered(grid, "t_miss_grid_s")
+    if grid[0] != 0:
+        raise ValueError("t_miss_grid_s must start at zero")
+
+    for row in rows:
+        if len(row.l_star_tokens) != len(grid):
+            raise ValueError(f"l_star_tokens at b={row.b} must match t_miss_grid_s")
+        if any(lo > hi for lo, hi in zip(row.l_star_tokens, row.l_star_tokens[1:], strict=False)):
+            raise ValueError(f"l_star_tokens at b={row.b} must be nondecreasing")
 
 
 @dataclass(frozen=True)
@@ -142,80 +333,50 @@ class CostModel:
 
         Raises:
             ValueError: If the objective is not ``completion_time``, the rows do
-                not start at b = 0, or the table is otherwise invalid.
-            OSError: If the file cannot be read.
+                        not start at b = 0, or the table is otherwise invalid.
         """
-        with Path(path).open(encoding="utf-8") as file:
-            try:
-                data = yaml.safe_load(file)
-            except yaml.YAMLError as exc:
-                raise ValueError(f"invalid thresholds YAML: {path}") from exc
-        if not isinstance(data, dict) or data.get("objective") != "completion_time":
-            raise ValueError("thresholds objective must be completion_time")
-
+        data = _read_threshold_document(path)
         try:
-            transfer = data["transfer"]
-            recompute = data["recompute"]
-            if not isinstance(transfer, dict) or not isinstance(recompute, dict):
-                raise ValueError("transfer and recompute must be mappings")
-
-            grid_values = data["t_miss_grid_s"]
-            batch_rows = data["by_b"]
-            if not isinstance(grid_values, list):
-                raise ValueError("t_miss_grid_s must be a sequence")
-            if not isinstance(batch_rows, list) or any(not isinstance(row, dict) for row in batch_rows):
-                raise ValueError("by_b must be a sequence of mappings")
-            if any(not isinstance(row["l_star_tokens"], list) for row in batch_rows):
-                raise ValueError("l_star_tokens must be a sequence")
-
-            theta_r_tokens = _count(transfer["theta_r_tokens"], "theta_r_tokens")
-            tau_x_s = _number(transfer["tau_x_s"], "tau_x_s")
-            bandwidth = _number(transfer["b_x_bytes_per_s"], "b_x_bytes_per_s")
-            if bandwidth == 0:
-                raise ValueError("b_x_bytes_per_s must be positive")
-            kappa = _number(transfer["kappa_bytes_per_token"], "kappa_bytes_per_token")
-
-            x_eval_tokens = _count(data["x_eval_tokens"], "x_eval_tokens")
-            t_rc0 = _number(recompute["t_rc0_s_per_token"], "t_rc0_s_per_token")
-            t_rc1 = _number(recompute["t_rc1_s_per_token_per_context_token"], "t_rc1_s_per_token_per_context_token")
-
-            grid = tuple(_number(t, "t_miss_grid_s") for t in grid_values)
-            rows = tuple(
-                _BatchRow(
-                    b=_count(row["b"], "b"),
-                    l_star_tokens=tuple(_number(n, "l_star_tokens", allow_inf=True) for n in row["l_star_tokens"]),
-                    c_w_x=_number(row["c_w_x"], "c_w_x"),
-                    c_w_rc=_number(row["c_w_rc"], "c_w_rc"),
-                )
-                for row in batch_rows
+            transfer, recompute, grid_values, batch_rows = _threshold_lists(data)
+            theta_r_tokens, tau_x_s, t_x_s_per_token, x_eval_tokens, t_rc0, t_rc1, grid, rows = _build_threshold_rows(
+                data, transfer, recompute, grid_values, batch_rows
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(f"invalid thresholds table in {path}: {exc}") from exc
 
         batch_sizes = tuple(row.b for row in rows)
-        _ordered(batch_sizes, "by_b batch sizes")
-        if batch_sizes[0] != 0:
-            raise ValueError("by_b must start at b=0 so the table defines idle routing")
-        _ordered(grid, "t_miss_grid_s")
-        if grid[0] != 0:
-            raise ValueError("t_miss_grid_s must start at zero")
-
-        for row in rows:
-            if len(row.l_star_tokens) != len(grid):
-                raise ValueError(f"l_star_tokens at b={row.b} must match t_miss_grid_s")
-            if any(lo > hi for lo, hi in zip(row.l_star_tokens, row.l_star_tokens[1:], strict=False)):
-                raise ValueError(f"l_star_tokens at b={row.b} must be nondecreasing")
-
-        t_x_s_per_token = _number(kappa / bandwidth, "transfer seconds per token")
+        _validate_threshold_grid(batch_sizes, grid, rows)
         return cls(batch_sizes, theta_r_tokens, tau_x_s, t_x_s_per_token, x_eval_tokens, t_rc0, t_rc1, grid, rows)
 
     def _recompute_s(self, recompute_tokens: int, prefix_tokens: int) -> float:
         # Integrate the per-token fit over the recomputed suffix, which ends
         # at the prefix and starts recompute_tokens before it.
+        """Recompute s.
+
+        Args:
+            recompute_tokens: Recompute tokens.
+            prefix_tokens: Prefix tokens.
+
+        Returns:
+            Result of recompute s.
+        """
         context_tokens = prefix_tokens - recompute_tokens / 2
         return recompute_tokens * (self._t_rc0_s_per_token + self._t_rc1_s_per_token_per_context_token * context_tokens)
 
     def _prefix_times(self, m_h: int, m_r: int, mode: str = "pull") -> tuple[float, float]:
+        """Prefix times.
+
+        Args:
+            m_h: M h.
+            m_r: M r.
+            mode: Warm-up mode.
+
+        Returns:
+            Result of prefix times.
+
+        Raises:
+            ValueError: If the operation fails.
+        """
         if type(m_h) is not int or type(m_r) is not int or m_h < 0 or m_r < 0:
             raise ValueError("missing token counts must be nonnegative integers")
         if mode not in ("pull", "recompute"):
@@ -240,9 +401,6 @@ class CostModel:
         Returns:
             ``(L*_0, L*)`` rounded up to whole tokens, or infinity if offload never pays.
             Missing-prefix times past the table use its final column.
-
-        Raises:
-            ValueError: If the batch size is negative or not finite, or a token count is invalid.
         """
         t_miss_s = sum(self._prefix_times(m_h, m_r))
 
@@ -273,9 +431,6 @@ class CostModel:
 
         Returns:
             ``(t_stage_s, c_waste_s)`` using the table's interpolated waste coefficients.
-
-        Raises:
-            ValueError: If the batch size, missing counts or mode are invalid.
         """
         t_x_s, t_rc_s = self._prefix_times(m_h, m_r, mode)
         lo, hi, fraction = _bracket(self.batch_sizes, _number(b, "b"))

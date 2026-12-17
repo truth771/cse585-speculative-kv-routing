@@ -59,6 +59,16 @@ def input_root(capture_root: Path | None = None) -> Path:
 
 
 def _snapshot(pin: dict[str, str], kind: str, pattern: list[str]) -> Path:
+    """Snapshot.
+
+    Args:
+        pin: Pin.
+        kind: Kind.
+        pattern: Pattern.
+
+    Returns:
+        The computed result.
+    """
     return Path(
         snapshot_download(
             pin["repo"],
@@ -71,39 +81,75 @@ def _snapshot(pin: dict[str, str], kind: str, pattern: list[str]) -> Path:
 
 
 def _inventory(path: Path) -> dict[str, str]:
+    """Inventory.
+
+    Args:
+        path: Path.
+
+    Returns:
+        The computed result.
+    """
     return {str(file.relative_to(path)): sha256_file(file) for file in sorted(path.rglob("*")) if file.is_file()}
 
 
 def _verify_upstream(path: Path, pin: dict[str, str], inventory: dict[str, str]) -> None:
+    """Verify upstream.
+
+    Args:
+        path: Path.
+        pin: Pin.
+        inventory: Inventory.
+
+    Raises:
+        ValueError: Raised when this operation fails.
+    """
     entries = HfApi().list_repo_tree(pin["repo"], repo_type="dataset", revision=pin["revision"], recursive=True)
     for entry in entries:
         if not isinstance(entry, RepoFile) or entry.path not in inventory:
             continue
         if entry.lfs:
             valid = inventory[entry.path] == entry.lfs.sha256
+
         else:
             # The Hub identifies non-LFS files by their Git blob hash.
+
             payload = (path / entry.path).read_bytes()
             valid = hashlib.sha1(f"blob {len(payload)}\0".encode() + payload).hexdigest() == entry.blob_id
+
         if not valid:
             raise ValueError(f"upstream digest mismatch for {entry.path}")
 
 
 def _verify_code_checkout(path: Path, pin: dict[str, str]) -> None:
+    """Verify code checkout.
+
+    Args:
+        path: Path.
+        pin: Pin.
+
+    Raises:
+        ValueError: Raised when this operation fails.
+    """
     git = ["git", "-C", str(path)]
     revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-
     # Ignored files can affect execution too: the retrieval build copies the searcher tree.
     dirty = subprocess.check_output(
         [*git, "status", "--porcelain", "--untracked-files=all", "--ignored"],
         text=True,
     ).strip()
+
     if revision != pin["revision"] or dirty:
         raise ValueError("BrowseComp-Plus checkout differs from the pin")
 
 
 def _decrypt_queries(code: Path, snapshot: Path, queries: Path) -> None:
-    """Write all BrowseComp-Plus query rows using the already verified checkout."""
+    """Write all BrowseComp-Plus query rows using the already verified checkout.
+
+    Args:
+        code: Code.
+        snapshot: Snapshot.
+        queries: Queries.
+    """
     from runpy import run_path
 
     from datasets import load_dataset
@@ -116,7 +162,6 @@ def _decrypt_queries(code: Path, snapshot: Path, queries: Path) -> None:
         for row in load_dataset("parquet", data_files=shards, split="train"):
             result = decrypt["transform_decrypt"](row, decrypt["DEFAULT_CANARY"], {"query_id"})
             out.write(json.dumps(result, ensure_ascii=False) + "\n")
-
     tmp.replace(queries)
 
 
@@ -134,6 +179,15 @@ def fetch(root: Path) -> dict[str, Any]:
 
 
 def _fetch(root: Path, pins: dict[str, Any]) -> dict[str, Any]:
+    """Fetch.
+
+    Args:
+        root: Root.
+        pins: Pins.
+
+    Returns:
+        The computed result.
+    """
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     code = root / "BrowseComp-Plus"
     if not code.exists():
@@ -146,28 +200,31 @@ def _fetch(root: Path, pins: dict[str, Any]) -> dict[str, Any]:
             "model",
             TOKENIZER_FILES + ["*.safetensors", "*.safetensors.index.json", "generation_config.json"],
         ),
-        "snippet_tokenizer": _snapshot(pins["snippet_tokenizer"], "model", TOKENIZER_FILES),
-        "swebench": _snapshot(pins["swebench"], "dataset", ["data/test-*.parquet"]),
-        "browsecomp": _snapshot(pins["browsecomp"], "dataset", ["data/test-*.parquet"]),
-        "index": _snapshot(pins["index"], "dataset", ["bm25/*"]),
     }
+    paths["snippet_tokenizer"] = _snapshot(pins["snippet_tokenizer"], "model", TOKENIZER_FILES)
+
+    paths["swebench"] = _snapshot(pins["swebench"], "dataset", ["data/test-*.parquet"])
+    paths["browsecomp"] = _snapshot(pins["browsecomp"], "dataset", ["data/test-*.parquet"])
+    paths["index"] = _snapshot(pins["index"], "dataset", ["bm25/*"])
     inventories = {name: _inventory(path) for name, path in paths.items()}
     for name in ("swebench", "browsecomp", "index"):
         _verify_upstream(paths[name], pins[name], inventories[name])
 
     # The next phase executes code from this checkout.
-    _verify_code_checkout(code, pins["browsecomp_code"])
-    queries = root / "queries.jsonl"
-    _decrypt_queries(code, paths["browsecomp"], queries)
 
+    _verify_code_checkout(code, pins["browsecomp_code"])
+
+    queries = root / "queries.jsonl"
+
+    _decrypt_queries(code, paths["browsecomp"], queries)
     inputs = {
         "pins": pins,
         "paths": {name: str(path) for name, path in paths.items()} | {"code": str(code), "queries": str(queries)},
         "sha256": inventories | {"queries": sha256_file(queries)},
     }
-
     path = root / "inputs.json"
     tmp = path.with_suffix(".tmp")
+
     tmp.write_text(json.dumps(inputs, indent=2, sort_keys=True) + "\n")
     tmp.replace(path)
     return inputs
@@ -210,9 +267,9 @@ def verify(root: Path) -> dict[str, Any]:
             raise ValueError(f"{package} differs from its locked version {version}")
     tokenizer = AutoTokenizer.from_pretrained(paths["model"], local_files_only=True)
     template = tokenizer.chat_template if tokenizer is not None else None
+
     if not isinstance(template, str) or hashlib.sha256(template.encode()).hexdigest() != pins["chat_template_sha256"]:
         raise ValueError("Qwen3 chat template hash differs from the pin")
-
     return inputs
 
 
@@ -225,19 +282,25 @@ def main() -> None:
 
     if args.command == "resolve":
         pins = load_pins()
+
         api = HfApi()
+
         for name in ("swebench", "browsecomp", "index"):
             pins[name]["revision"] = api.dataset_info(pins[name]["repo"]).sha
+
         pins["snippet_tokenizer"]["revision"] = api.model_info(pins["snippet_tokenizer"]["repo"]).sha
 
         inputs = _fetch(input_root(), pins)
+
         pins.pop("model")
         pins.pop("vllm_version")
         pins["input_sha256"] = {name: inputs["sha256"][name] for name in ("queries", "index")}
         PIN_FILE.write_text(yaml.safe_dump(pins, sort_keys=False))
         verify(input_root())
+
     else:
         inputs = fetch(input_root()) if args.command == "fetch" else verify(input_root())
+
         print(json.dumps(inputs, indent=2, sort_keys=True))
 
 

@@ -17,7 +17,14 @@ class Oracle(StagingPolicy):
     name = "oracle"
 
     def decide_staging(self, event: ToolEvent) -> StageDecision:
-        """Return the staging decision given true append and wait values."""
+        """Return the staging decision given true append and wait values.
+
+        Args:
+            event: Matched tool event.
+
+        Returns:
+            Result of decide staging.
+        """
         if not any(event.categories):
             return StageDecision.no(Reason.NON_TOOL)
         threshold = self.staging_threshold(event)

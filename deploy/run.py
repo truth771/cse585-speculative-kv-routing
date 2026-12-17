@@ -49,11 +49,19 @@ from replayer.replay import ReplayOptions, build_plans, replay, snapshot_metrics
 from replayer.session import SessionPlan
 
 # Margin between the longest planned tool wait and D's held-block lifetime.
+
 WORKER_TTL_MARGIN_S = 60.0
 
 
 def make_run_id(cfg: dict[str, Any]) -> str:
-    """Build the run directory name from the resolved configuration."""
+    """Build the run directory name from the resolved configuration.
+
+    Args:
+        cfg: Cfg.
+
+    Returns:
+        The computed result.
+    """
     r = cfg["replay"]
     label = cfg["proxy"]["policy"] if r.get("target", "proxy") == "proxy" else "direct"
     if (
@@ -62,6 +70,7 @@ def make_run_id(cfg: dict[str, Any]) -> str:
         and pred_name != "baseline_empirical"
     ):
         label = f"predictive-{pred_name}"
+
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{cfg['deployment']}-{label}-ls{r.get('latency_scale')}-s{r.get('seed')}"
 
 
@@ -71,6 +80,10 @@ def check_handle_ttl(cfg: dict[str, Any], plans: list[SessionPlan]) -> dict[str,
     The proxy TTL must cover the longest scaled wait, and the worker TTL must
     exceed that wait by ``WORKER_TTL_MARGIN_S``. The proxy separately requires
     its TTL to be shorter than the worker TTL.
+
+    Args:
+        cfg: Cfg.
+        plans: Plans.
 
     Returns:
         The longest scaled wait and both TTLs, in seconds.
@@ -89,7 +102,6 @@ def check_handle_ttl(cfg: dict[str, Any], plans: list[SessionPlan]) -> dict[str,
             f"decoder_kv_blocks_ttl={worker_ttl:g}s must be at least the longest planned wait "
             f"({longest:.1f}s) plus {WORKER_TTL_MARGIN_S:g}s"
         )
-
     if proxy_ttl < longest:
         raise ValueError(f"proxy D-handle TTL {proxy_ttl:g}s is shorter than the longest planned wait {longest:.1f}s")
 
@@ -102,6 +114,13 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
     The sessions file always applies. The thresholds table applies to
     cost-based policies, and history or checkpoint files apply to ``predictive``
     runs.
+
+    Args:
+        cfg: Cfg.
+        sessions_sha256: Sessions sha256.
+
+    Returns:
+        The computed result.
     """
     digests = {"sessions": sessions_sha256}
     if get_dotted(cfg, "replay.target", "proxy") != "proxy":
@@ -109,6 +128,7 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
     policy = get_dotted(cfg, "proxy.policy")
     if policy in COST_POLICIES and (path := resolve_path(get_dotted(cfg, "cost.thresholds_file"))):
         digests["thresholds"] = sha256_file(path)
+
     if policy == "predictive":
         if path := resolve_path(get_dotted(cfg, "predictor.history_file")):
             digests["history"] = sha256_file(path)
@@ -118,63 +138,90 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
+    """Write json.
+
+    Args:
+        path: Path.
+        data: Data.
+    """
     path.write_text(json.dumps(data, indent=2, default=float) + "\n")
 
 
 def _parser() -> argparse.ArgumentParser:
+    """Parser.
+
+    Returns:
+        The computed result.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None)
     p.add_argument("--env", default=None, help="overlay in deploy/env, such as 4090, runpod or vastai")
     p.add_argument("--deployment", default=None)
     p.add_argument("--policy", default=None)
     p.add_argument("--predictor", default=None, choices=sorted(PREDICTORS))
+
     p.add_argument("--target", choices=["proxy", "vllm"], default=None)
 
     p.add_argument("--sessions", default=None)
+
     p.add_argument("--run-id", default=None)
     p.add_argument("--experiment", default=None, help="experiment label recorded in run_meta.json")
     p.add_argument("--meta-file", default=None, help="JSON object merged into run_meta.json (from bench.matrix)")
-
     p.add_argument("--reuse-servers", action="store_true", help="functional runs only: reuse running workers")
     p.add_argument("--keep-up", action="store_true")
+
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the deployment CLI and return whether the run passed its checks."""
+    """Run the deployment CLI and return whether the run passed its checks.
+
+    Args:
+        argv: Argv.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        BaseException: Raised when this operation fails.
+    """
     parser = _parser()
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-
     overrides = list(args.set)
-    for flag, key in (
+
+    flagged = (
         (args.deployment, "deployment"),
         (args.policy, "proxy.policy"),
         (args.predictor, "predictor.name"),
         (args.target, "replay.target"),
         (args.sessions, "replay.sessions_file"),
-    ):
+    )
+
+    for flag, key in flagged:
         if flag:
             overrides.append(f"{key}={flag}")
     cfg = load_config(args.config, overrides, env=args.env)
     is_proxy = cfg["replay"].get("target", "proxy") == "proxy"
+
     if is_proxy:
         # App construction validates policy inputs without opening worker clients.
+
         try:
             create_app(cfg)
         except (ValueError, OSError) as exc:
             parser.error(f"invalid proxy configuration: {exc}")
+
     run_id = args.run_id or make_run_id(cfg)
     cfg["run_id"] = run_id
-
     # Validate replay inputs and handle lifetimes before starting workers.
     opts = ReplayOptions.from_config(cfg, run_id)
     planned = build_plans(opts)
     report = planned[1]
+
     try:
         ttl = (
             check_handle_ttl(cfg, planned[0])
@@ -183,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as exc:
         parser.error(str(exc))
+
     digests = input_digests(cfg, report["sessions_file_sha256"])
     print(
         f"[run] {run_id}: {report['n_planned']} sessions planned "
@@ -191,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.dry_run:
         launch.up(cfg, Path("/dev/null"), dry_run=True)
+
         print(json.dumps({"plan": report, "handle_ttl": ttl, "input_digests": digests}, indent=2))
         return 0
 
@@ -199,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     config_path = run_dir / "config.yaml"
     config_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
     extra_meta = json.loads(Path(args.meta_file).read_text()) if args.meta_file else {}
+
     _write_json(
         run_dir / "run_meta.json",
         {
@@ -215,9 +265,10 @@ def main(argv: list[str] | None = None) -> int:
             **extra_meta,
         },
     )
-    env_info = capture(run_dir, cfg.get("env"))
 
+    env_info = capture(run_dir, cfg.get("env"))
     status: dict[str, Any] = {"run_id": run_id, "ok": False, "stage": "launch"}
+
     try:
         _execute(cfg, args, run_dir, config_path, opts, planned, status)
     except BaseException as exc:
@@ -226,7 +277,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         status["version_mismatches"] = env_info["version_mismatches"]
         # Mock smoke runs have no serving stack installed; their versions are not checked.
+
         mock = cfg["vllm"].get("launcher") == "mock"
+
         status["ok"] = (
             status.get("stage") == "done"
             and status.get("n_failed") == 0
@@ -236,10 +289,69 @@ def main(argv: list[str] | None = None) -> int:
             and all(check.get("ok") for check in status.get("isolation", {}).values())
             and (status.get("drained") is True or not is_proxy)
         )
+
         _write_json(run_dir / "run_status.json", status)
 
     print(f"[run] done: {run_dir} (ok={status['ok']})", flush=True)
     return 0 if status["ok"] else 1
+
+
+def _replay_and_drain(
+    cfg: dict[str, Any],
+    run_dir: Path,
+    config_path: Path,
+    opts: ReplayOptions,
+    planned: tuple[list[SessionPlan], dict[str, Any]],
+    status: dict[str, Any],
+) -> None:
+    """Replay the planned sessions and require a graceful proxy drain.
+
+    Args:
+        cfg: Cfg.
+        run_dir: Run dir.
+        config_path: Config path.
+        opts: Opts.
+        planned: Planned.
+        status: Status.
+
+    Raises:
+        RuntimeError: Raised when this operation fails.
+    """
+    run_id = cfg["run_id"]
+    proxy_proc: launch.Launched | None = None
+    status["stage"] = "replay"
+
+    try:
+        if opts.target == "proxy":
+            proxy_proc = launch.start_proxy(config_path, run_dir, run_id)
+
+            launch.wait_healthy([proxy_proc], timeout_s=60)
+
+        summary = asyncio.run(replay(cfg, run_dir, run_id, planned, final_snapshot=False))
+        status["n_failed"] = summary["n_failed"]
+        status["n_sessions"] = summary.get("n_sessions")
+        for key in ("n_scheduled", "n_started", "n_censored", "n_not_started", "load_checkpoint", "load_checks"):
+            if key in summary:
+                status[key] = summary[key]
+
+    finally:
+        if proxy_proc is not None:
+            # Keep P and D up while the proxy drains any sent warm-ups.
+
+            launch.stop([proxy_proc], grace_s=float(cfg["proxy"].get("upstream_timeout_s", 900)) + 30)
+
+    status["stage"] = "drain"
+
+    if proxy_proc is not None:
+        # Uvicorn can re-raise SIGTERM even after a clean lifespan shutdown.
+        if proxy_proc.proc is None or proxy_proc.proc.returncode not in (0, -signal.SIGTERM):
+            raise RuntimeError(f"proxy did not exit gracefully; see {proxy_proc.log_path}")
+
+        if not any(
+            row["event"] == "proxy_drained" and row.get("run_id") == run_id for row in load_proxy_events(run_dir)
+        ):
+            raise RuntimeError(f"proxy did not confirm drain for {run_id}; see {proxy_proc.log_path}")
+        status["drained"] = True
 
 
 def _execute(
@@ -251,15 +363,28 @@ def _execute(
     planned: tuple[list[SessionPlan], dict[str, Any]],
     status: dict[str, Any],
 ) -> None:
-    """Launch or reuse workers, replay, verify the drain, and summarize into ``status``."""
-    run_id = cfg["run_id"]
+    """Launch or reuse workers, replay, verify the drain, and summarize into ``status``.
+
+    Args:
+        cfg: Cfg.
+        args: Args.
+        run_dir: Run dir.
+        config_path: Config path.
+        opts: Opts.
+        planned: Planned.
+        status: Status.
+
+    Raises:
+        RuntimeError: Raised when this operation fails.
+    """
     servers: list[launch.Launched] = []
-    proxy_proc: launch.Launched | None = None
     isolation: dict[str, Any] = {}
     status["isolation"] = isolation
+
     try:
         if not args.reuse_servers:
             servers = launch.up(cfg, run_dir)
+
             launch.wait_healthy(servers)
             if cfg["vllm"].get("launcher") != "mock":
                 status["effective_problems"] = record_effective(run_dir, cfg)["problems"]
@@ -267,6 +392,7 @@ def _execute(
         status["stage"] = "prepare"
         # A reused D can decline the reset until the previous run's handles expire; see deploy.workers.
         worker_ttl_s = float(get_dotted(cfg, "vllm.kv_transfer.kv_connector_extra_config.decoder_kv_blocks_ttl", 480))
+
         prepared = workers.prepare_fresh(
             cfg,
             warmup=not args.reuse_servers,
@@ -275,45 +401,22 @@ def _execute(
         )
         isolation["prepare"] = prepared.to_dict()
         _write_json(run_dir / "isolation.json", isolation)
+
         if not prepared.ok:
             raise RuntimeError(f"worker preparation failed: {prepared.problems}")
-
-        status["stage"] = "replay"
-        try:
-            if opts.target == "proxy":
-                proxy_proc = launch.start_proxy(config_path, run_dir, run_id)
-                launch.wait_healthy([proxy_proc], timeout_s=60)
-            summary = asyncio.run(replay(cfg, run_dir, run_id, planned, final_snapshot=False))
-            status["n_failed"] = summary["n_failed"]
-            status["n_sessions"] = summary.get("n_sessions")
-            for key in ("n_scheduled", "n_started", "n_censored", "n_not_started", "load_checkpoint", "load_checks"):
-                if key in summary:
-                    status[key] = summary[key]
-        finally:
-            if proxy_proc is not None:
-                # Keep P and D up while the proxy drains any sent warm-ups.
-                launch.stop([proxy_proc], grace_s=float(cfg["proxy"].get("upstream_timeout_s", 900)) + 30)
-
-        status["stage"] = "drain"
-        if proxy_proc is not None:
-            # Uvicorn can re-raise SIGTERM even after a clean lifespan shutdown.
-            if proxy_proc.proc is None or proxy_proc.proc.returncode not in (0, -signal.SIGTERM):
-                raise RuntimeError(f"proxy did not exit gracefully; see {proxy_proc.log_path}")
-            if not any(
-                row["event"] == "proxy_drained" and row.get("run_id") == run_id for row in load_proxy_events(run_dir)
-            ):
-                raise RuntimeError(f"proxy did not confirm drain for {run_id}; see {proxy_proc.log_path}")
-            status["drained"] = True
-
+        _replay_and_drain(cfg, run_dir, config_path, opts, planned, status)
         finished = workers.confirm_idle(cfg)
         isolation["finish"] = finished.to_dict()
         _write_json(run_dir / "isolation.json", isolation)
         if not finished.ok:
             raise RuntimeError(f"workers did not return to idle: {finished.problems}")
+
         asyncio.run(snapshot_metrics(opts.metrics_servers, run_dir / "metrics", "after"))
+
     finally:
         if servers and not args.keep_up:
             launch.stop(servers)
+
         if not args.keep_up:
             (run_dir / "pids.json").unlink(missing_ok=True)
 
@@ -326,6 +429,7 @@ def _execute(
     _write_json(summary_path, run_summary)
     plot_run(run_dir)
     status["run_checks"] = run_summary.get("run_checks")
+
     status["stage"] = "done"
 
 

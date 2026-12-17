@@ -73,7 +73,11 @@ class ConversionReport:
     invalid: dict[str, str] = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
-        """Count an excluded session by reason."""
+        """Count an excluded session by reason.
+
+        Args:
+            reason: Reason text.
+        """
         self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
 
 
@@ -95,13 +99,31 @@ class ConversionOptions:
 
 
 def _timestamp_s(value: str) -> float:
-    """Parse a UTC timestamp with nanosecond digits, dropping the sub-second part."""
+    """Parse a UTC timestamp with nanosecond digits, dropping the sub-second part.
+
+    Args:
+        value: Value whose rstrip is read.
+
+    Returns:
+        The timestamp.
+    """
     whole = value.rstrip("Z").partition(".")[0]
     return datetime.fromisoformat(whole + "+00:00").timestamp()
 
 
 def _tokens(call: dict[str, Any]) -> tuple[int, int, int]:
-    """Return a call's prompt, completion and cached token counts."""
+    """Return a call's prompt, completion and cached token counts.
+
+    Args:
+        call: Call used by this function.
+
+    Returns:
+        The prompt, the completion, and the cached.
+
+    Raises:
+        SkipSession: Missing_tokens.
+        ValueError: Token counts must be nonnegative integers.
+    """
     tokens = call.get("tokens") or {}
     prompt, completion, cached = tokens.get("prompt"), tokens.get("completion"), tokens.get("cached")
     if prompt is None or completion is None or cached is None:
@@ -113,7 +135,15 @@ def _tokens(call: dict[str, Any]) -> tuple[int, int, int]:
 
 
 def _estimated_append(previous: dict[str, Any], current: dict[str, Any]) -> int:
-    """Estimate a resume's appended tokens from token counts alone."""
+    """Estimate a resume's appended tokens from token counts alone.
+
+    Args:
+        previous: Previous passed to tokens.
+        current: Current passed to tokens.
+
+    Returns:
+        The estimated append.
+    """
     prev_prompt, prev_completion, _ = _tokens(previous)
     prompt, _, cached = _tokens(current)
     reused = cached if cached >= WARM_CACHE_SHARE * prev_prompt else min(prev_prompt, prompt)
@@ -121,7 +151,15 @@ def _estimated_append(previous: dict[str, Any], current: dict[str, Any]) -> int:
 
 
 def _new_segments(previous: dict[str, Any], current: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """Return the prompt segments ``current`` adds after ``previous``'s, or None when they cannot be identified."""
+    """Return the prompt segments ``current`` adds after ``previous``'s, or None when they cannot be identified.
+
+    Args:
+        previous: Previous used by this function.
+        current: Current used by this function.
+
+    Returns:
+        The new segments, or nothing when it is absent.
+    """
     prev_segments, segments = previous.get("message_metadata"), current.get("message_metadata")
     if not prev_segments or not segments or len(segments) <= len(prev_segments):
         return None
@@ -129,6 +167,15 @@ def _new_segments(previous: dict[str, Any], current: dict[str, Any]) -> list[dic
 
 
 def _split(total: int, n_items: int) -> list[int]:
+    """Split.
+
+    Args:
+        total: Total passed to divmod.
+        n_items: Number of items passed to divmod.
+
+    Returns:
+        The split.
+    """
     share, extra = divmod(total, n_items)
     return [share + (1 if i < extra else 0) for i in range(n_items)]
 
@@ -140,6 +187,15 @@ def _observations(
 
     With segments, each tool result takes its own segment's length when the counts match, and otherwise the tool
     segments' total is split evenly. Without segments, ``estimate`` is split evenly over all items.
+
+    Args:
+        batch: Batch used by this function.
+        user_reply: When true, append.
+        segments: Segments used by this function.
+        estimate: Estimate passed to split.
+
+    Returns:
+        The observations.
     """
     tool_names = []
     if batch is not None:
@@ -147,13 +203,16 @@ def _observations(
 
     if segments is None:
         sizes = _split(estimate, len(tool_names) + int(user_reply))
+
         tool_sizes, user_size = sizes[: len(tool_names)], sizes[-1]
     else:
         tool_lens = [seg["token_len"] for seg in segments if seg["role"] == "tool"]
+
         if len(tool_lens) == len(tool_names):
             tool_sizes = tool_lens
         else:
             tool_sizes = _split(sum(tool_lens), len(tool_names)) if tool_names else []
+
         user_size = sum(seg["token_len"] for seg in segments if seg["role"] == "user")
 
     observations = [
@@ -166,7 +225,15 @@ def _observations(
 
 
 def _user_wait_s(previous: dict[str, Any], current: dict[str, Any]) -> float:
-    """Estimate the user's gap between turns from minute-rounded call starts and the previous call's duration."""
+    """Estimate the user's gap between turns from minute-rounded call starts and the previous call's duration.
+
+    Args:
+        previous: Previous used by this function.
+        current: Current used by this function.
+
+    Returns:
+        The user wait s.
+    """
     previous_end = _timestamp_s(previous["timestamp"]) + (previous.get("duration_ms") or 0) / 1e3
     return max(0.0, _timestamp_s(current["timestamp"]) - previous_end)
 
@@ -226,6 +293,7 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
             observations = [*observations[:-1], user]
 
         _, completion, _ = _tokens(previous)
+
         turns.append(
             Turn(
                 turn_idx=len(turns),
@@ -238,23 +306,31 @@ def convert_session(raw: dict[str, Any], options: ConversionOptions) -> Session:
 
     first_prompt, _, _ = _tokens(calls[0][1])
     _, last_completion, _ = _tokens(calls[-1][1])
-    return Session(
-        session_id=f"{SOURCE}:{session_id}",
-        source=f"{SOURCE}/{raw.get('date', 'unknown')}",
-        tokenizer=options.tokenizer,
-        initial_len_tokens=max(1, first_prompt),
-        turns=turns,
-        final_len_tokens=max(1, last_completion),
-        meta={
-            "tokenizer_revision": options.revision,
-            "token_counts": "source-model tokenizers",
-            "date": raw.get("date"),
-            "models": sorted({call.get("model") or "unknown" for _, call in calls}),
-            "n_user_turns": len(user_turns),
-            "capped_waits": capped,
-            "estimated_appends": estimated,
-        },
+
+    _fields = {
+        "session_id": f"{SOURCE}:{session_id}",
+        "source": f"{SOURCE}/{raw.get('date', 'unknown')}",
+        "tokenizer": options.tokenizer,
+        "initial_len_tokens": max(1, first_prompt),
+        "turns": turns,
+        "final_len_tokens": max(1, last_completion),
+    }
+
+    _fields.update(
+        {
+            "meta": {
+                "tokenizer_revision": options.revision,
+                "token_counts": "source-model tokenizers",
+                "date": raw.get("date"),
+                "models": sorted({call.get("model") or "unknown" for _, call in calls}),
+                "n_user_turns": len(user_turns),
+                "capped_waits": capped,
+                "estimated_appends": estimated,
+            }
+        }
     )
+
+    return Session(**_fields)
 
 
 def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[tuple[Path, int, str]]:
@@ -262,6 +338,12 @@ def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[tuple[Path, int, str]]:
 
     Directories contribute ``shard-*.jsonl.gz`` files. Opening a shard that cannot be read raises. Parsing is left to
     the caller so one bad line can be recorded without stopping the scan.
+
+    Args:
+        paths: Paths walked one path at a time.
+
+    Yields:
+        The shard, the line no, and the line.
     """
     for path in paths:
         shards = sorted(path.rglob("shard-*.jsonl.gz")) if path.is_dir() else [path]
@@ -273,7 +355,17 @@ def iter_raw_sessions(paths: Iterable[Path]) -> Iterator[tuple[Path, int, str]]:
 
 
 def _parse_session(line: str) -> dict[str, Any]:
-    """Parse one shard line into a JSON object."""
+    """Parse one shard line into a JSON object.
+
+    Args:
+        line: Line passed to loads.
+
+    Returns:
+        The raw.
+
+    Raises:
+        ValueError: Bad JSON:.
+    """
     try:
         raw = json.loads(line)
     except json.JSONDecodeError as exc:
@@ -284,7 +376,17 @@ def _parse_session(line: str) -> dict[str, Any]:
 
 
 def _convert_line(line: str, options: ConversionOptions, report: ConversionReport, identity: str) -> Session | None:
-    """Convert one shard line, recording a skip or a malformed record."""
+    """Convert one shard line, recording a skip or a malformed record.
+
+    Args:
+        line: Line passed to parse session.
+        options: Options passed to convert session.
+        report: Report whose skip is read.
+        identity: Identity text.
+
+    Returns:
+        The convert session, or nothing when it is absent.
+    """
     try:
         return convert_session(_parse_session(line), options)
     except SkipSession as skip:
@@ -300,6 +402,14 @@ def convert(
     """Convert every representable session, stopping after ``limit`` written sessions when set.
 
     Malformed lines are recorded on the report and do not stop conversion. ``n_raw`` counts every nonempty line.
+
+    Args:
+        paths: Paths passed to iter raw sessions.
+        options: Options passed to convert line.
+        limit: Limit as a number.
+
+    Returns:
+        The sessions and the report.
     """
     report = ConversionReport()
     sessions: list[Session] = []
@@ -324,6 +434,7 @@ def main() -> None:
     parser.add_argument("inputs", nargs="+", type=Path, help="shard files or directories containing shards")
     parser.add_argument("-o", type=Path, required=True, help="output session JSONL")
     parser.add_argument("--context-limit", type=int, default=DEFAULT_CONTEXT_LIMIT)
+
     parser.add_argument("--max-wait-s", type=float, default=None, help="cap every turn wait at this many seconds")
     parser.add_argument("--limit", type=int, default=None, help="stop after this many written sessions")
     args = parser.parse_args()

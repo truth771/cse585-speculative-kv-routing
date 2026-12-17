@@ -35,6 +35,7 @@ def test_mock_smoke_runs_every_cell_then_reuses_them(tmp_path: Path) -> None:
             ],
         },
     )
+
     spec["workloads"]["fixture"] = {"sessions": str(FIXTURES)}
     experiments = tmp_path / "experiments.yaml"
     experiments.write_text(yaml.safe_dump(spec))
@@ -46,6 +47,7 @@ def test_mock_smoke_runs_every_cell_then_reuses_them(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "tiny" / status[1]["run_id"]
     meta = json.loads((run_dir / "run_meta.json").read_text())
     assert meta["cell"]["policy"] == "reactive" and "thresholds" in meta["input_digests"]
+
     assert json.loads((run_dir / "isolation.json").read_text())["prepare"]["warmup_requests"] == 2
 
     assert main(argv) == 0

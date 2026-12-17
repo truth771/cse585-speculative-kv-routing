@@ -21,9 +21,18 @@ from traces.schema import iter_sessions
 
 
 def _q(values: list[float]) -> dict[str, float] | None:
+    """Compute the q.
+
+    Args:
+        values: Values used by this function.
+
+    Returns:
+        N, p50, p90, p99, and max, or nothing when it is absent.
+    """
     if not values:
         return None
     a = np.asarray(values, dtype=float)
+
     return {
         "n": int(len(a)),
         "p50": float(np.percentile(a, 50)),
@@ -34,7 +43,15 @@ def _q(values: list[float]) -> dict[str, float] | None:
 
 
 def stats(path: str, max_model_len: int | None = None) -> dict[str, Any]:
-    """Summarize recorded trace fields without constructing replay prompts."""
+    """Summarize recorded trace fields without constructing replay prompts.
+
+    Args:
+        path: Path passed to iter sessions.
+        max_model_len: Max model len as a number.
+
+    Returns:
+        The fields.
+    """
     n_sessions = 0
     sources: Counter[str] = Counter()
     tools: Counter[str] = Counter()
@@ -49,6 +66,7 @@ def stats(path: str, max_model_len: int | None = None) -> dict[str, Any]:
         turns.append(len(s.turns))
         total = s.trace_tokens()
         totals.append(total)
+
         if max_model_len and total > max_model_len:
             over += 1
         for t in s.turns:
@@ -57,11 +75,13 @@ def stats(path: str, max_model_len: int | None = None) -> dict[str, Any]:
                 kinds[o.kind] += 1
                 if o.kind == "tool":
                     tools[o.name or "?"] += 1
+
                 outputs.append(o.output_len_tokens)
                 latency_sources[o.latency_source] += 1
                 if o.latency_s is not None:
                     latencies.append(o.latency_s)
-    return {
+
+    _fields = {
         "file": path,
         "sessions": n_sessions,
         "sources": dict(sources),
@@ -72,13 +92,22 @@ def stats(path: str, max_model_len: int | None = None) -> dict[str, Any]:
         "observation_output_len_tokens": _q(outputs),
         "observation_kinds": dict(kinds),
         "top_tools": dict(tools.most_common(20)),
-        "latency_sources": dict(latency_sources),
-        "recorded_latency_s": _q(latencies),
     }
+
+    _fields.update({"latency_sources": dict(latency_sources), "recorded_latency_s": _q(latencies)})
+
+    return _fields
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print the trace summary as JSON."""
+    """Print the trace summary as JSON.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        Zero.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("path")
     p.add_argument("--max-model-len", type=int, default=None)

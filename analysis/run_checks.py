@@ -19,7 +19,14 @@ from common.util import read_jsonl
 
 
 def consumer_names(cfg: dict[str, Any]) -> list[str]:
-    """Return the names of all decode workers, or the single combined worker."""
+    """Return the names of all decode workers, or the single combined worker.
+
+    Args:
+        cfg: Configuration used by this function.
+
+    Returns:
+        Whether any condition holds.
+    """
     deployment = (cfg.get("deployments") or {}).get(cfg.get("deployment")) or {}
     instances = deployment.get("instances") or {}
     consumers = [name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer"]
@@ -31,16 +38,38 @@ def load_window(run_dir: Path) -> tuple[float, float] | None:
 
     The replayer records the planned interval for open-loop runs, so runs with
     the same seed, rate and session count share the window rule.
+
+    Args:
+        run_dir: Run directory passed to replay summary.
+
+    Returns:
+        The load window.
     """
     return _load_window(_replay_summary(run_dir))
 
 
 def _replay_summary(run_dir: Path) -> dict[str, Any]:
+    """Compute the replay summary.
+
+    Args:
+        run_dir: Filesystem path of the run directory.
+
+    Returns:
+        The replay summary.
+    """
     path = run_dir / "replay_summary.json"
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
 def _load_window(summary: dict[str, Any]) -> tuple[float, float] | None:
+    """Load the window.
+
+    Args:
+        summary: Summary used by this function.
+
+    Returns:
+        The sum and the sum, or nothing when it is absent.
+    """
     if "measurement_window" in summary or "load_checkpoint" in summary:
         window = summary.get("measurement_window")
         return tuple(window) if window else None
@@ -49,6 +78,7 @@ def _load_window(summary: dict[str, Any]) -> tuple[float, float] | None:
     if t_first is None or t_last is None or t_last <= t_first:
         return None
     span = t_last - t_first
+
     return t_first + span / 4, t_first + 3 * span / 4
 
 
@@ -85,6 +115,16 @@ def time_average(
 
 
 def _poll_series(run_dir: Path, server: str, metric: str) -> list[tuple[float, float]]:
+    """Compute the poll series.
+
+    Args:
+        run_dir: Filesystem path of the run directory.
+        server: Server text.
+        metric: Metric text.
+
+    Returns:
+        The poll series.
+    """
     path = Path(run_dir) / "metrics" / "poll.jsonl"
     if not path.exists():
         return []
@@ -92,7 +132,14 @@ def _poll_series(run_dir: Path, server: str, metric: str) -> list[tuple[float, f
 
 
 def table_max_b(cfg: dict[str, Any]) -> int | None:
-    """Return the largest decode batch in the configured thresholds table, if it loads."""
+    """Return the largest decode batch in the configured thresholds table, if it loads.
+
+    Args:
+        cfg: Configuration used by this function.
+
+    Returns:
+        The table max b, or nothing when it is absent.
+    """
     from common.config import resolve_path
     from proxy.cost import CostModel
 
@@ -109,6 +156,12 @@ def run_checks(
     run_dir: Path, cfg: dict[str, Any], events: list[dict[str, Any]], deltas: dict[str, dict[str, float]]
 ) -> dict[str, Any]:
     """Compute decode load, D capacity, expiries and preemptions for one run.
+
+    Args:
+        run_dir: Run directory passed to replay summary.
+        cfg: Configuration passed to table max b.
+        events: Events used by this function.
+        deltas: Deltas used by this function.
 
     Returns:
         ``mean_b_window`` (middle half of the arrival interval), ``mean_b_full``,
@@ -143,16 +196,22 @@ def run_checks(
         "mean_b_full": time_average(loads) if loads else None,
         "n_load_samples": len(loads),
         "table_max_b": max_b,
-        "share_above_table_b": (
-            float(np.mean([row.get("b", 0) > max_b for row in decisions])) if max_b is not None and decisions else None
-        ),
-        "d_instance": next(iter(decoders), None),
-        "d_kv_usage_avg": float(np.mean(averages)) if averages else None,
-        "d_kv_usage_peak": peak,
-        "d_expired_reqs": sum(delta.get("vllm:nixl_num_kv_expired_reqs_total", 0.0) for delta in decoder_deltas),
-        "d_preemptions": preemptions,
-        "capacity_ok": capacity_ok,
+        "share_above_table_b": float(np.mean([row.get("b", 0) > max_b for row in decisions]))
+        if max_b is not None and decisions
+        else None,
     }
+
+    checks.update(
+        {
+            "d_instance": next(iter(decoders), None),
+            "d_kv_usage_avg": float(np.mean(averages)) if averages else None,
+            "d_kv_usage_peak": peak,
+            "d_expired_reqs": sum(delta.get("vllm:nixl_num_kv_expired_reqs_total", 0.0) for delta in decoder_deltas),
+            "d_preemptions": preemptions,
+            "capacity_ok": capacity_ok,
+        }
+    )
+
     if len(decoders) > 1:
         checks["d_instances"] = decoders
     if (cfg.get("replay") or {}).get("duration_s") is not None:
@@ -161,6 +220,7 @@ def run_checks(
         if window:
             checks["load_by_minute"] = _minute_load(*window, loads, queues)
         first = (replay_summary.get("arrival_interval") or {}).get("t_first")
+
         end = replay_summary.get("t_end")
         if first is not None and end is not None and end > first:
             end = min(end, first + cfg["replay"]["duration_s"])
@@ -169,12 +229,14 @@ def run_checks(
             for row in minutes:
                 start = first + row["offset_s"]
                 stop = start + row["duration_s"]
+
                 row["mean_running"] = {name: time_average(samples, start, stop) for name, samples in running.items()}
                 per_worker = [avg for series in usage if (avg := time_average(series, start, stop)) is not None]
                 row["d_kv_usage_avg"] = float(np.mean(per_worker)) if per_worker else None
                 row["d_kv_usage_peak"] = max(
                     (value for series in usage for t, value in series if start <= t < stop), default=None
                 )
+
                 row["in_scoring_window"] = window is not None and window[0] <= start and stop <= window[1]
             checks["full_replay_load_by_minute"] = minutes
     return checks
@@ -183,10 +245,22 @@ def run_checks(
 def _minute_load(
     first: float, last: float, loads: list[tuple[float, float]], queues: dict[str, list[tuple[float, float]]]
 ) -> list[dict[str, Any]]:
+    """Compute the minute load.
+
+    Args:
+        first: First as a number.
+        last: Last as a number.
+        loads: Loads passed to time average.
+        queues: Queues used by this function.
+
+    Returns:
+        The rows.
+    """
     rows = []
     for offset in range(0, int(np.ceil(last - first)), 60):
         start = first + offset
         end = min(start + 60, last)
+
         rows.append(
             {
                 "offset_s": offset,
@@ -195,4 +269,5 @@ def _minute_load(
                 "mean_waiting": {name: time_average(samples, start, end) for name, samples in queues.items()},
             }
         )
+
     return rows

@@ -1,3 +1,5 @@
+"""Tests for the classical length predictors."""
+
 from __future__ import annotations
 
 import math
@@ -30,6 +32,7 @@ def _make_turn(
 ) -> TurnFeatures:
     categories = (category,)
     tool_calls = ({"name": name, "args": {"command": command}},) if category is not None else ()
+
     return TurnFeatures(
         session_id=session_id,
         turn_idx=turn_idx,
@@ -44,17 +47,12 @@ def _make_turn(
 def _arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], TurnFeatures, TurnFeatures]:
     # Share the same base category so predictors must rely on tool arguments.
     turns: list[LabeledTurn] = []
+
     for sess_idx in range(n_sessions):
         for turn_idx in range(4):
-            short_turn = _make_turn(
-                f"short-{sess_idx}",
-                turn_idx,
-                "bash",
-                "bash",
-                f"cat src/mod_{turn_idx}.py | head -n 10",
-                prefix_tokens=150 + turn_idx,
-                assistant_tokens=20,
-            )
+            command = f"cat src/mod_{turn_idx}.py | head -n 10"
+            short_turn = _make_turn(f"short-{sess_idx}", turn_idx, "bash", "bash", command, 150 + turn_idx, 20)
+
             long_turn = _make_turn(
                 f"long-{sess_idx}",
                 turn_idx,
@@ -64,6 +62,7 @@ def _arg_separable_dataset(n_sessions: int = 40) -> tuple[list[LabeledTurn], Tur
                 prefix_tokens=3200 + turn_idx,
                 assistant_tokens=110,
             )
+
             turns.append(LabeledTurn(short_turn, 28, 0.15))
             turns.append(LabeledTurn(long_turn, 3200, 2.4))
 
@@ -161,15 +160,15 @@ def _snapshot_state(model: BasePredictor) -> dict[str, object]:
             "tc": model._token_counts.copy(),
             "tt": model._total_tokens.copy(),
         }
+
     if isinstance(model, RidgeLogLengthPredictor):
-        return {
-            "n": model.n_seen,
-            "xtx": model.XtX.copy(),
-            "xty": model.Xty.copy(),
-            "beta": None if model.beta is None else model.beta.copy(),
-            "rv": model.resid_var,
-            "sess": list(model._tracker._sessions.keys()),
-        }
+        state = {"n": model.n_seen, "rv": model.resid_var, "xty": model.Xty.copy()}
+
+        state["xtx"] = model.XtX.copy()
+        state["beta"] = None if model.beta is None else model.beta.copy()
+        state["sess"] = list(model._tracker._sessions.keys())
+        return state
+
     if isinstance(model, GbdtResidualPredictor):
         return {
             "n": model._n_seen,
@@ -177,13 +176,16 @@ def _snapshot_state(model: BasePredictor) -> dict[str, object]:
             "res": list(model._residuals),
             "sess": list(model._tracker._sessions.keys()),
         }
+
     if isinstance(model, RandomForestBinsPredictor):
         return {
             "n": model._n_seen,
             "n_trees": len(model._trees),
             "sess": list(model._tracker._sessions.keys()),
         }
+
     assert isinstance(model, KnnTfidfPredictor)
+
     return {
         "n_docs": model._n_docs,
         "size": model._size,
@@ -215,11 +217,15 @@ def test_predict_does_not_mutate_state_and_waits_are_bounded(factory: Callable[[
         assert model.predict(test_short, 512.0) == first_short
 
     after = _snapshot_state(model)
+
     assert after.keys() == snap.keys()
+
     for key, before_val in snap.items():
         after_val = after[key]
+
         if isinstance(before_val, np.ndarray):
             assert isinstance(after_val, np.ndarray)
+
             assert np.array_equal(after_val, before_val)
         else:
             assert after_val == before_val

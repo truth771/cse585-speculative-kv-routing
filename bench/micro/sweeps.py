@@ -20,15 +20,24 @@ from bench.micro.context import Context, VictimPool, mean_or_none, point_salt, w
 from bench.micro.grids import DECODE_MAX_TOKENS, K
 
 XFER_TIME = "vllm:nixl_xfer_time_seconds_sum"
-
-
 BYTES = "vllm:nixl_bytes_transferred_sum"
 
 
 async def run_decode(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
-    """Measure the median decode gap of b fixed-length streams."""
+    """Measure the median decode gap of b fixed-length streams.
+
+    Args:
+        ctx: Ctx.
+        point: Point.
+        index: Index.
+        repeat: Repeat.
+
+    Returns:
+        The computed result.
+    """
     b, c = point["b"], point["context_tokens"]
     seed = 10_000 * index + repeat
+
     results = await asyncio.gather(
         *(
             ctx.d.complete(
@@ -39,10 +48,12 @@ async def run_decode(ctx: Context, point: dict[str, Any], index: int, repeat: in
             for i in range(b)
         )
     )
+
     gaps = []
     for result in results:
         times = result.token_times
         gaps += [t1 - t0 for t0, t1 in zip(times[32:224], times[33:225], strict=False)]
+
     return [
         {
             **point,
@@ -56,46 +67,76 @@ async def run_decode(ctx: Context, point: dict[str, Any], index: int, repeat: in
 
 
 async def run_interference(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
-    """Measure victim gaps during an append's prefill and in a matched control window."""
+    """Measure victim gaps during an append's prefill and in a matched control window.
+
+    Args:
+        ctx: Ctx.
+        point: Point.
+        index: Index.
+        repeat: Repeat.
+
+    Returns:
+        The computed result.
+    """
     salt = point_salt("interference", index, repeat)
     seed = 20_000 * index + repeat
     prefix = random_prompt(point["prefix_tokens"], seed)
     prompt = prefix + random_prompt(point["append_tokens"], seed + 1)
 
     async def body(pool: VictimPool) -> dict[str, Any]:
+        """Body.
+
+        Args:
+            pool: Pool.
+
+        Returns:
+            The computed result.
+        """
         await ctx.d.complete(prefix, 1, stream=False, cache_salt=salt)
         result = await ctx.d.complete(prompt, 1, cache_salt=salt)
         start, end = result.t_send, result.t_first_token or result.t_done
         await asyncio.sleep(0.5)
-
         control_start = time.time()
         await asyncio.sleep(end - start)
         control_end = time.time()
         chunk = max(1, ctx.caps.get("budget", 2048) - point["b"])
 
-        return {
+        row = {
             "append_ttft_s": end - start,
             "server_metrics": json.dumps(result.server_metrics),
             "cached_tokens": result.cached_tokens,
             "victim_gap_mean_s": mean_or_none(pool.gaps(start, end)),
-            "control_gap_mean_s": mean_or_none(pool.gaps(control_start, control_end)),
-            "n_victim_gaps": len(pool.gaps(start, end)),
-            "mixed_iteration_per_chunk_s": (end - start) / math.ceil(point["append_tokens"] / chunk),
-            "achieved_b": pool.achieved(start, end),
         }
+        row["control_gap_mean_s"] = mean_or_none(pool.gaps(control_start, control_end))
+        row["n_victim_gaps"] = len(pool.gaps(start, end))
+
+        row["mixed_iteration_per_chunk_s"] = (end - start) / math.ceil(point["append_tokens"] / chunk)
+        row["achieved_b"] = pool.achieved(start, end)
+        return row
 
     measured = await with_victims(ctx, point["b"], point["victim_context_tokens"], seed + 7, body)
     return [{**point, "repeat": repeat, **measured}]
 
 
 async def run_prefill(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
-    """Measure TTFT of c + L on P after warming prefix c."""
+    """Measure TTFT of c + L on P after warming prefix c.
+
+    Args:
+        ctx: Ctx.
+        point: Point.
+        index: Index.
+        repeat: Repeat.
+
+    Returns:
+        The computed result.
+    """
     salt = point_salt("prefill", index, repeat)
     seed = 30_000 * index + repeat
     prefix = random_prompt(point["context_tokens"], seed) if point["context_tokens"] else []
     if prefix:
         await ctx.p.complete(prefix, 1, stream=False, cache_salt=salt)
     result = await ctx.p.complete(prefix + random_prompt(point["append_tokens"], seed + 1), 1, cache_salt=salt)
+
     return [
         {
             **point,
@@ -109,7 +150,18 @@ async def run_prefill(ctx: Context, point: dict[str, Any], index: int, repeat: i
 
 
 async def _transfer_pair(ctx: Context, n: int, salt: str, seed: int, pool: VictimPool | None) -> list[dict[str, Any]]:
-    """Measure P-to-D, then D-to-P with the resulting handle, which also frees D's held blocks."""
+    """Measure P-to-D, then D-to-P with the resulting handle, which also frees D's held blocks.
+
+    Args:
+        ctx: Ctx.
+        n: N.
+        salt: Salt.
+        seed: Seed.
+        pool: Pool.
+
+    Returns:
+        The computed result.
+    """
     prompt = random_prompt(n, seed)
     rows = []
     d0 = await ctx.d.counters()
@@ -131,9 +183,24 @@ async def _transfer_pair(ctx: Context, n: int, salt: str, seed: int, pool: Victi
 def _transfer_row(
     direction: str, n: int, delta: CounterDelta, phase_s: float, start: float, end: float, pool: VictimPool | None
 ) -> dict[str, Any]:
+    """Transfer row.
+
+    Args:
+        direction: Direction.
+        n: N.
+        delta: Delta.
+        phase_s: Phase s.
+        start: Start.
+        end: End.
+        pool: Pool.
+
+    Returns:
+        The computed result.
+    """
     xfer = delta.value(XFER_TIME)
     nbytes = delta.value(BYTES)
     tokens = delta.sources()["external_kv_transfer"]
+
     return {
         "direction": direction,
         "transferred_tokens": tokens,
@@ -149,7 +216,17 @@ def _transfer_row(
 
 
 async def run_transfer(ctx: Context, point: dict[str, Any], index: int, repeat: int) -> list[dict[str, Any]]:
-    """Measure one transfer repeat in both directions, optionally with victims on D."""
+    """Measure one transfer repeat in both directions, optionally with victims on D.
+
+    Args:
+        ctx: Ctx.
+        point: Point.
+        index: Index.
+        repeat: Repeat.
+
+    Returns:
+        The computed result.
+    """
     salt = point_salt("transfer", index, repeat)
     seed = 40_000 * index + repeat
     if point["b"]:
@@ -158,11 +235,22 @@ async def run_transfer(ctx: Context, point: dict[str, Any], index: int, repeat: 
         )
     else:
         rows = await _transfer_pair(ctx, point["n_tokens"], salt, seed, None)
+
     return [{**point, "repeat": repeat, **row} for row in rows]
 
 
 def log_uniform_lengths(n: int, seed: int, lo: int = K, hi: int = 16 * K) -> list[int]:
-    """Return n prefill lengths log-uniform between lo and hi tokens."""
+    """Return n prefill lengths log-uniform between lo and hi tokens.
+
+    Args:
+        n: N.
+        seed: Seed.
+        lo: Lo.
+        hi: Hi.
+
+    Returns:
+        The computed result.
+    """
     rng = np.random.default_rng(seed)
     return [int(x) for x in np.exp(rng.uniform(math.log(lo), math.log(hi), size=n))]
 
@@ -170,11 +258,21 @@ def log_uniform_lengths(n: int, seed: int, lo: int = K, hi: int = 16 * K) -> lis
 async def run_queue(
     ctx: Context, point: dict[str, Any], index: int, repeat: int, n_requests: int = 60
 ) -> list[dict[str, Any]]:
-    """Send Poisson prefill-only arrivals to P at a target utilization."""
+    """Send Poisson prefill-only arrivals to P at a target utilization.
+
+    Args:
+        ctx: Ctx.
+        point: Point.
+        index: Index.
+        repeat: Repeat.
+        n_requests: N requests.
+
+    Returns:
+        The computed result.
+    """
     seed = 70_000 * index + repeat
     probe = log_uniform_lengths(8, seed)
     service = []
-
     for i, length in enumerate(probe):
         result = await ctx.p.complete(
             random_prompt(length, seed + i), 1, stream=False, cache_salt=f"q-probe-{seed}-{i}"
@@ -188,10 +286,20 @@ async def run_queue(
     t0 = time.time()
 
     async def one(i: int, offset: float) -> dict[str, Any]:
+        """One.
+
+        Args:
+            i: I.
+            offset: Offset.
+
+        Returns:
+            The computed result.
+        """
         await asyncio.sleep(max(0.0, t0 + offset - time.time()))
         result = await ctx.p.complete(random_prompt(lengths[i], seed * 7 + i), 1, cache_salt=f"q-{seed}-{i}")
         metrics = result.server_metrics or {}
         queue = next((v for k, v in metrics.items() if "queue" in k.lower() and isinstance(v, int | float)), None)
+
         return {
             **point,
             "repeat": repeat,

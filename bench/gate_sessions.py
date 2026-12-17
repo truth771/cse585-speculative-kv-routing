@@ -23,13 +23,21 @@ from traces.schema import Observation, Session, Turn, write_sessions
 
 PREFIX_TOKENS = (4096, 16384)
 ASSISTANT_TOKENS = 64
+
 FINAL_TOKENS = 32
 WAIT_S = 10.0
 TURNS = 2
 
 
 def append_lengths(block_size: int) -> tuple[int, ...]:
-    """Return the gate observation lengths: 64 tokens, one block plus 32, and 8k."""
+    """Return the gate observation lengths: 64 tokens, one block plus 32, and 8k.
+
+    Args:
+        block_size: Block size.
+
+    Returns:
+        The computed result.
+    """
     return (64, block_size + 32, 8192)
 
 
@@ -45,9 +53,11 @@ def gate_sessions(block_size: int = 16, wait_s: float = WAIT_S) -> list[Session]
     """
     model, revision = read_model_pin()
     sessions = []
+
     for prefix in PREFIX_TOKENS:
         for length in append_lengths(block_size):
             tool = "long_output" if length >= 2048 else "short_output"
+
             turns = [
                 Turn(
                     turn_idx=i,
@@ -66,6 +76,7 @@ def gate_sessions(block_size: int = 16, wait_s: float = WAIT_S) -> list[Session]
                 )
                 for i in range(TURNS)
             ]
+
             sessions.append(
                 Session(
                     session_id=f"gate:x{prefix}-a{length}",
@@ -78,11 +89,19 @@ def gate_sessions(block_size: int = 16, wait_s: float = WAIT_S) -> list[Session]
                     meta={"tokenizer_revision": revision, "generator": "bench.gate_sessions"},
                 )
             )
+
     return sessions
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Write the gate sessions to a JSONL file."""
+    """Write the gate sessions to a JSONL file.
+
+    Args:
+        argv: Argv.
+
+    Returns:
+        The computed result.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path)
     parser.add_argument("--wait-s", type=float, default=WAIT_S)
@@ -90,7 +109,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     n = write_sessions(args.out, gate_sessions(args.block_size, args.wait_s))
     print(f"wrote {n} sessions to {args.out}")
-
     return 0
 
 

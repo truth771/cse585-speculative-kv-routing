@@ -39,13 +39,21 @@ class RoutePlan:
     thresholds: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
-        """Reject a label that does not describe a supported worker sequence."""
+        """Reject a label that does not describe a supported worker sequence.
+
+        Raises:
+            ValueError: If the operation fails.
+        """
         if self.label not in {"P>D", "D>P>D", "D", "Pstaged>D"}:
             raise ValueError(f"unknown route: {self.label}")
 
     @property
     def phases(self) -> tuple[Phase, ...]:
-        """Return the ordered HTTP calls; the first D in ``D>P>D`` is a KV source."""
+        """Return the ordered HTTP calls; the first D in ``D>P>D`` is a KV source.
+
+        Returns:
+            Result of phases.
+        """
         return (Phase.DECODE,) if self.label == "D" else (Phase.PREFILL, Phase.DECODE)
 
 
@@ -158,7 +166,15 @@ class StageDecision:
 
     @classmethod
     def no(cls, reason: Reason = Reason.POLICY, *, l_star_0: float | None = None) -> StageDecision:
-        """Return a decision that does not request a warm-up."""
+        """Return a decision that does not request a warm-up.
+
+        Args:
+            reason: Decision reason.
+            l_star_0: L star 0.
+
+        Returns:
+            Result of no.
+        """
         return cls(False, reason, l_star_0=l_star_0)
 
 
@@ -169,29 +185,63 @@ class Policy(ABC):
 
     @abstractmethod
     def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the route given the validated per-request snapshot."""
+        """Return the route given the validated per-request snapshot.
+
+        Args:
+            req: Req.
+
+        Returns:
+            Result of route.
+        """
 
     def decide_staging(self, event: ToolEvent) -> StageDecision:
-        """Return the default no-staging decision."""
+        """Return the default no-staging decision.
+
+        Args:
+            event: Matched tool event.
+
+        Returns:
+            Result of decide staging.
+        """
         return StageDecision.no()
 
 
 class StagingPolicy(Policy):
-    """Share actual-length resume routing across policies that can stage."""
+    """Share actual-length resume routing across policies that can stage.
+
+    Bind the final-route thresholds.
+
+    Args:
+        cost: Cost model.
+        preserve_reactive_routing: Preserve reactive routing.
+    """
 
     def __init__(self, cost: CostModel, *, preserve_reactive_routing: bool = False) -> None:
-        """Bind the final-route thresholds."""
         self.cost = cost
         self.preserve_reactive_routing = preserve_reactive_routing
 
     def staging_threshold(self, event: ToolEvent) -> float:
-        """Return the append cutoff used to decide staging, which matches the staged route's cutoff."""
+        """Return the append cutoff used to decide staging, which matches the staged route's cutoff.
+
+        Args:
+            event: Matched tool event.
+
+        Returns:
+            Result of staging threshold.
+        """
         if self.preserve_reactive_routing:
             return self.cost.final_thresholds(event.b, *(event.unstaged_miss or (event.m_h, event.m_r)))[1]
         return self.cost.final_thresholds(event.b, event.m_h, event.m_r)[0]
 
     def route(self, req: ValidatedRequest) -> RoutePlan:
-        """Return the route given the actual append and staging state."""
+        """Return the route given the actual append and staging state.
+
+        Args:
+            req: Req.
+
+        Returns:
+            Result of route.
+        """
         return final_route(self.cost, req, preserve_reactive_routing=self.preserve_reactive_routing)
 
 
@@ -205,7 +255,20 @@ def estimated_decision(
     *,
     l_star_0: float,
 ) -> StageDecision:
-    """Score empirical or oracle estimates using the same staging cost model."""
+    """Score empirical or oracle estimates using the same staging cost model.
+
+    Args:
+        cost: Cost model.
+        event: Matched tool event.
+        p_long: P long.
+        waits_s: Waits s.
+        source: Benchmark or request source.
+        history_n: History n.
+        l_star_0: L star 0.
+
+    Returns:
+        Result of estimated decision.
+    """
     if not waits_s:
         return StageDecision(False, Reason.COLD_START, event.mode, source, history_n, p_long, l_star_0=l_star_0)
 
@@ -218,6 +281,7 @@ def estimated_decision(
         mode=event.mode,
         t_pred_s=event.t_pred_s,
     )
+
     stage, reason = cost.should_stage(inputs)
 
     stage_s, _ = cost.staging_cost(event.b, event.m_h, event.m_r, event.mode)
@@ -227,7 +291,14 @@ def estimated_decision(
 
 
 def initial_route(req: ValidatedRequest) -> RoutePlan | None:
-    """Return a compulsory fresh prefill for first or mismatched requests."""
+    """Return a compulsory fresh prefill for first or mismatched requests.
+
+    Args:
+        req: Req.
+
+    Returns:
+        Result of initial route.
+    """
     if req.prefix_mismatch:
         return RoutePlan("P>D", Reason.PREFIX_MISMATCH)
 
@@ -237,7 +308,15 @@ def initial_route(req: ValidatedRequest) -> RoutePlan | None:
 
 
 def offload(req: ValidatedRequest, thresholds: tuple[float, float] | None = None) -> RoutePlan:
-    """Return the offload route for the available handle state."""
+    """Return the offload route for the available handle state.
+
+    Args:
+        req: Req.
+        thresholds: Thresholds.
+
+    Returns:
+        Result of offload.
+    """
     if req.handle_state == HandleState.VALID:
         return RoutePlan("D>P>D", Reason.HANDLE_VALID, thresholds)
     return RoutePlan("P>D", Reason.NO_HANDLE, thresholds)
@@ -250,6 +329,15 @@ def final_route(
 
     With ``preserve_reactive_routing``, staging never changes which resumes offload: every cutoff is ``L*`` at the
     miss reactive would see (``unstaged_miss``), not at the smaller miss that warm-ups left on P.
+
+    Args:
+        cost: Cost model.
+        req: Req.
+        staging: Staging manager.
+        preserve_reactive_routing: Preserve reactive routing.
+
+    Returns:
+        Result of final route.
     """
     if compulsory := initial_route(req):
         return compulsory

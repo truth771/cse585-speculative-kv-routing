@@ -30,6 +30,8 @@ LatencySource = Literal["recorded", "modeled", "missing"]
 
 
 class _Strict(BaseModel):
+    """Track Strict state."""
+
     model_config = ConfigDict(extra="forbid")
 
 
@@ -62,6 +64,14 @@ class Observation(_Strict):
 
     @model_validator(mode="after")
     def _check(self) -> Observation:
+        """Check.
+
+        Returns:
+            The self.
+
+        Raises:
+            ValueError: Tool observations need a name.
+        """
         if self.kind == "tool" and not self.name:
             raise ValueError("tool observations need a name")
         if self.latency_s is None and self.latency_source == "recorded":
@@ -82,6 +92,7 @@ class Turn(_Strict):
     observations: list[Observation] = Field(min_length=1)
     # True when the observations' tools ran concurrently (wait = max latency);
     # False when sequential (wait = sum).
+
     parallel: bool = False
     # Recorded wall-clock gap between the end of the assistant message and the
     # next model call, when the trace has it. Overrides per-call latencies.
@@ -103,8 +114,10 @@ class Session(_Strict):
     system_prompt: str | None = None
     initial_user: str | None = None
     # Tool schemas in OpenAI function format, rendered into the system prompt.
+
     tools: list[dict[str, Any]] | None = None
     # Tokens of the rendered initial prompt. Required when the text is missing.
+
     initial_len_tokens: int | None = Field(default=None, ge=1)
 
     turns: list[Turn]
@@ -113,26 +126,26 @@ class Session(_Strict):
 
     @model_validator(mode="after")
     def _check(self) -> Session:
+        """Check.
+
+        Returns:
+            The self.
+
+        Raises:
+            ValueError: Schema_version !=.
+        """
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"schema_version {self.schema_version} != {SCHEMA_VERSION}")
 
         if self.chat_template_kwargs is not None:
-            reserved = {
-                "conversation",
-                "tools",
-                "documents",
-                "chat_template",
-                "add_generation_prompt",
-                "continue_final_message",
-                "tokenize",
-                "padding",
-                "truncation",
-                "max_length",
-                "return_tensors",
-                "return_dict",
-                "return_assistant_tokens_mask",
-                "tokenizer_kwargs",
-            }
+            reserved = {"conversation", "tools", "documents", "chat_template", "add_generation_prompt"}
+
+            reserved.update({"continue_final_message", "tokenize", "padding", "truncation", "max_length"})
+
+            reserved.update({"return_tensors", "return_dict", "return_assistant_tokens_mask"})
+
+            reserved.update({"tokenizer_kwargs"})
+
             if invalid := reserved.intersection(self.chat_template_kwargs):
                 raise ValueError(f"chat_template_kwargs cannot override replay options: {sorted(invalid)}")
 
@@ -160,7 +173,11 @@ class Session(_Strict):
         return self.system_prompt is not None or self.initial_user is not None
 
     def trace_tokens(self) -> int:
-        """Estimate context tokens from recorded lengths, excluding template overhead."""
+        """Estimate context tokens from recorded lengths, excluding template overhead.
+
+        Returns:
+            The sum.
+        """
         total = self.initial_len_tokens or 0
         for turn in self.turns:
             total += turn.assistant_len_tokens + sum(o.output_len_tokens for o in turn.observations)
@@ -168,12 +185,29 @@ class Session(_Strict):
 
 
 def load_sessions(path: str | Path) -> list[Session]:
-    """Read and validate all sessions in a JSONL trace file."""
+    """Read and validate all sessions in a JSONL trace file.
+
+    Args:
+        path: Path passed to iter sessions.
+
+    Returns:
+        The loaded sessions.
+    """
     return list(iter_sessions(path))
 
 
 def iter_sessions(path: str | Path) -> Iterator[Session]:
-    """Yield validated sessions with row numbers in validation errors."""
+    """Yield validated sessions with row numbers in validation errors.
+
+    Args:
+        path: Path passed to read jsonl.
+
+    Yields:
+        The model validate.
+
+    Raises:
+        ValueError: : session # invalid:.
+    """
     for i, row in enumerate(read_jsonl(path)):
         try:
             yield Session.model_validate(row)
@@ -182,11 +216,27 @@ def iter_sessions(path: str | Path) -> Iterator[Session]:
 
 
 def write_sessions(path: str | Path, sessions: Iterable[Session]) -> int:
-    """Write sessions as JSONL and return the number written."""
+    """Write sessions as JSONL and return the number written.
+
+    Args:
+        path: Path passed to write jsonl.
+        sessions: Sessions used by this function.
+
+    Returns:
+        The write jsonl.
+    """
     return write_jsonl(path, (s.model_dump(mode="json", exclude_none=False) for s in sessions))
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    """Compute the cmd check.
+
+    Args:
+        args: Arguments whose path is read.
+
+    Returns:
+        One when the guard holds, otherwise zero.
+    """
     n_ok = n_bad = 0
     for i, row in enumerate(read_jsonl(args.path)):
         try:
@@ -195,12 +245,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         except Exception as e:  # noqa: BLE001
             n_bad += 1
             print(f"session #{i} ({row.get('session_id')}): {e}", file=sys.stderr)
+
     print(f"{args.path}: {n_ok} valid, {n_bad} invalid")
     return 1 if n_bad else 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the trace-schema check command."""
+    """Run the trace-schema check command.
+
+    Args:
+        argv: Command-line arguments passed to parse arguments.
+
+    Returns:
+        The func.
+    """
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="validate a session JSONL file")

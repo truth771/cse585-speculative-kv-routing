@@ -52,19 +52,55 @@ class PredictorProtocol(Protocol):
     """Define the uniform interface consumed by proxy policies and server hooks."""
 
     def predict(self, categories: Sequence[str | None], threshold_tokens: float) -> Estimate:
-        """Predict long-append probability from category names only."""
+        """Predict long-append probability from category names only.
+
+        Args:
+            categories: Tool categories.
+            threshold_tokens: Threshold tokens.
+
+        Returns:
+            Result of predict.
+        """
 
     def update(self, categories: Sequence[str | None], append_tokens: int, wait_s: float) -> None:
-        """Update predictor state from category names only."""
+        """Update predictor state from category names only.
+
+        Args:
+            categories: Tool categories.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
 
     def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Predict long-append probability from rich turn context."""
+        """Predict long-append probability from rich turn context.
+
+        Args:
+            turn: Turn being updated, if any.
+            threshold_tokens: Threshold tokens.
+
+        Returns:
+            Result of predict turn.
+        """
 
     def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float) -> None:
-        """Update predictor state from rich turn context."""
+        """Update predictor state from rich turn context.
+
+        Args:
+            turn: Turn being updated, if any.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
 
     def preload(self, path: str | Path, latency_scale: float = 1.0) -> dict[str, Any]:
-        """Preload validated training history from a JSONL file."""
+        """Preload validated training history from a JSONL file.
+
+        Args:
+            path: Path to the file.
+            latency_scale: Latency scale applied to recorded waits.
+
+        Returns:
+            Result of preload.
+        """
 
 
 class HistoryHeader(TypedDict):
@@ -150,6 +186,14 @@ class ValidatedHistory:
 
 
 def _is_count(value: object) -> TypeGuard[int]:
+    """Is count.
+
+    Args:
+        value: Value to validate.
+
+    Returns:
+        Result of is count.
+    """
     return type(value) is int and value >= 0
 
 
@@ -199,12 +243,34 @@ def validate_turn(categories: object, append_tokens: object, wait_s: object) -> 
 
 
 def _validate_wait(wait_s: object) -> float:
+    """Validate wait.
+
+    Args:
+        wait_s: Observed tool wait in seconds.
+
+    Returns:
+        Result of validate wait.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if (type(wait_s) is not int and type(wait_s) is not float) or not math.isfinite(wait_s) or wait_s < 0:
         raise ValueError("wait_s must be finite and nonnegative")
     return wait_s
 
 
 def _validate_optional_tool_calls(raw: object) -> tuple[dict[str, Any], ...]:
+    """Validate optional tool calls.
+
+    Args:
+        raw: Raw text.
+
+    Returns:
+        Result of validate optional tool calls.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -213,11 +279,24 @@ def _validate_optional_tool_calls(raw: object) -> tuple[dict[str, Any], ...]:
     for item in raw:
         if not isinstance(item, dict):
             raise ValueError("tool_calls entries must be objects")
+
         out.append(dict(item))
     return tuple(out)
 
 
 def _validate_optional_count(raw: object, name: str) -> int | None:
+    """Validate optional count.
+
+    Args:
+        raw: Raw text.
+        name: Object name.
+
+    Returns:
+        Result of validate optional count.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if raw is None:
         return None
     if not _is_count(raw):
@@ -226,6 +305,18 @@ def _validate_optional_count(raw: object, name: str) -> int | None:
 
 
 def _validate_optional_text(raw: object, name: str) -> str | None:
+    """Validate optional text.
+
+    Args:
+        raw: Raw text.
+        name: Object name.
+
+    Returns:
+        Result of validate optional text.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
     if raw is None:
         return None
     if not isinstance(raw, str):
@@ -261,7 +352,8 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
     benchmark, source_sha256, training_ids = (
         header.get(key) for key in ("benchmark", "source_sha256", "train_session_ids")
     )
-    if (
+
+    invalid_header = (
         not isinstance(benchmark, str)
         or not benchmark
         or not isinstance(source_sha256, str)
@@ -269,7 +361,9 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
         or not isinstance(training_ids, list)
         or any(not isinstance(sid, str) or not sid for sid in training_ids)
         or len(set(training_ids)) != len(training_ids)
-    ):
+    )
+
+    if invalid_header:
         raise ValueError(f"{path}: invalid history header")
 
     allowed_ids = set(training_ids)
@@ -293,6 +387,7 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
             tool_calls = _validate_optional_tool_calls(row.get("tool_calls"))
             prefix_tokens = _validate_optional_count(row.get("prefix_len"), "prefix_len")
             assistant_tokens = _validate_optional_count(row.get("assistant_tokens"), "assistant_tokens")
+
             assistant_text = _validate_optional_text(row.get("assistant_text"), "assistant_text")
         except ValueError as exc:
             raise ValueError(f"{path}: invalid training turn {key}: {exc}") from exc
@@ -324,10 +419,19 @@ def validate_history_file(path: str | Path, latency_scale: float = 1.0) -> Valid
 
 
 class Predictor:
-    """Keep global and per-category length and wait samples across sessions."""
+    """Keep global and per-category length and wait samples across sessions.
+
+    Set the cold-start cutoff and probability before accumulating history.
+
+    Args:
+        min_history: Min history.
+        default_p_long: Default p long.
+
+    Raises:
+        ValueError: If the operation fails.
+    """
 
     def __init__(self, min_history: int = 20, default_p_long: float = 0.0) -> None:
-        """Set the cold-start cutoff and probability before accumulating history."""
         if not _is_count(min_history):
             raise ValueError("min_history must be a nonnegative integer")
         if type(default_p_long) not in (int, float) or not 0 <= default_p_long <= 1:
@@ -338,11 +442,25 @@ class Predictor:
         self._categories: dict[str, _History] = defaultdict(_History)
 
     def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Return empirical category or global estimate for ``turn``."""
+        """Return empirical category or global estimate for ``turn``.
+
+        Args:
+            turn: Turn being updated, if any.
+            threshold_tokens: Threshold tokens.
+
+        Returns:
+            Result of predict turn.
+        """
         return self.predict(turn.categories, threshold_tokens)
 
     def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float) -> None:
-        """Record one completed turn using its category sequence."""
+        """Record one completed turn using its category sequence.
+
+        Args:
+            turn: Turn being updated, if any.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
         self.update(turn.categories, append_tokens, wait_s)
 
     def predict(self, categories: Sequence[str | None], threshold_tokens: float) -> Estimate:
@@ -393,13 +511,17 @@ class Predictor:
             categories: Tool categories in observation order, with none for non-tools.
             append_tokens: Tokens the resume appended to the stored prefix.
             wait_s: Finite, nonnegative elapsed tool wait in seconds.
-
-        Raises:
-            ValueError: If the categories are empty or invalid, or the append length or wait is invalid.
         """
         self._record(*validate_turn(categories, append_tokens, wait_s))
 
     def _record(self, categories: Sequence[str | None], append_tokens: int, wait_s: float) -> None:
+        """Record.
+
+        Args:
+            categories: Tool categories.
+            append_tokens: Append tokens.
+            wait_s: Observed tool wait in seconds.
+        """
         self._global.waits_s.append(wait_s)
         if not any(category is not None for category in categories):
             return
@@ -421,9 +543,6 @@ class Predictor:
 
         Returns:
             Validated provenance and turn counts for the preload event.
-
-        Raises:
-            ValueError: If the file content or latency scale is invalid.
         """
         validated = validate_history_file(path, latency_scale)
         for row in validated.rows:

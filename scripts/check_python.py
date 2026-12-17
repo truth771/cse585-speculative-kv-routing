@@ -13,7 +13,14 @@ _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def public_annotations(tree: ast.Module) -> Iterator[Finding]:
-    """Report missing annotations on public functions and methods."""
+    """Report missing annotations on public functions and methods.
+
+    Args:
+        tree: Parsed module whose public functions and classes are scanned.
+
+    Yields:
+        PY002 for an unannotated parameter and PY003 for a missing return annotation.
+    """
     for statement in tree.body:
         if isinstance(statement, _FUNCTIONS):
             yield from _annotations(statement)
@@ -22,6 +29,14 @@ def public_annotations(tree: ast.Module) -> Iterator[Finding]:
 
 
 def _public_methods(node: ast.ClassDef) -> Iterator[Finding]:
+    """Report missing annotations on public methods, including nested classes.
+
+    Args:
+        node: Class whose methods and nested classes are scanned.
+
+    Yields:
+        Annotation findings for public methods. Private classes are skipped.
+    """
     if node.name.startswith("_"):
         return
     for member in node.body:
@@ -32,11 +47,21 @@ def _public_methods(node: ast.ClassDef) -> Iterator[Finding]:
 
 
 def _annotations(node: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool = False) -> Iterator[Finding]:
+    """Report parameters and a return that a public function left unannotated.
+
+    Args:
+        node: Function or method to inspect.
+        method: When true, skip the implicit self or cls parameter unless the function is static.
+
+    Yields:
+        PY002 for each unannotated parameter and PY003 when the return is unannotated.
+    """
     if node.name.startswith("_"):
         return
 
     args = node.args
     positional = [*args.posonlyargs, *args.args]
+
     static = any(
         isinstance(decorator, ast.Name)
         and decorator.id == "staticmethod"
@@ -44,6 +69,7 @@ def _annotations(node: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool =
         and decorator.attr == "staticmethod"
         for decorator in node.decorator_list
     )
+
     if method and not static:
         positional = positional[1:]
 
@@ -55,7 +81,14 @@ def _annotations(node: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool =
 
 
 def local_paths(tree: ast.Module) -> Iterator[Finding]:
-    """Flag path literals tied to a specific home directory for review."""
+    """Flag path literals tied to a specific home directory for review.
+
+    Args:
+        tree: Parsed module whose string constants are scanned.
+
+    Yields:
+        PY004 findings for absolute /Users or /home paths.
+    """
     lines = {
         node.lineno
         for node in ast.walk(tree)

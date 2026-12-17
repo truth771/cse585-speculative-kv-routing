@@ -80,6 +80,7 @@ class SimSettings:
     thresholds_file: Path | None
     staging: StagingSettings | None
     theta_r_tokens: int
+
     request_overhead_s: float
     request_overhead_s_per_token: float
     round_trip_s: float
@@ -91,12 +92,34 @@ class SimSettings:
 def load_run_config(
     path: str | Path | None = None, overrides: list[str] | None = None, env: str | None = None
 ) -> dict[str, Any]:
-    """Load a run configuration with the simulator defaults underneath it."""
+    """Load a run configuration with the simulator defaults underneath it.
+
+    Args:
+        path: Path passed to load configuration.
+        overrides: Overrides passed to load configuration.
+        env: Environment passed to load configuration.
+
+    Returns:
+        The deep merge.
+    """
     cfg = load_config(path, overrides, env)
     return deep_merge(load_yaml(DEFAULTS), cfg)
 
 
 def _number(value: Any, key: str, *, positive: bool = False) -> float:
+    """Compute the number.
+
+    Args:
+        value: Value used by this function.
+        key: Key text.
+        positive: When true, reject the input.
+
+    Returns:
+        The number.
+
+    Raises:
+        ValueError: Must be a nonnegative finite number.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value) or value < 0:
         raise ValueError(f"{key} must be a nonnegative finite number")
     if positive and value == 0:
@@ -105,6 +128,14 @@ def _number(value: Any, key: str, *, positive: bool = False) -> float:
 
 
 def _reject_unsupported(cfg: dict[str, Any]) -> None:
+    """Reject invalid reject unsupported.
+
+    Args:
+        cfg: Configuration used by this function.
+
+    Raises:
+        ValueError: The simulator does not model:.
+    """
     kv = ((cfg.get("vllm") or {}).get("kv_transfer") or {}).get("kv_connector_extra_config") or {}
     proxy = cfg.get("proxy") or {}
     replay = cfg.get("replay") or {}
@@ -115,18 +146,37 @@ def _reject_unsupported(cfg: dict[str, Any]) -> None:
         "proxy.admission": proxy.get("admission") is not None,
         "proxy.inline_d_handles": bool(proxy.get("inline_d_handles")),
         "replay.mode other than open": replay.get("mode", "open") != "open",
-        "replay.target other than proxy": replay.get("target", "proxy") != "proxy",
-        "replay.duration_s unset": replay.get("duration_s") is None,
-        "replay.load_check_s": replay.get("load_check_s") is not None,
-        "replay.background_target_b": bool(replay.get("background_target_b")),
-        "replay.background_decodes_by_minute": replay.get("background_decodes_by_minute") is not None,
     }
+
+    unsupported.update(
+        {
+            "replay.target other than proxy": replay.get("target", "proxy") != "proxy",
+            "replay.duration_s unset": replay.get("duration_s") is None,
+            "replay.load_check_s": replay.get("load_check_s") is not None,
+            "replay.background_target_b": bool(replay.get("background_target_b")),
+        }
+    )
+
+    unsupported.update({"replay.background_decodes_by_minute": replay.get("background_decodes_by_minute") is not None})
+
     if found := [name for name, present in unsupported.items() if present]:
         raise ValueError(f"the simulator does not model: {', '.join(found)}")
 
 
 def _pd_workers(instances: dict[str, dict[str, Any]]) -> tuple[tuple[str, ...], tuple[str, ...]]:
     # Like common.config.pd_worker_names, but the simulator allows more than one prefill worker.
+    """Compute the pd workers.
+
+    Args:
+        instances: Instances used by this function.
+
+    Returns:
+        The prefills and the decoders.
+
+    Raises:
+        ValueError: P/D requires at least one kv_producer, at least one kv_consumer and no other
+            workers.
+    """
     prefills = tuple(name for name, inst in instances.items() if inst.get("kv_role") == "kv_producer")
     decoders = tuple(name for name, inst in instances.items() if inst.get("kv_role") == "kv_consumer")
     if not prefills or not decoders or len(prefills) + len(decoders) != len(instances):
@@ -135,6 +185,17 @@ def _pd_workers(instances: dict[str, dict[str, Any]]) -> tuple[tuple[str, ...], 
 
 
 def _calibration(sim: dict[str, Any]) -> dict[str, Any]:
+    """Compute the calibration.
+
+    Args:
+        sim: Sim used by this function.
+
+    Returns:
+        The parameters.
+
+    Raises:
+        ValueError: Sim.calibration must name a calibration JSON file:.
+    """
     path = resolve_path(sim.get("calibration"))
     if path is None or not path.is_file():
         raise ValueError(f"sim.calibration must name a calibration JSON file: {path}")
@@ -145,6 +206,18 @@ def _calibration(sim: dict[str, Any]) -> dict[str, Any]:
 
 
 def _kv_capacity(sim: dict[str, Any], name: str) -> int:
+    """Compute the kv capacity.
+
+    Args:
+        sim: Sim used by this function.
+        name: Name text.
+
+    Returns:
+        The kv capacity.
+
+    Raises:
+        ValueError: Sim.kv_capacity_tokens needs a positive integer for or a default.
+    """
     capacities = sim.get("kv_capacity_tokens") or {}
     value = capacities.get(name, capacities.get("default"))
     if type(value) is not int or value <= 0:
@@ -159,6 +232,17 @@ def _placement(
 
     Replaying another policy's placement removes placement differences from a paired comparison. Least-loaded
     placement depends on when sessions grow, which staging shifts.
+
+    Args:
+        sim: Sim used by this function.
+        prefills: Prefills used by this function.
+        decoders: Decoders used by this function.
+
+    Returns:
+        The placement, or nothing when it is absent.
+
+    Raises:
+        ValueError: Sim.placement_from must name a run directory with proxy.jsonl:.
     """
     run = resolve_path(sim.get("placement_from"))
     if run is None:
@@ -183,15 +267,33 @@ def _placement(
 
 
 def _staging(cfg: dict[str, Any], policy: str) -> StagingSettings | None:
+    """Compute the staging.
+
+    Args:
+        cfg: Configuration used by this function.
+        policy: Policy text.
+
+    Returns:
+        The Staging Settings, or nothing when it is absent.
+
+    Raises:
+        ValueError: Staging.mode must be pull or recompute.
+    """
     if policy not in STAGING_POLICIES:
         return None
+
     raw = cfg.get("staging") or {}
+
     cap = raw.get("p_inflight_cap")
+
     priority = raw.get("warmup_priority", 0)
+
     if raw.get("mode") not in ("pull", "recompute"):
         raise ValueError("staging.mode must be pull or recompute")
+
     if type(cap) is not int or cap <= 0:
         raise ValueError("staging.p_inflight_cap must be a positive integer")
+
     if type(priority) is not int or priority < 0:
         raise ValueError("staging.warmup_priority must be a nonnegative integer")
 
@@ -244,20 +346,32 @@ def build_settings(cfg: dict[str, Any]) -> SimSettings:
     tensor_parallel = {}
     for name in (*prefills, *decoders):
         args = instance_serve_args(cfg, instances[name])
+
         if int(args.get("pipeline-parallel-size", 1)) != 1 or args.get("enable-expert-parallel"):
             raise ValueError("the simulator does not model pipeline or expert parallelism")
         tensor_parallel[name] = int(args.get("tensor-parallel-size", 1))
         overhead = overheads[name]
-        timing = RooflineConfig(
-            peak_flops_per_s=params["peak_flops_per_s"],
-            memory_bytes_per_s=params["memory_bytes_per_s"],
-            eta=params["eta_p"] if name in prefills else params["eta_d"],
-            overhead_s=params["overhead_s"] if overhead is None else _number(overhead, "sim overhead"),
-            tensor_parallel=tensor_parallel[name],
-            allreduce_bytes_per_s=_number(sim.get("allreduce_bytes_per_s"), "sim.allreduce_bytes_per_s", positive=True),
-            allreduce_latency_s=_number(sim.get("allreduce_latency_s", 0.0), "sim.allreduce_latency_s"),
-            attention_flops_per_s=params.get("attention_flops_per_s"),
+
+        _fields_3 = {
+            "peak_flops_per_s": params["peak_flops_per_s"],
+            "memory_bytes_per_s": params["memory_bytes_per_s"],
+            "eta": params["eta_p"] if name in prefills else params["eta_d"],
+            "overhead_s": params["overhead_s"] if overhead is None else _number(overhead, "sim overhead"),
+            "tensor_parallel": tensor_parallel[name],
+        }
+
+        _fields_3.update(
+            {
+                "allreduce_bytes_per_s": _number(
+                    sim.get("allreduce_bytes_per_s"), "sim.allreduce_bytes_per_s", positive=True
+                ),
+                "allreduce_latency_s": _number(sim.get("allreduce_latency_s", 0.0), "sim.allreduce_latency_s"),
+                "attention_flops_per_s": params.get("attention_flops_per_s"),
+            }
         )
+
+        timing = RooflineConfig(**_fields_3)
+
         replicas.append(
             ReplicaConfig(
                 name=name,
@@ -282,42 +396,71 @@ def build_settings(cfg: dict[str, Any]) -> SimSettings:
         for src in prefills
         for dst in decoders
     )
-    model = ModelConfig(
-        parameters=shape["parameters"],
-        layers=shape["layers"],
-        query_heads=shape["query_heads"],
-        kv_heads=shape["kv_heads"],
-        head_dim=shape["head_dim"],
-        element_bytes=shape.get("element_bytes", 2),
-        hidden_size=shape.get("hidden_size"),
-        weight_element_bytes=shape.get("weight_element_bytes"),
-        expert_parameters=shape.get("expert_parameters", 0),
-        experts=shape.get("experts", 0),
-        active_experts=shape.get("active_experts", 0),
+
+    _fields_2 = {
+        "parameters": shape["parameters"],
+        "layers": shape["layers"],
+        "query_heads": shape["query_heads"],
+        "kv_heads": shape["kv_heads"],
+        "head_dim": shape["head_dim"],
+        "element_bytes": shape.get("element_bytes", 2),
+        "hidden_size": shape.get("hidden_size"),
+        "weight_element_bytes": shape.get("weight_element_bytes"),
+    }
+
+    _fields_2.update(
+        {
+            "expert_parameters": shape.get("expert_parameters", 0),
+            "experts": shape.get("experts", 0),
+            "active_experts": shape.get("active_experts", 0),
+        }
     )
+
+    model = ModelConfig(**_fields_2)
 
     kv = ((cfg.get("vllm") or {}).get("kv_transfer") or {}).get("kv_connector_extra_config") or {}
     replay = cfg["replay"]
-    return SimSettings(
-        cfg=cfg,
-        cluster=ClusterConfig(model, tuple(replicas), links),
-        prefills=prefills,
-        decoders=decoders,
-        policy=policy,
-        thresholds_file=thresholds,
-        staging=_staging(cfg, policy),
-        theta_r_tokens=int(kv.get("kv_recompute_threshold", 64)),
-        request_overhead_s=_number(sim.get("request_overhead_s", 0.0), "sim.request_overhead_s"),
-        request_overhead_s_per_token=_number(
-            sim.get("request_overhead_s_per_token", 0.0), "sim.request_overhead_s_per_token"
-        ),
-        round_trip_s=_number(params.get("round_trip_s", 0.0), "round_trip_s"),
-        load_log_s=_number((cfg.get("proxy") or {}).get("load_log_s", 1.0), "proxy.load_log_s", positive=True),
-        poll_s=_number(replay.get("metrics_poll_s", 2.0), "replay.metrics_poll_s", positive=True),
-        placement=_placement(sim, prefills, decoders),
+
+    _fields = {
+        "cfg": cfg,
+        "cluster": ClusterConfig(model, tuple(replicas), links),
+        "prefills": prefills,
+        "decoders": decoders,
+        "policy": policy,
+        "thresholds_file": thresholds,
+        "staging": _staging(cfg, policy),
+        "theta_r_tokens": int(kv.get("kv_recompute_threshold", 64)),
+        "request_overhead_s": _number(sim.get("request_overhead_s", 0.0), "sim.request_overhead_s"),
+    }
+
+    _fields.update(
+        {
+            "request_overhead_s_per_token": _number(
+                sim.get("request_overhead_s_per_token", 0.0), "sim.request_overhead_s_per_token"
+            ),
+            "round_trip_s": _number(params.get("round_trip_s", 0.0), "round_trip_s"),
+            "load_log_s": _number((cfg.get("proxy") or {}).get("load_log_s", 1.0), "proxy.load_log_s", positive=True),
+        }
     )
+
+    _fields.update(
+        {
+            "poll_s": _number(replay.get("metrics_poll_s", 2.0), "replay.metrics_poll_s", positive=True),
+            "placement": _placement(sim, prefills, decoders),
+        }
+    )
+
+    return SimSettings(**_fields)
 
 
 def request_delay_s(settings: SimSettings, prompt_tokens: int) -> float:
-    """Return the delay between the proxy sending a worker request and the worker scheduling it."""
+    """Return the delay between the proxy sending a worker request and the worker scheduling it.
+
+    Args:
+        settings: Settings whose request overhead s is read.
+        prompt_tokens: Prompt tokens as a number.
+
+    Returns:
+        The sum.
+    """
     return settings.request_overhead_s + settings.request_overhead_s_per_token * prompt_tokens

@@ -151,6 +151,7 @@ def test_labelled_first_divergence_and_cli_status(tmp_path: Path, token: int, ve
         [_request(output_token_ids=prefix + [1]), _request(turn_idx=1)],
         {"replay": {"target": "proxy"}, "proxy": {"policy": "upstream_offload"}},
     )
+
     other = _run(
         tmp_path / "other",
         [_request(turn_idx=1, output_token_ids=[2]), _request(output_token_ids=prefix)],

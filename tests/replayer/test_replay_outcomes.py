@@ -45,6 +45,7 @@ def test_fixed_background_schedule_distributes_streams_across_decoders(monkeypat
             "replay.background_decodes_by_minute=[5]",
         ],
     )
+
     options = ReplayOptions.from_config(cfg, "background")
     workers = [Mock(aclose=AsyncMock()) for _ in range(3)]
     pools = [Mock(start=AsyncMock(), stop=AsyncMock()) for _ in range(3)]
@@ -68,6 +69,7 @@ def test_capped_replay_counts_censored_and_unstarted_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     duration = 1.0 if failure else 0.02
+
     cfg = load_config(
         overrides=[
             "replay.sessions_file=traces/fixtures/sample_sessions.jsonl",
@@ -76,6 +78,7 @@ def test_capped_replay_counts_censored_and_unstarted_sessions(
             f"replay.load_check_s={0.02 if failure else 'null'}",
         ]
     )
+
     opts = ReplayOptions.from_config(cfg, "capped")
     plans = [SessionPlan(str(i), str(i), "fixture", [1], [], 1, 1, False, 2) for i in range(2)]
     cancelled = asyncio.Event()
@@ -126,6 +129,7 @@ def test_fixed_scoring_window_retains_tail_after_sessions_finish(
             "replay.measurement_window_s=[0.02,0.05]",
         ]
     )
+
     opts = ReplayOptions.from_config(cfg, "fixed-window")
     plan = SessionPlan("s", "s", "fixture", [1], [], 1, 1, False, 2)
 
@@ -185,6 +189,7 @@ def test_short_output_fails_only_fixed_length_replay(
         assert prompts == [[1]]
         assert len(requests) == 1 and requests[0]["output_len"] == 1
         assert requests[0]["error"] == session["error"] == "length_mismatch: expected 2, got 1"
+
         assert "/agentic/tool_call" not in events
         assert events["/agentic/session_end"]["status"] == "failed"
     else:

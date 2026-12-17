@@ -134,6 +134,7 @@ def test_cli_create_status_stop_terminate(monkeypatch: pytest.MonkeyPatch, capsy
         )
         == 0
     )
+
     assert json.loads(capsys.readouterr().out) == {"id": "pod_created_1"}
 
     assert main(["status"], client_factory=_FakeClient) == 0  # type: ignore[arg-type]
@@ -182,6 +183,7 @@ def test_watchdog_dry_run_triggers_on_hard_ttl(tmp_path: Path) -> None:
     lease_file.write_text(str(int(time.time()) + 3600))
 
     env = os.environ.copy()
+
     env.update(
         {
             "WATCHDOG_MAX_SECONDS": "1",
@@ -193,6 +195,7 @@ def test_watchdog_dry_run_triggers_on_hard_ttl(tmp_path: Path) -> None:
             "RUNPOD_POD_ID": "pod_test_ttl",
         }
     )
+
     proc = subprocess.run(["bash", str(script)], env=env, timeout=10, check=False)
     assert proc.returncode == 0
     assert pid_file.exists()
@@ -202,6 +205,7 @@ def test_run_guarded_preserves_exit_code_and_cleans_lease(tmp_path: Path) -> Non
     script = REPO_ROOT / "deploy" / "runpod" / "run_guarded.sh"
     lease_file = tmp_path / "lease"
     env = os.environ.copy()
+
     env.update(
         {
             "WATCHDOG_LEASE_FILE": str(lease_file),
@@ -218,6 +222,7 @@ def test_run_guarded_preserves_exit_code_and_cleans_lease(tmp_path: Path) -> Non
         timeout=10,
         check=False,
     )
+
     assert ok.returncode == 0
     assert "dry-run: would runpodctl pod stop pod_test_run" in ok.stdout
     assert not lease_file.exists()
@@ -230,4 +235,5 @@ def test_run_guarded_preserves_exit_code_and_cleans_lease(tmp_path: Path) -> Non
         timeout=10,
         check=False,
     )
+
     assert fail.returncode == 7

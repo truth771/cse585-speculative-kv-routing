@@ -36,54 +36,72 @@ def converter(monkeypatch: pytest.MonkeyPatch) -> MiniSweAgentConverter:
 
 @pytest.fixture
 def attempt() -> RawAttempt:
-    return RawAttempt(
-        start={
+
+    _fields = {
+        "start": {
             "host_label": "linux-4090",
             "benchmark": "swebench-verified",
             "task_id": "task",
             "attempt_id": "a0",
             "run_id": "run",
             "stage": "smoke",
-        },
-        requests=[
-            {
-                "content": "ls",
-                "error": None,
-                "call_index": 0,
-                "t_send": 0,
-                "t_done": 1_000_000_000,
-                "token_ids": [1, 99],
-                "prompt_token_ids": [1],
-                "usage": {"prompt_tokens": 10},
-                "finish_reason": "stop",
-            },
-            {
-                "content": "",
-                "error": None,
-                "call_index": 1,
-                "t_send": 4_000_000_000,
-                "t_done": 5_000_000_000,
-                "token_ids": [99],
-                "prompt_token_ids": [1],
-                "usage": {"prompt_tokens": 14},
-                "finish_reason": "stop",
-            },
-        ],
-        tools={
-            0: {
-                "command": "ls -l",
-                "t_start": 2_000_000_000,
-                "t_end": 3_000_000_000,
-                "returncode": 0,
-                "exception_info": None,
-            },
-            1: {"command": "echo done", "t_start": 6_000_000_000, "t_end": 7_000_000_000, "raw_output": "done"},
-        },
-        observations={0: {"kind": "tool", "content": "full tool output"}},
-        sandbox=[],
-        messages=[{"role": "system", "content": "system"}, {"role": "user", "content": "task"}],
-        result={"termination": "submitted", "submission": "done"},
+        }
+    }
+
+    _fields.update(
+        {
+            "requests": [
+                {
+                    "content": "ls",
+                    "error": None,
+                    "call_index": 0,
+                    "t_send": 0,
+                    "t_done": 1_000_000_000,
+                    "token_ids": [1, 99],
+                    "prompt_token_ids": [1],
+                    "usage": {"prompt_tokens": 10},
+                    "finish_reason": "stop",
+                },
+                {
+                    "content": "",
+                    "error": None,
+                    "call_index": 1,
+                    "t_send": 4_000_000_000,
+                    "t_done": 5_000_000_000,
+                    "token_ids": [99],
+                    "prompt_token_ids": [1],
+                    "usage": {"prompt_tokens": 14},
+                    "finish_reason": "stop",
+                },
+            ]
+        }
     )
+
+    _fields.update(
+        {
+            "tools": {
+                0: {
+                    "command": "ls -l",
+                    "t_start": 2_000_000_000,
+                    "t_end": 3_000_000_000,
+                    "returncode": 0,
+                    "exception_info": None,
+                },
+                1: {"command": "echo done", "t_start": 6_000_000_000, "t_end": 7_000_000_000, "raw_output": "done"},
+            },
+            "observations": {0: {"kind": "tool", "content": "full tool output"}},
+            "sandbox": [],
+        }
+    )
+
+    _fields.update(
+        {
+            "messages": [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}],
+            "result": {"termination": "submitted", "submission": "done"},
+        }
+    )
+
+    return RawAttempt(**_fields)
 
 
 @pytest.mark.parametrize(("trailing_output", "trailing_tokens"), [(None, 1), ("full trailing output", 3)])
@@ -106,6 +124,7 @@ def test_uses_delivered_output_and_records_trailing_execution(
         "output_len_tokens": trailing_tokens,
         "latency_s": 1.0,
     }
+
     assert session.final_len_tokens == session.meta["n_clamped_empty_turns"] == 1
 
 
@@ -127,6 +146,7 @@ def test_skips_interrupted_attempt_without_trajectory(tmp_path: Path) -> None:
 def test_terminal_event_must_match_result_before_conversion(tmp_path: Path) -> None:
     result = {"termination": "submitted", "exit_status": "Submitted", "submission": "original"}
     (tmp_path / "result.json").write_text(json.dumps(result))
+
     write_jsonl(
         tmp_path / "events.jsonl",
         [

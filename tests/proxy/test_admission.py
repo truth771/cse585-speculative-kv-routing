@@ -85,19 +85,25 @@ async def test_departing_waiter_releases_its_place(departure: str) -> None:
     admission = Admission(
         AdmissionSettings(decode_capacity_tokens=100, resume_reserve_tokens=20, wait_timeout_s=1), read_usage
     )
+
     waiting: asyncio.Task[Callable[[], None]] = asyncio.create_task(
         admission.acquire(20, resume=False, disconnected=connection_lost)
     )
+
     await asyncio.sleep(0)
+
     if departure == "cancel":
         waiting.cancel()
+
         with pytest.raises(asyncio.CancelledError):
             await waiting
     else:
         if departure == "disconnect":
             disconnected.set()
+
         with pytest.raises(AdmissionUnavailable, match="disconnected" if departure == "disconnect" else "timed out"):
             await waiting
+
     usage = 0.0
     release = await admission.acquire(20, resume=False, disconnected=_connected)
     release()

@@ -17,7 +17,14 @@ _ASSIGNMENTS = re.compile(rf"(?:[A-Za-z_][A-Za-z0-9_]*={_WORD_PART}*(?:\s+|$))+"
 
 
 def _initial_word(command: str) -> str:
-    """Remove shell quoting from the first word only."""
+    """Remove shell quoting from the first word only.
+
+    Args:
+        command: Shell command text.
+
+    Returns:
+        Result of initial word.
+    """
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -28,7 +35,14 @@ def _initial_word(command: str) -> str:
 
 
 def source_benchmark(source: str) -> str:
-    """Return the benchmark prefix of a trace source."""
+    """Return the benchmark prefix of a trace source.
+
+    Args:
+        source: Benchmark or request source.
+
+    Returns:
+        Result of source benchmark.
+    """
     return source.partition("/")[0]
 
 

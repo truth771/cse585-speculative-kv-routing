@@ -48,6 +48,7 @@ def _make_turn(
         "executables": None,
         "command_skeleton": None,
     }
+
     features = TurnFeatures(
         session_id=session_id,
         turn_idx=turn_idx,
@@ -58,20 +59,25 @@ def _make_turn(
         assistant_tokens=assistant_tokens,
         assistant_text=f"run {command}",
     )
+
     return LabeledTurn(features=features, append_tokens=append_tokens, wait_s=wait_s)
 
 
 def _sessions_to_windows(sessions: list[SessionRecord]) -> tuple[ReplayWindow, ...]:
     windows: list[ReplayWindow] = []
+
     for idx, sess in enumerate(sessions):
         resumes: list[ToolResume] = []
+
         for k, turn in enumerate(sess.turns):
             out_tok = (
                 int(sess.turns[k + 1].features.assistant_tokens or 32)
                 if k + 1 < len(sess.turns)
                 else max(1, sess.final_tokens)
             )
+
             tools = tuple(cat or "tool" for cat in turn.features.categories) or ("tool",)
+
             resumes.append(
                 ToolResume(
                     prefix_tokens=int(turn.features.prefix_tokens or sess.initial_tokens),
@@ -81,6 +87,7 @@ def _sessions_to_windows(sessions: list[SessionRecord]) -> tuple[ReplayWindow, .
                     tools=tools,
                 )
             )
+
         windows.append(
             ReplayWindow(
                 provider=sess.benchmark,
@@ -89,6 +96,7 @@ def _sessions_to_windows(sessions: list[SessionRecord]) -> tuple[ReplayWindow, .
                 source_order=idx,
             )
         )
+
     return tuple(windows)
 
 
@@ -110,6 +118,7 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
         prefix_tokens=2050,
         assistant_tokens=50,
     )
+
     t1 = _make_turn(
         train_id,
         1,
@@ -120,6 +129,7 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
         prefix_tokens=4500,
         assistant_tokens=50,
     )
+
     train_sess = SessionRecord(train_id, benchmark, 2000, 40, has_real_waits, (t0, t1))
 
     e0 = _make_turn(
@@ -132,6 +142,7 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
         prefix_tokens=2050,
         assistant_tokens=50,
     )
+
     e1 = _make_turn(
         eval_id,
         1,
@@ -142,6 +153,7 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
         prefix_tokens=2220,
         assistant_tokens=50,
     )
+
     e2 = _make_turn(
         eval_id,
         2,
@@ -152,6 +164,7 @@ def _build_synthetic_sessions(benchmark: str, prefix_id: str, *, has_real_waits:
         prefix_tokens=4470,
         assistant_tokens=50,
     )
+
     eval_sess = SessionRecord(eval_id, benchmark, 2000, 40, has_real_waits, (e0, e1, e2))
 
     return [train_sess, eval_sess]
@@ -203,6 +216,7 @@ def test_compute_binary_metrics_exact_values_and_waits() -> None:
         t_miss_s=1.5,
         p_threshold=0.4,
     )
+
     y_true = [True, True, False, False]
     # Threshold comparison is strict, so 0.4 does not predict positive.
     p_scores = [0.8, 0.4, 0.6, 0.1]
@@ -242,6 +256,7 @@ def test_load_operating_points_returns_calibrated_specs() -> None:
         (8, "recompute"),
         (16, "recompute"),
     ]
+
     assert all(pt.l_star_0 > 0 and pt.t_stage_s > 0 and 0.0 < pt.p_threshold < 1.0 for pt in points)
 
 
@@ -286,6 +301,7 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
             (_make_turn("train-1", 0, "synthetic", "cmd train", 3000),),
         )
     ]
+
     eval_sessions = [
         SessionRecord(
             "eval-1",
@@ -308,6 +324,7 @@ def test_evaluate_strict_no_leakage_and_first_seen_order(monkeypatch: pytest.Mon
             (_make_turn("eval-2", 0, "synthetic", "cmd A", 2000),),
         ),
     ]
+
     points = [
         benchmark_mod.OperatingPoint(4, "pull", 8192, 0, 500.0, 0.2, 0.1, 0.5, 0.3),
         benchmark_mod.OperatingPoint(8, "pull", 8192, 0, 1000.0, 0.2, 0.1, 0.5, 0.3),
@@ -358,6 +375,7 @@ def test_beta_shrinkage_no_lookahead_and_first_seen_subset() -> None:
             (_make_turn("train-leak", 0, "synthetic", "cmd A", 5000),),
         )
     ]
+
     eval_sessions = [
         SessionRecord(
             "eval-seq",
@@ -372,6 +390,7 @@ def test_beta_shrinkage_no_lookahead_and_first_seen_subset() -> None:
             ),
         )
     ]
+
     point = benchmark_mod.OperatingPoint(8, "pull", 8192, 0, 1000.0, 0.2, 0.1, 0.5, 0.4)
 
     rows = benchmark_mod.evaluate_predictor_on_benchmark(
@@ -394,6 +413,48 @@ def test_beta_shrinkage_no_lookahead_and_first_seen_subset() -> None:
 def test_replay_policy_cost_policies_and_predictors() -> None:
     p, waste = load_calibrated_setup()
 
+    _items = (
+        _make_turn(
+            "cr-s1",
+            0,
+            "tracelab-claude",
+            "ls -la",
+            append_tokens=150,
+            wait_s=2.0,
+            prefix_tokens=2050,
+            assistant_tokens=50,
+            tool_name="ls",
+            category="ls",
+        ),
+        _make_turn(
+            "cr-s1",
+            1,
+            "tracelab-claude",
+            "grep -rn needle src",
+            append_tokens=2500,
+            wait_s=2.5,
+            prefix_tokens=2240,
+            assistant_tokens=40,
+            tool_name="grep",
+            category="grep",
+        ),
+    )
+
+    _items += (
+        _make_turn(
+            "cr-s1",
+            2,
+            "tracelab-claude",
+            "ls -la",
+            append_tokens=120,
+            wait_s=0.01,
+            prefix_tokens=4790,
+            assistant_tokens=50,
+            tool_name="ls",
+            category="ls",
+        ),
+    )
+
     sessions = [
         SessionRecord(
             session_id="cr-s1",
@@ -401,44 +462,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
             initial_tokens=2000,
             final_tokens=40,
             has_real_waits=True,
-            turns=(
-                _make_turn(
-                    "cr-s1",
-                    0,
-                    "tracelab-claude",
-                    "ls -la",
-                    append_tokens=150,
-                    wait_s=2.0,
-                    prefix_tokens=2050,
-                    assistant_tokens=50,
-                    tool_name="ls",
-                    category="ls",
-                ),
-                _make_turn(
-                    "cr-s1",
-                    1,
-                    "tracelab-claude",
-                    "grep -rn needle src",
-                    append_tokens=2500,
-                    wait_s=2.5,
-                    prefix_tokens=2240,
-                    assistant_tokens=40,
-                    tool_name="grep",
-                    category="grep",
-                ),
-                _make_turn(
-                    "cr-s1",
-                    2,
-                    "tracelab-claude",
-                    "ls -la",
-                    append_tokens=120,
-                    wait_s=0.01,
-                    prefix_tokens=4790,
-                    assistant_tokens=50,
-                    tool_name="ls",
-                    category="ls",
-                ),
-            ),
+            turns=_items,
         )
     ]
 
@@ -453,6 +477,7 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
     baseline = replay_policy_cost(
         sessions, p, waste, 16, "predictor", predictor_factory=BaselineEmpiricalPredictor, train_turns=train_turns
     )
+
     beta = replay_policy_cost(
         sessions, p, waste, 16, "predictor", predictor_factory=BetaShrinkagePredictor, train_turns=train_turns
     )
@@ -489,19 +514,27 @@ def test_replay_policy_cost_policies_and_predictors() -> None:
 @pytest.mark.parametrize(("b", "inline_handles"), [(4, False), (4, True), (16, False), (16, True)])
 def test_cost_replay_reactive_matches_gap_replay(b: int, inline_handles: bool) -> None:
     p, waste = load_calibrated_setup()
-    sessions = [
-        SessionRecord(
-            session_id="g-s1",
-            benchmark="tracelab-claude",
-            initial_tokens=2000,
-            final_tokens=40,
-            has_real_waits=True,
-            turns=(
+
+    _fields = {
+        "session_id": "g-s1",
+        "benchmark": "tracelab-claude",
+        "initial_tokens": 2000,
+        "final_tokens": 40,
+        "has_real_waits": True,
+    }
+
+    _fields.update(
+        {
+            "turns": (
                 _make_turn("g-s1", 0, "tracelab-claude", "cmd 1", 200, 1.5, prefix_tokens=2050, assistant_tokens=50),
                 _make_turn("g-s1", 1, "tracelab-claude", "cmd 2", 2500, 2.0, prefix_tokens=2290, assistant_tokens=40),
                 _make_turn("g-s1", 2, "tracelab-claude", "cmd 3", 1800, 3.5, prefix_tokens=4850, assistant_tokens=60),
-            ),
-        ),
+            )
+        }
+    )
+
+    sessions = [
+        SessionRecord(**_fields),
         SessionRecord(
             session_id="g-s2",
             benchmark="tracelab-claude",
@@ -524,6 +557,7 @@ def test_cost_replay_reactive_matches_gap_replay(b: int, inline_handles: bool) -
     assert cost_res["n_long"] == int(gap_df["long"].sum())
     assert math.isclose(cost_res["cost_s"], float(gap_df["cost_s"].sum()), rel_tol=1e-6)
     assert math.isclose(cost_res["bound_s"], float(gap_df["bound_s"].sum()), rel_tol=1e-6)
+
     assert math.isclose(cost_res["offload_frac"], float(gap_df["offload"].mean()), rel_tol=1e-6)
 
 
@@ -532,6 +566,7 @@ def test_run_benchmark_parallel_matches_sequential(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(datasets, "load_local_captured_traces", _empty_benchmarks)
 
     norm_dir = tmp_path / "normalized"
+
     specs = (
         ("swesmith_mini.jsonl", "swesmith-mini", "swem", False),
         ("swesmith_pretrain.jsonl", "swesmith-pretrain", "swep", False),
@@ -540,6 +575,7 @@ def test_run_benchmark_parallel_matches_sequential(tmp_path: Path, monkeypatch: 
         ("openhands.jsonl", "openhands", "oh", False),
         ("taubench.jsonl", "taubench", "tau", False),
     )
+
     for filename, bm, prefix_id, has_waits in specs:
         save_sessions_jsonl(norm_dir / filename, _build_synthetic_sessions(bm, prefix_id, has_real_waits=has_waits))
 
@@ -551,14 +587,16 @@ def test_run_benchmark_parallel_matches_sequential(tmp_path: Path, monkeypatch: 
     assert seq_summary["n_metric_rows"] == par_summary["n_metric_rows"] > 0
     assert seq_summary["n_cost_rows"] == par_summary["n_cost_rows"] > 0
 
-    with (
-        (seq_dir / "metrics.csv").open(newline="", encoding="utf-8") as f_seq,
-        (par_dir / "metrics.csv").open(newline="", encoding="utf-8") as f_par,
-    ):
+    _context = (seq_dir / "metrics.csv").open(newline="", encoding="utf-8")
+
+    _context_2 = (par_dir / "metrics.csv").open(newline="", encoding="utf-8")
+
+    with _context as f_seq, _context_2 as f_par:
         r_seq = csv.DictReader(f_seq)
         r_par = csv.DictReader(f_par)
         assert r_seq.fieldnames == r_par.fieldnames
         seq_metrics = list(r_seq)
+
         par_metrics = list(r_par)
 
     assert len(seq_metrics) == len(par_metrics) == seq_summary["n_metric_rows"]
@@ -568,16 +606,19 @@ def test_run_benchmark_parallel_matches_sequential(tmp_path: Path, monkeypatch: 
             k: v for k, v in m_par.items() if k not in timing_cols
         }
         assert float(m_seq["infer_p99_us"]) >= float(m_seq["infer_p50_us"]) >= 0.0
+
         assert float(m_par["infer_p99_us"]) >= float(m_par["infer_p50_us"]) >= 0.0
 
-    with (
-        (seq_dir / "cost_replay.csv").open(newline="", encoding="utf-8") as f_seq,
-        (par_dir / "cost_replay.csv").open(newline="", encoding="utf-8") as f_par,
-    ):
+    _context_3 = (seq_dir / "cost_replay.csv").open(newline="", encoding="utf-8")
+
+    _context_4 = (par_dir / "cost_replay.csv").open(newline="", encoding="utf-8")
+
+    with _context_3 as f_seq, _context_4 as f_par:
         c_seq = csv.DictReader(f_seq)
         c_par = csv.DictReader(f_par)
         assert c_seq.fieldnames == c_par.fieldnames
         seq_cost = list(c_seq)
+
         par_cost = list(c_par)
 
     assert len(seq_cost) == len(par_cost) == seq_summary["n_cost_rows"]

@@ -38,7 +38,11 @@ class ReplaySettings:
     filler_seed: int = _REPLAY_CONFIG["filler_seed"]
 
     def resource_paths(self) -> tuple[Path, ...]:
-        """Return the input files used by the replay planner."""
+        """Return the input files used by the replay planner.
+
+        Returns:
+            The filler corpus.
+        """
         if self.filler_corpus is None:
             return ()
         return (self.filler_corpus,)
@@ -82,6 +86,14 @@ def validate_output_paths(outputs: list[Path], inputs: list[Path]) -> None:
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Compute the file identity.
+
+    Args:
+        path: Path whose stat is read.
+
+    Returns:
+        The stat st dev and the stat st ino, or nothing when it is absent.
+    """
     try:
         stat = path.stat()
     except (FileNotFoundError, NotADirectoryError):
@@ -109,6 +121,14 @@ class PlannerProvenance(TypedDict):
 
 
 def _tokenizer_identity(trace_session: schema.Session) -> TokenizerIdentity:
+    """Compute the tokenizer identity.
+
+    Args:
+        trace_session: Trace session whose tokenizer is read.
+
+    Returns:
+        Name, revision, and chat template kwargs.
+    """
     return {
         "name": trace_session.tokenizer,
         "revision": trace_session.meta.get("tokenizer_revision"),
@@ -117,6 +137,17 @@ def _tokenizer_identity(trace_session: schema.Session) -> TokenizerIdentity:
 
 
 def _trace_tokenizer(sessions: list[schema.Session]) -> TokenizerIdentity | None:
+    """Compute the trace tokenizer.
+
+    Args:
+        sessions: Sessions used by this function.
+
+    Returns:
+        The identity, or nothing when it is absent.
+
+    Raises:
+        ValueError: Trace mixes tokenizers, tokenizer revisions or chat templates.
+    """
     if not sessions:
         return None
 
@@ -128,6 +159,14 @@ def _trace_tokenizer(sessions: list[schema.Session]) -> TokenizerIdentity | None
 
 
 def _validate_settings(settings: ReplaySettings) -> None:
+    """Reject invalid validate settings.
+
+    Args:
+        settings: Settings whose margin tokens is read.
+
+    Raises:
+        ValueError: Margin_tokens must be nonnegative and below max_model_len.
+    """
     if not 0 <= settings.margin_tokens < settings.max_model_len:
         raise ValueError("margin_tokens must be nonnegative and below max_model_len")
 
@@ -142,10 +181,9 @@ def planner_provenance(sessions: list[schema.Session], settings: ReplaySettings)
     Returns:
         The planner settings, resource digests, and shared trace tokenizer.
 
-    Raises:
-        ValueError: If the context settings or trace tokenizer are incompatible.
     """
     _validate_settings(settings)
+
     return {
         "category_source": "session.source",
         "max_model_len": settings.max_model_len,
@@ -187,8 +225,6 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
     Yields:
         Turns that fit the replay context, with unscaled waits.
 
-    Raises:
-        ValueError: If a kept turn lacks a valid recorded wait.
     """
     _validate_settings(settings)
     identity = _trace_tokenizer(sessions)
@@ -220,7 +256,11 @@ def replay_turns(sessions: list[schema.Session], settings: ReplaySettings) -> It
 
 
 def add_replay_options(parser: argparse.ArgumentParser) -> None:
-    """Expose the same planner settings on both offline commands."""
+    """Expose the same planner settings on both offline commands.
+
+    Args:
+        parser: Parser whose add argument is read.
+    """
     defaults = DEFAULT_REPLAY_SETTINGS
     parser.add_argument("--max-model-len", type=int, default=defaults.max_model_len)
     parser.add_argument("--margin-tokens", type=int, default=defaults.margin_tokens)
@@ -229,7 +269,14 @@ def add_replay_options(parser: argparse.ArgumentParser) -> None:
 
 
 def replay_settings(args: argparse.Namespace) -> ReplaySettings:
-    """Extract planner settings from either command's parsed arguments."""
+    """Extract planner settings from either command's parsed arguments.
+
+    Args:
+        args: Arguments whose max model len is read.
+
+    Returns:
+        The Replay Settings.
+    """
     return ReplaySettings(
         max_model_len=args.max_model_len,
         margin_tokens=args.margin_tokens,

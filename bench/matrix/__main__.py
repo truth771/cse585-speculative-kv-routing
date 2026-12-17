@@ -29,14 +29,24 @@ from common.util import sha256_file
 
 
 def bundle(args: argparse.Namespace, spec: dict[str, Any]) -> int:
-    """Verify an accepted trace file and write the split bundle for one workload."""
+    """Verify an accepted trace file and write the split bundle for one workload.
+
+    Args:
+        args: Args.
+        spec: Spec.
+
+    Returns:
+        The computed result.
+
+    Raises:
+        SystemExit: Raised when this operation fails.
+    """
     from analysis import _predictor_traces, predictor_split
 
     entry = spec["workloads"][args.workload]
     out_dir = resolve_path(entry["bundle"]) or Path(entry["bundle"])
     accepted_sha = sha256_file(args.accepted)
     validation = json.loads(args.validation.read_text())
-
     if validation.get("accepted_sha256") != accepted_sha:
         raise SystemExit(f"{args.accepted} does not match accepted_sha256 in {args.validation}")
 
@@ -47,13 +57,14 @@ def bundle(args: argparse.Namespace, spec: dict[str, Any]) -> int:
             raise SystemExit(f"{args.accepted} is not listed with its digest in {args.sums}")
     out_dir.mkdir(parents=True, exist_ok=True)
     replay = spec["replay"]
+
     settings = _predictor_traces.ReplaySettings(
         max_model_len=replay["max_model_len"], margin_tokens=replay["margin_tokens"], filler_seed=replay["filler_seed"]
     )
-
     split = predictor_split.write_split(
         args.accepted, entry["benchmark"], out_dir, settings, eval_jsonl=out_dir / "eval.jsonl"
     )
+
     record = {
         "workload": args.workload,
         "benchmark": entry["benchmark"],
@@ -65,51 +76,68 @@ def bundle(args: argparse.Namespace, spec: dict[str, Any]) -> int:
         "train_sessions": len(split["train"]),
         "eval_sessions": len(split["eval"]),
     }
+
     (out_dir / "bundle.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))
-
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run a matrix command."""
+def _parser() -> argparse.ArgumentParser:
+    """Build the matrix command parser.
+
+    Returns:
+        The computed result.
+    """
     parser = argparse.ArgumentParser(
         prog="python -m bench.matrix", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--experiments", type=Path, default=EXPERIMENTS)
     parser.add_argument("--runs-root", type=Path, default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
-
     b = sub.add_parser("bundle", help="verify accepted traces and write a split bundle")
+
     b.add_argument("workload")
     b.add_argument("--accepted", type=Path, required=True)
     b.add_argument("--validation", type=Path, required=True)
     b.add_argument("--sums", type=Path, default=None, help="the archive's SHA256SUMS")
-
     for name in ("dryplan", "plan", "run", "pilot", "status"):
         p = sub.add_parser(name)
         p.add_argument("experiment")
         p.add_argument("--env", default=None)
+
         p.add_argument("--allow-uncalibrated", action="store_true", help="dry runs only")
         p.add_argument("--dry-run", action="store_true")
         p.add_argument("--max-cells", type=int, default=None)
-    args = parser.parse_args(argv)
 
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run a matrix command.
+
+    Args:
+        argv: Argv.
+
+    Returns:
+        The computed result.
+    """
+    parser = _parser()
+    args = parser.parse_args(argv)
     spec = load_experiments(args.experiments)
     if args.cmd == "bundle":
         return bundle(args, spec)
-
     profile = ENVIRONMENTS.get(args.env)
     profile_runs = profile.runs_dir if profile else None
     default_runs = REPO_ROOT / (profile_runs or "runs")
+
     if profile_runs and args.experiments.resolve() == EXPERIMENTS:
         spec["thresholds"] = load_config(env=args.env)["cost"]["thresholds_file"]
         spec["load_points_file"] = str(default_runs / "load_points.yaml")
-
     runs_root = args.runs_root or default_runs
     inputs_dir = runs_root / args.experiment / "inputs"
     if args.cmd == "pilot":
         result = pilot(spec, args.experiment, args.env, runs_root, inputs_dir, dry_run=args.dry_run)
+
         if not args.dry_run:
             print(f"[matrix] wrote {write_load_points(spec, result)}")
         print(json.dumps(result, indent=2, default=str))
@@ -130,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             label = "reuse" if d.reuse else f"run ({d.reason})"
             print(f"{d.run_id}\t{label}")
         print(f"[matrix] {len(cells)} cells")
+
         if args.cmd == "plan" and cells:
             first = decide(cells[0], args.env, plan, runs_root)
             print("# deploy.run command for the first cell:")
@@ -138,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"--run-id {first.run_id} --experiment {args.experiment} "
                 f"--meta-file runs/{args.experiment}/.pending/{first.run_id}.meta.json"
             )
+
         return 0
 
     results = run_cells(cells, args.env, plan, runs_root, dry_run=args.dry_run)
