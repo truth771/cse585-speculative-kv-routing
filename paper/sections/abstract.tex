@@ -1,9 +1,0 @@
-\begin{abstract}
-A coding agent's tool can return thousands of tokens that the model must read before it answers.
-If the decode GPU holding the conversation reads them, other users wait longer for each token.
-If a prefill GPU reads them, it may first have to rebuild context that it lacks.
-We route each tool result by its length and use the tool's wait to rebuild missing context on the prefill GPU, which we call staging.
-We test staging with an oracle that knows every result length, replaying GitHub Copilot traces with Qwen3-8B on four A100 GPUs.
-Only 16 of 454 tool returns (3.5\%) used staging, and the median paired change in time to first token was $-0.5$\,ms.
-Knowing the length is not enough: staging reduces latency only when the result is long enough to leave decode, prefill lacks context worth rebuilding, and the wait gives an idle prefill GPU time to rebuild it.
-\end{abstract}

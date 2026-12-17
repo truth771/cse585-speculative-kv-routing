@@ -9,16 +9,8 @@ __pycache__/
 /runs/
 data/
 
-# LaTeX build outputs
-/paper/main.pdf
-/paper/**/*.aux
-/paper/*.bbl
-/paper/*.blg
-/paper/*.fdb_latexmk
-/paper/*.fls
-/paper/*.log
-/paper/*.out
-/paper/*.synctex.gz
+# Paper source stays local
+/paper/
 
 # Editors / OS
 .DS_Store

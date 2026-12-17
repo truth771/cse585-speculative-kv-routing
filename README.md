@@ -18,7 +18,6 @@ The result is negative. Staging with a perfect predictor cut time to first token
 | `bench/micro/` | Microbenchmark sweeps that feed the cost-model calibration |
 | `bench/reactive_oracle.sh` | Runs one `reactive`, `oracle` or `upstream_offload` trial on the Copilot trace |
 | `deploy/` | Configuration, environment overlays, worker launch, run isolation and provenance |
-| `paper/` | Paper source. [paper/README.md](paper/README.md) |
 
 Environment overlays live in `deploy/env/`. Use `--env runpod` on a RunPod A100 pair, `--env vastai` for four 40 GB A100s on Vast.ai, and `--env mock` for local smoke runs.
 
