@@ -7,13 +7,12 @@ import re
 import zlib
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from posixpath import basename
 from typing import Any
 
 import numpy as np
 
-from proxy.predictor import Estimate, Source, TurnContext, validate_turn, validate_wait
+from proxy.predictor import Estimate, Source, TurnContext
 from proxy.predictors.base import (
     NUM_LENGTH_BINS,
     LabeledTurn,
@@ -21,12 +20,13 @@ from proxy.predictors.base import (
     bin_index,
     cdf_tail_prob,
     extract_primary_raw_text,
-    load_npz_checkpoint,
+    has_tool,
+    nest_state,
     pack_lru_table,
     record_lru_bin,
-    save_npz_checkpoint,
+    state_array,
+    unnest_state,
     unpack_lru_table,
-    validate_offline_turn,
 )
 
 __all__ = [
@@ -63,25 +63,6 @@ def hash_idx(text: str, mod: int) -> int:
         Bucket index.
     """
     return zlib.crc32(text.encode("utf-8")) % mod
-
-
-def _validate_turn_input(
-    turn: TurnContext, append_tokens: int, wait_s: float | None
-) -> tuple[list[str | None], int, float | None]:
-    """Validate turn input.
-
-    Args:
-        turn: Turn being updated, if any.
-        append_tokens: Append tokens.
-        wait_s: Observed tool wait in seconds.
-
-    Returns:
-        Result of validate turn input.
-    """
-    wait_check = 0.0 if wait_s is None else wait_s
-    cats, tokens_val, _ = validate_turn(turn.categories, append_tokens, wait_check)
-    valid_wait = None if wait_s is None else validate_wait(wait_s)
-    return cats, tokens_val, valid_wait
 
 
 def _normalize_exe(exe: str) -> str:
@@ -463,11 +444,6 @@ class _EmpiricalBinPrior:
         self.global_bins = np.zeros(NUM_LENGTH_BINS, dtype=np.float64)
         self.cat_bins: OrderedDict[str, np.ndarray] = OrderedDict()
 
-    def clear(self) -> None:
-        """Clear."""
-        self.global_bins.fill(0.0)
-        self.cat_bins.clear()
-
     def update(self, categories: Sequence[str | None], append_tokens: int) -> None:
         """Update.
 
@@ -525,30 +501,22 @@ class _EmpiricalBinPrior:
             return cdf_tail_prob(p_global, threshold_tokens), "global"
         return best_p, best_source
 
-    def to_npz_arrays(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """Return the fallback counts as JSON metadata and arrays for a checkpoint."""
+    def state(self) -> dict[str, Any]:
+        """Return the counts as a flat dict of arrays and JSON-able values."""
         keys, cat_matrix = pack_lru_table(self.cat_bins)
-        return {"fb_cat_keys": keys}, {"fb_global_bins": self.global_bins.copy(), "fb_cat_bins": cat_matrix}
+        return {"global_bins": self.global_bins.copy(), "cat_keys": keys, "cat_bins": cat_matrix}
 
-    def load_npz_arrays(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
-        """Restore the fallback counts written by ``to_npz_arrays``.
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """Replace the counts with a dict produced by ``state``.
 
         Args:
-            meta: Checkpoint metadata.
-            arrays: Checkpoint arrays.
+            state: Dict with the keys of ``state()``.
 
         Raises:
-            ValueError: If the counts are missing, misshapen, not finite, or negative.
+            ValueError: If the counts are misshapen or the category counts are negative.
         """
-        if "fb_global_bins" not in arrays or "fb_cat_bins" not in arrays:
-            raise ValueError("checkpoint missing empirical fallback counts")
-
-        global_bins = np.asarray(arrays["fb_global_bins"], dtype=np.float64)
-        if global_bins.shape != (NUM_LENGTH_BINS,) or not np.all(np.isfinite(global_bins)) or np.any(global_bins < 0.0):
-            raise ValueError("invalid empirical global fallback counts")
-
-        self.cat_bins = unpack_lru_table(meta.get("fb_cat_keys") or [], arrays["fb_cat_bins"], self.max_categories)
-        self.global_bins = global_bins.copy()
+        self.global_bins = state_array(state, "global_bins", (NUM_LENGTH_BINS,))
+        self.cat_bins = unpack_lru_table(state["cat_keys"], state["cat_bins"], self.max_categories)
 
 
 def extract_dense_features(turn: TurnContext) -> np.ndarray:
@@ -724,8 +692,6 @@ class _Adam:
 class FeatureMlpPredictor(ProxyPredictor):
     """Pure-NumPy 3-layer MLP over 48 dense features with empirical cold-start fallback.
 
-    Initialize the 48 -> hidden1 -> hidden2 -> 12 MLP and fallback state.
-
     Args:
         min_history: Minimum tool turns before non-pretrained predictions activate.
         default_p_long: Default probability returned during initial cold start.
@@ -737,9 +703,6 @@ class FeatureMlpPredictor(ProxyPredictor):
         l2: L2 weight regularization coefficient on weight matrices.
         seed: Random seed for initialization and deterministic batching.
         online_adapt: Whether ``update_turn`` adapts model weights.
-
-    Raises:
-        ValueError: If any architectural or optimization hyperparameter is invalid.
     """
 
     name = "nn_feature_mlp"
@@ -761,33 +724,21 @@ class FeatureMlpPredictor(ProxyPredictor):
         online_adapt: bool = True,
     ) -> None:
         super().__init__(min_history=min_history, default_p_long=default_p_long, online_adapt=online_adapt)
-
-        if type(hidden1) is not int or hidden1 <= 0 or type(hidden2) is not int or hidden2 <= 0:
-            raise ValueError("hidden1 and hidden2 must be positive integers")
-
-        if type(epochs) is not int or epochs <= 0:
-            raise ValueError("epochs must be a positive integer")
-
-        if not math.isfinite(lr) or lr < 0.0 or not math.isfinite(online_lr) or online_lr < 0.0:
-            raise ValueError("lr and online_lr must be finite and nonnegative")
-
-        if not math.isfinite(l2) or l2 < 0.0:
-            raise ValueError("l2 must be finite and nonnegative")
-
         self.hidden1 = hidden1
         self.hidden2 = hidden2
-        self.lr = float(lr)
-        self.online_lr = float(online_lr)
+        self.lr = lr
+        self.online_lr = online_lr
         self.epochs = epochs
-        self.l2 = float(l2)
-        self.seed = int(seed)
+        self.l2 = l2
+        self.seed = seed
+        self._reset()
 
+    def _reset(self) -> None:
         self._feat_mean = np.zeros(DENSE_FEATURE_DIM, dtype=np.float64)
         self._feat_std = np.ones(DENSE_FEATURE_DIM, dtype=np.float64)
         self._params = self._init_params()
         self._trained = False
         self._from_offline = False
-
         self._fallback = _EmpiricalBinPrior(prior_strength=5.0)
         self._cold_x: list[np.ndarray] = []
         self._cold_y: list[int] = []
@@ -920,38 +871,12 @@ class FeatureMlpPredictor(ProxyPredictor):
         self._params = {k: v.copy() for k, v in best_state.items()}
         self._trained = True
 
-    def fit_offline(self, turns: Sequence[LabeledTurn]) -> None:
-        """Train the MLP and empirical fallback on validated offline turns.
-
-        Args:
-            turns: Chronological labeled training turns.
-        """
-        validated = [(t, *validate_offline_turn(t)) for t in turns]
-        if self._pretrained_loaded and not self.online_adapt:
-            return
-        if self._pretrained_loaded and self.online_adapt:
-            for turn, _, tokens_val, wait_val in validated:
-                self.update_turn(turn.features, tokens_val, wait_val)
-            return
-
-        self._waits.clear()
-        self._fallback.clear()
-        self._n_seen = 0
-        self._trained = False
-        self._from_offline = False
-
-        self._cold_x.clear()
-        self._cold_y.clear()
-        self._cold_sids.clear()
-
+    def _fit(self, turns: Sequence[LabeledTurn]) -> None:
         tool_records: list[tuple[TurnContext, int]] = []
-        for turn, cats, tokens_val, wait_val in validated:
-            self._waits.record(cats, wait_val)
-            if not any(c is not None for c in cats):
-                continue
-            self._fallback.update(cats, tokens_val)
-            self._n_seen += 1
-            tool_records.append((turn.features, tokens_val))
+        for labeled in turns:
+            if has_tool(labeled.features):
+                self._fallback.update(labeled.features.categories, labeled.append_tokens)
+                tool_records.append((labeled.features, labeled.append_tokens))
 
         if not tool_records:
             return
@@ -966,20 +891,7 @@ class FeatureMlpPredictor(ProxyPredictor):
         self._fit_mlp_arrays(x_raw, y_bins, sids)
         self._from_offline = True
 
-    def predict_turn(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        """Predict tail probability and empirical waits without mutating state.
-
-        Args:
-            turn: Pre-return turn context.
-            threshold_tokens: Inclusive append-length threshold ``L*_0``.
-
-        Returns:
-            Non-mutating ``Estimate`` from cold start, fallback, or MLP.
-        """
-        cold = self._cold_start_estimate(turn)
-        if cold is not None:
-            return cold
-
+    def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
         waits, wait_source = self._waits.waits_for(turn.categories)
         if not self._trained:
             p_fb, fb_source = self._fallback.predict_p_long(turn.categories, threshold_tokens)
@@ -987,33 +899,15 @@ class FeatureMlpPredictor(ProxyPredictor):
                 return Estimate(self._default_p_long, waits, "default", self._n_seen)
             return Estimate(p_fb, waits, wait_source, self._n_seen)
 
-        x_raw = extract_dense_features(turn)[None, :]
-        x_norm = self._standardize_batch(x_raw)
+        x_norm = self._standardize_batch(extract_dense_features(turn)[None, :])
         logits, _ = self._forward_cache(x_norm)
-        probs = softmax_batch(logits)[0]
-        p_long = cdf_tail_prob(probs, threshold_tokens)
+        p_long = cdf_tail_prob(softmax_batch(logits)[0], threshold_tokens)
         return Estimate(p_long, waits, wait_source, self._n_seen)
 
-    def update_turn(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        """Validate and ingest one completed turn, adapting online if enabled.
-
-        Args:
-            turn: Pre-return turn context for the completed turn.
-            append_tokens: Observed resume append length in tokens.
-            wait_s: Observed tool wait in seconds, or ``None``.
-        """
-        cats, tokens_val, valid_wait = _validate_turn_input(turn, append_tokens, wait_s)
-        if not self.online_adapt:
-            return
-
-        self._waits.record(cats, valid_wait)
-        if not any(c is not None for c in cats):
-            return
-
-        self._fallback.update(cats, tokens_val)
-        self._n_seen += 1
+    def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
+        self._fallback.update(turn.categories, append_tokens)
         x_raw = extract_dense_features(turn)
-        target_bin = bin_index(tokens_val)
+        target_bin = bin_index(append_tokens)
 
         if self._trained and self.online_lr > 0.0:
             x_norm = self._standardize_batch(x_raw[None, :])
@@ -1031,119 +925,38 @@ class FeatureMlpPredictor(ProxyPredictor):
                 self._fit_mlp_arrays(np.stack(self._cold_x), np.array(self._cold_y, dtype=np.int64), self._cold_sids)
             if self._n_seen >= _COLD_MILESTONES[-1]:
                 self._cold_x.clear()
-
                 self._cold_y.clear()
                 self._cold_sids.clear()
 
-    def save_checkpoint(self, path: str | Path) -> None:
-        """Persist MLP weights, standardizer stats, fallback counts, and waits.
+    def _state(self) -> dict[str, Any]:
+        return {
+            "trained": self._trained,
+            "from_offline": self._from_offline,
+            "feat_mean": self._feat_mean.copy(),
+            "feat_std": self._feat_std.copy(),
+            **{key: value.copy() for key, value in self._params.items()},
+            **nest_state("fallback.", self._fallback.state()),
+        }
 
-        Args:
-            path: Destination ``.npz`` checkpoint path.
-        """
-        meta, arrays = self._base_checkpoint_state()
-        fb_meta, fb_arrays = self._fallback.to_npz_arrays()
-
-        meta.update(
-            {
-                **fb_meta,
-                "trained": bool(self._trained),
-                "from_offline": bool(self._from_offline),
-                "hidden1": int(self.hidden1),
-                "hidden2": int(self.hidden2),
-                "lr": float(self.lr),
-                "online_lr": float(self.online_lr),
-                "epochs": int(self.epochs),
-                "l2": float(self.l2),
-                "seed": int(self.seed),
-                "min_history": int(self._min_history),
-                "default_p_long": float(self._default_p_long),
-            }
-        )
-
-        arrays.update(fb_arrays)
-        arrays.update({k: v.astype(np.float64, copy=True) for k, v in self._params.items()})
-        arrays["feat_mean"] = self._feat_mean.astype(np.float64, copy=True)
-        arrays["feat_std"] = self._feat_std.astype(np.float64, copy=True)
-        save_npz_checkpoint(path, meta, arrays)
-
-    def load_checkpoint(
-        self, path: str | Path, *, online_adapt: bool | None = None, latency_scale: float = 1.0
-    ) -> None:
-        """Load MLP weights, standardizer stats, fallback counts, and waits.
-
-        Args:
-            path: Checkpoint file created by ``save_checkpoint``.
-            online_adapt: Optional override for online adaptation after loading.
-            latency_scale: Finite, nonnegative multiplier applied to restored waits.
-
-        Raises:
-            ValueError: If the checkpoint is missing required arrays or has invalid shapes.
-        """
-        meta, arrays = load_npz_checkpoint(path, self.name)
-        required = ("w1", "b1", "w2", "b2", "w3", "b3", "feat_mean", "feat_std")
-        for key in required:
-            if key not in arrays:
-                raise ValueError(f"{path}: checkpoint missing array {key!r}")
-
-        w1 = np.asarray(arrays["w1"], dtype=np.float64)
-        b1 = np.asarray(arrays["b1"], dtype=np.float64)
-        w2 = np.asarray(arrays["w2"], dtype=np.float64)
-        b2 = np.asarray(arrays["b2"], dtype=np.float64)
-        w3 = np.asarray(arrays["w3"], dtype=np.float64)
-        b3 = np.asarray(arrays["b3"], dtype=np.float64)
-
-        feat_mean = np.asarray(arrays["feat_mean"], dtype=np.float64)
-        feat_std = np.asarray(arrays["feat_std"], dtype=np.float64)
-
-        h1 = int(meta.get("hidden1", w1.shape[1] if w1.ndim == 2 else 0))
-        h2 = int(meta.get("hidden2", w2.shape[1] if w2.ndim == 2 else 0))
-
-        expected = {
-            "w1": (DENSE_FEATURE_DIM, h1),
-            "b1": (h1,),
-            "w2": (h1, h2),
-            "b2": (h2,),
-            "w3": (h2, NUM_LENGTH_BINS),
+    def _load_state(self, state: Mapping[str, Any]) -> None:
+        shapes = {
+            "w1": (DENSE_FEATURE_DIM, self.hidden1),
+            "b1": (self.hidden1,),
+            "w2": (self.hidden1, self.hidden2),
+            "b2": (self.hidden2,),
+            "w3": (self.hidden2, NUM_LENGTH_BINS),
             "b3": (NUM_LENGTH_BINS,),
-            "feat_mean": (DENSE_FEATURE_DIM,),
-            "feat_std": (DENSE_FEATURE_DIM,),
         }
-
-        loaded_vecs = {
-            "w1": w1,
-            "b1": b1,
-            "w2": w2,
-            "b2": b2,
-            "w3": w3,
-            "b3": b3,
-            "feat_mean": feat_mean,
-            "feat_std": feat_std,
-        }
-
-        for key, exp_shape in expected.items():
-            arr = loaded_vecs[key]
-            if arr.shape != exp_shape or not np.all(np.isfinite(arr)):
-                raise ValueError(f"{path}: invalid {key} shape or values: {arr.shape}")
+        feat_std = state_array(state, "feat_std", (DENSE_FEATURE_DIM,))
         if np.any(feat_std <= 0.0):
-            raise ValueError(f"{path}: feat_std must be strictly positive")
+            raise ValueError("feat_std must be strictly positive")
 
-        fallback = _EmpiricalBinPrior(prior_strength=5.0)
-        fallback.load_npz_arrays(meta, arrays)
-        self._restore_base_checkpoint(meta, arrays, online_adapt=online_adapt, latency_scale=latency_scale)
-
-        self.hidden1 = h1
-        self.hidden2 = h2
-        self.lr = float(meta.get("lr", self.lr))
-        self.online_lr = float(meta.get("online_lr", self.online_lr))
-        self._trained = bool(meta.get("trained", True))
-        self._from_offline = bool(meta.get("from_offline", self._trained))
-
-        self._feat_mean = feat_mean.copy()
-        self._feat_std = feat_std.copy()
-        self._params = {k: loaded_vecs[k].copy() for k in ("w1", "b1", "w2", "b2", "w3", "b3")}
-        self._fallback = fallback
-
+        self._params = {key: state_array(state, key, shape) for key, shape in shapes.items()}
+        self._feat_mean = state_array(state, "feat_mean", (DENSE_FEATURE_DIM,))
+        self._feat_std = feat_std
+        self._trained = bool(state["trained"])
+        self._from_offline = bool(state["from_offline"])
+        self._fallback.load_state(unnest_state("fallback.", state))
         self._cold_x.clear()
         self._cold_y.clear()
         self._cold_sids.clear()

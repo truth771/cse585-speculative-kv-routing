@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -198,56 +199,35 @@ class WaitStore:
                 return tuple(self.cat_waits[cat]), "category"
         return tuple(self.global_waits), "global"
 
-    def to_npz_arrays(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """Serialize bounded wait distributions into JSON metadata and float arrays.
-
-        Returns:
-            Result of to npz arrays.
-        """
-        keys = list(self.cat_waits.keys())
-        counts = [len(self.cat_waits[k]) for k in keys]
-        flat_vals: list[float] = []
-        for k in keys:
-            flat_vals.extend(self.cat_waits[k])
-
-        meta = {"wait_cat_keys": keys, "wait_cat_counts": counts}
-        arrays = {
+    def state(self) -> dict[str, Any]:
+        """Return the samples as a flat dict of arrays and JSON-able values."""
+        keys = list(self.cat_waits)
+        return {
             "wait_global": np.asarray(list(self.global_waits), dtype=np.float64),
-            "wait_cat_vals": np.asarray(flat_vals, dtype=np.float64),
+            "wait_cat_keys": keys,
+            "wait_cat_counts": [len(self.cat_waits[key]) for key in keys],
+            "wait_cat_vals": np.asarray([w for key in keys for w in self.cat_waits[key]], dtype=np.float64),
         }
-        return meta, arrays
 
-    def load_npz_arrays(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray], latency_scale: float) -> None:
-        """Restore wait histories from checkpoint arrays scaled by ``latency_scale``.
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """Replace the samples with a dict produced by ``state``.
 
         Args:
-            meta: Agentic metadata, if present.
-            arrays: Arrays.
-            latency_scale: Latency scale applied to recorded waits.
+            state: Dict with the keys of ``state()``.
+
+        Raises:
+            ValueError: If the category counts do not match the sample array.
         """
-        scale = validate_wait(latency_scale)
+        keys, counts, values = state["wait_cat_keys"], state["wait_cat_counts"], state["wait_cat_vals"].tolist()
+        if len(keys) != len(counts) or sum(counts) != len(values):
+            raise ValueError("category wait counts do not match their samples")
+
         self.clear()
-
-        if "wait_global" in arrays:
-            for val in arrays["wait_global"].tolist():
-                self.global_waits.append(validate_wait(float(val) * scale))
-
-        keys = meta.get("wait_cat_keys") or []
-        counts = meta.get("wait_cat_counts") or []
-        flat_vals = arrays.get("wait_cat_vals")
-        if not keys or flat_vals is None:
-            return
-
-        vals_list = flat_vals.tolist()
-        offset = 0
+        self.global_waits.extend(state["wait_global"].tolist())
+        start = 0
         for key, count in zip(keys, counts, strict=True):
-            n = int(count)
-            bucket: deque[float] = deque(maxlen=self.max_waits)
-            for raw_val in vals_list[offset : offset + n]:
-                bucket.append(validate_wait(float(raw_val) * scale))
-            self.cat_waits[str(key)] = bucket
-
-            offset += n
+            self.cat_waits[key] = deque(values[start : start + count], maxlen=self.max_waits)
+            start += count
 
 
 def save_npz_checkpoint(path: str | Path, meta: dict[str, Any], arrays: Mapping[str, np.ndarray]) -> None:
@@ -453,10 +433,10 @@ def unnest_state(prefix: str, state: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _SHARED_STATE_KEYS = frozenset({"n_seen", "wait_global", "wait_cat_keys", "wait_cat_counts", "wait_cat_vals"})
-_WAIT_SAMPLE_KEYS = frozenset({"wait_global", "wait_cat_vals"})
+_WAIT_SAMPLE_KEYS = frozenset({"wait_global", "wait_cat_vals", "buffer_waits"})
 
 
-class ProxyPredictor:
+class ProxyPredictor(ABC):
     """Run the steps every predictor shares and delegate the model to small hooks.
 
     The public methods are template methods. A design implements these hooks and
@@ -471,6 +451,8 @@ class ProxyPredictor:
       ``_update`` over the tool turns in order, which suits online designs.
     * ``_state()`` and ``_load_state(state)``: convert design state to and from a flat
       dict. Values are NumPy arrays or JSON-able objects (numbers, strings, lists).
+      State entries named in ``_WAIT_SAMPLE_KEYS`` hold wait samples, and loading
+      multiplies them by ``latency_scale``.
     * ``_cold_start_estimate(turn)``: optional. Override only to change the cold-start rule.
 
     The base guarantees to the hooks that:
@@ -484,14 +466,15 @@ class ProxyPredictor:
     * ``_update`` and the default ``_fit`` see tool turns only, and never see an
       update the base skipped because ``online_adapt`` is false.
     * Waits and ``n_seen`` are recorded by the base before ``_update`` or ``_fit``
-      runs, so hooks must not read them while learning. ``self._waits`` and
-      ``self._n_seen`` are valid in ``_predict``.
+      runs. ``self._n_seen`` already counts the turn in ``_update``, and all turns in
+      ``_fit``. ``self._waits`` and ``self._n_seen`` are valid in ``_predict``.
     * ``_load_state`` receives exactly the keys ``_state()`` returns, with finite float
       arrays, and ``self.online_adapt`` already holds the final value.
 
     Checkpoints are written once here. The base stores ``n_seen`` and the wait
     samples next to ``_state()``, so those key names are reserved. A composite design
-    nests a child's state with ``nest_state`` and restores it with ``unnest_state``.
+    nests a child's state with ``nest_state`` and restores it with ``_load_child`` or
+    ``unnest_state``.
 
     Args:
         min_history: Tool turns required before a trained-from-scratch predictor
@@ -521,31 +504,51 @@ class ProxyPredictor:
         self._pretrained_loaded = False
         self._waits = WaitStore()
 
+    @abstractmethod
     def _reset(self) -> None:
-        raise NotImplementedError(f"{type(self).__name__} must implement _reset")
+        """Set all design state to its untrained value."""
 
+    @abstractmethod
     def _predict(self, turn: TurnContext, threshold_tokens: float) -> Estimate:
-        raise NotImplementedError(f"{type(self).__name__} must implement _predict")
+        """Return the estimate for a turn that passed the cold-start rule, without mutating state."""
 
+    @abstractmethod
     def _update(self, turn: TurnContext, append_tokens: int, wait_s: float | None) -> None:
-        raise NotImplementedError(f"{type(self).__name__} must implement _update")
+        """Learn from one completed tool turn."""
 
     def _fit(self, turns: Sequence[LabeledTurn]) -> None:
+        """Train on all turns at once. The default replays ``_update`` over the tool turns."""
         for labeled in turns:
             if has_tool(labeled.features):
                 self._update(labeled.features, labeled.append_tokens, labeled.wait_s)
 
+    @abstractmethod
     def _state(self) -> dict[str, Any]:
         """Return the design state as a flat dict of arrays and JSON-able values."""
-        raise NotImplementedError(f"{type(self).__name__} must implement _state")
 
+    @abstractmethod
     def _load_state(self, state: Mapping[str, Any]) -> None:
         """Replace the design state with one produced by ``_state``.
 
         Args:
             state: Flat dict with the keys of ``_state()``.
         """
-        raise NotImplementedError(f"{type(self).__name__} must implement _load_state")
+
+    def _load_child(self, child: ProxyPredictor, prefix: str, state: Mapping[str, Any]) -> None:
+        """Restore a nested child design inside a composite's ``_load_state``.
+
+        The child continues as part of this predictor. It takes over the adapt mode and
+        ``n_seen``, and counts as pretrained. Its wait samples are not stored.
+
+        Args:
+            child: Child design whose state was added with ``nest_state(prefix, ...)``.
+            prefix: Namespace used by ``nest_state``.
+            state: The composite's state.
+        """
+        child.online_adapt = self.online_adapt
+        child._n_seen = self._n_seen
+        child._pretrained_loaded = True
+        child._load_state(unnest_state(prefix, state))
 
     def _cold_start_estimate(self, turn: TurnContext) -> Estimate | None:
         """Return the default estimate while the predictor has too little history, else ``None``."""
@@ -660,12 +663,11 @@ class ProxyPredictor:
 
     def _checkpoint_state(self) -> dict[str, Any]:
         """Return ``_state()`` together with ``n_seen`` and the wait samples."""
-        wait_meta, wait_arrays = self._waits.to_npz_arrays()
-        return {"n_seen": int(self._n_seen), **wait_meta, **wait_arrays, **self._state()}
+        return {"n_seen": int(self._n_seen), **self._waits.state(), **self._state()}
 
     def _restore_checkpoint_state(self, state: Mapping[str, Any]) -> None:
         """Restore what ``_checkpoint_state`` returned. Wait samples must already be scaled."""
-        self._waits.load_npz_arrays(state, state, 1.0)
+        self._waits.load_state(state)
         self._n_seen = int(state["n_seen"])
         self._pretrained_loaded = True
         self._load_state({key: value for key, value in state.items() if key not in _SHARED_STATE_KEYS})
@@ -714,21 +716,3 @@ class ProxyPredictor:
         if online_adapt is not None:
             self.online_adapt = bool(online_adapt)
         self._restore_checkpoint_state(state)
-
-    def _base_checkpoint_state(self) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        wait_meta, wait_arrays = self._waits.to_npz_arrays()
-        return {"predictor": self.name, "n_seen": int(self._n_seen), **wait_meta}, wait_arrays
-
-    def _restore_base_checkpoint(
-        self,
-        meta: Mapping[str, Any],
-        arrays: Mapping[str, np.ndarray],
-        *,
-        online_adapt: bool | None,
-        latency_scale: float,
-    ) -> None:
-        if online_adapt is not None:
-            self.online_adapt = bool(online_adapt)
-        self._n_seen = int(meta.get("n_seen", 0))
-        self._pretrained_loaded = True
-        self._waits.load_npz_arrays(meta, arrays, latency_scale)
