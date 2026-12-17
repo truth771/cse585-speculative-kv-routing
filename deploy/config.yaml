@@ -114,7 +114,7 @@ replay:
   metrics_poll_s: 2.0                   # poll KV usage / queue gauges during the run; null to disable
 
 analysis:
-  append_bucket_tokens: null           # calibrated L*_0(b) at the target load; bench.matrix sets it for the policy matrix
+  append_bucket_tokens: null           # calibrated L*_0(b) at the target load
   # Fixed per-run targets. analysis.compare derives paired targets from each baseline run instead.
   slo:
     resume_ttft_s: null

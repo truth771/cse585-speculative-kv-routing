@@ -4,8 +4,6 @@ Example:
     uv run python -m bench.gates bringup --env 4090
     uv run python -m bench.gates nixl_same_gpu --env 4090
     uv run python -m bench.gates pd_correctness --env 4090
-    uv run python -m bench.gates output_equivalence --env 4090
-    uv run python -m bench.gates functional_runs --env 4090 --sample swe=EVAL.jsonl
     uv run python -m bench.gates interference --micro-dir runs/micro/a100
 """
 
@@ -20,7 +18,6 @@ from bench.environments import ENVIRONMENTS, RUNPOD, BenchmarkEnvironment
 from bench.gates.bringup import run_bringup, run_nixl_same_gpu
 from bench.gates.deployment import gate_config
 from bench.gates.pd_correctness import CHECKS, run_pd_correctness
-from bench.gates.replays import run_functional_runs, run_output_equivalence
 from bench.gates.scores import score_interference, score_link, score_retention, score_staging_gain
 from bench.gates.verdict import RESULTS_DIR, overall, write_verdict
 from common.config import REPO_ROOT, load_config, resolve_path
@@ -28,28 +25,7 @@ from deploy import launch
 
 # Gates whose verdict is reported but never fails the command or blocks later work.
 
-NONBLOCKING = frozenset({"output_equivalence", "staging_gain"})
-
-
-def _samples(items: list[str]) -> dict[str, Path]:
-    """Handle the samples.
-
-    Args:
-        items: Items.
-
-    Returns:
-        The computed result.
-
-    Raises:
-        SystemExit: Raised when this operation fails.
-    """
-    out = {}
-    for item in items:
-        name, sep, path = item.partition("=")
-        if not sep:
-            raise SystemExit(f"--sample must look like NAME=PATH, got {item!r}")
-        out[name] = Path(path)
-    return out
+NONBLOCKING = frozenset({"staging_gain"})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -68,8 +44,6 @@ def _parser() -> argparse.ArgumentParser:
             "bringup",
             "nixl_same_gpu",
             "pd_correctness",
-            "output_equivalence",
-            "functional_runs",
             "retention",
             "interference",
             "link",
@@ -83,13 +57,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-root", type=Path, default=None, help="default runs/gates/<gate>-<time>")
     parser.add_argument("--results-dir", type=Path, default=None)
 
-    parser.add_argument(
-        "--sample", action="append", default=[], metavar="NAME=EVAL.jsonl", help="functional-run trace sample"
-    )
-    parser.add_argument("--sample-sessions", type=int, default=2)
-    parser.add_argument(
-        "--samples-only", action="store_true", help="functional_runs: skip the fixture runs validated on another host"
-    )
     parser.add_argument("--micro-dir", type=Path, default=None)
 
     parser.add_argument("--thresholds", type=Path, default=None)
@@ -177,12 +144,6 @@ def _run_gate(
 
     if g == "pd_correctness":
         return _pd_payload(parser, args, run_root)
-    if g == "output_equivalence":
-        return run_output_equivalence(args.env, run_root, args.set)
-    if g == "functional_runs":
-        return run_functional_runs(
-            args.env, run_root, args.set, _samples(args.sample), args.sample_sessions, samples_only=args.samples_only
-        )
 
     if g == "retention":
         return score_retention(micro / "resume" / "retention.csv", 16)

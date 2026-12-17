@@ -16,6 +16,9 @@ from replayer.tokens import ChatTokenizer
 from tests.support.config import FIXTURES, TOKENIZER, TOKENIZER_REVISION
 from traces.schema import Observation, Session, load_sessions, write_sessions
 
+# SHA-256 of the pinned Qwen3 chat template that the replayed traces were rendered with.
+QWEN3_CHAT_TEMPLATE_SHA256 = "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+
 
 @pytest.fixture(scope="module")
 def tok(tokenizer_available: bool) -> ChatTokenizer:
@@ -159,11 +162,9 @@ def _qwen3_render(tok: ChatTokenizer, messages: list[dict[str, str]]) -> list[in
 
 @pytest.mark.tokenizer
 def test_qwen3_template_hash_pinned(qwen3_tokenizer: ChatTokenizer) -> None:
-    from capture.pins import load_pins
-
     template = qwen3_tokenizer.hf.chat_template
     assert isinstance(template, str)
-    assert sha256(template.encode()).hexdigest() == load_pins()["chat_template_sha256"]
+    assert sha256(template.encode()).hexdigest() == QWEN3_CHAT_TEMPLATE_SHA256
 
 
 @pytest.mark.tokenizer

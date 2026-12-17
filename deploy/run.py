@@ -166,7 +166,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p.add_argument("--run-id", default=None)
     p.add_argument("--experiment", default=None, help="experiment label recorded in run_meta.json")
-    p.add_argument("--meta-file", default=None, help="JSON object merged into run_meta.json (from bench.matrix)")
+    p.add_argument("--meta-file", default=None, help="JSON object merged into run_meta.json (for example, from a batch driver)")
     p.add_argument("--reuse-servers", action="store_true", help="functional runs only: reuse running workers")
     p.add_argument("--keep-up", action="store_true")
 

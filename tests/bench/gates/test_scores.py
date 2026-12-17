@@ -130,9 +130,3 @@ def test_retention_scores_only_loaded_one_and_ten_second_waits(tmp_path: Path) -
 
     assert verdict == "pass"
     assert payload["points"]["loaded-W60"] == {**payload["points"]["loaded-W60"], "covered": False, "scored": False}
-
-
-def test_nonblocking_gates_exit_zero_even_when_they_fail() -> None:
-    from bench.gates.__main__ import NONBLOCKING
-
-    assert NONBLOCKING == {"output_equivalence", "staging_gain"}

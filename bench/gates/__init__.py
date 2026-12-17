@@ -5,8 +5,7 @@ criteria and a verdict. Verdicts are ``pass``, ``fail``, ``probe`` (the direct-D
 ``insufficient_coverage`` (staging gain) or ``pending`` (inputs not measured yet).
 Worker logs and raw responses stay under ``runs/gates/<NAME>-<time>/``.
 
-Gates drive vLLM directly over HTTP with ``bench.client``. The equivalence and
-functional gates instead replay sessions through the routing proxy with ``deploy.run``. A gate that
+Gates drive vLLM directly over HTTP with ``bench.client``. A gate that
 starts workers first checks that no GPU compute process is running. It always
 stops its workers on exit.
 
@@ -20,8 +19,6 @@ stops its workers on exit.
 
 - ``bringup`` runs the bring-up check and the same-GPU NIXL probe.
 
-- ``replays`` runs output equivalence and functional runs through the proxy. Output
-  equivalence, like staging gain, is reported but does not block later work.
-
 - ``scores`` scores retention, interference, link and staging gain from microbenchmark output.
+  Staging gain is reported but does not block later work.
 """
