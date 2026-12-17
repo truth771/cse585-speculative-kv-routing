@@ -81,7 +81,7 @@ It runs at low priority, and the router cancels it when any real request reaches
 A result that returns before its warm-up finishes waits no longer than the estimated time to rebuild its context.
 Without these rules, staging raised offloaded TTFT by up to 62\,ms at the median and 583\,ms on average (\cref{sec:others}).
 Prefill rebuilds missing context by recomputing it.
-We disabled decode-to-prefill KV transfer in every reported trial because TK.
+We disabled decode-to-prefill KV transfer in every reported trial.
 
 \subsection{Three Policies Isolate the Value of Staging}
 
@@ -96,3 +96,4 @@ A proxy sits in front of unmodified vLLM 0.34~\cite{kwon2023vllm} workers, and N
 The proxy assigns each new session to the decoder holding the least context and keeps it there.
 A session's first request always runs on prefill.
 A replayer reproduces each trace's recorded token counts and tool waits with synthetic text.
+The code and a step-by-step README are at \url{https://github.com/truth771/cse585-speculative-kv-routing}.

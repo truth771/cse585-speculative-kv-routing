@@ -89,7 +89,7 @@ Intervals are 95\% and resample sessions.
     1.7B & 50 & Plus idle-only, 0.15\,s floor, cancel on timeout & 0 / 3 & 106 / 122 & 137 offloaded & $-1$ [$-17$, $+28$] & $-1$ [$-163$, $+181$] \\
     8B & 22 & As above & 1 / 1 & 33 / 45 & 46 offloaded & $+29$ [$-46$, $+190$] & $+583$ [$+105$, $+1{,}077$] \\
     8B & 22 & Plus cancel on real request & 1 / 1 & 32 / 50 & 48 offloaded & $-16$ [$-113$, $+208$] & $+123$ [$-201$, $+537$] \\
-    8B & 16 & First oracle run & 0 / 0 & 23 / 38 & TK all & $+3.5$ [$+0.9$, $+7.1$] & \\
+    8B & 16 & First oracle run & 0 / 0 & 23 / 38 & all & $+3.5$ [$+0.9$, $+7.1$] & \\
     8B & 16 & Main oracle run (offload only if baseline would) & 0 / 0 & 16 / 19 & 275 all & $-0.5$ [$-6.0$, $+5.0$] & \\
     8B & 16 & Main rules, prefill KV halved & 0 / 0 & 16 / 18 & 273 all & $+2.8$ [$+1.2$, $+5.8$] & \\
     8B & 16 & Predictive, boosted trees & 0 / 0 & 7 / 44 & 17 offloaded & $-22$ [$-58$, $-2$] & \\
@@ -120,5 +120,5 @@ The repository README gives the commands, and each \texttt{results/} directory r
 \textbf{Trial machine.} Vast.ai instance 64320760: four A100-SXM4-40GB GPUs on an HGX board with four NVLink links between every pair, two AMD EPYC 7532 sockets and driver 580.178.04.
 Whole KV transfer requests fit 62.1\,ms plus 42.3\,GB/s.
 
-\textbf{Machines tried.} An M5 Max MacBook (TK), an RTX 4090 for functional checks, RunPod A40 and A100 pods, and several Vast.ai hosts with network faults before the trial machine.
+\textbf{Machines tried.} An M5 Max MacBook, an RTX 4090 for functional checks, RunPod A40 and A100 pods, and several Vast.ai hosts with network faults before the trial machine.
 CloudLab lacked capacity.
