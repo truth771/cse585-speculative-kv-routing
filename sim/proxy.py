@@ -36,7 +36,7 @@ from vidur import (
 )
 
 from proxy.category import category_key
-from proxy.cost import CostModel, effective_stage_mode
+from proxy.cost import CostModel, effective_stage_mode, warmup_admission_reason
 from proxy.policies import COST_POLICIES, make_policy
 from proxy.policies.base import OracleTruth, Phase, RoutePlan, ToolEvent, ValidatedRequest
 from proxy.predictor import PredictorProtocol, TurnContext
@@ -55,6 +55,7 @@ from proxy.records import (
     StagingLog,
     ToolCallRecord,
     WorkerPhase,
+    stage_progress,
 )
 from sim.config import SimSettings, request_delay_s
 
@@ -142,18 +143,7 @@ class _Warmup:
     @property
     def progress(self) -> StageState:
         """Compute the progress."""
-        match self.fields.status:
-            case None:
-                return StageState.INFLIGHT
-
-            case "ready":
-                return StageState.READY
-
-            case "failed":
-                return StageState.FAILED
-
-            case _:
-                return StageState.SKIPPED
+        return stage_progress(self.fields.status)
 
 
 @dataclass
@@ -758,7 +748,8 @@ class SimProxy(BaseGlobalScheduler):
     def _stage_tool(
         self, time: float, session: _Session, turn: _Turn, truth: OracleTruth, log: ToolCallRecord
     ) -> Events:
-        # Follows _Service._stage_tool and StagingManager.admission_reason and start.
+        # Follows _Service._stage_tool. Admission calls warmup_admission_reason with
+        # reserved=0 because _start_warmup counts the request before this returns.
         """Stage the tool.
 
         Args:
@@ -806,12 +797,11 @@ class SimProxy(BaseGlobalScheduler):
         log.category_source, log.history_n, log.p_long = decision.source, decision.history_n, decision.p_long
         log.wait_q50_s, log.wait_cover_prob, log.mode = decision.wait_q50_s, decision.wait_cover_prob, decision.mode
 
-        denied = None
-        if decision.stage:
-            if self.p_inflight[session.prefill_worker] >= staging.p_inflight_cap:
-                denied = Reason.P_INFLIGHT_CAP
-            elif log.m_h + log.m_r == 0:
-                denied = Reason.M_ZERO
+        denied = (
+            warmup_admission_reason(self.p_inflight[session.prefill_worker], staging.p_inflight_cap, log.m_h, log.m_r)
+            if decision.stage
+            else None
+        )
         log.reason = denied or decision.reason
         log.decision = decision.stage and denied is None
 

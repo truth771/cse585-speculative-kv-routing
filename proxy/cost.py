@@ -34,6 +34,31 @@ def effective_stage_mode(requested: str, m_h: int, cutoff: int) -> Literal["pull
     return "pull" if requested == "pull" and m_h > 0 and m_h >= cutoff else "recompute"
 
 
+def warmup_admission_reason(inflight: int, cap: int, m_h: int, m_r: int, *, reserved: int = 0) -> Reason | None:
+    """Return why a warm-up cannot start.
+
+    ``inflight + reserved`` is compared with ``cap``. The live proxy passes
+    warm-ups that have been admitted but not sent as ``reserved``. The simulator
+    counts a warm-up in ``inflight`` before the next decision and leaves
+    ``reserved`` at zero.
+
+    Args:
+        inflight: Prefill requests already sent.
+        cap: Maximum outstanding prefill requests.
+        m_h: Missing tokens covered by the handle.
+        m_r: Missing tokens not covered by the handle.
+        reserved: Warm-ups admitted but not yet sent.
+
+    Returns:
+        ``Reason.P_INFLIGHT_CAP``, ``Reason.M_ZERO``, or None when the warm-up may start.
+    """
+    if inflight + reserved >= cap:
+        return Reason.P_INFLIGHT_CAP
+    if m_h + m_r == 0:
+        return Reason.M_ZERO
+    return None
+
+
 @dataclass(frozen=True)
 class StageInputs:
     """Inputs to one staging decision.

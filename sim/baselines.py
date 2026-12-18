@@ -28,14 +28,14 @@ from typing import Any
 
 from analysis.metrics import summarize_run
 from common.config import REPO_ROOT
-from common.util import git_commit
+from common.util import git_commit, write_json
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
 from replayer.session import SessionPlan
 from sim.config import build_settings, load_run_config
 from sim.projection.analyze import OFFLOADED, STAGED, load_resumes, pooled_interval, seed_interval
 from sim.projection.sweep import MAX_PLANS_IN_MEMORY, resume_rows
-from sim.run import simulate, write_json
+from sim.run import simulate
 
 DEFAULT_CONFIG = REPO_ROOT / "sim" / "reference" / "config.yaml"
 DEFAULT_SEEDS = (0, 1, 2, 3, 4, 5, 6, 7)

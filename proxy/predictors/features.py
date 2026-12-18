@@ -3,7 +3,7 @@
 Every design reads a ``TurnContext`` through this module. ``classic_gbdt`` depends on the exact
 output of ``hash_idx``, ``improved_category_key``, ``subcommand_key``, ``classify_output_cap``,
 ``extract_dense_features`` and ``PrequentialFeatureTracker``, so changing any of them changes its
-predictions.
+predictions. Routing uses ``proxy.category.category_key``; the keys here are a separate vocabulary.
 """
 
 from __future__ import annotations
@@ -192,8 +192,11 @@ def improved_category_key(turn: TurnContext) -> str | None:
     return str(name)
 
 
-def category_key(turn: TurnContext) -> str | None:
-    """Return ``improved_category_key``, falling back to the first tool category.
+def _tracker_category(turn: TurnContext) -> str | None:
+    """Return the pinned feature key, falling back to the first routing category.
+
+    This is not ``proxy.category.category_key``. The gradient-boosted model was
+    trained on ``improved_category_key``.
 
     Args:
         turn: Pre-return turn context.
@@ -521,7 +524,7 @@ class PrequentialFeatureTracker:
             global_mean = 0.0
             global_long = 0.0
 
-        cat_key = category_key(turn)
+        cat_key = _tracker_category(turn)
         cat_stats = self._categories.get(cat_key) if cat_key is not None else None
         if cat_stats is not None:
             c_count, c_wsum, c_ysum, c_lsum = cat_stats
@@ -567,7 +570,7 @@ class PrequentialFeatureTracker:
         self._global_log_sum += y_log
         self._global_long_count += int(is_long)
 
-        cat_key = category_key(turn)
+        cat_key = _tracker_category(turn)
         if cat_key is not None:
             c_stats = self._categories.touch(cat_key, _new_stats)
             c_stats[0] += 1.0

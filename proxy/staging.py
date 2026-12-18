@@ -13,9 +13,9 @@ from typing import Any
 from uuid import uuid4
 
 from common.util import now
-from proxy.cost import effective_stage_mode
+from proxy.cost import effective_stage_mode, warmup_admission_reason
 from proxy.executor import Executor, WorkerError, pull_from_d_params
-from proxy.records import DecisionLog, Reason, StageState, StagingLog
+from proxy.records import DecisionLog, Reason, StageState, StagingLog, stage_progress
 from proxy.session import SessionState, Turn
 
 
@@ -69,18 +69,7 @@ class Warmup:
         Returns:
             Result of progress.
         """
-        match self.fields.status:
-            case None:
-                return StageState.INFLIGHT
-
-            case "ready":
-                return StageState.READY
-
-            case "failed":
-                return StageState.FAILED
-
-            case _:
-                return StageState.SKIPPED
+        return stage_progress(self.fields.status)
 
 
 class StagingManager:
@@ -132,11 +121,13 @@ class StagingManager:
         Returns:
             Result of admission reason.
         """
-        if self.executor.p_inflight + self._reserved >= self.config.p_inflight_cap:
-            return Reason.P_INFLIGHT_CAP
-        if m_h + m_r == 0:
-            return Reason.M_ZERO
-        return None
+        return warmup_admission_reason(
+            self.executor.p_inflight,
+            self.config.p_inflight_cap,
+            m_h,
+            m_r,
+            reserved=self._reserved,
+        )
 
     def skip(self, session: SessionState, turn: Turn, mode: str | None = None) -> None:
         """Close a skipped record without starting any worker operation.

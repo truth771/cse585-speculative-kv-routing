@@ -71,6 +71,9 @@ def allocated_gpus() -> list[str]:
 
     Returns:
         The computed result.
+
+    Raises:
+        RuntimeError: If ``CUDA_VISIBLE_DEVICES`` is unset and ``nvidia-smi -L`` fails.
     """
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
 
@@ -79,11 +82,10 @@ def allocated_gpus() -> list[str]:
 
     try:
         out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, check=True).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("nvidia-smi -L failed; refusing to guess CUDA_VISIBLE_DEVICES") from exc
 
-        return [str(i) for i, line in enumerate(out.splitlines()) if line.startswith("GPU")]
-
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return []
+    return [str(i) for i, line in enumerate(out.splitlines()) if line.startswith("GPU")]
 
 
 def vllm_executable() -> list[str]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -94,6 +95,26 @@ def test_invalid_second_worker_command_prevents_first_launch(
         launch.up(cfg, tmp_path)
 
     assert not list(tmp_path.iterdir())
+
+
+def test_allocated_gpus_uses_cuda_visible_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2, 4")
+    monkeypatch.setattr(launch.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("must not query nvidia-smi"))
+    assert launch.allocated_gpus() == ["2", "4"]
+
+
+@pytest.mark.parametrize("kind", ["missing", "failed"])
+def test_allocated_gpus_refuses_to_guess(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        if kind == "missing":
+            raise FileNotFoundError("nvidia-smi")
+        raise subprocess.CalledProcessError(1, ["nvidia-smi"])
+
+    monkeypatch.setattr(launch.subprocess, "run", fail)
+    with pytest.raises(RuntimeError, match="nvidia-smi -L failed"):
+        launch.allocated_gpus()
 
 
 @pytest.mark.parametrize("failure", ["spawn", "register"])

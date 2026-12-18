@@ -220,7 +220,7 @@ def require_idle_gpu() -> None:
     """Stop before launching workers when another task holds a GPU.
 
     Raises:
-        RuntimeError: If ``nvidia-smi`` lists any compute process.
+        RuntimeError: If ``nvidia-smi`` fails or lists a compute process.
     """
     try:
         out = subprocess.run(
@@ -230,8 +230,8 @@ def require_idle_gpu() -> None:
             check=True,
             timeout=30,
         ).stdout
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("nvidia-smi could not show whether a GPU is busy") from exc
 
     if busy := [line.strip() for line in out.splitlines() if line.strip()]:
         raise RuntimeError(f"GPU is busy; not starting workers: {busy}")

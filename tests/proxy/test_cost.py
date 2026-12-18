@@ -11,10 +11,10 @@ import pytest
 from analysis.model import cost as model_cost
 from analysis.model import routing_table, spec
 from common.config import REPO_ROOT
-from proxy.cost import CostModel, StageInputs
+from proxy.cost import CostModel, StageInputs, warmup_admission_reason
 from proxy.policies.base import OracleTruth, ToolEvent, ValidatedRequest
 from proxy.policies.oracle import Oracle
-from proxy.records import StageState
+from proxy.records import Reason, StageState, stage_progress
 
 _SMALL_TABLE = """\
 objective: completion_time
@@ -205,3 +205,18 @@ def test_rejects_invalid_cost_table(tmp_path: Path, old: str, new: str, error: s
 def test_staging_validates_waits_before_returning_no_missing_prefix(cost: CostModel) -> None:
     with pytest.raises(ValueError, match="waits_s"):
         cost.should_stage(StageInputs(b=0, m_h=0, m_r=0, p_long=0.5, waits_s=(-1.0,)))
+
+
+def test_warmup_admission_counts_reservations_and_missing_tokens() -> None:
+    assert warmup_admission_reason(0, 1, 10, 0, reserved=1) is Reason.P_INFLIGHT_CAP
+    assert warmup_admission_reason(1, 1, 10, 0) is Reason.P_INFLIGHT_CAP
+    assert warmup_admission_reason(0, 1, 0, 0) is Reason.M_ZERO
+    assert warmup_admission_reason(0, 1, 4, 0) is None
+
+
+def test_stage_progress_follows_worker_status() -> None:
+    assert stage_progress(None) is StageState.INFLIGHT
+    assert stage_progress("ready") is StageState.READY
+    assert stage_progress("failed") is StageState.FAILED
+    assert stage_progress("skipped") is StageState.SKIPPED
+    assert stage_progress("cancelled") is StageState.SKIPPED

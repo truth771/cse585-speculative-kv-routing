@@ -34,7 +34,7 @@ from vidur import BaseEvent, Cluster, ControllerEvent, Simulator
 
 from analysis.metrics import summarize_run
 from common.config import REPO_ROOT
-from common.util import JsonlWriter, git_commit
+from common.util import JsonlWriter, git_commit, write_json
 from proxy.records import DecisionLog
 from replayer.options import ReplayOptions
 from replayer.planning import build_plans
@@ -42,16 +42,6 @@ from replayer.session import SessionPlan
 from sim.config import SimSettings, build_settings, load_run_config
 from sim.proxy import SimProxy
 from sim.replay import SimReplayer
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    """Write indented JSON with a trailing newline.
-
-    Args:
-        path: Path whose write text is read.
-        data: Data passed to dumps.
-    """
-    path.write_text(json.dumps(data, indent=2, default=float) + "\n")
 
 
 class RunLog:

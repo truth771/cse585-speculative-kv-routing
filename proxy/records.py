@@ -67,6 +67,26 @@ class StageState(StrEnum):
     ABANDONED = "ABANDONED"
 
 
+def stage_progress(status: str | None) -> StageState:
+    """Map a warm-up's worker status to the state routing observes.
+
+    Args:
+        status: Worker outcome, or None while the warm-up has not finished.
+
+    Returns:
+        The routing state for that status.
+    """
+    match status:
+        case None:
+            return StageState.INFLIGHT
+        case "ready":
+            return StageState.READY
+        case "failed":
+            return StageState.FAILED
+        case _:
+            return StageState.SKIPPED
+
+
 @dataclass
 class WorkerPhase:
     """Record the worker exchange, from send to completion or failure.

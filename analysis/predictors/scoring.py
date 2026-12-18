@@ -23,7 +23,6 @@ from typing import Any, Literal
 
 import numpy as np
 
-from analysis.predictor_split import is_training_session
 from proxy import cost
 from proxy.predictor import TurnContext
 from proxy.predictors.base import ProxyPredictor
@@ -372,25 +371,6 @@ def utility_metrics(scores: Sequence[PointScore], point: OperatingPoint) -> dict
         "net_gain_s": net_gain_s,
         "oracle_gain_capture_pct": 100.0 * net_gain_s / oracle_gain_s if oracle_gain_s > 0 else None,
     }
-
-
-def split_sessions(
-    sessions: Sequence[SessionRecord], train_percent: int = 25
-) -> tuple[list[SessionRecord], list[SessionRecord]]:
-    """Partition sessions deterministically into train and eval splits.
-
-    Args:
-        sessions: Session records.
-        train_percent: Percentage of session IDs assigned to training.
-
-    Returns:
-        ``(train_sessions, eval_sessions)`` preserving source order.
-    """
-    train: list[SessionRecord] = []
-    evaluation: list[SessionRecord] = []
-    for record in sessions:
-        (train if is_training_session(record.session_id, train_percent) else evaluation).append(record)
-    return train, evaluation
 
 
 def command_signature(turn: TurnContext) -> str:

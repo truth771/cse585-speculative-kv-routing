@@ -39,7 +39,7 @@ import yaml
 
 from analysis.metrics import load_proxy_events, summarize_run
 from common.config import get_dotted, load_config, resolve_path, resolve_runs_dir
-from common.util import git_commit, now, sha256_file
+from common.util import git_commit, now, sha256_file, write_json
 from deploy import launch, workers
 from deploy.capture_env import capture, record_effective
 from proxy.policies import COST_POLICIES
@@ -135,16 +135,6 @@ def input_digests(cfg: dict[str, Any], sessions_sha256: str) -> dict[str, str]:
         if path := resolve_path(get_dotted(cfg, "predictor.checkpoint_file")):
             digests["checkpoint"] = sha256_file(path)
     return digests
-
-
-def _write_json(path: Path, data: dict[str, Any]) -> None:
-    """Write json.
-
-    Args:
-        path: Path.
-        data: Data.
-    """
-    path.write_text(json.dumps(data, indent=2, default=float) + "\n")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -249,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     config_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
     extra_meta = json.loads(Path(args.meta_file).read_text()) if args.meta_file else {}
 
-    _write_json(
+    write_json(
         run_dir / "run_meta.json",
         {
             "run_id": run_id,
@@ -289,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             and (status.get("drained") is True or not is_proxy)
         )
 
-        _write_json(run_dir / "run_status.json", status)
+        write_json(run_dir / "run_status.json", status)
 
     print(f"[run] done: {run_dir} (ok={status['ok']})", flush=True)
     return 0 if status["ok"] else 1
@@ -399,14 +389,14 @@ def _execute(
             reset_timeout_s=worker_ttl_s + 30 if args.reuse_servers else 90.0,
         )
         isolation["prepare"] = prepared.to_dict()
-        _write_json(run_dir / "isolation.json", isolation)
+        write_json(run_dir / "isolation.json", isolation)
 
         if not prepared.ok:
             raise RuntimeError(f"worker preparation failed: {prepared.problems}")
         _replay_and_drain(cfg, run_dir, config_path, opts, planned, status)
         finished = workers.confirm_idle(cfg)
         isolation["finish"] = finished.to_dict()
-        _write_json(run_dir / "isolation.json", isolation)
+        write_json(run_dir / "isolation.json", isolation)
         if not finished.ok:
             raise RuntimeError(f"workers did not return to idle: {finished.problems}")
 
@@ -425,7 +415,7 @@ def _execute(
     summary_path = run_dir / "analysis" / "summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     run_summary = summarize_run(run_dir)
-    _write_json(summary_path, run_summary)
+    write_json(summary_path, run_summary)
     plot_run(run_dir)
     status["run_checks"] = run_summary.get("run_checks")
 

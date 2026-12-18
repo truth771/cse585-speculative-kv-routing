@@ -104,6 +104,16 @@ def read_jsonl(path: str | Path) -> Generator[dict[str, Any], None, None]:
                 raise ValueError(f"{path}:{line_no}: bad JSON: {e}") from e
 
 
+def write_json(path: str | Path, data: Any) -> None:
+    """Replace a JSON file with indented text and a trailing newline.
+
+    Args:
+        path: Path to replace.
+        data: Value passed to ``json.dumps``.
+    """
+    Path(path).write_text(json.dumps(data, indent=2, default=float) + "\n")
+
+
 def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> int:
     """Replace the JSONL file and return the number of rows written.
 

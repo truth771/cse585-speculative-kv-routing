@@ -132,13 +132,16 @@ def _poll_series(run_dir: Path, server: str, metric: str) -> list[tuple[float, f
 
 
 def table_max_b(cfg: dict[str, Any]) -> int | None:
-    """Return the largest decode batch in the configured thresholds table, if it loads.
+    """Return the largest decode batch in the configured thresholds table.
 
     Args:
         cfg: Configuration used by this function.
 
     Returns:
-        The table max b, or nothing when it is absent.
+        The largest batch, or None when no table file is configured.
+
+    Raises:
+        ValueError: If the table file exists but is not a thresholds document.
     """
     from common.config import resolve_path
     from proxy.cost import CostModel
@@ -146,10 +149,7 @@ def table_max_b(cfg: dict[str, Any]) -> int | None:
     path = resolve_path((cfg.get("cost") or {}).get("thresholds_file"))
     if path is None or not path.is_file():
         return None
-    try:
-        return CostModel.load(path).batch_sizes[-1]
-    except (OSError, ValueError):
-        return None
+    return CostModel.load(path).batch_sizes[-1]
 
 
 def run_checks(

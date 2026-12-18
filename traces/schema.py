@@ -196,8 +196,8 @@ def iter_sessions(path: str | Path) -> Iterator[Session]:
     for i, row in enumerate(read_jsonl(path)):
         try:
             yield Session.model_validate(row)
-        except Exception as e:  # noqa: BLE001 - report the row number
-            raise ValueError(f"{path}: session #{i} invalid: {e}") from e
+        except ValueError as exc:
+            raise ValueError(f"{path}: session #{i} invalid: {exc}") from exc
 
 
 def write_sessions(path: str | Path, sessions: Iterable[Session]) -> int:

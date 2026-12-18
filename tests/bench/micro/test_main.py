@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
 from bench.client import WorkerClient, WorkerError
 from bench.micro import context
-from bench.micro.__main__ import main, run_benchmark, select_points
+from bench.micro.__main__ import main, require_idle_gpu, run_benchmark, select_points
 from bench.micro.context import Context
 from tests.support.mock_vllm import MockState, create_app
 from tests.support.servers import ServerThread, free_port
@@ -154,3 +156,29 @@ def test_only_filters_combine_and_parse_scalars() -> None:
         select_points(points, ["route=inline"])
     with pytest.raises(ValueError, match="KEY=V1,V2"):
         select_points(points, ["b"])
+
+
+def test_require_idle_gpu_rejects_a_failed_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(["nvidia-smi"], 30)
+
+    monkeypatch.setattr("bench.micro.__main__.subprocess.run", fail)
+    with pytest.raises(RuntimeError, match="nvidia-smi"):
+        require_idle_gpu()
+
+
+def test_require_idle_gpu_rejects_a_busy_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "bench.micro.__main__.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout="1234, python\n"),
+    )
+    with pytest.raises(RuntimeError, match="GPU is busy"):
+        require_idle_gpu()
+
+
+def test_require_idle_gpu_accepts_an_idle_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "bench.micro.__main__.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout="\n"),
+    )
+    require_idle_gpu()

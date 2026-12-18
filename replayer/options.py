@@ -196,18 +196,26 @@ def _check_scoring_window(window: Any, preroll: Any, duration: int | float | Non
 
 
 def metrics_servers(cfg: dict[str, Any]) -> dict[str, str]:
-    """Return metrics endpoints by instance, or an empty mapping without a deployment.
+    """Return metrics endpoints by instance.
+
+    A configuration with no active deployment has no endpoints. A deployment
+    that is named must give each instance a port.
 
     Args:
         cfg: Configuration passed to instance url.
 
     Returns:
         The metrics servers.
+
+    Raises:
+        KeyError: If a named deployment is missing its instances or a port.
     """
-    try:
-        return {name: instance_url(cfg, inst) for name, inst in deployment_instances(cfg).items()}
-    except KeyError:
+    name = cfg.get("deployment")
+    deployments = cfg.get("deployments") or {}
+    if name not in deployments:
         return {}
+    instances = deployments[name]["instances"]
+    return {inst_name: instance_url(cfg, inst) for inst_name, inst in instances.items()}
 
 
 def default_target_url(cfg: dict[str, Any], target: str) -> str:

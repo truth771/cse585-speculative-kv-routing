@@ -101,3 +101,15 @@ def test_full_replay_summary_includes_all_five_warmup_minutes(tmp_path: Path) ->
     assert full[0]["mean_running"]["D"] == 2
     assert full[0]["d_kv_usage_peak"] == 0.1
     assert full[5]["mean_running"]["D"] == 13
+
+
+def test_table_max_b_is_none_when_no_file_is_configured(tmp_path: Path) -> None:
+    assert run_checks.table_max_b({}) is None
+    assert run_checks.table_max_b({"cost": {"thresholds_file": str(tmp_path / "missing.yaml")}}) is None
+
+
+def test_table_max_b_rejects_a_file_that_is_not_a_thresholds_table(tmp_path: Path) -> None:
+    path = tmp_path / "thresholds.yaml"
+    path.write_text("[]\n")
+    with pytest.raises(ValueError, match="completion_time"):
+        run_checks.table_max_b({"cost": {"thresholds_file": str(path)}})

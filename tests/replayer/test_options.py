@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from common.config import load_config
-from replayer.options import ReplayOptions
+from replayer.options import ReplayOptions, metrics_servers
 from tests.support.config import FIXTURES
 
 SESSIONS = f"replay.sessions_file={FIXTURES}"
@@ -42,3 +42,13 @@ def test_replay_options_ignore_keys_of_removed_features() -> None:
     cfg["replay"].update({"load_check_s": None, "background_target_b": 0, "background_decodes_by_minute": None})
 
     assert ReplayOptions.from_config(cfg, "test").mode == "open"
+
+
+def test_metrics_servers_are_empty_without_a_deployment() -> None:
+    assert metrics_servers({"replay": {}}) == {}
+
+
+def test_metrics_servers_require_each_instance_port() -> None:
+    cfg = {"deployment": "pd", "deployments": {"pd": {"instances": {"P": {"host": "127.0.0.1"}}}}}
+    with pytest.raises(KeyError, match="port"):
+        metrics_servers(cfg)
